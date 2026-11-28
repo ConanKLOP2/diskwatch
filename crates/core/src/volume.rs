@@ -85,6 +85,12 @@ mod tests {
     }
 
     #[test]
+    fn multibyte_char_straddling_the_prefix_does_not_panic() {
+        // byte 8 falls inside the second `é`
+        assert_eq!(split_volume(r"\Deviéé\x"), None);
+    }
+
+    #[test]
     fn maps_to_first_disk_and_flags_multi() {
         let mut m = VolumeMap::new();
         m.insert("C:", vec![0]);

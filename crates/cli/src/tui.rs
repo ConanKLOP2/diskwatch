@@ -442,4 +442,72 @@ mod tests {
         let s = render(&App::default(), &a);
         assert!(s.contains("Waiting for disk activity"));
     }
+
+    #[test]
+    fn view_keys_set_the_view() {
+        let mut app = App::default();
+        app.on_key(KeyCode::Char('p'), &[]);
+        assert_eq!(app.view, View::Processes);
+        app.on_key(KeyCode::Char('f'), &[]);
+        assert_eq!(app.view, View::Files);
+    }
+
+    #[test]
+    fn filter_editing_backspace_and_length_cap() {
+        let mut app = App::default();
+        app.on_key(KeyCode::Char('/'), &[]);
+        for c in "abc".chars() {
+            app.on_key(KeyCode::Char(c), &[]);
+        }
+        app.on_key(KeyCode::Backspace, &[]);
+        assert_eq!(app.filter, "ab");
+        for _ in 0..100 {
+            app.on_key(KeyCode::Char('x'), &[]);
+        }
+        assert_eq!(app.filter.chars().count(), 64);
+    }
+
+    #[test]
+    fn file_filter_applies_in_files_view() {
+        let a = agg();
+        let with = |f: &str| App {
+            filter: f.into(),
+            ..App::default()
+        };
+        assert!(render(&with("boot"), &a).contains("boot.bin"));
+        assert!(!render(&with("zzz"), &a).contains("boot.bin"));
+    }
+
+    #[test]
+    fn snapshot_rates_are_bytes_over_window() {
+        let a = agg();
+        let app = App::default(); // window 5 s
+        let snap = build_snapshot(&a, 10_000, &app, &HashMap::new(), 5, String::new());
+        let d0 = &snap.disks[0];
+        assert!((d0.read_bps - 1_048_576.0 / 5.0).abs() < 1e-6);
+        assert_eq!(d0.write_bps, 0.0);
+        assert!(render(&app, &a).contains("204.8 KiB/s"));
+    }
+
+    #[test]
+    fn write_rates_come_from_the_rows_not_the_summary() {
+        let mut a = Aggregator::new(Config::default());
+        for (file, bytes) in [("D:/a.bin", 2_097_152u64), ("D:/b.bin", 1_048_576)] {
+            a.record(&IoEvent {
+                ts_ms: 10_000,
+                disk: 4,
+                pid: 1,
+                process: Arc::from("w.exe"),
+                file: Some(Arc::from(file)),
+                kind: IoKind::Write,
+                bytes,
+            });
+        }
+        let app = App::default();
+        let snap = build_snapshot(&a, 10_000, &app, &HashMap::new(), 5, String::new());
+        assert!((snap.disks[0].write_bps - 3_145_728.0 / 5.0).abs() < 1e-6);
+        let s = render(&app, &a);
+        assert!(s.contains("409.6 KiB/s"), "row a missing");
+        assert!(s.contains("204.8 KiB/s"), "row b missing");
+    }
 }
