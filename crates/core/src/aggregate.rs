@@ -1,0 +1,546 @@
+//! Per-disk ring buffers of one-second buckets with per-process and per-file counters.
+
+use crate::model::{Counters, IoEvent, Totals};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+/// Name used when an event has no file name.
+pub const UNKNOWN_FILE: &str = "<unknown>";
+/// Name used when a bucket hit its key cap (D5).
+pub const OTHER: &str = "<other>";
+
+/// Aggregator limits.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// History length in seconds (ring buffer size).
+    pub history_secs: u64,
+    /// Max distinct processes and max distinct files per bucket; extra keys fold into `<other>`.
+    pub max_keys_per_bucket: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            history_secs: 300,
+            max_keys_per_bucket: 1000,
+        }
+    }
+}
+
+/// Ranking metric for top-N queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortBy {
+    Bytes,
+    Iops,
+}
+
+/// Case-insensitive substring filters; `None` means no filter.
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    pub process: Option<String>,
+    pub path: Option<String>,
+}
+
+impl Filter {
+    fn proc_ok(&self, name: &str) -> bool {
+        contains_ci(name, self.process.as_deref())
+    }
+    fn path_ok(&self, path: &str) -> bool {
+        contains_ci(path, self.path.as_deref())
+    }
+}
+
+fn contains_ci(hay: &str, needle: Option<&str>) -> bool {
+    match needle {
+        None => true,
+        Some(n) => hay.to_lowercase().contains(&n.to_lowercase()),
+    }
+}
+
+/// One row of a process ranking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessRow {
+    pub pid: u32,
+    pub process: Arc<str>,
+    pub counters: Counters,
+}
+
+/// One row of a file ranking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRow {
+    pub path: Arc<str>,
+    pub pid: u32,
+    pub process: Arc<str>,
+    pub counters: Counters,
+}
+
+type ProcKey = (u32, Arc<str>);
+type FileKey = (Arc<str>, u32, Arc<str>);
+
+#[derive(Default)]
+struct Bucket {
+    sec: u64,
+    disk: Counters,
+    procs: HashMap<ProcKey, Counters>,
+    files: HashMap<FileKey, Counters>,
+}
+
+/// Collects `IoEvent`s and answers window queries per disk.
+pub struct Aggregator {
+    cfg: Config,
+    disks: HashMap<u32, VecDeque<Bucket>>,
+    lost: u64,
+    late: u64,
+}
+
+impl Aggregator {
+    pub fn new(cfg: Config) -> Self {
+        Self {
+            cfg,
+            disks: HashMap::new(),
+            lost: 0,
+            late: 0,
+        }
+    }
+
+    /// Record an event. Events older than the oldest kept second are counted in `late_dropped`.
+    pub fn record(&mut self, ev: &IoEvent) {
+        let sec = ev.ts_ms / 1000;
+        let cap = self.cfg.max_keys_per_bucket;
+        let history = self.cfg.history_secs.max(1);
+        let ring = self.disks.entry(ev.disk).or_default();
+
+        let newest = ring.back().map(|b| b.sec);
+        match newest {
+            Some(n) if sec < n => {
+                // Late event: find its bucket, or drop it.
+                match ring.iter_mut().rev().find(|b| b.sec == sec) {
+                    Some(b) => add_to_bucket(b, ev, cap),
+                    None => self.late = self.late.saturating_add(1),
+                }
+                return;
+            }
+            Some(n) if sec == n => {}
+            _ => ring.push_back(Bucket {
+                sec,
+                ..Bucket::default()
+            }),
+        }
+        if let Some(b) = ring.back_mut() {
+            add_to_bucket(b, ev, cap);
+        }
+        while ring
+            .front()
+            .is_some_and(|b| b.sec.saturating_add(history) <= sec)
+        {
+            ring.pop_front();
+        }
+    }
+
+    /// Add events the collector reported as lost (ETW buffer overruns).
+    pub fn note_lost(&mut self, n: u64) {
+        self.lost = self.lost.saturating_add(n);
+    }
+
+    pub fn lost(&self) -> u64 {
+        self.lost
+    }
+
+    /// Events dropped because they were older than the kept history.
+    pub fn late_dropped(&self) -> u64 {
+        self.late
+    }
+
+    /// Disk numbers seen so far, sorted.
+    pub fn disks(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.disks.keys().copied().collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn window<'a>(
+        &'a self,
+        disk: u32,
+        now_ms: u64,
+        secs: u64,
+    ) -> impl Iterator<Item = &'a Bucket> + 'a {
+        let now = now_ms / 1000;
+        self.disks
+            .get(&disk)
+            .into_iter()
+            .flatten()
+            .filter(move |b| b.sec <= now && b.sec.saturating_add(secs) > now)
+    }
+
+    /// Totals of a disk over the last `secs` seconds ending at `now_ms`.
+    pub fn disk_totals(&self, disk: u32, now_ms: u64, secs: u64) -> Totals {
+        let mut c = Counters::default();
+        for b in self.window(disk, now_ms, secs) {
+            c.merge(&b.disk);
+        }
+        Totals { counters: c, secs }
+    }
+
+    /// One entry per second (oldest first) for the last `secs` seconds, empty seconds included.
+    pub fn history(&self, disk: u32, now_ms: u64, secs: u64) -> Vec<(u64, Counters)> {
+        let now = now_ms / 1000;
+        let start = now.saturating_sub(secs.saturating_sub(1));
+        let by_sec: HashMap<u64, Counters> = self
+            .window(disk, now_ms, secs)
+            .map(|b| (b.sec, b.disk))
+            .collect();
+        (start..=now)
+            .map(|s| (s, by_sec.get(&s).copied().unwrap_or_default()))
+            .collect()
+    }
+
+    /// Top `n` processes of a disk in the window.
+    pub fn top_processes(
+        &self,
+        disk: u32,
+        now_ms: u64,
+        secs: u64,
+        by: SortBy,
+        n: usize,
+        filter: &Filter,
+    ) -> Vec<ProcessRow> {
+        let mut acc: HashMap<ProcKey, Counters> = HashMap::new();
+        for b in self.window(disk, now_ms, secs) {
+            for (k, c) in &b.procs {
+                if filter.proc_ok(&k.1) {
+                    acc.entry(k.clone()).or_default().merge(c);
+                }
+            }
+        }
+        let mut rows: Vec<ProcessRow> = acc
+            .into_iter()
+            .map(|((pid, process), counters)| ProcessRow {
+                pid,
+                process,
+                counters,
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            metric(&b.counters, by)
+                .cmp(&metric(&a.counters, by))
+                .then_with(|| a.process.cmp(&b.process))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        rows.truncate(n);
+        rows
+    }
+
+    /// Top `n` (file, process) pairs of a disk in the window.
+    pub fn top_files(
+        &self,
+        disk: u32,
+        now_ms: u64,
+        secs: u64,
+        by: SortBy,
+        n: usize,
+        filter: &Filter,
+    ) -> Vec<FileRow> {
+        let mut acc: HashMap<FileKey, Counters> = HashMap::new();
+        for b in self.window(disk, now_ms, secs) {
+            for (k, c) in &b.files {
+                if filter.path_ok(&k.0) && filter.proc_ok(&k.2) {
+                    acc.entry(k.clone()).or_default().merge(c);
+                }
+            }
+        }
+        let mut rows: Vec<FileRow> = acc
+            .into_iter()
+            .map(|((path, pid, process), counters)| FileRow {
+                path,
+                pid,
+                process,
+                counters,
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            metric(&b.counters, by)
+                .cmp(&metric(&a.counters, by))
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        rows.truncate(n);
+        rows
+    }
+}
+
+fn metric(c: &Counters, by: SortBy) -> u64 {
+    match by {
+        SortBy::Bytes => c.bytes(),
+        SortBy::Iops => c.ops(),
+    }
+}
+
+fn add_to_bucket(b: &mut Bucket, ev: &IoEvent, cap: usize) {
+    b.disk.add(ev.kind, ev.bytes);
+
+    let pk: ProcKey = (ev.pid, ev.process.clone());
+    let pk = if b.procs.contains_key(&pk) || b.procs.len() < cap {
+        pk
+    } else {
+        (0, Arc::from(OTHER))
+    };
+    b.procs.entry(pk).or_default().add(ev.kind, ev.bytes);
+
+    let path: Arc<str> = ev.file.clone().unwrap_or_else(|| Arc::from(UNKNOWN_FILE));
+    let fk: FileKey = (path, ev.pid, ev.process.clone());
+    let fk = if b.files.contains_key(&fk) || b.files.len() < cap {
+        fk
+    } else {
+        (Arc::from(OTHER), 0, Arc::from(OTHER))
+    };
+    b.files.entry(fk).or_default().add(ev.kind, ev.bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::IoKind;
+
+    fn ev(
+        ms: u64,
+        disk: u32,
+        pid: u32,
+        proc_: &str,
+        file: Option<&str>,
+        kind: IoKind,
+        bytes: u64,
+    ) -> IoEvent {
+        IoEvent {
+            ts_ms: ms,
+            disk,
+            pid,
+            process: Arc::from(proc_),
+            file: file.map(Arc::from),
+            kind,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn disks_are_kept_separate() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&ev(1000, 0, 1, "a.exe", Some("C:\\x"), IoKind::Read, 100));
+        a.record(&ev(1100, 1, 2, "b.exe", Some("D:\\y"), IoKind::Write, 300));
+        assert_eq!(a.disks(), vec![0, 1]);
+        let t0 = a.disk_totals(0, 1500, 10);
+        assert_eq!(t0.counters.read_bytes, 100);
+        assert_eq!(t0.counters.write_bytes, 0);
+        let t1 = a.disk_totals(1, 1500, 10);
+        assert_eq!(t1.counters.write_bytes, 300);
+        assert_eq!(t1.counters.read_bytes, 0);
+    }
+
+    #[test]
+    fn rate_uses_window_length() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&ev(1000, 0, 1, "a", None, IoKind::Read, 1000));
+        let t = a.disk_totals(0, 1999, 4);
+        assert_eq!(t.bytes_per_sec(), 250.0);
+        assert_eq!(t.iops(), 0.25);
+        assert_eq!(
+            Totals {
+                counters: Counters::default(),
+                secs: 0
+            }
+            .bytes_per_sec(),
+            0.0
+        );
+    }
+
+    #[test]
+    fn window_excludes_old_and_future_seconds() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&ev(1000, 0, 1, "a", None, IoKind::Read, 1));
+        a.record(&ev(5000, 0, 1, "a", None, IoKind::Read, 10));
+        a.record(&ev(9000, 0, 1, "a", None, IoKind::Read, 100));
+        // now = 5s, window 3s -> seconds 3,4,5
+        assert_eq!(a.disk_totals(0, 5500, 3).counters.read_bytes, 10);
+        // now = 9s, window 5s -> seconds 5..=9
+        assert_eq!(a.disk_totals(0, 9000, 5).counters.read_bytes, 110);
+    }
+
+    #[test]
+    fn ring_buffer_drops_old_buckets() {
+        let mut a = Aggregator::new(Config {
+            history_secs: 3,
+            max_keys_per_bucket: 10,
+        });
+        for s in 0..10u64 {
+            a.record(&ev(s * 1000, 0, 1, "a", None, IoKind::Read, 1));
+        }
+        // only seconds 7,8,9 remain even for a huge window
+        assert_eq!(a.disk_totals(0, 9000, 100).counters.read_ops, 3);
+    }
+
+    #[test]
+    fn late_event_goes_to_its_bucket_or_is_counted() {
+        let mut a = Aggregator::new(Config {
+            history_secs: 3,
+            max_keys_per_bucket: 10,
+        });
+        a.record(&ev(5000, 0, 1, "a", None, IoKind::Read, 1));
+        a.record(&ev(6000, 0, 1, "a", None, IoKind::Read, 1));
+        a.record(&ev(5500, 0, 1, "a", None, IoKind::Read, 10)); // bucket 5 exists
+        a.record(&ev(1000, 0, 1, "a", None, IoKind::Read, 99)); // no bucket 1
+        assert_eq!(a.late_dropped(), 1);
+        assert_eq!(a.disk_totals(0, 6000, 10).counters.read_bytes, 12);
+    }
+
+    #[test]
+    fn top_files_ranked_by_bytes_and_by_iops() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&ev(
+            1000,
+            0,
+            1,
+            "big.exe",
+            Some("C:\\big"),
+            IoKind::Read,
+            1_000_000,
+        ));
+        for _ in 0..5 {
+            a.record(&ev(
+                1000,
+                0,
+                2,
+                "small.exe",
+                Some("C:\\small"),
+                IoKind::Write,
+                10,
+            ));
+        }
+        let f = Filter::default();
+        let by_bytes = a.top_files(0, 1000, 5, SortBy::Bytes, 10, &f);
+        assert_eq!(&*by_bytes[0].path, "C:\\big");
+        assert_eq!(&*by_bytes[0].process, "big.exe");
+        let by_iops = a.top_files(0, 1000, 5, SortBy::Iops, 10, &f);
+        assert_eq!(&*by_iops[0].path, "C:\\small");
+        assert_eq!(by_iops[0].counters.write_ops, 5);
+        assert_eq!(a.top_files(0, 1000, 5, SortBy::Bytes, 1, &f).len(), 1);
+    }
+
+    #[test]
+    fn same_file_is_merged_across_seconds_but_split_by_process() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&ev(1000, 0, 1, "a", Some("C:\\f"), IoKind::Read, 5));
+        a.record(&ev(2000, 0, 1, "a", Some("C:\\f"), IoKind::Write, 7));
+        a.record(&ev(2000, 0, 2, "b", Some("C:\\f"), IoKind::Read, 1));
+        let rows = a.top_files(0, 2000, 5, SortBy::Bytes, 10, &Filter::default());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].counters.read_bytes, 5);
+        assert_eq!(rows[0].counters.write_bytes, 7);
+    }
+
+    #[test]
+    fn filters_by_process_and_path_case_insensitive() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&ev(
+            1000,
+            0,
+            1,
+            "Chrome.exe",
+            Some("C:\\Cache\\a"),
+            IoKind::Read,
+            5,
+        ));
+        a.record(&ev(
+            1000,
+            0,
+            2,
+            "game.exe",
+            Some("D:\\Games\\b"),
+            IoKind::Read,
+            9,
+        ));
+        let p = Filter {
+            process: Some("chrome".into()),
+            path: None,
+        };
+        let rows = a.top_processes(0, 1000, 5, SortBy::Bytes, 10, &p);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(&*rows[0].process, "Chrome.exe");
+        let f = Filter {
+            process: None,
+            path: Some("GAMES".into()),
+        };
+        let rows = a.top_files(0, 1000, 5, SortBy::Bytes, 10, &f);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(&*rows[0].path, "D:\\Games\\b");
+    }
+
+    #[test]
+    fn key_cap_folds_extras_into_other_without_losing_bytes() {
+        let mut a = Aggregator::new(Config {
+            history_secs: 10,
+            max_keys_per_bucket: 2,
+        });
+        for i in 0..5u32 {
+            let name = format!("C:\\f{i}");
+            a.record(&ev(
+                1000,
+                0,
+                i + 1,
+                &format!("p{i}"),
+                Some(&name),
+                IoKind::Read,
+                10,
+            ));
+        }
+        let f = Filter::default();
+        let files = a.top_files(0, 1000, 5, SortBy::Bytes, 100, &f);
+        assert_eq!(files.len(), 3); // 2 real + <other>
+        assert!(files
+            .iter()
+            .any(|r| &*r.path == OTHER && r.counters.read_ops == 3));
+        let procs = a.top_processes(0, 1000, 5, SortBy::Bytes, 100, &f);
+        assert_eq!(procs.len(), 3);
+        let total: u64 = procs.iter().map(|r| r.counters.bytes()).sum();
+        assert_eq!(total, 50);
+        assert_eq!(a.disk_totals(0, 1000, 5).counters.bytes(), 50);
+    }
+
+    #[test]
+    fn missing_file_name_is_unknown() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&ev(1000, 0, 1, "a", None, IoKind::Read, 1));
+        let rows = a.top_files(0, 1000, 5, SortBy::Bytes, 5, &Filter::default());
+        assert_eq!(&*rows[0].path, UNKNOWN_FILE);
+    }
+
+    #[test]
+    fn counters_saturate_instead_of_wrapping() {
+        let mut c = Counters::default();
+        c.add(IoKind::Read, u64::MAX);
+        c.add(IoKind::Read, 5);
+        assert_eq!(c.read_bytes, u64::MAX);
+        c.add(IoKind::Write, 1);
+        assert_eq!(c.bytes(), u64::MAX);
+    }
+
+    #[test]
+    fn history_is_dense_and_ordered() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&ev(3000, 0, 1, "a", None, IoKind::Read, 7));
+        let h = a.history(0, 5000, 4); // seconds 2,3,4,5
+        assert_eq!(h.iter().map(|x| x.0).collect::<Vec<_>>(), vec![2, 3, 4, 5]);
+        assert_eq!(h[1].1.read_bytes, 7);
+        assert_eq!(h[0].1, Counters::default());
+        assert!(a
+            .history(9, 5000, 4)
+            .iter()
+            .all(|x| x.1 == Counters::default()));
+    }
+
+    #[test]
+    fn lost_events_are_counted() {
+        let mut a = Aggregator::new(Config::default());
+        a.note_lost(3);
+        a.note_lost(u64::MAX);
+        assert_eq!(a.lost(), u64::MAX);
+    }
+}
