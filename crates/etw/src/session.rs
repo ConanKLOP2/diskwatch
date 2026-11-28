@@ -1,0 +1,308 @@
+//! ETW session for `Microsoft-Windows-Kernel-File` (administrator only).
+//!
+//! The session has a fixed name. A stale session with that name (left by a crash) is
+//! stopped before starting, and the session is stopped when `Collector` is dropped.
+
+use crate::decode::{
+    DecodeStats, Decoder, RawEvent, EVENT_CREATE, EVENT_NAME_CREATE, EVENT_READ, EVENT_WRITE,
+};
+use crate::elevation::is_elevated;
+use diskwatch_core::{IoEvent, IoKind, VolumeMap};
+use ferrisetw::parser::{Parser, Pointer};
+use ferrisetw::provider::Provider;
+use ferrisetw::schema_locator::SchemaLocator;
+use ferrisetw::trace::{stop_trace_by_name, UserTrace};
+use ferrisetw::EventRecord;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::core::PCWSTR;
+use windows::Win32::System::Diagnostics::Etw::{
+    ControlTraceW, CONTROLTRACE_HANDLE, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_PROPERTIES,
+    WNODE_FLAG_TRACED_GUID,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+/// Fixed session name: lets a later run clean up a stale session.
+pub const SESSION_NAME: &str = "diskwatch-kernel-file";
+const KERNEL_FILE_GUID: &str = "edd08927-9cc4-4e65-b970-c2560fb5c289";
+/// Keywords: FILENAME 0x10 | CREATE 0x80 | READ 0x100 | WRITE 0x200.
+const KEYWORDS: u64 = 0x10 | 0x80 | 0x100 | 0x200;
+const NAME_TABLE_CAP: usize = 200_000;
+const PROCESS_CACHE_CAP: usize = 8192;
+
+#[derive(Debug)]
+pub enum Error {
+    /// The process is not elevated: ETW kernel providers need administrator rights.
+    NotElevated,
+    /// ETW refused to start or stop the session.
+    Trace(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NotElevated => write!(
+                f,
+                "administrator rights are required for ETW file tracing; run diskwatch from an elevated terminal (PDH totals work without admin)"
+            ),
+            Error::Trace(s) => write!(f, "ETW session error: {s}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+struct Shared {
+    decoder: Mutex<Decoder>,
+    procs: Mutex<HashMap<u32, Arc<str>>>,
+    tx: SyncSender<IoEvent>,
+    /// Events dropped because the consumer was too slow (channel full).
+    backpressure: AtomicU64,
+}
+
+/// Counters of what the collector could not use.
+#[derive(Debug, Clone, Default)]
+pub struct CollectorStats {
+    pub decode: DecodeStats,
+    pub name_evictions: u64,
+    pub backpressure_drops: u64,
+    /// Events the kernel dropped because ETW buffers overflowed; `None` if unavailable.
+    pub etw_lost: Option<u64>,
+}
+
+pub struct Collector {
+    trace: Option<UserTrace>,
+    shared: Arc<Shared>,
+}
+
+impl Collector {
+    /// Start tracing; decoded events are sent to `tx` (non-blocking, drops are counted).
+    pub fn start(volumes: VolumeMap, tx: SyncSender<IoEvent>) -> Result<Self, Error> {
+        if !is_elevated() {
+            return Err(Error::NotElevated);
+        }
+        // Clean a stale session of a previous crashed run; "not found" is the normal case.
+        let _ = stop_trace_by_name(SESSION_NAME);
+
+        let shared = Arc::new(Shared {
+            decoder: Mutex::new(Decoder::new(volumes, NAME_TABLE_CAP)),
+            procs: Mutex::new(HashMap::new()),
+            tx,
+            backpressure: AtomicU64::new(0),
+        });
+        let cb_shared = Arc::clone(&shared);
+        let provider = Provider::by_guid(KERNEL_FILE_GUID)
+            .any(KEYWORDS)
+            .add_callback(move |rec: &EventRecord, loc: &SchemaLocator| {
+                on_event(&cb_shared, rec, loc)
+            })
+            .build();
+        let trace = UserTrace::new()
+            .named(SESSION_NAME.to_string())
+            .enable(provider)
+            .start_and_process()
+            .map_err(|e| Error::Trace(format!("{e:?}")))?;
+        Ok(Self {
+            trace: Some(trace),
+            shared,
+        })
+    }
+
+    pub fn stats(&self) -> CollectorStats {
+        let (decode, name_evictions) = match self.shared.decoder.lock() {
+            Ok(d) => (d.stats().clone(), d.name_evictions()),
+            Err(_) => (DecodeStats::default(), 0),
+        };
+        CollectorStats {
+            decode,
+            name_evictions,
+            backpressure_drops: self.shared.backpressure.load(Ordering::Relaxed),
+            etw_lost: query_events_lost(),
+        }
+    }
+
+    /// Stop the session now (also done on drop). Returns an error if ETW refuses.
+    pub fn stop(mut self) -> Result<(), Error> {
+        match self.trace.take() {
+            Some(t) => t.stop().map_err(|e| Error::Trace(format!("{e:?}"))),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Collector {
+    fn drop(&mut self) {
+        if let Some(t) = self.trace.take() {
+            // `UserTrace` also stops on drop; this makes it explicit and survives a double stop.
+            let _ = t.stop();
+        }
+        // Belt and braces: make sure no session with our name stays alive.
+        let _ = stop_trace_by_name(SESSION_NAME);
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
+    let id = rec.event_id();
+    if !matches!(
+        id,
+        EVENT_NAME_CREATE | EVENT_CREATE | EVENT_READ | EVENT_WRITE
+    ) {
+        return;
+    }
+    let Ok(schema) = loc.event_schema(rec) else {
+        return;
+    };
+    let p = Parser::create(rec, &schema);
+    let ptr = |n: &str| p.try_parse::<Pointer>(n).ok().map(|v| *v as u64);
+    let raw = match id {
+        EVENT_NAME_CREATE => match (ptr("FileKey"), p.try_parse::<String>("FileName")) {
+            (Some(file_key), Ok(name)) => RawEvent::NameCreate { file_key, name },
+            _ => return,
+        },
+        EVENT_CREATE => match (ptr("FileObject"), p.try_parse::<String>("FileName")) {
+            (Some(file_object), Ok(name)) => RawEvent::Create { file_object, name },
+            _ => return,
+        },
+        _ => {
+            let (Some(file_object), Some(file_key), Ok(size)) = (
+                ptr("FileObject"),
+                ptr("FileKey"),
+                p.try_parse::<u32>("IOSize"),
+            ) else {
+                return;
+            };
+            RawEvent::Io {
+                kind: if id == EVENT_READ {
+                    IoKind::Read
+                } else {
+                    IoKind::Write
+                },
+                pid: rec.process_id(),
+                file_object,
+                file_key,
+                size,
+            }
+        }
+    };
+    let event = {
+        let Ok(mut dec) = shared.decoder.lock() else {
+            return;
+        };
+        dec.feed(now_ms(), raw, |pid| process_name(shared, pid))
+    };
+    if let Some(ev) = event {
+        if shared.tx.try_send(ev).is_err() {
+            shared.backpressure.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn process_name(shared: &Shared, pid: u32) -> Arc<str> {
+    if let Ok(cache) = shared.procs.lock() {
+        if let Some(n) = cache.get(&pid) {
+            return Arc::clone(n);
+        }
+    }
+    let name: Arc<str> = Arc::from(image_name(pid).unwrap_or_else(|| format!("pid {pid}")));
+    if let Ok(mut cache) = shared.procs.lock() {
+        // A reused pid may keep a stale name until the cache is cleared (documented limit).
+        if cache.len() >= PROCESS_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(pid, Arc::clone(&name));
+    }
+    name
+}
+
+fn image_name(pid: u32) -> Option<String> {
+    // SAFETY: plain query-limited open of a process by id; the handle is closed below.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 1024];
+    let mut len = u32::try_from(buf.len()).ok()?;
+    // SAFETY: `buf` is writable for `len` u16s; `len` is updated to the written length.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    // SAFETY: `h` was opened above and is closed exactly once.
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+    }
+    if !ok {
+        return None;
+    }
+    let n = usize::try_from(len).ok()?.min(buf.len());
+    let full = String::from_utf16_lossy(&buf[..n]);
+    Some(full.rsplit('\\').next().unwrap_or(&full).to_string())
+}
+
+/// Ask ETW how many events the session lost (buffer overflow).
+fn query_events_lost() -> Option<u64> {
+    const NAME_BYTES: usize = 1024; // room for the session name (wide)
+    let header = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+    let total = header.checked_add(NAME_BYTES)?.checked_add(NAME_BYTES)?;
+    // u64 elements give the alignment the properties struct needs.
+    let mut buf = vec![0u64; total.div_ceil(8)];
+    let props = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
+    // SAFETY: `buf` is zeroed, aligned and at least `total` bytes long; we only set plain fields.
+    unsafe {
+        (*props).Wnode.BufferSize = u32::try_from(total).ok()?;
+        (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        (*props).LoggerNameOffset = u32::try_from(header).ok()?;
+        (*props).LogFileNameOffset = u32::try_from(header.checked_add(NAME_BYTES)?).ok()?;
+    }
+    let mut name: Vec<u16> = SESSION_NAME.encode_utf16().collect();
+    name.push(0);
+    // SAFETY: `props` points to a properly sized buffer; `name` is NUL-terminated; a zero handle
+    // with a name queries that session.
+    let status = unsafe {
+        ControlTraceW(
+            CONTROLTRACE_HANDLE { Value: 0 },
+            PCWSTR(name.as_ptr()),
+            props,
+            EVENT_TRACE_CONTROL_QUERY,
+        )
+    };
+    if status.0 != 0 {
+        return None;
+    }
+    // SAFETY: the call succeeded, so the properties were filled in.
+    Some(u64::from(unsafe { (*props).EventsLost }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without administrator rights, start must fail with a clear error and start nothing.
+    /// On an elevated machine (e.g. CI) there is nothing to assert, so the test returns early.
+    #[test]
+    fn start_without_admin_reports_not_elevated() {
+        if is_elevated() {
+            return;
+        }
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        match Collector::start(VolumeMap::new(), tx) {
+            Err(Error::NotElevated) => {}
+            Err(e) => panic!("unexpected error: {e}"),
+            Ok(_) => panic!("started without admin"),
+        }
+    }
+}
