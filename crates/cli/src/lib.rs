@@ -1,0 +1,8 @@
+//! Library behind the `diskwatch` binary: formatting, export and the live collector glue.
+
+pub mod duration;
+pub mod export;
+pub mod render;
+
+#[cfg(windows)]
+pub mod live;

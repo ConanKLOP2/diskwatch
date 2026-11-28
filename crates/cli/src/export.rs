@@ -1,0 +1,188 @@
+//! CSV and JSON export of what the aggregator holds. Nothing is written here:
+//! the caller decides where the text goes (stdout by default, a file only if asked).
+
+use diskwatch_core::{Aggregator, Counters, Filter, SortBy};
+use serde_json::{json, Value};
+
+pub struct ExportOptions {
+    pub now_ms: u64,
+    pub secs: u64,
+    pub top: usize,
+    pub by: SortBy,
+    pub filter: Filter,
+}
+
+fn counters_json(c: &Counters) -> Value {
+    json!({
+        "read_bytes": c.read_bytes, "write_bytes": c.write_bytes,
+        "read_ops": c.read_ops, "write_ops": c.write_ops,
+    })
+}
+
+pub fn to_json(agg: &Aggregator, o: &ExportOptions) -> String {
+    let disks: Vec<Value> = agg
+        .disks()
+        .into_iter()
+        .map(|d| {
+            let totals = agg.disk_totals(d, o.now_ms, o.secs);
+            let procs: Vec<Value> = agg
+                .top_processes(d, o.now_ms, o.secs, o.by, o.top, &o.filter)
+                .iter()
+                .map(|r| json!({"pid": r.pid, "process": &*r.process, "counters": counters_json(&r.counters)}))
+                .collect();
+            let files: Vec<Value> = agg
+                .top_files(d, o.now_ms, o.secs, o.by, o.top, &o.filter)
+                .iter()
+                .map(|r| json!({"path": &*r.path, "pid": r.pid, "process": &*r.process, "counters": counters_json(&r.counters)}))
+                .collect();
+            let history: Vec<Value> = agg
+                .history(d, o.now_ms, o.secs)
+                .iter()
+                .map(|(s, c)| json!({"second": s, "counters": counters_json(c)}))
+                .collect();
+            json!({
+                "disk": d,
+                "totals": counters_json(&totals.counters),
+                "processes": procs, "files": files, "history": history,
+            })
+        })
+        .collect();
+    let doc = json!({
+        "window_secs": o.secs,
+        "disks": disks,
+        "lost_events": agg.lost(),
+        "late_dropped": agg.late_dropped(),
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into())
+}
+
+/// Quote a CSV field; also neutralise spreadsheet formulas (`=`, `+`, `-`, `@`) in text.
+pub fn csv_field(s: &str) -> String {
+    let guarded = if s.starts_with(['=', '+', '-', '@']) {
+        format!("'{s}")
+    } else {
+        s.to_string()
+    };
+    if guarded.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
+    }
+}
+
+fn csv_row(
+    out: &mut String,
+    disk: u32,
+    kind: &str,
+    name: &str,
+    pid: u32,
+    proc_: &str,
+    c: &Counters,
+) {
+    out.push_str(&format!(
+        "{disk},{kind},{},{pid},{},{},{},{},{}\n",
+        csv_field(name),
+        csv_field(proc_),
+        c.read_bytes,
+        c.write_bytes,
+        c.read_ops,
+        c.write_ops
+    ));
+}
+
+pub fn to_csv(agg: &Aggregator, o: &ExportOptions) -> String {
+    let mut out =
+        String::from("disk,kind,name,pid,process,read_bytes,write_bytes,read_ops,write_ops\n");
+    for d in agg.disks() {
+        let t = agg.disk_totals(d, o.now_ms, o.secs);
+        csv_row(&mut out, d, "disk", "total", 0, "", &t.counters);
+        for r in agg.top_processes(d, o.now_ms, o.secs, o.by, o.top, &o.filter) {
+            csv_row(
+                &mut out,
+                d,
+                "process",
+                &r.process,
+                r.pid,
+                &r.process,
+                &r.counters,
+            );
+        }
+        for r in agg.top_files(d, o.now_ms, o.secs, o.by, o.top, &o.filter) {
+            csv_row(&mut out, d, "file", &r.path, r.pid, &r.process, &r.counters);
+        }
+        for (s, c) in agg.history(d, o.now_ms, o.secs) {
+            csv_row(&mut out, d, "history", &s.to_string(), 0, "", &c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diskwatch_core::{Config, IoEvent, IoKind};
+    use std::sync::Arc;
+
+    fn agg() -> Aggregator {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&IoEvent {
+            ts_ms: 2000,
+            disk: 1,
+            pid: 7,
+            process: Arc::from("=evil,\"x\".exe"),
+            file: Some(Arc::from("C:\\dir\\a,b.txt")),
+            kind: IoKind::Write,
+            bytes: 100,
+        });
+        a
+    }
+
+    fn opts() -> ExportOptions {
+        ExportOptions {
+            now_ms: 2000,
+            secs: 3,
+            top: 5,
+            by: SortBy::Bytes,
+            filter: Filter::default(),
+        }
+    }
+
+    #[test]
+    fn csv_escapes_quotes_commas_and_formulas() {
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field("=1+1"), "'=1+1");
+        assert_eq!(csv_field("@x"), "'@x");
+    }
+
+    #[test]
+    fn csv_has_header_and_one_block_per_disk() {
+        let csv = to_csv(&agg(), &opts());
+        let lines: Vec<&str> = csv.lines().collect();
+        assert!(lines[0].starts_with("disk,kind,name,pid,process,"));
+        assert!(lines.contains(&"1,disk,total,0,,0,100,0,1"));
+        assert!(csv.contains("1,file,\"C:\\dir\\a,b.txt\",7,"));
+        assert!(csv.contains("'=evil"), "formula guard missing: {csv}");
+        assert_eq!(lines.iter().filter(|l| l.contains(",history,")).count(), 3);
+    }
+
+    #[test]
+    fn json_is_valid_and_complete() {
+        let v: Value = serde_json::from_str(&to_json(&agg(), &opts())).unwrap();
+        assert_eq!(v["window_secs"], 3);
+        assert_eq!(v["disks"][0]["disk"], 1);
+        assert_eq!(v["disks"][0]["totals"]["write_bytes"], 100);
+        assert_eq!(v["disks"][0]["files"][0]["path"], "C:\\dir\\a,b.txt");
+        assert_eq!(v["disks"][0]["history"].as_array().unwrap().len(), 3);
+        assert_eq!(v["lost_events"], 0);
+    }
+
+    #[test]
+    fn filter_applies_to_export() {
+        let mut o = opts();
+        o.filter.path = Some("nomatch".into());
+        let csv = to_csv(&agg(), &o);
+        assert!(!csv.contains(",file,"));
+    }
+}
