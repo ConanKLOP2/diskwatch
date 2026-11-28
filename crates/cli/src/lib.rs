@@ -6,3 +6,4 @@ pub mod render;
 
 #[cfg(windows)]
 pub mod live;
+pub mod tui;
