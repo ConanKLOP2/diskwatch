@@ -74,6 +74,8 @@ enum Cmd {
         #[command(flatten)]
         filters: Filters,
     },
+    /// Interactive terminal UI with one tab per disk (needs an elevated terminal)
+    Tui,
     /// Collect for a while, then print CSV or JSON (stdout unless --output is given)
     Export {
         #[arg(long, value_enum, default_value = "json")]
@@ -124,6 +126,7 @@ fn run(_: Cmd) -> i32 {
 fn run(cmd: Cmd) -> i32 {
     match cmd {
         Cmd::Disks => disks(),
+        Cmd::Tui => tui(),
         Cmd::Top {
             disk,
             by,
@@ -348,6 +351,29 @@ fn export(
         None => {
             print!("{text}");
             0
+        }
+    }
+}
+
+#[cfg(windows)]
+fn tui() -> i32 {
+    use diskwatch::live::{disk_labels, Live};
+    let live = match Live::start(Config::default()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let labels = disk_labels();
+    // The TUI reads keys itself (raw mode), so Ctrl+C arrives as a key; `q` quits.
+    let result = diskwatch::tui::run(&live, &labels);
+    drop(live);
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("terminal error: {e}");
+            1
         }
     }
 }
