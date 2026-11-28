@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::System::Diagnostics::Etw::{
-    ControlTraceW, CONTROLTRACE_HANDLE, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_PROPERTIES,
-    WNODE_FLAG_TRACED_GUID,
+    ControlTraceW, EnableTraceEx2, CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_CAPTURE_STATE,
+    EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -106,6 +106,9 @@ impl Collector {
             .enable(provider)
             .start_and_process()
             .map_err(|e| Error::Trace(format!("{e:?}")))?;
+        // Best effort (D10): ask the provider to replay names of files that are already open,
+        // so I/O on them can be attributed. A failure only leaves those files unnamed.
+        request_rundown();
         Ok(Self {
             trace: Some(trace),
             shared,
@@ -253,8 +256,8 @@ fn image_name(pid: u32) -> Option<String> {
     Some(full.rsplit('\\').next().unwrap_or(&full).to_string())
 }
 
-/// Ask ETW how many events the session lost (buffer overflow).
-fn query_events_lost() -> Option<u64> {
+/// Query our session; returns `(session handle, events lost)`.
+fn query_session() -> Option<(u64, u64)> {
     const NAME_BYTES: usize = 1024; // room for the session name (wide)
     let header = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
     let total = header.checked_add(NAME_BYTES)?.checked_add(NAME_BYTES)?;
@@ -284,7 +287,40 @@ fn query_events_lost() -> Option<u64> {
         return None;
     }
     // SAFETY: the call succeeded, so the properties were filled in.
-    Some(u64::from(unsafe { (*props).EventsLost }))
+    let (handle, lost) = unsafe {
+        (
+            (*props).Wnode.Anonymous1.HistoricalContext,
+            (*props).EventsLost,
+        )
+    };
+    Some((handle, u64::from(lost)))
+}
+
+/// Ask ETW how many events the session lost (buffer overflow).
+fn query_events_lost() -> Option<u64> {
+    query_session().map(|(_, lost)| lost)
+}
+
+/// Ask the provider for a rundown (state capture) of our session. Errors are ignored.
+fn request_rundown() {
+    let Some((handle, _)) = query_session() else {
+        return;
+    };
+    let guid = windows::core::GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
+    // SAFETY: `handle` is the live session handle just queried, `guid` outlives the call, and no
+    // enable parameters are passed. CAPTURE_STATE only asks the provider to emit rundown events.
+    let _ = unsafe {
+        EnableTraceEx2(
+            CONTROLTRACE_HANDLE { Value: handle },
+            &guid,
+            EVENT_CONTROL_CODE_CAPTURE_STATE.0,
+            0,
+            KEYWORDS,
+            0,
+            0,
+            None,
+        )
+    };
 }
 
 #[cfg(test)]

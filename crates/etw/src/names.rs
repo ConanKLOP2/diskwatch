@@ -67,6 +67,20 @@ mod tests {
     }
 
     #[test]
+    fn full_object_table_is_cleared_and_counted() {
+        let mut t = NameTable::new(2);
+        t.set_object(1, Arc::from("a"));
+        t.set_object(2, Arc::from("b"));
+        t.set_object(2, Arc::from("b2")); // update of an existing key: no eviction
+        assert_eq!(t.evictions(), 0);
+        assert_eq!(t.lookup(2, 0).as_deref(), Some("b2"));
+        t.set_object(3, Arc::from("c"));
+        assert_eq!(t.evictions(), 1);
+        assert_eq!(t.lookup(1, 0), None);
+        assert_eq!(t.lookup(3, 0).as_deref(), Some("c"));
+    }
+
+    #[test]
     fn full_table_is_cleared_and_counted() {
         let mut t = NameTable::new(2);
         t.set_key(1, Arc::from("a"));

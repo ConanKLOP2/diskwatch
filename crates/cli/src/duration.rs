@@ -43,6 +43,15 @@ mod tests {
     }
 
     #[test]
+    fn one_day_is_the_upper_bound() {
+        assert_eq!(parse_interval("1440m"), Ok(Duration::from_secs(86_400)));
+        assert_eq!(parse_interval("86400s"), Ok(Duration::from_secs(86_400)));
+        assert!(parse_interval("1441m").is_err());
+        assert!(parse_interval("86401s").is_err());
+        assert!(parse_interval("86400001ms").is_err());
+    }
+
+    #[test]
     fn rejects_bad_input() {
         for bad in [
             "",

@@ -29,7 +29,7 @@ Tên file cho biết bạn đang làm gì, nên dữ liệu chỉ nằm trong b�
 
 ## Giới hạn (nói thẳng)
 - I/O mức file gồm cả cache; I/O vật lý của disk thì không. Số theo file có thể lớn hơn số của disk (so với `diskwatch disks`).
-- File đã mở **trước khi** diskwatch bắt đầu thì chưa có tên nên chưa được tính vào disk; số này hiện ở dòng trạng thái (`unnamed`).
+- File đã mở **trước khi** diskwatch bắt đầu: diskwatch xin provider phát lại tên (rundown) nhưng chưa kiểm chứng được trên máy thật; file nào vẫn chưa có tên thì không được tính vào disk và hiện ở dòng trạng thái (`unnamed`).
 - Volume trải trên nhiều disk (Storage Spaces, RAID động) được gán cho disk của extent đầu tiên. Ổ mạng không ánh xạ được (`unmapped`).
 - ETW có thể mất event khi tải rất nặng; số event mất hiển thị ở dòng trạng thái.
 - Tên process lấy theo PID tại lần đầu thấy; PID bị tái sử dụng có thể hiện tên cũ.

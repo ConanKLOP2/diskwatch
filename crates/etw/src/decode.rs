@@ -202,6 +202,23 @@ mod tests {
     }
 
     #[test]
+    fn name_table_evictions_are_reported() {
+        let mut d = Decoder::new(VolumeMap::new(), 1);
+        assert_eq!(d.name_evictions(), 0);
+        for k in 0..3 {
+            d.feed(
+                0,
+                RawEvent::NameCreate {
+                    file_key: k,
+                    name: "x".into(),
+                },
+                who,
+            );
+        }
+        assert_eq!(d.name_evictions(), 2);
+    }
+
+    #[test]
     fn process_lookup_only_for_returned_events() {
         let mut d = dec();
         let e = d.feed(0, io(IoKind::Read, 1, 1, 10), |_| {

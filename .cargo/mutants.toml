@@ -1,0 +1,9 @@
+# Mutants that cannot be killed by a test, with the reason.
+exclude_re = [
+  # Terminal event loop: needs a real terminal (Windows glue).
+  'tui\.rs.*\brun\b',
+  # `sec < n` vs `sec <= n` in Aggregator::record: the equal case lands in the same bucket either way.
+  'aggregate\.rs:115',
+  # `v > 0.0` vs `v >= 0.0` in human_bytes: zero formats as "0 B" either way.
+  'render\.rs:9:39',
+]

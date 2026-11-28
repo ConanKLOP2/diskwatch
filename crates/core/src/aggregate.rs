@@ -543,4 +543,15 @@ mod tests {
         a.note_lost(u64::MAX);
         assert_eq!(a.lost(), u64::MAX);
     }
+
+    #[test]
+    fn window_start_is_exclusive_and_late_counter_starts_at_zero() {
+        let mut a = Aggregator::new(Config::default());
+        assert_eq!(a.late_dropped(), 0);
+        a.record(&ev(2000, 0, 1, "a", None, IoKind::Read, 1000));
+        a.record(&ev(5000, 0, 1, "a", None, IoKind::Read, 1));
+        // now = 5s, window 3s covers seconds 3,4,5: second 2 is out
+        assert_eq!(a.disk_totals(0, 5000, 3).counters.read_bytes, 1);
+        assert_eq!(a.disk_totals(0, 5000, 4).counters.read_bytes, 1001);
+    }
 }

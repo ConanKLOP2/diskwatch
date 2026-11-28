@@ -118,6 +118,14 @@ mod tests {
     }
 
     #[test]
+    fn unit_and_length_boundaries() {
+        assert_eq!(human_bytes(1024.0), "1.0 KiB");
+        assert_eq!(shorten_path("abc", 3), "abc");
+        assert_eq!(shorten_path("abcd", 3), "…cd");
+        assert_eq!(shorten_path("abc", 2), "…c");
+    }
+
+    #[test]
     fn tables_show_rates_per_second() {
         let rows = vec![FileRow {
             path: Arc::from("C:\\a.bin"),
