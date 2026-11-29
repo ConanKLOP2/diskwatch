@@ -122,11 +122,21 @@ pub enum Text {
     AiRateLimited,
     AiAnswer,
     AiPreviewTitle,
+    AlertsSwitch,
+    FlashTaskbar,
+    AlertsSection,
+    AlertDetails,
+    AlertDismiss,
+    AlertIgnore,
+    AlertMore,
+    AlertDuration,
+    AlertTry,
+    AlertCopy,
 }
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 73] = [
+    pub const ALL: [Text; 83] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -200,6 +210,16 @@ impl Text {
         Text::AiRateLimited,
         Text::AiAnswer,
         Text::AiPreviewTitle,
+        Text::AlertsSwitch,
+        Text::FlashTaskbar,
+        Text::AlertsSection,
+        Text::AlertDetails,
+        Text::AlertDismiss,
+        Text::AlertIgnore,
+        Text::AlertMore,
+        Text::AlertDuration,
+        Text::AlertTry,
+        Text::AlertCopy,
     ];
 }
 
@@ -290,6 +310,16 @@ fn en(k: Text) -> &'static str {
         AiRateLimited => "Too soon after the previous request, wait",
         AiAnswer => "Answer",
         AiPreviewTitle => "Exactly what will be sent",
+        AlertsSwitch => "Alerts",
+        FlashTaskbar => "Flash the taskbar",
+        AlertsSection => "Alerts",
+        AlertDetails => "Details",
+        AlertDismiss => "Dismiss",
+        AlertIgnore => "Ignore process",
+        AlertMore => "+{} more",
+        AlertDuration => "for {} min",
+        AlertTry => "What you can try (text only, never run by diskwatch):",
+        AlertCopy => "Copy",
     }
 }
 
@@ -369,6 +399,16 @@ fn vi(k: Text) -> &'static str {
         AiRateLimited => "Quá sớm sau yêu cầu trước, hãy chờ",
         AiAnswer => "Câu trả lời",
         AiPreviewTitle => "Chính xác dữ liệu sẽ gửi",
+        AlertsSwitch => "Cảnh báo",
+        FlashTaskbar => "Nháy thanh tác vụ",
+        AlertsSection => "Cảnh báo",
+        AlertDetails => "Chi tiết",
+        AlertDismiss => "Bỏ qua lần này",
+        AlertIgnore => "Bỏ qua tiến trình",
+        AlertMore => "+{} mục nữa",
+        AlertDuration => "đã {} phút",
+        AlertTry => "Có thể thử (chỉ là văn bản, diskwatch không bao giờ chạy):",
+        AlertCopy => "Sao chép",
     }
 }
 
@@ -448,6 +488,16 @@ fn zh(k: Text) -> &'static str {
         AiRateLimited => "距上次请求太近，请稍候",
         AiAnswer => "回答",
         AiPreviewTitle => "将要发送的完整内容",
+        AlertsSwitch => "警报",
+        FlashTaskbar => "闪烁任务栏",
+        AlertsSection => "警报",
+        AlertDetails => "详情",
+        AlertDismiss => "忽略此次",
+        AlertIgnore => "忽略该进程",
+        AlertMore => "还有 {} 条",
+        AlertDuration => "已持续 {} 分钟",
+        AlertTry => "可以尝试（仅文本，diskwatch 不会执行）：",
+        AlertCopy => "复制",
     }
 }
 
@@ -529,6 +579,16 @@ fn ja(k: Text) -> &'static str {
         AiRateLimited => "前回のリクエストから間もないため、お待ちください",
         AiAnswer => "回答",
         AiPreviewTitle => "送信される内容そのもの",
+        AlertsSwitch => "アラート",
+        FlashTaskbar => "タスクバーを点滅",
+        AlertsSection => "アラート",
+        AlertDetails => "詳細",
+        AlertDismiss => "今回は無視",
+        AlertIgnore => "プロセスを無視",
+        AlertMore => "他 {} 件",
+        AlertDuration => "{} 分間継続",
+        AlertTry => "試せること（テキストのみ。diskwatch は実行しません）：",
+        AlertCopy => "コピー",
     }
 }
 
