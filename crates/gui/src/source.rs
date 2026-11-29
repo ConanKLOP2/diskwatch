@@ -1157,4 +1157,34 @@ mod tests {
         d.step(now);
         assert_eq!(d.agg.disk_totals(0, now, 60).counters, before);
     }
+
+    /// The REAL watchdog on the demo data: the camsvc-style situation (svchost.exe reading one
+    /// 64 MB executable at ~5 MiB/s) must raise an alert within two minutes, with the service name.
+    #[test]
+    fn demo_data_raises_the_camsvc_alert_with_the_real_watchdog() {
+        let mut demo = Demo::new();
+        let mut wd = Watchdog::new(demo_watch_config());
+        let start_ms: u64 = 10_000_000_000;
+        let mut first: Option<(u64, Vec<Alert>)> = None;
+        for t in 0..150u64 {
+            let now = start_ms + t * 1000;
+            demo.step(now);
+            let (_active, new) = tick_watchdog(&mut wd, now, &demo.agg, &DemoLabeler, &|_| None);
+            if first.is_none() && !new.is_empty() {
+                first = Some((t, new));
+            }
+        }
+        let (t, new) = first.expect("no alert in 150 simulated seconds");
+        assert!(t <= 120, "first alert only after {t} s");
+        assert!(
+            new.iter().any(|a| a.process == "svchost.exe"
+                && a.label.as_deref() == Some("camsvc")
+                && a.pid == 4360),
+            "alerts: {new:?}"
+        );
+        // and it stays one alert per situation, not one per second
+        let active = wd.alerts();
+        let svc = active.iter().filter(|a| a.process == "svchost.exe").count();
+        assert!((1..=2).contains(&svc), "svchost alerts: {svc}");
+    }
 }
