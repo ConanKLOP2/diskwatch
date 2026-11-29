@@ -1,0 +1,295 @@
+//! The named-pipe server: one accept thread, one thread per connection, at most `MAX_CONNS`
+//! connections (and pipe instances) at a time.
+
+use super::io::{connect, new_event, raw, set_event, write_all, IoEnd, LineReader, ReadErr};
+use super::sec::PipeSecurity;
+use crate::proto::{error_line, respond};
+use crate::{BridgeLimits, BridgeProvider, ServerConfig};
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Pipes::{
+    CreateNamedPipeW, DisconnectNamedPipe, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
+
+/// Most simultaneous connections, and the `nMaxInstances` of the pipe. With every instance in
+/// use the OS itself answers `ERROR_PIPE_BUSY` to further clients: no thread, no buffer.
+pub(crate) const MAX_CONNS: usize = 4;
+/// Pipe buffer size in each direction.
+const BUFFER_BYTES: u32 = 64 * 1024;
+/// A request line is at most this long.
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
+/// Byte-mode pipe that refuses network clients.
+pub(crate) const PIPE_MODE: NAMED_PIPE_MODE = NAMED_PIPE_MODE(
+    PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0 | PIPE_REJECT_REMOTE_CLIENTS.0,
+);
+
+pub(crate) fn wide(name: &str) -> io::Result<Vec<u16>> {
+    if name.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pipe name contains NUL",
+        ));
+    }
+    Ok(std::ffi::OsStr::new(name)
+        .encode_wide()
+        .chain(Some(0))
+        .collect())
+}
+
+/// One pipe instance. `first` claims the name: it fails when anybody already owns it.
+pub(crate) fn create_instance(
+    name: &[u16],
+    first: bool,
+    sec: &PipeSecurity,
+) -> io::Result<OwnedHandle> {
+    let mut open = FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_OVERLAPPED.0);
+    if first {
+        open = FILE_FLAGS_AND_ATTRIBUTES(open.0 | FILE_FLAG_FIRST_PIPE_INSTANCE.0);
+    }
+    let attrs = sec.attributes();
+    // SAFETY: `name` is NUL-terminated and outlives the call; `attrs` and the descriptor it
+    // points to (owned by `sec`) outlive the call.
+    let h = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(name.as_ptr()),
+            open,
+            PIPE_MODE,
+            u32::try_from(MAX_CONNS).unwrap_or(4),
+            BUFFER_BYTES,
+            BUFFER_BYTES,
+            0,
+            Some(&attrs),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_invalid() {
+        let e = io::Error::last_os_error();
+        return Err(if first {
+            io::Error::new(
+                e.kind(),
+                format!("cannot create the bridge pipe (is another process using that name?): {e}"),
+            )
+        } else {
+            e
+        });
+    }
+    // SAFETY: `h` is a fresh pipe handle that nothing else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(h.0) })
+}
+
+struct Shared {
+    stop: OwnedHandle,
+    conns: AtomicUsize,
+    provider: Arc<dyn BridgeProvider>,
+    limits: Arc<Mutex<BridgeLimits>>,
+    cfg: ServerConfig,
+    name: Vec<u16>,
+    sec: PipeSecurity,
+    /// Instances whose client left, reset and waiting to listen again. Keeping them (instead of
+    /// closing and re-creating) means the pipe name is never without an instance while the
+    /// server runs, so nobody can slip in and squat it.
+    spare: Mutex<Vec<OwnedHandle>>,
+}
+
+/// Counts one live connection; dropping it (also while unwinding) releases the slot.
+struct ConnSlot(Arc<Shared>);
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.conns.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct ServerInner {
+    shared: Arc<Shared>,
+    accept: Option<JoinHandle<()>>,
+}
+
+impl ServerInner {
+    pub(crate) fn start(
+        name: &str,
+        provider: Arc<dyn BridgeProvider>,
+        limits: Arc<Mutex<BridgeLimits>>,
+        cfg: ServerConfig,
+    ) -> io::Result<Self> {
+        let name = wide(name)?;
+        let sec = PipeSecurity::for_current_user()?;
+        // Created here, not on the thread, so a name clash is reported to the caller.
+        let first = create_instance(&name, true, &sec)?;
+        let shared = Arc::new(Shared {
+            stop: new_event()?,
+            conns: AtomicUsize::new(0),
+            provider,
+            limits,
+            cfg,
+            name,
+            sec,
+            spare: Mutex::new(Vec::new()),
+        });
+        let sh = shared.clone();
+        let accept = std::thread::Builder::new()
+            .name("diskwatch-bridge-accept".into())
+            .spawn(move || accept_loop(&sh, first))?;
+        Ok(Self {
+            shared,
+            accept: Some(accept),
+        })
+    }
+
+    pub(crate) fn connections(&self) -> usize {
+        self.shared.conns.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ServerInner {
+    fn drop(&mut self) {
+        set_event(&self.shared.stop);
+        if let Some(t) = self.accept.take() {
+            // The accept thread joins the connection threads; every wait in them watches `stop`.
+            let _ = t.join();
+        }
+    }
+}
+
+fn stopped(sh: &Shared) -> bool {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    // SAFETY: `stop` is a valid event handle owned by `sh`.
+    unsafe { WaitForSingleObject(raw(&sh.stop), 0) == WAIT_OBJECT_0 }
+}
+
+/// Sleep, waking early when the server is stopped.
+fn nap(sh: &Shared, d: Duration) {
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    let ms = u32::try_from(d.as_millis()).unwrap_or(100);
+    // SAFETY: `stop` is a valid event handle owned by `sh`.
+    let _ = unsafe { WaitForSingleObject(raw(&sh.stop), ms) };
+}
+
+fn accept_loop(sh: &Arc<Shared>, first: OwnedHandle) {
+    let mut listener = Some(first);
+    let mut handlers: Vec<JoinHandle<()>> = Vec::new();
+    while !stopped(sh) {
+        let (done, running): (Vec<_>, Vec<_>) = handlers.drain(..).partition(|h| h.is_finished());
+        handlers = running;
+        for h in done {
+            let _ = h.join();
+        }
+        let pipe = match listener.take() {
+            Some(p) => p,
+            None => match take_spare(sh) {
+                Some(p) => p,
+                None => {
+                    // Everything is in use (or creating failed): look again shortly.
+                    nap(sh, Duration::from_millis(50));
+                    continue;
+                }
+            },
+        };
+        // Wake up now and then to reap finished connection threads.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        match connect(&pipe, &sh.stop, deadline) {
+            Ok(IoEnd::Done(_)) => {
+                let live = sh.conns.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                let slot = ConnSlot(sh.clone());
+                // The next listening instance exists BEFORE this one is handed over.
+                if live < MAX_CONNS {
+                    listener = take_spare(sh);
+                }
+                let sh2 = sh.clone();
+                if let Ok(h) = std::thread::Builder::new()
+                    .name("diskwatch-bridge-conn".into())
+                    .spawn(move || {
+                        if let End::Reuse = serve(&sh2, &pipe) {
+                            reuse(&sh2, pipe);
+                        }
+                        drop(slot);
+                    })
+                {
+                    handlers.push(h);
+                }
+            }
+            Ok(IoEnd::Timeout) => listener = Some(pipe),
+            Ok(IoEnd::Stopped) => break,
+            Ok(IoEnd::Eof) | Err(_) => {
+                // The client came and went before we saw it: reset the same instance.
+                // SAFETY: valid pipe handle owned here.
+                let reset = unsafe { DisconnectNamedPipe(raw(&pipe)) }.is_ok();
+                if reset {
+                    listener = Some(pipe);
+                }
+                nap(sh, Duration::from_millis(20));
+            }
+        }
+    }
+    for h in handlers {
+        let _ = h.join();
+    }
+}
+
+/// The next instance to listen on: a recycled one, else a new one when there is room.
+fn take_spare(sh: &Shared) -> Option<OwnedHandle> {
+    if let Some(p) = sh.spare.lock().ok().and_then(|mut v| v.pop()) {
+        return Some(p);
+    }
+    if sh.conns.load(Ordering::SeqCst) >= MAX_CONNS {
+        return None;
+    }
+    create_instance(&sh.name, false, &sh.sec).ok()
+}
+
+/// A connection ended: reset its instance and keep it for the next client.
+fn reuse(sh: &Shared, pipe: OwnedHandle) {
+    if stopped(sh) {
+        return;
+    }
+    // SAFETY: valid pipe handle owned here, no I/O in flight.
+    if unsafe { DisconnectNamedPipe(raw(&pipe)) }.is_ok() {
+        if let Ok(mut v) = sh.spare.lock() {
+            v.push(pipe);
+        }
+    }
+}
+
+/// How a connection ended.
+enum End {
+    /// The client left or went quiet; the instance can serve the next client.
+    Reuse,
+    /// We closed on purpose after sending a last message: the instance must be closed (not
+    /// reset) so the client can still read it.
+    Close,
+}
+
+fn serve(sh: &Shared, pipe: &OwnedHandle) -> End {
+    let mut reader = LineReader::new();
+    loop {
+        match reader.read_line(pipe, MAX_REQUEST_BYTES, sh.cfg.idle_timeout, Some(&sh.stop)) {
+            Ok(line) => {
+                let resp = respond(&line, &*sh.provider, &sh.limits);
+                let deadline = Instant::now() + sh.cfg.write_timeout;
+                if write_all(pipe, &resp, Some(&sh.stop), deadline).is_err() {
+                    return End::Reuse;
+                }
+            }
+            Err(ReadErr::TooLong) => {
+                // The stream cannot be resynchronised: say why, then close.
+                let deadline = Instant::now() + sh.cfg.write_timeout;
+                let _ = write_all(pipe, &error_line("line too long"), Some(&sh.stop), deadline);
+                return End::Close;
+            }
+            Err(_) => return End::Reuse,
+        }
+    }
+}

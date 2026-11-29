@@ -1,0 +1,194 @@
+//! The request handler: one request line in, one response line out. Pure (no pipe, no OS), so it
+//! is shared by the server and tested without one. The ceiling is applied HERE, on every
+//! response, whatever the request contains.
+
+use crate::limit::limit_alerts;
+use crate::wire::{alerts_to_json, report_to_json, MAX_ALERTS, MAX_DISKS, MAX_HISTORY, MAX_ROWS};
+use crate::{BridgeLimits, BridgeProvider, MAX_LINE_BYTES};
+use diskwatch_core::report::{redact, Redaction, Report};
+use serde_json::{json, Value};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Mutex;
+
+/// Wire protocol version, checked in the handshake.
+pub(crate) const PROTOCOL: u64 = 1;
+/// Default and bounds of the `window_secs` request field.
+const DEFAULT_WINDOW_SECS: u64 = 5;
+const MAX_WINDOW_SECS: u64 = 3600;
+/// Longest status text sent.
+const MAX_STATUS_CHARS: usize = 512;
+
+fn encode(v: &Value) -> Vec<u8> {
+    let mut b = serde_json::to_vec(v).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+    b.push(b'\n');
+    b
+}
+
+/// An error response line (with the trailing newline).
+pub(crate) fn error_line(msg: &str) -> Vec<u8> {
+    encode(&json!({"ok": false, "error": msg}))
+}
+
+fn ok_data(data: Value) -> Vec<u8> {
+    let b = encode(&json!({"ok": true, "data": data}));
+    if b.len() > MAX_LINE_BYTES {
+        return error_line("response too large");
+    }
+    b
+}
+
+/// Clamp a report to the wire caps. Returns true when something was dropped.
+fn clamp_caps(r: &mut Report) -> bool {
+    let mut cut = false;
+    if r.disks.len() > MAX_DISKS {
+        r.disks.truncate(MAX_DISKS);
+        cut = true;
+    }
+    for d in &mut r.disks {
+        if d.history.len() > MAX_HISTORY {
+            // Keep the newest samples.
+            let drop_n = d.history.len().saturating_sub(MAX_HISTORY);
+            d.history.drain(..drop_n);
+            cut = true;
+        }
+        if d.top_processes.len() > MAX_ROWS {
+            d.top_processes.truncate(MAX_ROWS);
+            cut = true;
+        }
+        if d.top_files.len() > MAX_ROWS {
+            d.top_files.truncate(MAX_ROWS);
+            cut = true;
+        }
+    }
+    cut
+}
+
+/// Drop about half of the largest remaining category (files, then processes, then history,
+/// then disks). False when there is nothing left to drop.
+fn shrink(r: &mut Report) -> bool {
+    if r.disks.iter().any(|d| !d.top_files.is_empty()) {
+        for d in &mut r.disks {
+            d.top_files.truncate(d.top_files.len() / 2);
+        }
+        return true;
+    }
+    if r.disks.iter().any(|d| !d.top_processes.is_empty()) {
+        for d in &mut r.disks {
+            d.top_processes.truncate(d.top_processes.len() / 2);
+        }
+        return true;
+    }
+    if r.disks.iter().any(|d| !d.history.is_empty()) {
+        for d in &mut r.disks {
+            let keep = d.history.len() / 2;
+            let drop_n = d.history.len().saturating_sub(keep);
+            d.history.drain(..drop_n);
+        }
+        return true;
+    }
+    if !r.disks.is_empty() {
+        r.disks.truncate(r.disks.len() / 2);
+        return true;
+    }
+    false
+}
+
+/// The response for a (already redacted) report: caps applied, rows dropped until it fits, and
+/// `"truncated": true` inside `data` when anything was dropped.
+fn report_response(report: &Report) -> Vec<u8> {
+    let mut r = report.clone();
+    let mut truncated = clamp_caps(&mut r);
+    loop {
+        let mut data = report_to_json(&r);
+        if truncated {
+            if let Some(o) = data.as_object_mut() {
+                o.insert("truncated".into(), Value::Bool(true));
+            }
+        }
+        let b = encode(&json!({"ok": true, "data": data}));
+        if b.len() <= MAX_LINE_BYTES {
+            return b;
+        }
+        truncated = true;
+        if !shrink(&mut r) {
+            return error_line("response too large");
+        }
+    }
+}
+
+fn alerts_response(mut alerts: Vec<diskwatch_core::watch::Alert>) -> Vec<u8> {
+    alerts.truncate(MAX_ALERTS);
+    loop {
+        let b = encode(&json!({"ok": true, "data": alerts_to_json(&alerts)}));
+        if b.len() <= MAX_LINE_BYTES {
+            return b;
+        }
+        if alerts.is_empty() {
+            return error_line("response too large");
+        }
+        let keep = alerts.len() / 2;
+        alerts.truncate(keep);
+    }
+}
+
+fn clean_status(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_STATUS_CHARS)
+        .collect()
+}
+
+fn window_secs(req: &Value) -> Result<u64, &'static str> {
+    match req.get("window_secs") {
+        None => Ok(DEFAULT_WINDOW_SECS),
+        Some(v) => v
+            .as_u64()
+            .map(|n| n.clamp(1, MAX_WINDOW_SECS))
+            .ok_or("window_secs must be a non-negative integer"),
+    }
+}
+
+/// Answer one request line (without its newline). Always returns exactly one line.
+pub(crate) fn respond(
+    line: &[u8],
+    provider: &dyn BridgeProvider,
+    limits: &Mutex<BridgeLimits>,
+) -> Vec<u8> {
+    let Ok(req) = serde_json::from_slice::<Value>(line) else {
+        return error_line("bad json");
+    };
+    let Some(op) = req.get("op").and_then(Value::as_str) else {
+        return error_line("unknown op");
+    };
+    // The CURRENT ceiling, read at request time so a change by the user applies at once.
+    // A poisoned lock still holds a valid `Copy` value.
+    let lim = *limits.lock().unwrap_or_else(|e| e.into_inner());
+    match op {
+        "hello" => encode(&json!({"ok": true, "app": "diskwatch", "protocol": PROTOCOL})),
+        "report" => {
+            let secs = match window_secs(&req) {
+                Ok(s) => s,
+                Err(e) => return error_line(e),
+            };
+            match catch_unwind(AssertUnwindSafe(|| provider.report(secs))) {
+                Ok(r) => report_response(&redact(
+                    &r,
+                    Redaction {
+                        paths: lim.paths,
+                        process_names: lim.process_names,
+                    },
+                )),
+                Err(_) => error_line("internal error"),
+            }
+        }
+        "alerts" => match catch_unwind(AssertUnwindSafe(|| provider.alerts())) {
+            Ok(a) => alerts_response(limit_alerts(&a, lim)),
+            Err(_) => error_line("internal error"),
+        },
+        "status" => match catch_unwind(AssertUnwindSafe(|| provider.status())) {
+            Ok(s) => ok_data(json!({"text": clean_status(&s)})),
+            Err(_) => error_line("internal error"),
+        },
+        _ => error_line("unknown op"),
+    }
+}

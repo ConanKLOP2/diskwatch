@@ -1,0 +1,1555 @@
+//! Tests. The wire format, `limit_alerts` and the request handler need no pipe; the `pipe`
+//! module runs a real server and client in this process (no administrator rights needed, one
+//! unique pipe name per test).
+
+use crate::proto::respond;
+use crate::*;
+use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::model::Counters;
+use diskwatch_core::report::{DiskReport, Severity};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn counters(read: u64, write: u64) -> Counters {
+    Counters {
+        read_bytes: read,
+        write_bytes: write,
+        read_ops: 3,
+        write_ops: 4,
+        latency_us_sum: 500,
+        latency_ops: 2,
+    }
+}
+
+fn prow(pid: u32, name: &str, bytes: u64) -> ProcessRow {
+    ProcessRow {
+        pid,
+        process: Arc::from(name),
+        counters: counters(bytes, 1),
+    }
+}
+
+fn frow(path: &str, pid: u32, name: &str, bytes: u64) -> FileRow {
+    FileRow {
+        path: Arc::from(path),
+        pid,
+        process: Arc::from(name),
+        counters: counters(bytes, 2),
+    }
+}
+
+fn disk(n: u32) -> DiskReport {
+    DiskReport {
+        disk: n,
+        label: "C: D:".into(),
+        read_bps: 1.5,
+        write_bps: 2.5,
+        queue: 0.25,
+        latency_ms: 3.0,
+        active_percent: Some(42.5),
+        free_bytes: Some(100),
+        total_bytes: Some(1000),
+        history: vec![(1.0, 2.0), (3.0, 4.0)],
+        top_processes: vec![],
+        top_files: vec![],
+    }
+}
+
+const SECRET_PATH: &str = r"C:\Users\alice\Secret Plans\Movie.MKV";
+const SECRET_PATH2: &str = r"D:\private\notes.txt";
+const SECRET_PROC: &str = "secretproc.exe";
+const SECRET_PROC2: &str = "othertool.exe";
+const SECRET_LABEL: &str = "secretsvc";
+
+fn sample_report() -> Report {
+    let mut d0 = disk(0);
+    d0.top_processes = vec![prow(10, SECRET_PROC, 900), prow(11, SECRET_PROC2, 100)];
+    d0.top_files = vec![
+        frow(SECRET_PATH, 10, SECRET_PROC, 800),
+        frow(SECRET_PATH2, 11, SECRET_PROC2, 50),
+    ];
+    let mut d1 = disk(1);
+    d1.top_processes = vec![prow(10, SECRET_PROC, 5)];
+    Report {
+        window_secs: 5,
+        disks: vec![d0, d1],
+        etw_available: true,
+        lost_events: 1,
+        unnamed_events: 2,
+        unmapped_events: 3,
+    }
+}
+
+fn alert(code: &'static str, process: &str, file: Option<&str>, disk: u32) -> Alert {
+    Alert {
+        key: format!("{code}:{disk}:{process}:{}", file.unwrap_or("")),
+        severity: Severity::Warning,
+        code,
+        disk,
+        process: process.to_string(),
+        pid: 77,
+        label: Some(SECRET_LABEL.to_string()),
+        file: file.map(str::to_string),
+        title: format!("{process} keeps doing {}", file.unwrap_or("things")),
+        detail: format!("{process} read {} a lot", file.unwrap_or("nothing")),
+        suggestion: Some(format!("Stop {process} touching {}", file.unwrap_or("it"))),
+        first_seen_ms: 1_000,
+        last_seen_ms: 1_000 + 12 * 60_000,
+    }
+}
+
+fn sample_alerts() -> Vec<Alert> {
+    vec![
+        alert("sustained_io", SECRET_PROC, None, 0),
+        alert("repeated_read", SECRET_PROC, Some(SECRET_PATH), 0),
+        alert("repeated_read", SECRET_PROC2, Some(SECRET_PATH2), 1),
+    ]
+}
+
+struct Fake {
+    report: Mutex<Report>,
+    alerts: Vec<Alert>,
+    status: String,
+    last_window: AtomicU64,
+}
+
+impl Fake {
+    fn new(report: Report, alerts: Vec<Alert>) -> Arc<Fake> {
+        Arc::new(Fake {
+            report: Mutex::new(report),
+            alerts,
+            status: "ETW running".to_string(),
+            last_window: AtomicU64::new(u64::MAX),
+        })
+    }
+}
+
+impl BridgeProvider for Fake {
+    fn report(&self, window_secs: u64) -> Report {
+        self.last_window.store(window_secs, Ordering::SeqCst);
+        self.report.lock().unwrap().clone()
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        self.alerts.clone()
+    }
+    fn status(&self) -> String {
+        self.status.clone()
+    }
+}
+
+fn limits(paths: PathDetail, process_names: bool) -> BridgeLimits {
+    BridgeLimits {
+        paths,
+        process_names,
+    }
+}
+
+fn shared(l: BridgeLimits) -> Arc<Mutex<BridgeLimits>> {
+    Arc::new(Mutex::new(l))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wire format
+// ---------------------------------------------------------------------------------------------
+
+type Case = (&'static str, Box<dyn Fn(&mut Value)>);
+
+fn roundtrip(r: &Report) -> Report {
+    // Through text, as on the wire.
+    let text = report_to_json(r).to_string();
+    report_from_json(&serde_json::from_str(&text).unwrap()).unwrap()
+}
+
+#[test]
+fn report_roundtrip_empty() {
+    let r = Report::default();
+    assert_eq!(roundtrip(&r), r);
+}
+
+#[test]
+fn report_roundtrip_rich() {
+    let r = sample_report();
+    assert_eq!(roundtrip(&r), r);
+}
+
+#[test]
+fn report_roundtrip_many_disks() {
+    let r = Report {
+        window_secs: 3600,
+        disks: (0..MAX_DISKS as u32).map(disk).collect(),
+        etw_available: false,
+        ..Report::default()
+    };
+    assert_eq!(roundtrip(&r), r);
+}
+
+#[test]
+fn report_roundtrip_u64_max_and_unicode() {
+    let mut d = disk(u32::MAX);
+    d.label = "Δ: \"quoted\" \\ back\nline \u{1F600}".into();
+    d.free_bytes = Some(u64::MAX);
+    d.total_bytes = Some(u64::MAX);
+    let mut c = counters(u64::MAX, u64::MAX);
+    c.read_ops = u64::MAX;
+    c.write_ops = u64::MAX;
+    c.latency_us_sum = u64::MAX;
+    c.latency_ops = u64::MAX;
+    d.top_processes = vec![ProcessRow {
+        pid: u32::MAX,
+        process: Arc::from("pröcess \"x\".exe"),
+        counters: c,
+    }];
+    d.top_files = vec![FileRow {
+        path: Arc::from("C:\\dir\\fïle \"q\" \u{1F600}\\a\tb.txt"),
+        pid: 1,
+        process: Arc::from("p\\q"),
+        counters: c,
+    }];
+    let r = Report {
+        window_secs: u64::MAX,
+        disks: vec![d],
+        etw_available: true,
+        lost_events: u64::MAX,
+        unnamed_events: u64::MAX,
+        unmapped_events: u64::MAX,
+    };
+    assert_eq!(roundtrip(&r), r);
+}
+
+#[test]
+fn report_roundtrip_floats_exact() {
+    let mut d = disk(0);
+    d.read_bps = 0.1 + 0.2;
+    d.write_bps = f64::MAX;
+    d.queue = 1e-300;
+    d.latency_ms = f64::MIN_POSITIVE;
+    d.active_percent = Some(-0.0);
+    d.history = vec![(1.0 / 3.0, 2.0 / 3.0), (f64::MAX, f64::MIN)];
+    let r = Report {
+        disks: vec![d],
+        ..Report::default()
+    };
+    let back = roundtrip(&r);
+    assert_eq!(back, r);
+    assert_eq!(back.disks[0].read_bps.to_bits(), (0.1f64 + 0.2).to_bits());
+}
+
+#[test]
+fn report_non_finite_becomes_null_then_zero() {
+    let mut d = disk(0);
+    d.read_bps = f64::NAN;
+    d.write_bps = f64::INFINITY;
+    d.queue = f64::NEG_INFINITY;
+    d.active_percent = Some(f64::NAN);
+    d.history = vec![(f64::NAN, f64::INFINITY)];
+    let r = Report {
+        disks: vec![d],
+        ..Report::default()
+    };
+    let v = report_to_json(&r);
+    let d0 = &v["disks"][0];
+    assert!(d0["read_bps"].is_null() && d0["write_bps"].is_null() && d0["queue"].is_null());
+    assert!(d0["history"][0][0].is_null());
+    // The text must be valid JSON.
+    serde_json::from_str::<Value>(&v.to_string()).unwrap();
+    let back = roundtrip(&r);
+    let b = &back.disks[0];
+    assert_eq!((b.read_bps, b.write_bps, b.queue), (0.0, 0.0, 0.0));
+    assert_eq!(b.active_percent, None);
+    assert_eq!(b.history, vec![(0.0, 0.0)]);
+}
+
+#[test]
+fn report_missing_field_names_it() {
+    let base = report_to_json(&sample_report());
+    for name in [
+        "window_secs",
+        "disks",
+        "etw_available",
+        "lost_events",
+        "unnamed_events",
+        "unmapped_events",
+    ] {
+        let mut v = base.clone();
+        v.as_object_mut().unwrap().remove(name);
+        let e = report_from_json(&v).unwrap_err();
+        assert!(e.contains(name), "{name}: {e}");
+    }
+    for name in [
+        "disk",
+        "label",
+        "read_bps",
+        "write_bps",
+        "queue",
+        "latency_ms",
+        "active_percent",
+        "free_bytes",
+        "total_bytes",
+        "history",
+        "top_processes",
+        "top_files",
+    ] {
+        let mut v = base.clone();
+        v["disks"][0].as_object_mut().unwrap().remove(name);
+        let e = report_from_json(&v).unwrap_err();
+        assert!(e.contains(name), "{name}: {e}");
+    }
+    for name in [
+        "pid",
+        "process",
+        "read_bytes",
+        "write_bytes",
+        "read_ops",
+        "write_ops",
+        "latency_us_sum",
+        "latency_ops",
+    ] {
+        let mut v = base.clone();
+        v["disks"][0]["top_processes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(name);
+        let e = report_from_json(&v).unwrap_err();
+        assert!(e.contains(name), "process row {name}: {e}");
+    }
+    let mut v = base.clone();
+    v["disks"][0]["top_files"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("path");
+    assert!(report_from_json(&v).unwrap_err().contains("path"));
+}
+
+#[test]
+fn report_wrong_types_are_errors() {
+    let base = report_to_json(&sample_report());
+    let cases: Vec<Case> = vec![
+        (
+            "negative window",
+            Box::new(|v| v["window_secs"] = json!(-1)),
+        ),
+        ("float window", Box::new(|v| v["window_secs"] = json!(5.5))),
+        ("float with .0", Box::new(|v| v["window_secs"] = json!(5.0))),
+        ("string window", Box::new(|v| v["window_secs"] = json!("5"))),
+        ("bool etw", Box::new(|v| v["etw_available"] = json!(1))),
+        ("disks not array", Box::new(|v| v["disks"] = json!({}))),
+        ("disk not object", Box::new(|v| v["disks"][0] = json!(7))),
+        ("negative lost", Box::new(|v| v["lost_events"] = json!(-3))),
+        (
+            "pid too big",
+            Box::new(|v| v["disks"][0]["top_processes"][0]["pid"] = json!(4_294_967_296u64)),
+        ),
+        (
+            "negative bytes",
+            Box::new(|v| v["disks"][0]["top_files"][0]["read_bytes"] = json!(-1)),
+        ),
+        (
+            "float ops",
+            Box::new(|v| v["disks"][0]["top_files"][0]["read_ops"] = json!(1.5)),
+        ),
+        (
+            "label number",
+            Box::new(|v| v["disks"][0]["label"] = json!(5)),
+        ),
+        (
+            "bps string",
+            Box::new(|v| v["disks"][0]["read_bps"] = json!("fast")),
+        ),
+        (
+            "free float",
+            Box::new(|v| v["disks"][0]["free_bytes"] = json!(1.5)),
+        ),
+        (
+            "history triple",
+            Box::new(|v| v["disks"][0]["history"][0] = json!([1.0, 2.0, 3.0])),
+        ),
+        (
+            "history string",
+            Box::new(|v| v["disks"][0]["history"][0] = json!(["a", "b"])),
+        ),
+        (
+            "path number",
+            Box::new(|v| v["disks"][0]["top_files"][0]["path"] = json!(1)),
+        ),
+    ];
+    for (name, f) in cases {
+        let mut v = base.clone();
+        f(&mut v);
+        assert!(report_from_json(&v).is_err(), "{name} must be an error");
+    }
+    assert!(report_from_json(&json!([])).is_err());
+    assert!(report_from_json(&json!(null)).is_err());
+    assert!(report_from_json(&json!("x")).is_err());
+}
+
+#[test]
+fn report_oversize_arrays_rejected_and_limits_accepted() {
+    let mut r = Report {
+        disks: vec![disk(0)],
+        ..Report::default()
+    };
+    r.disks[0].history = vec![(1.0, 1.0); MAX_HISTORY];
+    r.disks[0].top_processes = vec![prow(1, "a.exe", 1); MAX_ROWS];
+    r.disks[0].top_files = vec![frow("C:\\a", 1, "a.exe", 1); MAX_ROWS];
+    assert!(report_from_json(&report_to_json(&r)).is_ok());
+
+    let mut over = r.clone();
+    over.disks[0].history.push((1.0, 1.0));
+    assert!(report_from_json(&report_to_json(&over)).is_err());
+    let mut over = r.clone();
+    over.disks[0].top_processes.push(prow(1, "a.exe", 1));
+    assert!(report_from_json(&report_to_json(&over)).is_err());
+    let mut over = r.clone();
+    over.disks[0].top_files.push(frow("C:\\a", 1, "a.exe", 1));
+    assert!(report_from_json(&report_to_json(&over)).is_err());
+    let over = Report {
+        disks: (0..=MAX_DISKS as u32).map(disk).collect(),
+        ..Report::default()
+    };
+    assert!(report_from_json(&report_to_json(&over)).is_err());
+}
+
+#[test]
+fn alerts_roundtrip() {
+    for list in [Vec::new(), sample_alerts()] {
+        let text = alerts_to_json(&list).to_string();
+        let back = alerts_from_json(&serde_json::from_str(&text).unwrap()).unwrap();
+        assert_eq!(back, list);
+    }
+    let mut a = alert(
+        "sustained_io",
+        "wéird \"x\".exe",
+        Some("C:\\π\\\"q\".bin"),
+        3,
+    );
+    a.severity = Severity::Critical;
+    a.first_seen_ms = u64::MAX - 1;
+    a.last_seen_ms = u64::MAX;
+    a.suggestion = None;
+    a.label = None;
+    let back = alerts_from_json(&alerts_to_json(std::slice::from_ref(&a))).unwrap();
+    assert_eq!(back, vec![a]);
+}
+
+#[test]
+fn alerts_severity_is_lowercase_text() {
+    let mut a = sample_alerts();
+    a[0].severity = Severity::Info;
+    a[1].severity = Severity::Warning;
+    a[2].severity = Severity::Critical;
+    let v = alerts_to_json(&a);
+    assert_eq!(v[0]["severity"], "info");
+    assert_eq!(v[1]["severity"], "warning");
+    assert_eq!(v[2]["severity"], "critical");
+}
+
+#[test]
+fn alerts_bad_input_is_error() {
+    let base = alerts_to_json(&sample_alerts());
+    let cases: Vec<Case> = vec![
+        (
+            "severity",
+            Box::new(|v| v[0]["severity"] = json!("Warning")),
+        ),
+        ("code", Box::new(|v| v[0]["code"] = json!("made_up"))),
+        (
+            "negative ms",
+            Box::new(|v| v[0]["first_seen_ms"] = json!(-1)),
+        ),
+        ("float ms", Box::new(|v| v[0]["last_seen_ms"] = json!(1.5))),
+        ("pid", Box::new(|v| v[0]["pid"] = json!("x"))),
+        ("file type", Box::new(|v| v[0]["file"] = json!(3))),
+        ("label type", Box::new(|v| v[0]["label"] = json!(3))),
+        ("not object", Box::new(|v| v[0] = json!(1))),
+        ("not array", Box::new(|v| *v = json!({}))),
+    ];
+    for (name, f) in cases {
+        let mut v = base.clone();
+        f(&mut v);
+        assert!(alerts_from_json(&v).is_err(), "{name}");
+    }
+    for name in [
+        "key",
+        "severity",
+        "code",
+        "disk",
+        "process",
+        "pid",
+        "label",
+        "file",
+        "title",
+        "detail",
+        "suggestion",
+        "first_seen_ms",
+        "last_seen_ms",
+    ] {
+        let mut v = base.clone();
+        v[0].as_object_mut().unwrap().remove(name);
+        let e = alerts_from_json(&v).unwrap_err();
+        assert!(e.contains(name), "{name}: {e}");
+    }
+    let many: Vec<Alert> = (0..=MAX_ALERTS)
+        .map(|i| alert("sustained_io", "a.exe", None, u32::try_from(i).unwrap()))
+        .collect();
+    assert!(alerts_from_json(&alerts_to_json(&many)).is_err());
+    assert!(alerts_from_json(&alerts_to_json(&many[..MAX_ALERTS])).is_ok());
+}
+
+// ---------------------------------------------------------------------------------------------
+// limit_alerts
+// ---------------------------------------------------------------------------------------------
+
+fn assert_absent(haystack: &str, needles: &[&str]) {
+    for n in needles {
+        assert!(!haystack.contains(n), "{n:?} survived in {haystack}");
+    }
+}
+
+#[test]
+fn limit_alerts_passes_through_when_everything_is_allowed() {
+    let a = sample_alerts();
+    assert_eq!(limit_alerts(&a, limits(PathDetail::Full, true)), a);
+}
+
+#[test]
+fn limit_alerts_every_combination() {
+    let input = sample_alerts();
+    let path_bits = [
+        r"Secret Plans",
+        "alice",
+        "Movie",
+        r"C:\Users",
+        "private",
+        "notes",
+    ];
+    for paths in [PathDetail::None, PathDetail::Extension, PathDetail::Full] {
+        for names in [false, true] {
+            if paths == PathDetail::Full && names {
+                continue;
+            }
+            let out = limit_alerts(&input, limits(paths, names));
+            assert_eq!(out.len(), input.len());
+            let text = format!("{out:?}");
+            // Free text is rebuilt: never the original, never a suggestion.
+            for (o, i) in out.iter().zip(&input) {
+                assert_ne!(o.title, i.title);
+                assert_ne!(o.detail, i.detail);
+                assert_eq!(o.suggestion, None);
+                assert_eq!((o.severity, o.code, o.disk), (i.severity, i.code, i.disk));
+                assert_eq!(
+                    (o.first_seen_ms, o.last_seen_ms),
+                    (i.first_seen_ms, i.last_seen_ms)
+                );
+                assert!(o.detail.contains("12 minutes"), "{}", o.detail);
+                assert!(o.detail.contains("Warning"), "{}", o.detail);
+            }
+            // Keys are unique.
+            let mut keys: Vec<_> = out.iter().map(|a| a.key.clone()).collect();
+            keys.sort();
+            keys.dedup();
+            assert_eq!(keys.len(), out.len());
+            // Names.
+            if names {
+                assert_eq!(out[0].process, SECRET_PROC);
+                assert_eq!(out[0].label.as_deref(), Some(SECRET_LABEL));
+                assert!(out[0].title.contains(SECRET_PROC));
+            } else {
+                assert_absent(&text, &[SECRET_PROC, SECRET_PROC2, SECRET_LABEL]);
+                assert_eq!(out[0].process, "process-1");
+                assert_eq!(out[1].process, "process-1");
+                assert_eq!(out[2].process, "process-2");
+                assert!(out.iter().all(|a| a.pid == 0 && a.label.is_none()));
+                assert!(out[0].title.starts_with("A process"));
+            }
+            // Paths.
+            match paths {
+                PathDetail::None => {
+                    assert!(out.iter().all(|a| a.file.is_none()));
+                    assert_absent(&text, &path_bits);
+                    assert_absent(&text, &[".mkv", ".txt", "MKV"]);
+                }
+                PathDetail::Extension => {
+                    assert_eq!(out[0].file, None);
+                    assert_eq!(out[1].file.as_deref(), Some(r"C:\*.mkv"));
+                    assert_eq!(out[2].file.as_deref(), Some(r"D:\*.txt"));
+                    assert!(out[1].title.contains(r"C:\*.mkv"), "{}", out[1].title);
+                    assert_absent(&text, &path_bits);
+                }
+                PathDetail::Full => {
+                    assert_eq!(out[1].file.as_deref(), Some(SECRET_PATH));
+                    // Even then the title does not carry the path.
+                    assert_absent(&out[1].title, &path_bits);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn limit_alerts_titles_are_rebuilt_per_code() {
+    let one = [alert("sustained_io", "x.exe", None, 4)];
+    let t = &limit_alerts(&one, limits(PathDetail::None, false))[0].title;
+    assert_eq!(t, "A process keeps using Disk 4");
+    let one = [alert("repeated_read", "x.exe", Some(r"C:\a\b.mp4"), 2)];
+    let t = &limit_alerts(&one, limits(PathDetail::None, false))[0].title;
+    assert_eq!(t, "A process keeps reading a file on Disk 2");
+    let t = &limit_alerts(&one, limits(PathDetail::Extension, true))[0].title;
+    assert_eq!(t, r"x.exe keeps reading a file (C:\*.mp4) on Disk 2");
+}
+
+#[test]
+fn limit_alerts_numbering_is_stable_by_first_appearance() {
+    let a = vec![
+        alert("sustained_io", "b.exe", None, 0),
+        alert("sustained_io", "a.exe", None, 0),
+        alert("repeated_read", "b.exe", Some("C:\\f.bin"), 0),
+        alert("sustained_io", "c.exe", None, 1),
+    ];
+    let l = limits(PathDetail::None, false);
+    let out = limit_alerts(&a, l);
+    let procs: Vec<_> = out.iter().map(|x| x.process.as_str()).collect();
+    assert_eq!(procs, ["process-1", "process-2", "process-1", "process-3"]);
+    assert_eq!(limit_alerts(&a, l), out);
+}
+
+#[test]
+fn limit_alerts_handles_empty_and_odd_input() {
+    assert!(limit_alerts(&[], limits(PathDetail::None, false)).is_empty());
+    let mut a = alert("sustained_io", "a.exe", None, 0);
+    a.first_seen_ms = 10_000;
+    a.last_seen_ms = 5; // clock went backwards: no underflow
+    let out = limit_alerts(&[a], limits(PathDetail::None, false));
+    assert!(out[0].detail.contains("0 seconds"));
+    // A path without a drive letter becomes a bare pattern.
+    let a = alert(
+        "repeated_read",
+        "a.exe",
+        Some("\\\\server\\share\\x.dat"),
+        0,
+    );
+    let out = limit_alerts(&[a], limits(PathDetail::Extension, true));
+    assert_eq!(out[0].file.as_deref(), Some("*"));
+    assert!(!out[0].title.contains('('));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request handler
+// ---------------------------------------------------------------------------------------------
+
+fn ask(line: &str, p: &Arc<Fake>, l: &Arc<Mutex<BridgeLimits>>) -> Value {
+    let out = respond(line.as_bytes(), &**p, l);
+    assert_eq!(out.last(), Some(&b'\n'));
+    assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 1, "one line");
+    serde_json::from_slice(&out).unwrap()
+}
+
+#[test]
+fn respond_hello_and_errors() {
+    let p = Fake::new(sample_report(), sample_alerts());
+    let l = shared(BridgeLimits::default());
+    let v = ask(r#"{"op":"hello"}"#, &p, &l);
+    assert_eq!(v, json!({"ok": true, "app": "diskwatch", "protocol": 1}));
+    for bad in [
+        "{",
+        "",
+        "garbage",
+        "[]",
+        "null",
+        r#"{"op":5}"#,
+        r#"{}"#,
+        r#"{"op":"nope"}"#,
+        r#"{"op":"REPORT"}"#,
+    ] {
+        let v = ask(bad, &p, &l);
+        assert_eq!(v["ok"], false, "{bad}");
+        assert!(v["error"].is_string());
+    }
+}
+
+#[test]
+fn respond_window_secs_clamped_and_typed() {
+    let p = Fake::new(sample_report(), vec![]);
+    let l = shared(BridgeLimits::default());
+    let cases: [(&str, u64); 6] = [
+        (r#"{"op":"report"}"#, 5),
+        (r#"{"op":"report","window_secs":0}"#, 1),
+        (r#"{"op":"report","window_secs":1}"#, 1),
+        (r#"{"op":"report","window_secs":3600}"#, 3600),
+        (r#"{"op":"report","window_secs":3601}"#, 3600),
+        (
+            r#"{"op":"report","window_secs":18446744073709551615}"#,
+            3600,
+        ),
+    ];
+    for (req, want) in cases {
+        let v = ask(req, &p, &l);
+        assert_eq!(v["ok"], true, "{req}");
+        assert_eq!(p.last_window.load(Ordering::SeqCst), want, "{req}");
+    }
+    p.last_window.store(u64::MAX, Ordering::SeqCst);
+    for bad in [
+        r#"{"op":"report","window_secs":"5"}"#,
+        r#"{"op":"report","window_secs":-1}"#,
+        r#"{"op":"report","window_secs":1.5}"#,
+        r#"{"op":"report","window_secs":null}"#,
+        r#"{"op":"report","window_secs":[5]}"#,
+        r#"{"op":"report","window_secs":true}"#,
+    ] {
+        assert_eq!(ask(bad, &p, &l)["ok"], false, "{bad}");
+    }
+    assert_eq!(
+        p.last_window.load(Ordering::SeqCst),
+        u64::MAX,
+        "provider not called"
+    );
+}
+
+#[test]
+fn respond_enforces_the_ceiling_whatever_the_request_says() {
+    let p = Fake::new(sample_report(), sample_alerts());
+    let l = shared(BridgeLimits::default());
+    // A greedy request: extra fields asking for everything are ignored.
+    let greedy = r#"{"op":"report","paths":"full","process_names":true,"limits":{"paths":"Full"},"full":true}"#;
+    let v = ask(greedy, &p, &l);
+    let r = report_from_json(&v["data"]).unwrap();
+    assert!(r.disks.iter().all(|d| d.top_files.is_empty()));
+    assert_absent(&v.to_string(), &[SECRET_PATH, "Movie", "alice"]);
+    let v = ask(r#"{"op":"alerts","paths":"full"}"#, &p, &l);
+    assert_absent(&v.to_string(), &[SECRET_PATH, "Movie", "alice", "private"]);
+
+    // The user widens the ceiling at runtime: the next request sees it.
+    *l.lock().unwrap() = limits(PathDetail::Extension, true);
+    let r = report_from_json(&ask(greedy, &p, &l)["data"]).unwrap();
+    let files: Vec<_> = r.disks[0].top_files.iter().map(|f| &*f.path).collect();
+    assert_eq!(files, [r"C:\*.mkv", r"D:\*.txt"]);
+    // ... and narrows it again.
+    *l.lock().unwrap() = limits(PathDetail::None, false);
+    let v = ask(greedy, &p, &l);
+    assert_absent(&v.to_string(), &[SECRET_PROC, SECRET_PROC2, ".mkv"]);
+    let r = report_from_json(&v["data"]).unwrap();
+    assert_eq!(&*r.disks[0].top_processes[0].process, "process-1");
+    let v = ask(r#"{"op":"alerts"}"#, &p, &l);
+    assert_absent(&v.to_string(), &[SECRET_PROC, SECRET_LABEL, "Movie"]);
+    *l.lock().unwrap() = limits(PathDetail::Full, true);
+    let v = ask(r#"{"op":"alerts"}"#, &p, &l);
+    assert_eq!(alerts_from_json(&v["data"]).unwrap(), sample_alerts());
+    let r = report_from_json(&ask(greedy, &p, &l)["data"]).unwrap();
+    assert_eq!(r, sample_report());
+}
+
+#[test]
+fn respond_survives_a_poisoned_limits_lock() {
+    let p = Fake::new(sample_report(), vec![]);
+    let l = shared(BridgeLimits::default());
+    let l2 = l.clone();
+    let _ = std::thread::spawn(move || {
+        let _g = l2.lock().unwrap();
+        panic!("poison the lock");
+    })
+    .join();
+    assert_eq!(ask(r#"{"op":"hello"}"#, &p, &l)["ok"], true);
+}
+
+struct Panicky;
+impl BridgeProvider for Panicky {
+    fn report(&self, _: u64) -> Report {
+        panic!("provider bug")
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        panic!("provider bug")
+    }
+    fn status(&self) -> String {
+        panic!("provider bug")
+    }
+}
+
+#[test]
+fn respond_turns_a_provider_panic_into_an_error() {
+    let l = shared(BridgeLimits::default());
+    for op in ["report", "alerts", "status"] {
+        let out = respond(format!(r#"{{"op":"{op}"}}"#).as_bytes(), &Panicky, &l);
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["ok"], false, "{op}");
+    }
+}
+
+#[test]
+fn respond_status_is_cleaned_and_capped() {
+    let mut f = Fake {
+        report: Mutex::new(Report::default()),
+        alerts: vec![],
+        status: format!("line1\nline2\u{7}{}", "x".repeat(2000)),
+        last_window: AtomicU64::new(0),
+    };
+    let l = shared(BridgeLimits::default());
+    let out = respond(br#"{"op":"status"}"#, &f, &l);
+    assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 1);
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    let t = v["data"]["text"].as_str().unwrap();
+    assert!(t.starts_with("line1 line2 x"));
+    assert_eq!(t.chars().count(), 512);
+    f.status = "ETW running".into();
+    let v: Value = serde_json::from_slice(&respond(br#"{"op":"status"}"#, &f, &l)).unwrap();
+    assert_eq!(v["data"], json!({"text": "ETW running"}));
+}
+
+fn huge_report() -> Report {
+    let path = format!("C:\\{}\\file.bin", "d".repeat(200));
+    let mut r = Report {
+        window_secs: 5,
+        ..Report::default()
+    };
+    for n in 0..MAX_DISKS as u32 {
+        let mut d = disk(n);
+        d.history = vec![(1.5, 2.5); 100];
+        d.top_files = (0..MAX_ROWS)
+            .map(|i| frow(&path, u32::try_from(i).unwrap(), "proc.exe", 10))
+            .collect();
+        d.top_processes = vec![prow(1, "proc.exe", 10)];
+        r.disks.push(d);
+    }
+    r
+}
+
+#[test]
+fn respond_truncates_a_huge_report_into_valid_json() {
+    let p = Fake::new(huge_report(), vec![]);
+    let l = shared(limits(PathDetail::Full, true));
+    let out = respond(br#"{"op":"report"}"#, &*p, &l);
+    assert!(out.len() <= MAX_LINE_BYTES, "{} bytes", out.len());
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["data"]["truncated"], true);
+    let r = report_from_json(&v["data"]).unwrap();
+    let rows: usize = r.disks.iter().map(|d| d.top_files.len()).sum();
+    assert!(rows > 0 && rows < MAX_DISKS * MAX_ROWS, "{rows}");
+    // Rows go first; the disks themselves are still all there.
+    assert_eq!(r.disks.len(), MAX_DISKS);
+}
+
+#[test]
+fn respond_clamps_to_the_wire_caps_and_says_so() {
+    let mut r = Report {
+        disks: (0..MAX_DISKS as u32 + 3).map(disk).collect(),
+        ..Report::default()
+    };
+    r.disks[0].top_files = vec![frow("C:\\a.bin", 1, "a.exe", 1); MAX_ROWS + 10];
+    let p = Fake::new(r, vec![]);
+    let l = shared(limits(PathDetail::Full, true));
+    let v: Value = serde_json::from_slice(&respond(br#"{"op":"report"}"#, &*p, &l)).unwrap();
+    assert_eq!(v["data"]["truncated"], true);
+    let back = report_from_json(&v["data"]).expect("the client accepts what the server sends");
+    assert_eq!(back.disks.len(), MAX_DISKS);
+    assert_eq!(back.disks[0].top_files.len(), MAX_ROWS);
+    // A small report carries no flag.
+    let p = Fake::new(sample_report(), vec![]);
+    let v: Value = serde_json::from_slice(&respond(br#"{"op":"report"}"#, &*p, &l)).unwrap();
+    assert!(v["data"].get("truncated").is_none());
+}
+
+#[test]
+fn respond_report_with_an_absurd_row_drops_it_instead_of_sending_broken_json() {
+    let mut r = Report::default();
+    let mut d = disk(0);
+    d.label = "L".repeat(MAX_LINE_BYTES + 10);
+    r.disks.push(d);
+    let p = Fake::new(r, vec![]);
+    let l = shared(BridgeLimits::default());
+    let out = respond(br#"{"op":"report"}"#, &*p, &l);
+    assert!(out.len() <= MAX_LINE_BYTES);
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["data"]["truncated"], true);
+    assert!(report_from_json(&v["data"]).unwrap().disks.is_empty());
+}
+
+#[test]
+fn respond_alerts_are_clamped() {
+    let many: Vec<Alert> = (0..MAX_ALERTS as u32 + 20)
+        .map(|i| alert("sustained_io", "a.exe", None, i))
+        .collect();
+    let p = Fake::new(Report::default(), many);
+    let l = shared(limits(PathDetail::Full, true));
+    let v: Value = serde_json::from_slice(&respond(br#"{"op":"alerts"}"#, &*p, &l)).unwrap();
+    assert_eq!(alerts_from_json(&v["data"]).unwrap().len(), MAX_ALERTS);
+}
+
+#[test]
+fn constants_and_defaults() {
+    assert_eq!(PIPE_NAME, r"\\.\pipe\diskwatch-bridge");
+    assert_eq!(MAX_LINE_BYTES, 4 * 1024 * 1024);
+    let d = BridgeLimits::default();
+    assert_eq!((d.paths, d.process_names), (PathDetail::None, true));
+    let c = ServerConfig::default();
+    assert_eq!(c.idle_timeout.as_secs(), 30);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real pipe
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod pipe {
+    use super::*;
+    use crate::win::client::{image_name_allowed, open_pipe};
+    use crate::win::io::{write_all, LineReader, ReadErr};
+    use crate::win::sec::{current_user_sid_string, PipeSecurity};
+    use crate::win::server::{create_instance, wide, PIPE_MODE};
+    use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
+    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS;
+
+    fn name(test: &str) -> String {
+        format!(r"\\.\pipe\diskwatch-test-{test}-{}", std::process::id())
+    }
+
+    fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn fast() -> ServerConfig {
+        ServerConfig {
+            idle_timeout: Duration::from_millis(400),
+            write_timeout: Duration::from_secs(5),
+        }
+    }
+
+    struct Rig {
+        name: String,
+        server: BridgeServer,
+        provider: Arc<Fake>,
+        limits: Arc<Mutex<BridgeLimits>>,
+    }
+
+    fn rig_with(test: &str, report: Report, l: BridgeLimits, cfg: ServerConfig) -> Rig {
+        let name = name(test);
+        let provider = Fake::new(report, sample_alerts());
+        let limits = shared(l);
+        let server = BridgeServer::start_with(&name, provider.clone(), limits.clone(), cfg)
+            .expect("start server");
+        Rig {
+            name,
+            server,
+            provider,
+            limits,
+        }
+    }
+
+    fn rig(test: &str) -> Rig {
+        rig_with(
+            test,
+            sample_report(),
+            BridgeLimits::default(),
+            ServerConfig::default(),
+        )
+    }
+
+    fn client(r: &Rig) -> BridgeClient {
+        BridgeClient::connect_named(&r.name, false).expect("connect")
+    }
+
+    /// A bare connection speaking lines, to send what a well-behaved client never would.
+    struct Raw {
+        pipe: OwnedHandle,
+        reader: LineReader,
+    }
+
+    impl Raw {
+        fn open(name: &str) -> Raw {
+            Raw {
+                pipe: open_pipe(name).expect("open pipe"),
+                reader: LineReader::new(),
+            }
+        }
+        fn send(&self, bytes: &[u8]) {
+            write_all(
+                &self.pipe,
+                bytes,
+                None,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        }
+        fn line(&mut self) -> Result<Vec<u8>, ReadErr> {
+            self.reader
+                .read_line(&self.pipe, MAX_LINE_BYTES, Duration::from_secs(10), None)
+        }
+        fn json(&mut self) -> Value {
+            match self.line() {
+                Ok(b) => serde_json::from_slice(&b).expect("valid json line"),
+                Err(_) => panic!("no line"),
+            }
+        }
+        fn ask(&mut self, req: &str) -> Value {
+            self.send(format!("{req}\n").as_bytes());
+            self.json()
+        }
+        fn closed(&mut self) -> bool {
+            matches!(self.line(), Err(ReadErr::Eof))
+        }
+    }
+
+    #[test]
+    fn hello_report_alerts_status() {
+        let r = rig("basic");
+        let mut c = client(&r);
+        assert_eq!(c.status().unwrap(), "ETW running");
+        let rep = c.report(5).unwrap();
+        assert_eq!(rep.disks.len(), 2);
+        assert!(rep.etw_available);
+        assert_eq!(rep.window_secs, 5);
+        let alerts = c.alerts().unwrap();
+        assert_eq!(alerts.len(), 3);
+        assert_eq!(r.provider.last_window.load(Ordering::SeqCst), 5);
+        c.report(99_999).unwrap();
+        assert_eq!(r.provider.last_window.load(Ordering::SeqCst), 3600);
+        c.report(0).unwrap();
+        assert_eq!(r.provider.last_window.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn many_requests_on_one_connection_and_pipelined() {
+        let r = rig("pipelined");
+        let mut raw = Raw::open(&r.name);
+        // Two requests in one write: both are answered, in order.
+        raw.send(b"{\"op\":\"hello\"}\n{\"op\":\"status\"}\n");
+        assert_eq!(raw.json()["app"], "diskwatch");
+        assert_eq!(raw.json()["data"]["text"], "ETW running");
+        // CRLF is accepted too.
+        raw.send(b"{\"op\":\"hello\"}\r\n");
+        assert_eq!(raw.json()["ok"], true);
+        let mut c = client(&r);
+        for _ in 0..20 {
+            c.status().unwrap();
+        }
+    }
+
+    #[test]
+    fn raw_window_secs_and_bad_requests() {
+        let r = rig("rawreq");
+        let mut raw = Raw::open(&r.name);
+        assert_eq!(raw.ask(r#"{"op":"report","window_secs":0}"#)["ok"], true);
+        assert_eq!(r.provider.last_window.load(Ordering::SeqCst), 1);
+        assert_eq!(raw.ask(r#"{"op":"report","window_secs":7200}"#)["ok"], true);
+        assert_eq!(r.provider.last_window.load(Ordering::SeqCst), 3600);
+        assert_eq!(raw.ask(r#"{"op":"report"}"#)["ok"], true);
+        assert_eq!(r.provider.last_window.load(Ordering::SeqCst), 5);
+        for bad in [
+            r#"{"op":"report","window_secs":"5"}"#,
+            r#"{"op":"report","window_secs":-5}"#,
+            r#"{"op":"report","window_secs":2.5}"#,
+            r#"{"op":"frobnicate"}"#,
+            "this is not json",
+            "{",
+            r#"{"op":42}"#,
+            "",
+        ] {
+            let v = raw.ask(bad);
+            assert_eq!(v["ok"], false, "{bad}");
+            assert!(v["error"].is_string());
+        }
+        // The connection survived all of that.
+        assert_eq!(raw.ask(r#"{"op":"hello"}"#)["ok"], true);
+        // Raw bytes that are not UTF-8.
+        raw.send(&[0xff, 0xfe, 0xfd, b'\n']);
+        assert_eq!(raw.json()["ok"], false);
+        assert_eq!(raw.ask(r#"{"op":"hello"}"#)["ok"], true);
+    }
+
+    #[test]
+    fn over_long_request_gets_an_error_and_is_closed() {
+        let r = rig("longline");
+        for with_newline in [true, false] {
+            let mut raw = Raw::open(&r.name);
+            let mut big = vec![b'a'; 64 * 1024 + 100];
+            if with_newline {
+                big.push(b'\n');
+            }
+            raw.send(&big);
+            let v = raw.json();
+            assert_eq!(v["ok"], false);
+            assert!(v["error"].as_str().unwrap().contains("long"));
+            assert!(raw.closed());
+        }
+        // The server is fine.
+        assert_eq!(client(&r).status().unwrap(), "ETW running");
+    }
+
+    #[test]
+    fn huge_report_is_truncated_over_the_pipe() {
+        let r = rig_with(
+            "huge",
+            huge_report(),
+            limits(PathDetail::Full, true),
+            ServerConfig::default(),
+        );
+        let mut raw = Raw::open(&r.name);
+        raw.send(b"{\"op\":\"report\"}\n");
+        let line = raw.line().ok().expect("a line");
+        assert!(line.len() < MAX_LINE_BYTES);
+        let v: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["data"]["truncated"], true);
+        report_from_json(&v["data"]).unwrap();
+        // And the real client reads it.
+        let rep = client(&r).report(5).unwrap();
+        assert_eq!(rep.disks.len(), MAX_DISKS);
+    }
+
+    #[test]
+    fn the_ceiling_is_enforced_and_follows_runtime_changes() {
+        let r = rig("ceiling");
+        let mut c = client(&r);
+        let full = |rep: &Report| {
+            rep.disks
+                .iter()
+                .flat_map(|d| d.top_files.iter().map(|f| f.path.to_string()))
+                .collect::<Vec<_>>()
+        };
+        // Default ceiling: no files, names kept.
+        let rep = c.report(5).unwrap();
+        assert!(full(&rep).is_empty());
+        assert_eq!(&*rep.disks[0].top_processes[0].process, SECRET_PROC);
+        assert_absent(
+            &format!("{:?}", c.alerts().unwrap()),
+            &[SECRET_PATH, "Movie", "alice"],
+        );
+
+        *r.limits.lock().unwrap() = limits(PathDetail::Extension, false);
+        let rep = c.report(5).unwrap();
+        assert_eq!(full(&rep), [r"C:\*.mkv", r"D:\*.txt"]);
+        assert_absent(
+            &format!("{rep:?} {:?}", c.alerts().unwrap()),
+            &[
+                SECRET_PROC,
+                SECRET_PROC2,
+                SECRET_PATH,
+                SECRET_LABEL,
+                "Movie",
+            ],
+        );
+
+        *r.limits.lock().unwrap() = limits(PathDetail::Full, true);
+        assert_eq!(full(&c.report(5).unwrap())[0], SECRET_PATH);
+        assert_eq!(c.alerts().unwrap(), sample_alerts());
+
+        *r.limits.lock().unwrap() = BridgeLimits::default();
+        assert!(full(&c.report(5).unwrap()).is_empty());
+
+        // A client asking for more than the ceiling gets nothing more.
+        let mut raw = Raw::open(&r.name);
+        let v = raw.ask(r#"{"op":"report","paths":"full","process_names":true}"#);
+        assert_absent(&v.to_string(), &[SECRET_PATH, "Movie", "alice"]);
+    }
+
+    #[test]
+    fn fifth_connection_is_refused_and_a_slot_frees_up() {
+        let r = rig("fifth");
+        let mut held: Vec<BridgeClient> = (0..4).map(|_| client(&r)).collect();
+        wait_until("four connections", || r.server.connections() == 4);
+        let t = Instant::now();
+        assert!(BridgeClient::connect_named(&r.name, false).is_none());
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert_eq!(r.server.connections(), 4);
+        // They still work.
+        assert_eq!(held[0].status().unwrap(), "ETW running");
+        // Free one: a new client gets in.
+        held.pop();
+        wait_until("three connections", || r.server.connections() == 3);
+        let mut again = None;
+        wait_until("a free slot", || {
+            again = BridgeClient::connect_named(&r.name, false);
+            again.is_some()
+        });
+        assert_eq!(again.unwrap().status().unwrap(), "ETW running");
+    }
+
+    #[test]
+    fn connections_is_accurate() {
+        let r = rig("conncount");
+        assert_eq!(r.server.connections(), 0);
+        let c1 = client(&r);
+        wait_until("1", || r.server.connections() == 1);
+        let c2 = client(&r);
+        wait_until("2", || r.server.connections() == 2);
+        drop(c1);
+        wait_until("1 again", || r.server.connections() == 1);
+        drop(c2);
+        wait_until("0", || r.server.connections() == 0);
+    }
+
+    #[test]
+    fn idle_connection_is_dropped_after_the_timeout() {
+        let r = rig_with("idle", sample_report(), BridgeLimits::default(), fast());
+        let started = Instant::now();
+        let mut raw = Raw::open(&r.name);
+        wait_until("connected", || r.server.connections() == 1);
+        // Sends nothing: the server hangs up.
+        assert!(raw.closed());
+        wait_until("slot released", || r.server.connections() == 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        // A slow-drip client cannot extend the deadline one byte at a time.
+        let mut slow = Raw::open(&r.name);
+        let t = Instant::now();
+        for _ in 0..40 {
+            if t.elapsed() > Duration::from_millis(900) {
+                break;
+            }
+            let _ = write_all(
+                &slow.pipe,
+                b" ",
+                None,
+                Instant::now() + Duration::from_secs(1),
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(slow.closed());
+        assert!(t.elapsed() < Duration::from_secs(3));
+        // A well-behaved client is unaffected.
+        assert_eq!(client(&r).status().unwrap(), "ETW running");
+    }
+
+    #[test]
+    fn second_server_on_the_same_name_fails() {
+        let r = rig("twice");
+        let p = Fake::new(Report::default(), vec![]);
+        let e = BridgeServer::start_named(&r.name, p, shared(BridgeLimits::default()))
+            .err()
+            .expect("second server must fail");
+        assert!(e.to_string().contains("pipe"), "{e}");
+        // The first one is untouched.
+        assert_eq!(client(&r).status().unwrap(), "ETW running");
+    }
+
+    #[test]
+    fn dropping_the_server_stops_it_and_the_name_is_reusable() {
+        let r = rig("drop");
+        let Rig { name, server, .. } = r;
+        let mut c = BridgeClient::connect_named(&name, false).unwrap();
+        let _idle = Raw::open(&name);
+        wait_until("two connections", || server.connections() == 2);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(server);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("drop must not hang");
+        // The connected client now fails, and stays failed.
+        assert!(c.status().is_err());
+        assert!(BridgeClient::connect_named(&name, false).is_none());
+        // A new server can take the name.
+        let p = Fake::new(Report::default(), vec![]);
+        let s2 = BridgeServer::start_named(&name, p, shared(BridgeLimits::default()))
+            .expect("name is free again");
+        assert!(BridgeClient::connect_named(&name, false).is_some());
+        drop(s2);
+    }
+
+    #[test]
+    fn client_is_poisoned_after_an_error() {
+        let r = rig("poison");
+        let Rig { name, server, .. } = r;
+        let mut c = BridgeClient::connect_named(&name, false).unwrap();
+        assert!(c.status().is_ok());
+        drop(server);
+        let first = c.status().unwrap_err();
+        let t = Instant::now();
+        let second = c.report(5).unwrap_err();
+        assert!(c.alerts().is_err());
+        assert!(c.status().is_err());
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "poisoned calls are quick"
+        );
+        assert!(!first.is_empty() && !second.is_empty());
+    }
+
+    #[test]
+    fn server_errors_do_not_poison_the_client() {
+        // A well-formed `ok:false` is an application error, not a broken stream.
+        struct Quirky;
+        impl BridgeProvider for Quirky {
+            fn report(&self, _: u64) -> Report {
+                panic!("bug")
+            }
+            fn alerts(&self) -> Vec<Alert> {
+                Vec::new()
+            }
+            fn status(&self) -> String {
+                "fine".into()
+            }
+        }
+        let n = name("nopoison");
+        let _s = BridgeServer::start_named(&n, Arc::new(Quirky), shared(BridgeLimits::default()))
+            .unwrap();
+        let mut c = BridgeClient::connect_named(&n, false).unwrap();
+        assert!(c.report(5).is_err());
+        assert_eq!(c.status().unwrap(), "fine");
+    }
+
+    #[test]
+    fn connect_without_a_server_is_none() {
+        let t = Instant::now();
+        assert!(BridgeClient::connect_named(&name("nobody"), false).is_none());
+        assert!(BridgeClient::connect_named(&name("nobody"), true).is_none());
+        assert!(BridgeClient::connect_named("bad\0name", false).is_none());
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn verify_server_refuses_a_server_that_is_not_diskwatch() {
+        // The server here is the test binary itself.
+        let r = rig("verify");
+        assert!(BridgeClient::connect_named(&r.name, true).is_none());
+        assert!(BridgeClient::connect_named(&r.name, false).is_some());
+        let exe = std::env::current_exe().unwrap();
+        assert!(!image_name_allowed(&exe.to_string_lossy()));
+    }
+
+    #[test]
+    fn image_name_rule() {
+        for ok in [
+            r"C:\Program Files\diskwatch\diskwatch-gui.exe",
+            r"C:\x\DiskWatch.EXE",
+            r"D:\DISKWATCH-GUI.exe",
+            "diskwatch.exe",
+            "C:/x/diskwatch.exe",
+        ] {
+            assert!(image_name_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            r"C:\x\diskwatch-evil.exe",
+            r"C:\x\mydiskwatch.exe",
+            r"C:\diskwatch.exe\evil.exe",
+            r"C:\x\diskwatch.exe.bat",
+            r"C:\x\diskwatch",
+            r"C:\x\diskwatch-gui.exe ",
+        ] {
+            assert!(!image_name_allowed(bad), "{bad}");
+        }
+    }
+
+    /// Wait on a pipe that never answers: the deadline fires and cancels the read.
+    #[test]
+    fn a_silent_peer_cannot_block_a_read_past_its_deadline() {
+        let n = name("silent");
+        let w = wide(&n).unwrap();
+        let sec = PipeSecurity::for_current_user().unwrap();
+        let server_end = create_instance(&w, true, &sec).unwrap();
+        let client_end = open_pipe(&n).unwrap();
+        let mut reader = LineReader::new();
+        let t = Instant::now();
+        let r = reader.read_line(&client_end, 1024, Duration::from_millis(200), None);
+        assert!(matches!(r, Err(ReadErr::Timeout)));
+        assert!(t.elapsed() < Duration::from_secs(3));
+        // The pipe still works after the cancelled read.
+        write_all(
+            &server_end,
+            b"hello\n",
+            None,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        let line = reader
+            .read_line(&client_end, 1024, Duration::from_secs(2), None)
+            .ok()
+            .expect("line");
+        assert_eq!(line, b"hello");
+        // Closing the other end is an EOF, not a hang.
+        drop(server_end);
+        assert!(matches!(
+            reader.read_line(&client_end, 1024, Duration::from_secs(2), None),
+            Err(ReadErr::Eof)
+        ));
+    }
+
+    #[test]
+    fn a_stop_event_interrupts_a_wait() {
+        use crate::win::io::{new_event, set_event};
+        let n = name("stopev");
+        let w = wide(&n).unwrap();
+        let sec = PipeSecurity::for_current_user().unwrap();
+        let _server_end = create_instance(&w, true, &sec).unwrap();
+        let client_end = open_pipe(&n).unwrap();
+        let stop = new_event().unwrap();
+        set_event(&stop);
+        let mut reader = LineReader::new();
+        let t = Instant::now();
+        let r = reader.read_line(&client_end, 1024, Duration::from_secs(30), Some(&stop));
+        assert!(matches!(r, Err(ReadErr::Stopped)));
+        assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn the_name_is_never_free_while_the_server_runs() {
+        // After every connection ends, a would-be squatter must still be refused: the server
+        // keeps an instance alive at all times (first-instance flag fails while any exists).
+        let r = rig("nolapse");
+        let w = wide(&r.name).unwrap();
+        let sec = PipeSecurity::for_current_user().unwrap();
+        for i in 0..40 {
+            let mut c = client(&r);
+            assert_eq!(c.status().unwrap(), "ETW running", "round {i}");
+            drop(c);
+            assert!(
+                create_instance(&w, true, &sec).is_err(),
+                "round {i}: name lapsed"
+            );
+        }
+        // Same with connections that die without saying anything, and over-long ones.
+        for _ in 0..10 {
+            drop(Raw::open(&r.name));
+            assert!(create_instance(&w, true, &sec).is_err());
+        }
+        let mut raw = Raw::open(&r.name);
+        raw.send(&vec![b'x'; 70 * 1024]);
+        assert_eq!(raw.json()["ok"], false);
+        drop(raw);
+        assert!(create_instance(&w, true, &sec).is_err());
+        assert_eq!(client(&r).status().unwrap(), "ETW running");
+    }
+
+    #[test]
+    fn concurrent_clients_all_get_answers() {
+        let r = rig("concurrent");
+        let n = r.name.clone();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let n = n.clone();
+                std::thread::spawn(move || {
+                    let mut ok = 0;
+                    for _ in 0..10 {
+                        // More threads than slots: a busy pipe is retried by the caller.
+                        let end = Instant::now() + Duration::from_secs(20);
+                        let mut c = loop {
+                            if let Some(c) = BridgeClient::connect_named(&n, false) {
+                                break c;
+                            }
+                            assert!(Instant::now() < end, "never got a slot");
+                        };
+                        if c.report(5).is_ok() && c.status().is_ok() {
+                            ok += 1;
+                        }
+                    }
+                    ok
+                })
+            })
+            .collect();
+        let total: i32 = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        assert_eq!(total, 80);
+        wait_until("all gone", || r.server.connections() == 0);
+    }
+
+    // -- Security descriptor ----------------------------------------------------------------
+
+    fn local_free(p: *mut core::ffi::c_void) {
+        // SAFETY: `p` came from a system allocation documented to be freed with LocalFree, and
+        // is freed once.
+        let _ = unsafe { LocalFree(Some(HLOCAL(p))) };
+    }
+
+    /// The DACL of the live pipe, in SDDL form, read back through the OS.
+    fn dacl_of(handle: HANDLE) -> String {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: valid handle; only the security descriptor out slot is requested.
+        let err = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut sd),
+            )
+        };
+        assert_eq!(err.0, 0, "GetSecurityInfo failed: {}", err.0);
+        let mut s = PWSTR::null();
+        // SAFETY: `sd` was just returned by GetSecurityInfo; `s` is a valid out slot.
+        unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                1,
+                DACL_SECURITY_INFORMATION,
+                &mut s,
+                None,
+            )
+        }
+        .unwrap();
+        // SAFETY: `s` is a NUL-terminated string allocated by the call above.
+        let out = unsafe { s.to_string() }.unwrap();
+        local_free(s.0.cast());
+        local_free(sd.0);
+        out
+    }
+
+    #[test]
+    fn the_pipe_grants_access_to_the_current_user_only() {
+        let r = rig("dacl");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&r.name)
+            .unwrap();
+        let sddl = dacl_of(HANDLE(file.as_raw_handle()));
+        let me = current_user_sid_string().unwrap();
+        assert!(me.starts_with("S-1-5-"), "{me}");
+        // Exactly one ACE: allow, to my SID.
+        let start = sddl.find('(').expect("an ACE");
+        let aces: Vec<&str> = sddl[start..]
+            .split(')')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_start_matches('('))
+            .collect();
+        assert_eq!(aces.len(), 1, "{sddl}");
+        let f: Vec<&str> = aces[0].split(';').collect();
+        assert_eq!(f.len(), 6, "{sddl}");
+        assert_eq!(f[0], "A", "must be an allow ACE: {sddl}");
+        assert_eq!(f[5], me, "{sddl}");
+        // No wildcard principal, spelled out anyway.
+        for who in [
+            "WD", "AU", "AN", "BU", "S-1-1-0", "S-1-5-11", "S-1-5-7", "IU", "NU",
+        ] {
+            assert!(
+                !aces[0].split(';').any(|x| x == who),
+                "{who} must not be granted: {sddl}"
+            );
+        }
+        // No SACL or other parts snuck in.
+        assert!(!sddl.contains("S:"), "{sddl}");
+    }
+
+    #[test]
+    fn the_pipe_mode_rejects_remote_clients() {
+        // The OS does not report PIPE_REJECT_REMOTE_CLIENTS back (GetNamedPipeInfo returns only
+        // the end and type flags), so the flag cannot be read from a live pipe. Guard the mode
+        // constant that `CreateNamedPipeW` is called with, and that it stays a byte-mode, waiting
+        // pipe.
+        assert_ne!(PIPE_MODE.0 & PIPE_REJECT_REMOTE_CLIENTS.0, 0);
+        assert_eq!(
+            PIPE_MODE.0 & 0x4,
+            0,
+            "message mode flag (PIPE_TYPE_MESSAGE) must be off"
+        );
+        assert_eq!(PIPE_MODE.0 & 0x2, 0, "message read mode must be off");
+        assert_eq!(PIPE_MODE.0 & 0x1, 0, "no nowait");
+    }
+}
