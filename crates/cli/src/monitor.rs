@@ -134,15 +134,20 @@ impl LiveSource {
         }
     }
 
+    /// Wait (bounded) until the first PDH sample AND the free-space figures of its disks exist,
+    /// so the very first report is complete.
     fn wait_for_first_sample(&self) {
         let start = Instant::now();
         while start.elapsed() < FIRST_SAMPLE_WAIT {
-            if self
+            let ready = self
                 .state
                 .lock()
-                .map(|s| !s.latest.is_empty())
-                .unwrap_or(true)
-            {
+                .map(|st| {
+                    !st.latest.is_empty()
+                        && st.latest.iter().all(|s| st.space.contains_key(&s.disk))
+                })
+                .unwrap_or(true);
+            if ready {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));

@@ -203,6 +203,16 @@ fn mcp_full_conversation() {
 
     let disks = text_of(&m.call("list_disks", json!({})));
     let first = disks["disks"][0]["disk"].as_u64().expect("a disk");
+    // the very first report is complete: the system drive reports its free and total space
+    let c_free = disks["disks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["free_bytes"].is_u64() && d["total_bytes"].is_u64());
+    assert!(
+        c_free,
+        "no disk reports free/total space on the first call: {disks}"
+    );
     assert!(disks["disks"][0]["read_bps"].is_number());
 
     let h = text_of(&m.call("disk_history", json!({"disk": first, "seconds": 5})));
