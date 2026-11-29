@@ -210,13 +210,6 @@ fn empty(etw: EtwState) -> Snapshot {
     }
 }
 
-/// The selected disk if it still exists, else the first one.
-pub fn pick(selected: Option<u32>, disks: &[DiskInfo]) -> Option<u32> {
-    selected
-        .filter(|s| disks.iter().any(|d| d.disk == *s))
-        .or_else(|| disks.first().map(|d| d.disk))
-}
-
 fn all_tables(
     agg: &Aggregator,
     disks: &[DiskInfo],
@@ -466,23 +459,5 @@ mod tests {
         let before = d.agg.disk_totals(0, now, 60).counters;
         d.step(now);
         assert_eq!(d.agg.disk_totals(0, now, 60).counters, before);
-    }
-
-    #[test]
-    fn pick_keeps_selection_or_falls_back() {
-        let mk = |n| DiskInfo {
-            disk: n,
-            label: String::new(),
-            read_bps: 0.0,
-            write_bps: 0.0,
-            queue: 0.0,
-            latency_ms: 0.0,
-            history: Vec::new(),
-        };
-        let disks = vec![mk(0), mk(2)];
-        assert_eq!(pick(Some(2), &disks), Some(2));
-        assert_eq!(pick(Some(9), &disks), Some(0));
-        assert_eq!(pick(None, &disks), Some(0));
-        assert_eq!(pick(None, &[]), None);
     }
 }

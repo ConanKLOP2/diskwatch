@@ -22,13 +22,13 @@ diskwatch export --format csv --seconds 30      # in ra màn hình
 diskwatch export --format json --seconds 30 --output out.json
 ```
 
-Giao diện đồ họa kiểu Resource Monitor (mỗi ổ một panel; xem nhiều ổ cạnh nhau hoặc mở mỗi ổ ở cửa sổ riêng):
+Giao diện đồ họa kiểu Resource Monitor, mỗi ổ một panel. Bố cục hoàn toàn do bạn quyết: kéo tab để chia đôi, di chuyển, gộp nhóm hoặc thả ra thành cửa sổ nổi; nút `+` thêm panel (bảng Storage, cả ổ, chỉ đồ thị, chỉ process, chỉ file) cho bất kỳ ổ nào; ba nút "Layout" áp dụng bố cục mẫu; mỗi ổ còn mở được ở cửa sổ hệ điều hành riêng. Bố cục chỉ nằm trong bộ nhớ, không lưu ra đĩa:
 
 ```
 diskwatch-gui                    # ngôn ngữ mặc định: English
 diskwatch-gui --lang vi          # en, vi, zh, ja (cũng đổi được trong cửa sổ)
-diskwatch-gui --side-by-side     # mở ngay chế độ nhiều ổ cạnh nhau
-diskwatch-gui --monitor          # bố cục Resource Monitor: bảng bên trái, đồ thị các ổ bên phải
+diskwatch-gui --tabs             # bố cục mẫu ban đầu: các ổ là tab (mặc định: mỗi ổ một cột)
+diskwatch-gui --monitor          # bố cục mẫu kiểu Resource Monitor: bảng bên trái, đồ thị các ổ bên phải
 diskwatch-gui --open-window 1    # mở ổ 1 ở cửa sổ riêng
 diskwatch-gui --demo             # dữ liệu giả, không cần Administrator
 ```
