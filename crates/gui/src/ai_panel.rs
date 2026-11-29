@@ -1,0 +1,917 @@
+//! The "AI analysis" pane: opt-in, private by design.
+//!
+//! Nothing is sent unless the user has typed or loaded a key AND ticked the consent box AND
+//! pressed "Analyze now" (or switched on the automatic analysis, which is off by default). The
+//! key lives in memory only: never written to disk, never in `Debug` output, never in the
+//! preview. The request runs on a background thread; the UI thread only polls a channel.
+
+use crate::i18n::{t, Lang, Text};
+use diskwatch_ai::{ApiConfig, RateLimiter, Transport, UreqTransport, MAX_OUTPUT_TOKENS};
+use diskwatch_core::report::{analyze, analyze_redacted, redact, PathDetail, Redaction, Report};
+use eframe::egui::{self, Color32, RichText, Ui};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Minimum time between two requests, manual or automatic.
+pub const MIN_REQUEST_GAP: Duration = Duration::from_secs(30);
+/// Automatic analysis never runs more often than this.
+pub const MIN_AUTO_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Intervals offered for the automatic analysis, in minutes.
+pub const AUTO_MINUTES: [u64; 4] = [5, 10, 30, 60];
+
+/// Everything that can be sent from the GUI, as one shareable transport.
+pub type SharedTransport = Arc<dyn Transport + Send + Sync>;
+
+/// Why nothing can be sent right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Block {
+    NoKey,
+    NoConsent,
+}
+
+/// What the status line shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Idle,
+    Running,
+    /// Blocked by the rate limit; seconds to wait.
+    RateLimited(u64),
+    Blocked(Block),
+    /// An error text, already scrubbed of the key.
+    Failed(String),
+    /// Finished; the time is in `AiState::last_ok`.
+    Done,
+}
+
+/// Sending needs a non-blank key and the consent box.
+pub fn can_send(key: &str, consent: bool) -> bool {
+    block_reason(key, consent).is_none()
+}
+
+/// The first missing condition, `None` when sending is allowed.
+pub fn block_reason(key: &str, consent: bool) -> Option<Block> {
+    if key.trim().is_empty() {
+        Some(Block::NoKey)
+    } else if !consent {
+        Some(Block::NoConsent)
+    } else {
+        None
+    }
+}
+
+/// True when the automatic analysis should start now. `now` and `last` come from one monotonic
+/// clock. The interval is never shorter than `MIN_AUTO_INTERVAL`. A clock that went backwards
+/// is never due. With no previous run it is due at once.
+pub fn auto_due(
+    now: Duration,
+    last: Option<Duration>,
+    interval: Duration,
+    enabled: bool,
+    busy: bool,
+) -> bool {
+    if !enabled || busy {
+        return false;
+    }
+    let interval = interval.max(MIN_AUTO_INTERVAL);
+    match last {
+        None => true,
+        Some(l) => now.checked_sub(l).is_some_and(|e| e >= interval),
+    }
+}
+
+/// Seconds still to wait before the next request is allowed (0 when allowed now).
+pub fn wait_secs(now: Duration, last: Option<Duration>, min_gap: Duration) -> u64 {
+    match last {
+        None => 0,
+        Some(l) => match now.checked_sub(l) {
+            // clock went backwards: wait the whole gap
+            None => min_gap.as_secs().max(1),
+            Some(e) => min_gap.saturating_sub(e).as_secs_f64().ceil() as u64,
+        },
+    }
+}
+
+/// Replace the key (raw and trimmed) by `<redacted>`; a blank key changes nothing.
+pub fn scrub_key(text: &str, key: &str) -> String {
+    let mut out = text.to_string();
+    for k in [key, key.trim()] {
+        if !k.is_empty() {
+            out = out.replace(k, "<redacted>");
+        }
+    }
+    out
+}
+
+/// `90` -> `1 min 30 s ago`.
+pub fn ago_text(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} s")
+    } else {
+        format!("{} min {} s", secs / 60, secs % 60)
+    }
+}
+
+/// A request ready to run on a worker thread. Already redacted.
+struct Job {
+    cfg: ApiConfig,
+    report: Report,
+    lang: String,
+}
+
+impl Job {
+    /// The whole request path: findings on the redacted report, request, send, parse.
+    fn run(&self, transport: &dyn Transport) -> Result<String, String> {
+        // The report is already redacted, so the findings quote nothing that was removed.
+        let findings = analyze(&self.report);
+        diskwatch_ai::analyze(&self.cfg, transport, &self.report, &findings, &self.lang)
+            .map_err(|e| e.to_string())
+    }
+}
+
+type Outcome = Result<String, String>;
+
+pub struct AiState {
+    /// Typed or loaded from the environment; memory only.
+    pub api_key: String,
+    pub model: String,
+    pub max_tokens: u32,
+    pub paths: PathDetail,
+    pub process_names: bool,
+    pub consent: bool,
+    pub auto: bool,
+    pub auto_minutes: u64,
+    pub status: Status,
+    pub answer: String,
+    pub preview: Option<String>,
+    /// Shown when "Use ANTHROPIC_API_KEY" finds nothing.
+    pub env_missing: bool,
+    /// When the last request finished OK, on the app clock.
+    last_ok: Option<Duration>,
+    /// When the last request started (rate limit and auto timer), on the app clock.
+    last_start: Option<Duration>,
+    limiter: RateLimiter,
+    epoch: Instant,
+    transport: SharedTransport,
+    rx: Option<Receiver<Outcome>>,
+}
+
+impl std::fmt::Debug for AiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiState")
+            .field("api_key", &"<redacted>")
+            .field("model", &self.model)
+            .field("max_tokens", &self.max_tokens)
+            .field("paths", &self.paths)
+            .field("process_names", &self.process_names)
+            .field("consent", &self.consent)
+            .field("auto", &self.auto)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for AiState {
+    fn default() -> Self {
+        Self::with_transport(Arc::new(UreqTransport), Instant::now())
+    }
+}
+
+impl AiState {
+    pub fn with_transport(transport: SharedTransport, epoch: Instant) -> Self {
+        let defaults = ApiConfig::new(String::new());
+        let redaction = Redaction::default();
+        Self {
+            api_key: String::new(),
+            model: defaults.model,
+            max_tokens: defaults.max_tokens,
+            paths: redaction.paths,
+            process_names: redaction.process_names,
+            consent: false,
+            auto: false,
+            auto_minutes: AUTO_MINUTES[1],
+            status: Status::Idle,
+            answer: String::new(),
+            preview: None,
+            env_missing: false,
+            last_ok: None,
+            last_start: None,
+            limiter: RateLimiter::new(MIN_REQUEST_GAP),
+            epoch,
+            transport,
+            rx: None,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// The redaction chosen in the privacy section.
+    pub fn redaction(&self) -> Redaction {
+        Redaction {
+            paths: self.paths,
+            process_names: self.process_names,
+        }
+    }
+
+    fn config(&self) -> ApiConfig {
+        let mut cfg = ApiConfig::new(self.api_key.trim().to_string());
+        cfg.model = self.model.trim().to_string();
+        cfg.max_tokens = self.max_tokens;
+        cfg
+    }
+
+    fn since_epoch(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.epoch)
+    }
+
+    /// Forget the key (and everything derived from it that could still hold it).
+    pub fn forget_key(&mut self) {
+        self.api_key.clear();
+        self.env_missing = false;
+        self.auto = false;
+        self.preview = None;
+    }
+
+    /// Fill the key from `ANTHROPIC_API_KEY`.
+    pub fn use_env_key(&mut self) {
+        self.use_key_from(diskwatch_ai::api_key_from_env());
+    }
+
+    fn use_key_from(&mut self, key: Option<String>) {
+        match key {
+            Some(k) => {
+                self.api_key = k;
+                self.env_missing = false;
+            }
+            None => self.env_missing = true,
+        }
+    }
+
+    /// The exact text that would be sent for `report`, under the current settings. Needs no key
+    /// and no consent (nothing is sent) and never contains the key.
+    pub fn preview_for(&self, report: &Report, lang: &str) -> String {
+        let cfg = self.config();
+        let red = redact(report, self.redaction());
+        let findings = analyze_redacted(report, self.redaction());
+        let req = diskwatch_ai::build_request(&cfg, &red, &findings, lang);
+        diskwatch_ai::preview_for(&cfg, &req)
+    }
+
+    /// Start a request on a background thread. Checks, in order: key and consent, a request
+    /// already running, the rate limit. Returns false (and sets the status) when nothing started.
+    pub fn start(&mut self, report: &Report, lang: &str, now: Instant) -> bool {
+        if let Some(b) = block_reason(&self.api_key, self.consent) {
+            self.status = Status::Blocked(b);
+            return false;
+        }
+        if self.busy() {
+            return false;
+        }
+        let at = self.since_epoch(now);
+        if !self.limiter.allow(at) {
+            self.status = Status::RateLimited(wait_secs(at, self.last_start, MIN_REQUEST_GAP));
+            return false;
+        }
+        self.last_start = Some(at);
+        let job = Job {
+            cfg: self.config(),
+            report: redact(report, self.redaction()),
+            lang: lang.to_string(),
+        };
+        let transport = Arc::clone(&self.transport);
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        self.status = Status::Running;
+        std::thread::spawn(move || {
+            // The receiver may be gone (state dropped): nothing to do then.
+            let _ = tx.send(job.run(transport.as_ref()));
+        });
+        true
+    }
+
+    /// Collect a finished request without blocking.
+    pub fn poll(&mut self, now: Instant) {
+        let Some(rx) = &self.rx else {
+            return;
+        };
+        let out = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the worker stopped unexpectedly".to_string()),
+        };
+        self.finish(out, now);
+    }
+
+    fn finish(&mut self, out: Outcome, now: Instant) {
+        self.rx = None;
+        match out {
+            Ok(text) => {
+                self.answer = scrub_key(&text, &self.api_key);
+                self.last_ok = Some(self.since_epoch(now));
+                self.status = Status::Done;
+            }
+            Err(e) => self.status = Status::Failed(scrub_key(&e, &self.api_key)),
+        }
+    }
+
+    /// Per-frame housekeeping: collect results and start the automatic analysis when due.
+    pub fn tick(&mut self, now: Instant, report: impl FnOnce() -> Report, lang: &str) {
+        self.poll(now);
+        let due = auto_due(
+            self.since_epoch(now),
+            self.last_start,
+            Duration::from_secs(self.auto_minutes.saturating_mul(60)),
+            self.auto,
+            self.busy(),
+        );
+        if due && can_send(&self.api_key, self.consent) {
+            let report = report();
+            self.start(&report, lang, now);
+        }
+    }
+
+    /// Switching the automatic analysis on starts its timer now: the first run is one interval
+    /// later, not at once.
+    pub fn set_auto(&mut self, on: bool, now: Instant) {
+        if on && !self.auto {
+            self.last_start = Some(self.since_epoch(now));
+        }
+        self.auto = on;
+    }
+
+    fn status_text(&self, lang: Lang, now: Instant) -> (String, Color32) {
+        match &self.status {
+            Status::Idle => (t(lang, Text::AiIdle).to_string(), Color32::GRAY),
+            Status::Running => (t(lang, Text::AiRunning).to_string(), Color32::YELLOW),
+            Status::RateLimited(s) => (
+                format!("{} ({s} s)", t(lang, Text::AiRateLimited)),
+                Color32::from_rgb(230, 160, 40),
+            ),
+            Status::Blocked(Block::NoKey) => (
+                t(lang, Text::AiNeedKey).to_string(),
+                Color32::from_rgb(230, 160, 40),
+            ),
+            Status::Blocked(Block::NoConsent) => (
+                t(lang, Text::AiNeedConsent).to_string(),
+                Color32::from_rgb(230, 160, 40),
+            ),
+            Status::Failed(e) => (e.clone(), Color32::LIGHT_RED),
+            Status::Done => {
+                let ago = self
+                    .last_ok
+                    .map(|l| ago_text(self.since_epoch(now).saturating_sub(l).as_secs()))
+                    .unwrap_or_default();
+                (
+                    format!("{}: {ago}", t(lang, Text::AiLastRun)),
+                    Color32::from_rgb(60, 200, 90),
+                )
+            }
+        }
+    }
+
+    /// Draw the pane. `report` builds the current report on demand (only when needed).
+    pub fn ui(&mut self, ui: &mut Ui, lang: Lang, report: &dyn Fn() -> Report) {
+        let now = Instant::now();
+        let code = lang.code();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t(lang, Text::AiKey));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.api_key)
+                            .password(true)
+                            .desired_width(240.0)
+                            .hint_text(t(lang, Text::AiKeyHint)),
+                    );
+                    if ui.button(t(lang, Text::AiUseEnv)).clicked() {
+                        self.use_env_key();
+                    }
+                    if ui.button(t(lang, Text::AiForget)).clicked() {
+                        self.forget_key();
+                    }
+                });
+                if self.env_missing {
+                    ui.colored_label(Color32::LIGHT_RED, t(lang, Text::AiEnvMissing));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t(lang, Text::AiModel));
+                    ui.add(egui::TextEdit::singleline(&mut self.model).desired_width(170.0));
+                    ui.label(t(lang, Text::AiMaxTokens));
+                    ui.add(egui::DragValue::new(&mut self.max_tokens).range(1..=MAX_OUTPUT_TOKENS));
+                });
+                ui.separator();
+                ui.label(RichText::new(t(lang, Text::AiPrivacy)).strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(
+                        &mut self.paths,
+                        PathDetail::None,
+                        t(lang, Text::AiPathsNone),
+                    );
+                    ui.radio_value(
+                        &mut self.paths,
+                        PathDetail::Extension,
+                        t(lang, Text::AiPathsExt),
+                    );
+                    ui.radio_value(
+                        &mut self.paths,
+                        PathDetail::Full,
+                        t(lang, Text::AiPathsFull),
+                    );
+                });
+                ui.checkbox(&mut self.process_names, t(lang, Text::AiProcNames));
+                ui.checkbox(&mut self.consent, t(lang, Text::AiConsent));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(t(lang, Text::AiPreview)).clicked() {
+                        self.preview = Some(self.preview_for(&report(), code));
+                    }
+                    let can = can_send(&self.api_key, self.consent) && !self.busy();
+                    if ui
+                        .add_enabled(can, egui::Button::new(t(lang, Text::AiAnalyze)))
+                        .clicked()
+                    {
+                        let r = report();
+                        self.start(&r, code, now);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let mut auto = self.auto;
+                    if ui.checkbox(&mut auto, t(lang, Text::AiAuto)).changed() {
+                        self.set_auto(auto, now);
+                    }
+                    ui.label(t(lang, Text::AiEvery));
+                    for m in AUTO_MINUTES {
+                        ui.selectable_value(
+                            &mut self.auto_minutes,
+                            m,
+                            format!("{m} {}", t(lang, Text::AiMinutes)),
+                        );
+                    }
+                });
+                let (text, color) = self.status_text(lang, now);
+                ui.colored_label(color, text);
+                if let Some(p) = &self.preview {
+                    ui.separator();
+                    ui.label(RichText::new(t(lang, Text::AiPreviewTitle)).strong());
+                    egui::ScrollArea::vertical()
+                        .id_salt("ai-preview")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut p.as_str())
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                }
+                if !self.answer.is_empty() {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t(lang, Text::AiAnswer)).strong());
+                        if ui.small_button(t(lang, Text::AiCopy)).clicked() {
+                            ui.ctx().copy_text(self.answer.clone());
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("ai-answer")
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.answer.as_str())
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                }
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diskwatch_core::aggregate::{FileRow, ProcessRow};
+    use diskwatch_core::report::DiskReport;
+    use diskwatch_core::Counters;
+    use std::sync::Mutex;
+
+    const KEY: &str = "sk-ant-FAKE-secret-123";
+
+    /// `(url, headers, body)` of one recorded request.
+    type Seen = (String, Vec<(String, String)>, String);
+
+    /// Records every request and answers with canned JSON.
+    struct Fake {
+        seen: Mutex<Vec<Seen>>,
+        reply: Result<(u16, String), String>,
+    }
+
+    impl Fake {
+        fn ok(text: &str) -> Arc<Self> {
+            let body = format!(
+                r#"{{"content":[{{"type":"text","text":"{text}"}}],"stop_reason":"end_turn"}}"#
+            );
+            Arc::new(Self {
+                seen: Mutex::new(Vec::new()),
+                reply: Ok((200, body)),
+            })
+        }
+        fn failing(msg: &str) -> Arc<Self> {
+            Arc::new(Self {
+                seen: Mutex::new(Vec::new()),
+                reply: Err(msg.to_string()),
+            })
+        }
+        fn calls(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+    }
+
+    impl Transport for Fake {
+        fn post(
+            &self,
+            url: &str,
+            headers: &[(String, String)],
+            body: &str,
+            _timeout: Duration,
+        ) -> Result<(u16, String), String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((url.to_string(), headers.to_vec(), body.to_string()));
+            self.reply.clone()
+        }
+    }
+
+    fn report() -> Report {
+        Report {
+            window_secs: 5,
+            etw_available: true,
+            disks: vec![DiskReport {
+                disk: 0,
+                label: "C:".into(),
+                read_bps: 1.0,
+                write_bps: 2.0,
+                queue: 0.5,
+                latency_ms: 3.0,
+                active_percent: Some(10.0),
+                free_bytes: Some(50),
+                total_bytes: Some(100),
+                history: vec![(1.0, 2.0)],
+                top_processes: vec![ProcessRow {
+                    pid: 7,
+                    process: Arc::from("secretproc.exe"),
+                    counters: Counters {
+                        read_bytes: 10,
+                        ..Counters::default()
+                    },
+                }],
+                top_files: vec![FileRow {
+                    path: Arc::from(r"C:\Users\someone\diary.txt"),
+                    pid: 7,
+                    process: Arc::from("secretproc.exe"),
+                    counters: Counters {
+                        read_bytes: 10,
+                        ..Counters::default()
+                    },
+                }],
+            }],
+            ..Report::default()
+        }
+    }
+
+    fn state(fake: &Arc<Fake>) -> (AiState, Instant) {
+        let t0 = Instant::now();
+        let transport: SharedTransport = fake.clone();
+        let mut s = AiState::with_transport(transport, t0);
+        s.api_key = KEY.to_string();
+        s.consent = true;
+        (s, t0)
+    }
+
+    /// Wait for the worker (blocking receive, no sleeping) and handle its result.
+    fn wait(s: &mut AiState, now: Instant) {
+        let rx = s.rx.take().expect("a request is running");
+        let out = rx.recv().expect("worker answered");
+        s.finish(out, now);
+    }
+
+    #[test]
+    fn defaults_are_private() {
+        let s = AiState::default();
+        assert_eq!(s.paths, PathDetail::None);
+        assert!(s.process_names);
+        assert!(!s.consent);
+        assert!(!s.auto);
+        assert_eq!(s.model, "claude-sonnet-5-5");
+        assert!(s.api_key.is_empty());
+        assert_eq!(s.status, Status::Idle);
+    }
+
+    #[test]
+    fn can_send_needs_key_and_consent() {
+        assert!(can_send("k", true));
+        assert!(!can_send("k", false));
+        assert!(!can_send("", true));
+        assert!(!can_send("   ", true));
+        assert_eq!(block_reason("", false), Some(Block::NoKey));
+        assert_eq!(block_reason("k", false), Some(Block::NoConsent));
+        assert_eq!(block_reason("k", true), None);
+    }
+
+    #[test]
+    fn auto_due_boundaries() {
+        let s = Duration::from_secs;
+        let ten = s(600);
+        // disabled or busy: never
+        assert!(!auto_due(s(10_000), None, ten, false, false));
+        assert!(!auto_due(s(10_000), None, ten, true, true));
+        // no previous run: due
+        assert!(auto_due(s(0), None, ten, true, false));
+        // exactly at the interval is due, one second before is not
+        assert!(auto_due(s(1000 + 600), Some(s(1000)), ten, true, false));
+        assert!(!auto_due(s(1000 + 599), Some(s(1000)), ten, true, false));
+        // never faster than 5 minutes, whatever the interval says
+        assert!(!auto_due(s(1000 + 299), Some(s(1000)), s(1), true, false));
+        assert!(auto_due(s(1000 + 300), Some(s(1000)), s(1), true, false));
+        assert!(!auto_due(
+            s(1000 + 299),
+            Some(s(1000)),
+            Duration::ZERO,
+            true,
+            false
+        ));
+        // clock went backwards
+        assert!(!auto_due(s(10), Some(s(1000)), ten, true, false));
+    }
+
+    #[test]
+    fn wait_secs_counts_down() {
+        let s = Duration::from_secs;
+        assert_eq!(wait_secs(s(5), None, s(30)), 0);
+        assert_eq!(wait_secs(s(10), Some(s(0)), s(30)), 20);
+        assert_eq!(wait_secs(s(30), Some(s(0)), s(30)), 0);
+        assert_eq!(wait_secs(s(0), Some(s(10)), s(30)), 30); // clock went backwards
+        assert_eq!(
+            wait_secs(Duration::from_millis(29_500), Some(s(0)), s(30)),
+            1
+        );
+    }
+
+    #[test]
+    fn redaction_follows_the_settings() {
+        let mut s = AiState::default();
+        assert_eq!(s.redaction(), Redaction::default());
+        s.paths = PathDetail::Extension;
+        s.process_names = false;
+        assert_eq!(
+            s.redaction(),
+            Redaction {
+                paths: PathDetail::Extension,
+                process_names: false
+            }
+        );
+        s.paths = PathDetail::Full;
+        assert_eq!(s.redaction().paths, PathDetail::Full);
+    }
+
+    #[test]
+    fn debug_never_prints_the_key() {
+        let s = AiState {
+            api_key: KEY.to_string(),
+            ..AiState::default()
+        };
+        let d = format!("{s:?}");
+        assert!(!d.contains(KEY), "{d}");
+        assert!(!d.contains("FAKE"), "{d}");
+        assert!(d.contains("<redacted>"));
+    }
+
+    #[test]
+    fn preview_never_contains_the_key_and_honours_privacy() {
+        let fake = Fake::ok("x");
+        let (mut s, _) = state(&fake);
+        let p = s.preview_for(&report(), "en");
+        assert!(!p.contains(KEY), "key leaked into the preview");
+        assert!(!p.contains("secret-123"));
+        assert!(p.contains("claude-sonnet-5-5"));
+        // default: no file names, process names kept
+        assert!(!p.contains("diary.txt"), "{p}");
+        assert!(p.contains("secretproc.exe"));
+        s.process_names = false;
+        let p = s.preview_for(&report(), "vi");
+        assert!(!p.contains("secretproc.exe"), "{p}");
+        s.paths = PathDetail::Full;
+        let p = s.preview_for(&report(), "en");
+        assert!(p.contains("diary.txt"));
+        assert!(!p.contains(KEY));
+        // preview sends nothing
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[test]
+    fn preview_works_without_key_or_consent() {
+        let s = AiState::default();
+        assert!(!s.consent && s.api_key.is_empty());
+        let p = s.preview_for(&report(), "en");
+        assert!(p.contains("Endpoint"));
+    }
+
+    #[test]
+    fn nothing_is_sent_without_consent_or_key() {
+        let fake = Fake::ok("x");
+        let (mut s, t0) = state(&fake);
+        s.consent = false;
+        assert!(!s.start(&report(), "en", t0));
+        assert_eq!(s.status, Status::Blocked(Block::NoConsent));
+        s.consent = true;
+        s.api_key = "  ".to_string();
+        assert!(!s.start(&report(), "en", t0));
+        assert_eq!(s.status, Status::Blocked(Block::NoKey));
+        assert!(!s.busy());
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[test]
+    fn full_request_path_with_a_fake_transport() {
+        let fake = Fake::ok("All good");
+        let (mut s, t0) = state(&fake);
+        s.paths = PathDetail::None;
+        assert!(s.start(&report(), "ja", t0));
+        assert_eq!(s.status, Status::Running);
+        assert!(s.busy());
+        wait(&mut s, t0 + Duration::from_secs(2));
+        assert_eq!(s.status, Status::Done);
+        assert_eq!(s.answer, "All good");
+        assert!(!s.busy());
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let (url, headers, body) = &seen[0];
+        assert_eq!(url, "https://api.anthropic.com/v1/messages");
+        assert!(headers.iter().any(|(k, v)| k == "x-api-key" && v == KEY));
+        // the body is redacted: no file name, and it asks for the UI language
+        assert!(!body.contains("diary.txt"), "file name left the machine");
+        assert!(!body.contains(KEY));
+        assert!(body.contains(diskwatch_ai::language_name("ja")));
+        assert!(body.contains("claude-sonnet-5-5"));
+    }
+
+    #[test]
+    fn model_and_tokens_reach_the_request() {
+        let fake = Fake::ok("x");
+        let (mut s, t0) = state(&fake);
+        s.model = "  my-model ".to_string();
+        s.max_tokens = 77;
+        assert!(s.start(&report(), "en", t0));
+        wait(&mut s, t0);
+        let seen = fake.seen.lock().unwrap();
+        assert!(seen[0].2.contains(r#""model":"my-model""#), "{}", seen[0].2);
+        assert!(seen[0].2.contains(r#""max_tokens":77"#));
+    }
+
+    #[test]
+    fn rate_limit_blocks_the_second_request_and_reports_the_wait() {
+        let fake = Fake::ok("x");
+        let (mut s, t0) = state(&fake);
+        assert!(s.start(&report(), "en", t0));
+        wait(&mut s, t0);
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(!s.start(&report(), "en", t1));
+        assert_eq!(s.status, Status::RateLimited(20));
+        assert_eq!(fake.calls(), 1);
+        // after the gap it is allowed again
+        let t2 = t0 + MIN_REQUEST_GAP;
+        assert!(s.start(&report(), "en", t2));
+        wait(&mut s, t2);
+        assert_eq!(fake.calls(), 2);
+    }
+
+    #[test]
+    fn a_running_request_is_not_doubled() {
+        let fake = Fake::ok("x");
+        let (mut s, t0) = state(&fake);
+        assert!(s.start(&report(), "en", t0));
+        assert!(!s.start(&report(), "en", t0 + Duration::from_secs(100)));
+        wait(&mut s, t0);
+        assert_eq!(fake.calls(), 1);
+    }
+
+    #[test]
+    fn errors_are_scrubbed_of_the_key() {
+        let fake = Fake::failing(&format!("connect failed for {KEY} at host"));
+        let (mut s, t0) = state(&fake);
+        assert!(s.start(&report(), "en", t0));
+        wait(&mut s, t0);
+        match &s.status {
+            Status::Failed(m) => {
+                assert!(!m.contains(KEY), "{m}");
+                assert!(m.contains("<redacted>"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // our own scrub also covers a failure that slipped through
+        s.finish(Err(format!("boom {KEY}")), t0);
+        assert_eq!(s.status, Status::Failed("boom <redacted>".to_string()));
+        // and the answer
+        s.finish(Ok(format!("echo {KEY}")), t0);
+        assert_eq!(s.answer, "echo <redacted>");
+    }
+
+    #[test]
+    fn scrub_key_handles_blank_and_padded_keys() {
+        assert_eq!(scrub_key("abc", ""), "abc");
+        assert_eq!(scrub_key("abc", "  "), "abc");
+        // the raw (padded) key goes first, then the trimmed one
+        assert_eq!(scrub_key("a KEY b", " KEY "), "a<redacted>b");
+        assert_eq!(scrub_key("xKEYy", " KEY "), "x<redacted>y");
+    }
+
+    #[test]
+    fn forget_key_clears_everything_sensitive() {
+        let fake = Fake::ok("x");
+        let (mut s, _) = state(&fake);
+        s.auto = true;
+        s.preview = Some("p".into());
+        s.forget_key();
+        assert!(s.api_key.is_empty());
+        assert!(!s.auto);
+        assert!(s.preview.is_none());
+        assert!(!can_send(&s.api_key, s.consent));
+    }
+
+    #[test]
+    fn env_key_is_loaded_or_flagged_missing() {
+        let mut s = AiState::default();
+        s.use_key_from(None);
+        assert!(s.env_missing);
+        assert!(s.api_key.is_empty());
+        s.use_key_from(Some("abc".into()));
+        assert!(!s.env_missing);
+        assert_eq!(s.api_key, "abc");
+    }
+
+    #[test]
+    fn auto_analysis_waits_one_interval_after_it_is_switched_on() {
+        let fake = Fake::ok("auto");
+        let (mut s, t0) = state(&fake);
+        let at = t0 + Duration::from_secs(1000);
+        s.set_auto(true, at);
+        s.auto_minutes = 5;
+        // too early: nothing happens and the report is not even built
+        s.tick(
+            at + Duration::from_secs(299),
+            || panic!("built too early"),
+            "en",
+        );
+        assert!(!s.busy());
+        let due = at + Duration::from_secs(300);
+        s.tick(due, report, "en");
+        assert!(s.busy());
+        wait(&mut s, due);
+        assert_eq!(s.answer, "auto");
+        // the next one is due one interval later, not before
+        s.tick(
+            due + Duration::from_secs(299),
+            || panic!("built too early"),
+            "en",
+        );
+        assert_eq!(fake.calls(), 1);
+        s.tick(due + Duration::from_secs(300), report, "en");
+        wait(&mut s, due);
+        assert_eq!(fake.calls(), 2);
+    }
+
+    #[test]
+    fn auto_analysis_never_sends_without_consent() {
+        let fake = Fake::ok("x");
+        let (mut s, t0) = state(&fake);
+        s.set_auto(true, t0);
+        s.consent = false;
+        s.tick(
+            t0 + Duration::from_secs(10_000),
+            || panic!("no report needed"),
+            "en",
+        );
+        assert!(!s.busy());
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[test]
+    fn poll_survives_a_vanished_worker() {
+        let fake = Fake::ok("x");
+        let (mut s, t0) = state(&fake);
+        let (tx, rx) = channel::<Outcome>();
+        drop(tx);
+        s.rx = Some(rx);
+        s.poll(t0);
+        assert!(!s.busy());
+        assert!(matches!(s.status, Status::Failed(_)));
+    }
+
+    #[test]
+    fn ago_text_formats() {
+        assert_eq!(ago_text(5), "5 s");
+        assert_eq!(ago_text(90), "1 min 30 s");
+    }
+}

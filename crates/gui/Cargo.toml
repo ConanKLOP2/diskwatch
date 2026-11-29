@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 diskwatch = { version = "0.1.0", path = "../cli" }
+diskwatch-ai = { path = "../ai" }
 diskwatch-core = { version = "0.1.0", path = "../core" }
 diskwatch-etw = { version = "0.1.0", path = "../etw" }
 diskwatch-pdh = { version = "0.1.0", path = "../pdh" }
