@@ -101,6 +101,9 @@ enum Cmd {
         /// Replace process names by process-1, process-2...
         #[arg(long)]
         hide_process_names: bool,
+        /// Do not look for a running diskwatch app; collect locally only
+        #[arg(long)]
+        no_bridge: bool,
     },
     /// Long-term watchdog: print an alert when a process or service keeps reading or writing
     /// for minutes, or re-reads the same file (needs an elevated terminal; Ctrl+C to stop)
@@ -172,7 +175,8 @@ fn run(cmd: Cmd) -> i32 {
         Cmd::Mcp {
             allow_full_paths,
             hide_process_names,
-        } => mcp(allow_full_paths, hide_process_names),
+            no_bridge,
+        } => mcp(allow_full_paths, hide_process_names, no_bridge),
         Cmd::Top {
             disk,
             by,
@@ -482,11 +486,11 @@ fn tui() -> i32 {
 }
 
 #[cfg(windows)]
-fn mcp(allow_full_paths: bool, hide_process_names: bool) -> i32 {
-    use diskwatch::monitor::LiveSource;
+fn mcp(allow_full_paths: bool, hide_process_names: bool, no_bridge: bool) -> i32 {
+    use diskwatch::bridge_source::ChainSource;
     use diskwatch_mcp::{serve, ServerOptions};
     // stdout carries only protocol messages; anything human goes to stderr.
-    let source = LiveSource::start();
+    let source = ChainSource::new(!no_bridge);
     eprintln!(
         "diskwatch mcp: {}",
         diskwatch_mcp::ReportSource::status(&source)

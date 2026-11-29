@@ -31,9 +31,14 @@ struct Mcp {
 
 impl Mcp {
     fn start(extra: &[&str]) -> Mcp {
+        Self::start_env(extra, &[])
+    }
+
+    fn start_env(extra: &[&str], env: &[(&str, &str)]) -> Mcp {
         let mut child = Command::new(EXE)
             .arg("mcp")
             .args(extra)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -280,4 +285,154 @@ fn mcp_hide_process_names_is_reported() {
     let status = text_of(&m.call("get_status", json!({})));
     assert_eq!(status["privacy"]["process_names"], false, "{status}");
     assert!(m.finish().success());
+}
+
+// ---- the bridge: a fake "elevated app" serves data, the real `diskwatch mcp` reads it ----
+
+mod bridge {
+    use super::*;
+    use diskwatch_core::aggregate::{FileRow, ProcessRow};
+    use diskwatch_core::report::{DiskReport, PathDetail, Report};
+    use diskwatch_core::watch::Alert;
+    use diskwatch_core::Counters;
+    use diskwatch_ipc::{BridgeLimits, BridgeProvider, BridgeServer};
+    use std::sync::{Arc, Mutex};
+
+    struct Fake;
+
+    impl BridgeProvider for Fake {
+        fn report(&self, window_secs: u64) -> Report {
+            let counters = Counters {
+                read_bytes: 5_000_000,
+                read_ops: 50,
+                ..Counters::default()
+            };
+            Report {
+                window_secs,
+                etw_available: true,
+                disks: vec![DiskReport {
+                    disk: 7,
+                    label: "Z:".into(),
+                    read_bps: 1_000_000.0,
+                    write_bps: 2_000_000.0,
+                    queue: 0.5,
+                    latency_ms: 1.5,
+                    active_percent: Some(12.0),
+                    free_bytes: Some(10),
+                    total_bytes: Some(100),
+                    history: vec![(1.0, 2.0); 30],
+                    top_processes: vec![ProcessRow {
+                        pid: 4360,
+                        process: Arc::from("svchost.exe"),
+                        counters,
+                    }],
+                    top_files: vec![FileRow {
+                        path: Arc::from(r"Z:\Secret Projects\plan.mkv"),
+                        pid: 4360,
+                        process: Arc::from("svchost.exe"),
+                        counters,
+                    }],
+                }],
+                ..Report::default()
+            }
+        }
+        fn alerts(&self) -> Vec<Alert> {
+            Vec::new()
+        }
+        fn status(&self) -> String {
+            "fake elevated app".into()
+        }
+    }
+
+    fn unique_pipe(tag: &str) -> String {
+        format!(r"\\.\pipe\diskwatch-e2e-{tag}-{}", std::process::id())
+    }
+
+    fn start(tag: &str, limits: BridgeLimits) -> (BridgeServer, String, Arc<Mutex<BridgeLimits>>) {
+        let name = unique_pipe(tag);
+        let shared = Arc::new(Mutex::new(limits));
+        let server = BridgeServer::start_named(&name, Arc::new(Fake), Arc::clone(&shared))
+            .expect("start the fake bridge server");
+        (server, name, shared)
+    }
+
+    fn mcp_via(name: &str, extra: &[&str]) -> Mcp {
+        Mcp::start_env(extra, &[("DISKWATCH_BRIDGE_PIPE", name)])
+    }
+
+    #[test]
+    fn mcp_reads_the_app_data_through_the_bridge_and_honours_the_ceiling() {
+        let (server, name, limits) = start("ceiling", BridgeLimits::default());
+        let mut m = mcp_via(&name, &[]);
+        m.handshake();
+
+        let status = text_of(&m.call("get_status", json!({})));
+        assert_eq!(status["etw_available"], true, "{status}");
+        assert_eq!(server.connections(), 1);
+
+        let disks = text_of(&m.call("list_disks", json!({})));
+        assert_eq!(disks["disks"][0]["disk"], 7, "{disks}");
+
+        // ceiling: no file names by default, whatever the agent asks for
+        let dump =
+            text_of(&m.call("top_files", json!({"disk": 7, "paths": "extension"}))).to_string();
+        assert!(!dump.contains("Secret") && !dump.contains("plan"), "{dump}");
+        let p = text_of(&m.call("top_processes", json!({"disk": 7}))).to_string();
+        assert!(p.contains("svchost.exe"), "{p}");
+
+        // the user raises the ceiling to extensions: it applies to the next request
+        limits.lock().unwrap().paths = PathDetail::Extension;
+        let dump =
+            text_of(&m.call("top_files", json!({"disk": 7, "paths": "extension"}))).to_string();
+        assert!(dump.contains(".mkv"), "{dump}");
+        assert!(!dump.contains("Secret") && !dump.contains("plan"), "{dump}");
+
+        // the agent cannot go beyond the ceiling even when the MCP side allows full paths
+        let mut m2 = mcp_via(&name, &["--allow-full-paths"]);
+        m2.handshake();
+        let dump = text_of(&m2.call("top_files", json!({"disk": 7, "paths": "full"}))).to_string();
+        assert!(
+            !dump.contains("Secret") && !dump.contains("plan.mkv"),
+            "ceiling bypassed: {dump}"
+        );
+        assert!(m2.finish().success());
+        assert!(m.finish().success());
+    }
+
+    #[test]
+    fn mcp_hides_process_names_when_the_ceiling_says_so() {
+        let (_server, name, _limits) = start(
+            "names",
+            BridgeLimits {
+                paths: PathDetail::None,
+                process_names: false,
+            },
+        );
+        let mut m = mcp_via(&name, &[]);
+        m.handshake();
+        let p = text_of(&m.call("top_processes", json!({"disk": 7}))).to_string();
+        assert!(!p.contains("svchost"), "{p}");
+        assert!(p.contains("process-1"), "{p}");
+        assert!(m.finish().success());
+    }
+
+    #[test]
+    fn mcp_without_a_bridge_falls_back_to_local_data() {
+        // nothing serves this name: the MCP process must still work on its own
+        let mut m = mcp_via(&unique_pipe("nobody"), &[]);
+        m.handshake();
+        let status = text_of(&m.call("get_status", json!({})));
+        assert!(status["disk_count"].as_u64().unwrap() >= 1, "{status}");
+        assert!(m.finish().success());
+    }
+
+    #[test]
+    fn no_bridge_flag_ignores_a_running_app() {
+        let (_server, name, _limits) = start("nobridge", BridgeLimits::default());
+        let mut m = Mcp::start_env(&["--no-bridge"], &[("DISKWATCH_BRIDGE_PIPE", &name)]);
+        m.handshake();
+        let disks = text_of(&m.call("list_disks", json!({}))).to_string();
+        assert!(!disks.contains("\"disk\":7"), "data must be local: {disks}");
+        assert!(m.finish().success());
+    }
 }

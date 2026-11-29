@@ -1083,6 +1083,7 @@ dependencies = [
  "ctrlc",
  "diskwatch-core",
  "diskwatch-etw",
+ "diskwatch-ipc",
  "diskwatch-mcp",
  "diskwatch-pdh",
  "ratatui",
