@@ -94,9 +94,14 @@ impl AppProvider {
             .map(|c| c.report.clone())
     }
 
-    fn last_good(&self) -> Option<Report> {
+    /// The cached report, only when it was built for the same window: a report averaged over
+    /// another window would be read by the client against the wrong one.
+    fn last_good(&self, window: u64) -> Option<Report> {
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.as_ref().map(|c| c.report.clone())
+        cache
+            .as_ref()
+            .filter(|c| c.window == window)
+            .map(|c| c.report.clone())
     }
 }
 
@@ -109,9 +114,9 @@ impl BridgeProvider for AppProvider {
             Ok(g) => g,
             Err(TryLockError::Poisoned(p)) => p.into_inner(),
             Err(TryLockError::WouldBlock) => {
-                // Another pipe thread is building: serve the last good report, wait only when
-                // there is none yet.
-                if let Some(r) = self.last_good() {
+                // Another pipe thread is building: serve the last good report of the SAME
+                // window, wait when there is none (or it is for another window).
+                if let Some(r) = self.last_good(window_secs) {
                     return r;
                 }
                 self.building.lock().unwrap_or_else(|p| p.into_inner())
@@ -721,6 +726,36 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_busy_source_never_serves_a_report_of_another_window() {
+        let src = FakeSource::new(EtwState::Demo);
+        let (ms, clock) = manual_clock();
+        let p = Arc::new(AppProvider::with_clock(
+            Arc::clone(&src) as Arc<dyn BridgeSource>,
+            clock,
+        ));
+        p.report(5);
+        ms.store(5000, Ordering::SeqCst); // stale now
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *src.gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let p2 = Arc::clone(&p);
+        let worker = std::thread::spawn(move || p2.report(5));
+        entered_rx.recv().unwrap(); // a window-5 build is in flight
+        let (done_tx, done_rx) = mpsc::channel();
+        let p3 = Arc::clone(&p);
+        let other = std::thread::spawn(move || done_tx.send(p3.report(300)).unwrap());
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "must wait, not return the window-5 report"
+        );
+        release_tx.send(()).unwrap();
+        let got = done_rx.recv().unwrap();
+        assert_eq!(got.window_secs, 300);
+        worker.join().unwrap();
+        other.join().unwrap();
     }
 
     #[test]
