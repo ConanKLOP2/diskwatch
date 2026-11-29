@@ -1,0 +1,836 @@
+//! The MCP bridge section: lets an unprivileged `diskwatch mcp` (started by an AI agent) read the
+//! data of this elevated app over a named pipe.
+//!
+//! It crosses a privilege boundary, so it is strictly opt-in: OFF at every start, nothing is
+//! remembered or written to disk, and the user chooses the ceiling (path detail, process names).
+//! The ceiling is enforced by the bridge server itself (`diskwatch_ipc`), whatever the client
+//! asks for; this module only edits it live through the shared `BridgeLimits`.
+
+use crate::i18n::{t, Lang, Text};
+use crate::report_build::build_report;
+use crate::source::{EtwState, Snapshot, Source};
+use diskwatch_core::report::{PathDetail, Report};
+use diskwatch_core::watch::Alert;
+use diskwatch_ipc::{BridgeLimits, BridgeProvider, BridgeServer, PIPE_NAME};
+use eframe::egui::{Color32, Ui};
+use std::io;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
+
+/// How long a built report is served again to the pipe threads.
+pub const CACHE_TTL: Duration = Duration::from_secs(1);
+
+/// What the pipe threads may read from the app. READ-ONLY by construction: there is no way to
+/// tick, dismiss or consume anything of the UI's watchdog through this trait.
+pub trait BridgeSource: Send + Sync {
+    fn snapshot_readonly(&self, window: u64) -> Snapshot;
+    fn alerts_now(&self) -> Vec<Alert>;
+    fn etw_state(&self) -> EtwState;
+}
+
+impl BridgeSource for Source {
+    fn snapshot_readonly(&self, window: u64) -> Snapshot {
+        Source::snapshot_readonly(self, window)
+    }
+    fn alerts_now(&self) -> Vec<Alert> {
+        Source::alerts_now(self)
+    }
+    fn etw_state(&self) -> EtwState {
+        Source::etw_state(self)
+    }
+}
+
+/// Generic status text for the bridge: no paths, no error details, nothing about the user.
+pub fn status_text(state: &EtwState) -> &'static str {
+    match state {
+        EtwState::Running => "diskwatch app: ETW running",
+        EtwState::Demo => "demo data",
+        EtwState::NeedsAdmin | EtwState::Failed(_) => {
+            "per-disk totals only (no administrator rights)"
+        }
+    }
+}
+
+struct Cached {
+    at: Instant,
+    window: u64,
+    report: Report,
+}
+
+/// `BridgeProvider` over the app's data. Runs on pipe threads: reports are cached for
+/// `CACHE_TTL`, only one thread builds at a time, and while one is building the others get the
+/// last good report instead of piling up work.
+pub struct AppProvider {
+    source: Arc<dyn BridgeSource>,
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
+    cache: Mutex<Option<Cached>>,
+    building: Mutex<()>,
+}
+
+impl AppProvider {
+    pub fn new(source: Arc<dyn BridgeSource>) -> Self {
+        Self::with_clock(source, Box::new(Instant::now))
+    }
+
+    /// With an injected clock (tests).
+    pub fn with_clock(
+        source: Arc<dyn BridgeSource>,
+        clock: Box<dyn Fn() -> Instant + Send + Sync>,
+    ) -> Self {
+        Self {
+            source,
+            clock,
+            cache: Mutex::new(None),
+            building: Mutex::new(()),
+        }
+    }
+
+    fn fresh(&self, window: u64) -> Option<Report> {
+        let now = (self.clock)();
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache
+            .as_ref()
+            .filter(|c| c.window == window && now.saturating_duration_since(c.at) < CACHE_TTL)
+            .map(|c| c.report.clone())
+    }
+
+    /// The cached report, only when it was built for the same window: a report averaged over
+    /// another window would be read by the client against the wrong one.
+    fn last_good(&self, window: u64) -> Option<Report> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache
+            .as_ref()
+            .filter(|c| c.window == window)
+            .map(|c| c.report.clone())
+    }
+}
+
+impl BridgeProvider for AppProvider {
+    fn report(&self, window_secs: u64) -> Report {
+        if let Some(r) = self.fresh(window_secs) {
+            return r;
+        }
+        let _guard = match self.building.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                // Another pipe thread is building: serve the last good report of the SAME
+                // window, wait when there is none (or it is for another window).
+                if let Some(r) = self.last_good(window_secs) {
+                    return r;
+                }
+                self.building.lock().unwrap_or_else(|p| p.into_inner())
+            }
+        };
+        // Someone may have finished while this thread waited for the guard.
+        if let Some(r) = self.fresh(window_secs) {
+            return r;
+        }
+        let report = build_report(&self.source.snapshot_readonly(window_secs), window_secs);
+        let at = (self.clock)();
+        *self.cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(Cached {
+            at,
+            window: window_secs,
+            report: report.clone(),
+        });
+        report
+    }
+
+    fn alerts(&self) -> Vec<Alert> {
+        self.source.alerts_now()
+    }
+
+    fn status(&self) -> String {
+        status_text(&self.source.etw_state()).to_string()
+    }
+}
+
+/// The path-detail choice shown as a radio group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PathChoice {
+    /// No file names at all (default).
+    #[default]
+    None,
+    Extension,
+    Full,
+}
+
+impl From<PathChoice> for PathDetail {
+    fn from(c: PathChoice) -> PathDetail {
+        match c {
+            PathChoice::None => PathDetail::None,
+            PathChoice::Extension => PathDetail::Extension,
+            PathChoice::Full => PathDetail::Full,
+        }
+    }
+}
+
+/// What the user chose for the ceiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BridgeSettings {
+    pub paths: PathChoice,
+    pub process_names: bool,
+}
+
+impl Default for BridgeSettings {
+    /// The safe default: no file names, process names shared.
+    fn default() -> Self {
+        Self {
+            paths: PathChoice::None,
+            process_names: true,
+        }
+    }
+}
+
+impl BridgeSettings {
+    pub fn limits(&self) -> BridgeLimits {
+        BridgeLimits {
+            paths: self.paths.into(),
+            process_names: self.process_names,
+        }
+    }
+}
+
+/// A running server, as far as the state machine needs to know. Dropping it stops the server.
+pub trait Running {
+    fn connections(&self) -> usize;
+}
+
+impl Running for BridgeServer {
+    fn connections(&self) -> usize {
+        BridgeServer::connections(self)
+    }
+}
+
+/// Starts a server. The product uses `real_start`; tests inject their own.
+pub type StartFn =
+    Box<dyn Fn(Arc<dyn BridgeProvider>, Arc<Mutex<BridgeLimits>>) -> io::Result<Box<dyn Running>>>;
+
+/// Start a real bridge server on the named pipe `name` (`\\.\pipe\...`).
+pub fn start_server(
+    name: &str,
+    provider: Arc<dyn BridgeProvider>,
+    limits: Arc<Mutex<BridgeLimits>>,
+) -> io::Result<BridgeServer> {
+    BridgeServer::start_named(name, provider, limits)
+}
+
+/// The start function of the product (`PIPE_NAME`).
+pub fn real_start() -> StartFn {
+    real_start_named(PIPE_NAME.to_string())
+}
+
+/// Like `real_start` on another pipe name, so tests never touch the real one.
+pub fn real_start_named(name: String) -> StartFn {
+    Box::new(move |provider, limits| {
+        start_server(&name, provider, limits).map(|s| Box::new(s) as Box<dyn Running>)
+    })
+}
+
+/// What the status line shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BridgeStatus {
+    Off,
+    Running(usize),
+    Error(String),
+}
+
+/// The bridge state of the app: off at every start, nothing persisted.
+pub struct BridgeState {
+    pub settings: BridgeSettings,
+    source: Arc<dyn BridgeSource>,
+    start: StartFn,
+    limits: Arc<Mutex<BridgeLimits>>,
+    server: Option<Box<dyn Running>>,
+    error: Option<String>,
+}
+
+impl BridgeState {
+    pub fn new(source: Arc<dyn BridgeSource>, start: StartFn) -> Self {
+        let settings = BridgeSettings::default();
+        Self {
+            settings,
+            source,
+            start,
+            limits: Arc::new(Mutex::new(settings.limits())),
+            server: None,
+            error: None,
+        }
+    }
+
+    /// True while a server runs. A failed start leaves this false.
+    pub fn enabled(&self) -> bool {
+        self.server.is_some()
+    }
+
+    /// Turn the bridge on or off. Turning on with the current ceiling; a start failure keeps the
+    /// bridge off and shows the error. Turning off drops the server.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.error = None;
+        if !on {
+            self.server = None;
+            return;
+        }
+        if self.server.is_some() {
+            return;
+        }
+        self.sync_limits();
+        let provider: Arc<dyn BridgeProvider> =
+            Arc::new(AppProvider::new(Arc::clone(&self.source)));
+        match (self.start)(provider, Arc::clone(&self.limits)) {
+            Ok(s) => self.server = Some(s),
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    /// Push the settings to the live ceiling (applies to the next response).
+    pub fn sync_limits(&self) {
+        let wanted = self.settings.limits();
+        let mut l = self.limits.lock().unwrap_or_else(|p| p.into_inner());
+        if *l != wanted {
+            *l = wanted;
+        }
+    }
+
+    pub fn status(&self) -> BridgeStatus {
+        if let Some(s) = &self.server {
+            BridgeStatus::Running(s.connections())
+        } else if let Some(e) = &self.error {
+            BridgeStatus::Error(e.clone())
+        } else {
+            BridgeStatus::Off
+        }
+    }
+}
+
+/// The bridge pane.
+pub fn bridge_ui(ui: &mut Ui, lang: Lang, st: &mut BridgeState) {
+    let mut on = st.enabled();
+    if ui.checkbox(&mut on, t(lang, Text::BridgeAllow)).changed() {
+        st.set_enabled(on);
+    }
+    ui.colored_label(
+        Color32::from_rgb(230, 160, 40),
+        t(lang, Text::BridgeWarning),
+    );
+    ui.weak(t(lang, Text::BridgeNotSaved));
+    ui.separator();
+
+    let mut changed = false;
+    ui.label(t(lang, Text::BridgePaths));
+    for (choice, text) in [
+        (PathChoice::None, Text::BridgePathNone),
+        (PathChoice::Extension, Text::BridgePathExt),
+        (PathChoice::Full, Text::BridgePathFull),
+    ] {
+        changed |= ui
+            .radio_value(&mut st.settings.paths, choice, t(lang, text))
+            .changed();
+    }
+    if st.settings.paths == PathChoice::Full {
+        ui.colored_label(Color32::LIGHT_RED, t(lang, Text::BridgeFullCaution));
+    }
+    changed |= ui
+        .checkbox(
+            &mut st.settings.process_names,
+            t(lang, Text::BridgeProcNames),
+        )
+        .changed();
+    if changed {
+        st.sync_limits();
+    }
+    ui.separator();
+
+    match st.status() {
+        BridgeStatus::Off => {
+            ui.label(t(lang, Text::BridgeStatusOff));
+        }
+        BridgeStatus::Running(n) => {
+            ui.colored_label(
+                Color32::from_rgb(60, 200, 90),
+                format!(
+                    "{} - {n} {}",
+                    t(lang, Text::BridgeStatusRunning),
+                    t(lang, Text::BridgeClients)
+                ),
+            );
+        }
+        BridgeStatus::Error(e) => {
+            ui.colored_label(
+                Color32::LIGHT_RED,
+                format!("{}: {e}", t(lang, Text::BridgeStatusError)),
+            );
+            ui.weak(t(lang, Text::BridgeErrorHint));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::{DiskInfo, DiskTables};
+    use diskwatch_core::aggregate::{FileRow, ProcessRow};
+    use diskwatch_core::report::Severity;
+    use diskwatch_core::Counters;
+    use diskwatch_ipc::BridgeClient;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    fn alert(key: &str) -> Alert {
+        Alert {
+            key: key.into(),
+            severity: Severity::Warning,
+            code: "sustained_io",
+            disk: 0,
+            process: "svchost.exe".into(),
+            pid: 4360,
+            label: None,
+            file: None,
+            title: "t".into(),
+            detail: "d".into(),
+            suggestion: None,
+            first_seen_ms: 0,
+            last_seen_ms: 0,
+        }
+    }
+
+    fn snapshot(etw: EtwState) -> Snapshot {
+        let mut tables = HashMap::new();
+        tables.insert(
+            0,
+            DiskTables {
+                procs: vec![ProcessRow {
+                    pid: 5,
+                    process: Arc::from("p5.exe"),
+                    counters: Counters {
+                        read_bytes: 10,
+                        ..Counters::default()
+                    },
+                }],
+                files: vec![FileRow {
+                    path: Arc::from(r"C:\secret\a.txt"),
+                    pid: 5,
+                    process: Arc::from("p5.exe"),
+                    counters: Counters {
+                        write_bytes: 10,
+                        ..Counters::default()
+                    },
+                }],
+            },
+        );
+        Snapshot {
+            disks: vec![DiskInfo {
+                disk: 0,
+                label: "C:".into(),
+                read_bps: 1.0,
+                write_bps: 2.0,
+                queue: 0.0,
+                latency_ms: 0.0,
+                active_percent: None,
+                space: None,
+                history: Vec::new(),
+            }],
+            tables,
+            etw,
+            stats: String::new(),
+            lost_events: 0,
+            unnamed_events: 0,
+            unmapped_events: 0,
+            alerts: vec![alert("a")],
+            new_alerts: vec![alert("new")],
+        }
+    }
+
+    struct FakeSource {
+        etw: EtwState,
+        builds: AtomicUsize,
+        windows: Mutex<Vec<u64>>,
+        /// `(entered, release)`: the next build announces itself and waits.
+        gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    }
+
+    impl FakeSource {
+        fn new(etw: EtwState) -> Arc<FakeSource> {
+            Arc::new(FakeSource {
+                etw,
+                builds: AtomicUsize::new(0),
+                windows: Mutex::new(Vec::new()),
+                gate: Mutex::new(None),
+            })
+        }
+    }
+
+    impl BridgeSource for FakeSource {
+        fn snapshot_readonly(&self, window: u64) -> Snapshot {
+            self.builds.fetch_add(1, Ordering::SeqCst);
+            self.windows.lock().unwrap().push(window);
+            let gate = self.gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            snapshot(self.etw.clone())
+        }
+        fn alerts_now(&self) -> Vec<Alert> {
+            vec![alert("a")]
+        }
+        fn etw_state(&self) -> EtwState {
+            self.etw.clone()
+        }
+    }
+
+    /// A clock the test moves by hand.
+    fn manual_clock() -> (Arc<AtomicU64>, Box<dyn Fn() -> Instant + Send + Sync>) {
+        let ms = Arc::new(AtomicU64::new(0));
+        let base = Instant::now();
+        let m = Arc::clone(&ms);
+        (
+            ms,
+            Box::new(move || base + Duration::from_millis(m.load(Ordering::SeqCst))),
+        )
+    }
+
+    // --- settings -> limits ---
+
+    #[test]
+    fn default_settings_hide_paths_and_share_process_names() {
+        let s = BridgeSettings::default();
+        assert_eq!(s.paths, PathChoice::None);
+        assert!(s.process_names);
+        assert_eq!(s.limits(), BridgeLimits::default());
+        assert_eq!(s.limits().paths, PathDetail::None);
+        assert!(s.limits().process_names);
+    }
+
+    #[test]
+    fn every_settings_combination_maps_to_its_limits() {
+        for (choice, detail) in [
+            (PathChoice::None, PathDetail::None),
+            (PathChoice::Extension, PathDetail::Extension),
+            (PathChoice::Full, PathDetail::Full),
+        ] {
+            for names in [true, false] {
+                let l = BridgeSettings {
+                    paths: choice,
+                    process_names: names,
+                }
+                .limits();
+                assert_eq!(l.paths, detail);
+                assert_eq!(l.process_names, names);
+            }
+        }
+    }
+
+    // --- state machine ---
+
+    struct FakeRun {
+        clients: Arc<AtomicUsize>,
+        alive: Arc<AtomicBool>,
+    }
+
+    impl Running for FakeRun {
+        fn connections(&self) -> usize {
+            self.clients.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for FakeRun {
+        fn drop(&mut self) {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    struct Probe {
+        clients: Arc<AtomicUsize>,
+        alive: Arc<AtomicBool>,
+        starts: Arc<AtomicUsize>,
+        limits: Arc<Mutex<Option<Arc<Mutex<BridgeLimits>>>>>,
+    }
+
+    fn fake_state(fail: Option<io::ErrorKind>) -> (BridgeState, Probe) {
+        let probe = Probe {
+            clients: Arc::new(AtomicUsize::new(0)),
+            alive: Arc::new(AtomicBool::new(false)),
+            starts: Arc::new(AtomicUsize::new(0)),
+            limits: Arc::new(Mutex::new(None)),
+        };
+        let (c, a, s, l) = (
+            Arc::clone(&probe.clients),
+            Arc::clone(&probe.alive),
+            Arc::clone(&probe.starts),
+            Arc::clone(&probe.limits),
+        );
+        let start: StartFn = Box::new(move |_provider, limits| {
+            s.fetch_add(1, Ordering::SeqCst);
+            if let Some(kind) = fail {
+                return Err(io::Error::new(kind, "pipe name is in use"));
+            }
+            *l.lock().unwrap() = Some(limits);
+            a.store(true, Ordering::SeqCst);
+            Ok(Box::new(FakeRun {
+                clients: Arc::clone(&c),
+                alive: Arc::clone(&a),
+            }))
+        });
+        let src: Arc<dyn BridgeSource> = FakeSource::new(EtwState::Demo);
+        (BridgeState::new(src, start), probe)
+    }
+
+    #[test]
+    fn nothing_starts_until_ticked_and_it_is_off_by_default() {
+        let (st, p) = fake_state(None);
+        assert_eq!(st.status(), BridgeStatus::Off);
+        assert!(!st.enabled());
+        assert_eq!(p.starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn off_start_running_stop() {
+        let (mut st, p) = fake_state(None);
+        st.set_enabled(true);
+        assert_eq!(st.status(), BridgeStatus::Running(0));
+        assert!(st.enabled());
+        assert!(p.alive.load(Ordering::SeqCst));
+        p.clients.store(3, Ordering::SeqCst);
+        assert_eq!(
+            st.status(),
+            BridgeStatus::Running(3),
+            "refreshed each frame"
+        );
+        // ticking again while running does not start a second server
+        st.set_enabled(true);
+        assert_eq!(p.starts.load(Ordering::SeqCst), 1);
+        st.set_enabled(false);
+        assert_eq!(st.status(), BridgeStatus::Off);
+        assert!(!p.alive.load(Ordering::SeqCst), "the server was dropped");
+    }
+
+    #[test]
+    fn dropping_the_state_stops_the_server() {
+        let (mut st, p) = fake_state(None);
+        st.set_enabled(true);
+        assert!(p.alive.load(Ordering::SeqCst));
+        drop(st);
+        assert!(!p.alive.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_failed_start_is_shown_and_never_claims_running() {
+        let (mut st, p) = fake_state(Some(io::ErrorKind::AddrInUse));
+        st.set_enabled(true);
+        assert!(!st.enabled(), "the checkbox must not claim Running");
+        match st.status() {
+            BridgeStatus::Error(e) => assert!(e.contains("pipe name is in use"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(!p.alive.load(Ordering::SeqCst));
+        // unticking clears the error
+        st.set_enabled(false);
+        assert_eq!(st.status(), BridgeStatus::Off);
+    }
+
+    #[test]
+    fn settings_edit_the_live_limits_of_the_running_server() {
+        let (mut st, p) = fake_state(None);
+        st.settings.paths = PathChoice::Extension;
+        st.set_enabled(true);
+        let live = p.limits.lock().unwrap().clone().expect("started");
+        assert_eq!(live.lock().unwrap().paths, PathDetail::Extension);
+        st.settings.paths = PathChoice::Full;
+        st.settings.process_names = false;
+        st.sync_limits();
+        assert_eq!(
+            *live.lock().unwrap(),
+            BridgeLimits {
+                paths: PathDetail::Full,
+                process_names: false
+            }
+        );
+    }
+
+    // --- provider ---
+
+    #[test]
+    fn provider_returns_the_report_alerts_and_status_of_the_source() {
+        let src = FakeSource::new(EtwState::Running);
+        let (_ms, clock) = manual_clock();
+        let p = AppProvider::with_clock(Arc::clone(&src) as Arc<dyn BridgeSource>, clock);
+        let expected = build_report(&snapshot(EtwState::Running), 30);
+        assert_eq!(p.report(30), expected);
+        assert_eq!(src.windows.lock().unwrap().as_slice(), [30]);
+        assert_eq!(p.alerts(), vec![alert("a")]);
+        assert_eq!(p.status(), "diskwatch app: ETW running");
+    }
+
+    #[test]
+    fn status_texts_are_generic() {
+        assert_eq!(
+            status_text(&EtwState::Running),
+            "diskwatch app: ETW running"
+        );
+        assert_eq!(status_text(&EtwState::Demo), "demo data");
+        let totals = "per-disk totals only (no administrator rights)";
+        assert_eq!(status_text(&EtwState::NeedsAdmin), totals);
+        // an error text (it may hold a path or a user name) never leaks into the status
+        assert_eq!(
+            status_text(&EtwState::Failed(r"C:\Users\bob".into())),
+            totals
+        );
+    }
+
+    #[test]
+    fn reports_are_cached_for_one_second_per_window() {
+        let src = FakeSource::new(EtwState::Demo);
+        let (ms, clock) = manual_clock();
+        let p = AppProvider::with_clock(Arc::clone(&src) as Arc<dyn BridgeSource>, clock);
+        p.report(5);
+        p.report(5);
+        ms.store(999, Ordering::SeqCst);
+        p.report(5);
+        assert_eq!(
+            src.builds.load(Ordering::SeqCst),
+            1,
+            "served from the cache"
+        );
+        // another window is another report
+        p.report(10);
+        assert_eq!(src.builds.load(Ordering::SeqCst), 2);
+        ms.store(1999, Ordering::SeqCst);
+        p.report(10);
+        assert_eq!(src.builds.load(Ordering::SeqCst), 3, "expired after 1 s");
+    }
+
+    #[test]
+    fn a_busy_source_gets_the_last_good_report_instead_of_more_work() {
+        let src = FakeSource::new(EtwState::Demo);
+        let (ms, clock) = manual_clock();
+        let p = Arc::new(AppProvider::with_clock(
+            Arc::clone(&src) as Arc<dyn BridgeSource>,
+            clock,
+        ));
+        let good = p.report(5);
+        ms.store(5000, Ordering::SeqCst); // stale now
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *src.gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let p2 = Arc::clone(&p);
+        let worker = std::thread::spawn(move || p2.report(5));
+        entered_rx.recv().unwrap(); // the worker is inside the source, building
+        let during = p.report(5);
+        assert_eq!(during, good, "the last good report");
+        assert_eq!(
+            src.builds.load(Ordering::SeqCst),
+            2,
+            "no second build was started while one was running"
+        );
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_busy_source_never_serves_a_report_of_another_window() {
+        let src = FakeSource::new(EtwState::Demo);
+        let (ms, clock) = manual_clock();
+        let p = Arc::new(AppProvider::with_clock(
+            Arc::clone(&src) as Arc<dyn BridgeSource>,
+            clock,
+        ));
+        p.report(5);
+        ms.store(5000, Ordering::SeqCst); // stale now
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *src.gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let p2 = Arc::clone(&p);
+        let worker = std::thread::spawn(move || p2.report(5));
+        entered_rx.recv().unwrap(); // a window-5 build is in flight
+        let (done_tx, done_rx) = mpsc::channel();
+        let p3 = Arc::clone(&p);
+        let other = std::thread::spawn(move || done_tx.send(p3.report(300)).unwrap());
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "must wait, not return the window-5 report"
+        );
+        release_tx.send(()).unwrap();
+        let got = done_rx.recv().unwrap();
+        assert_eq!(got.window_secs, 300);
+        worker.join().unwrap();
+        other.join().unwrap();
+    }
+
+    #[test]
+    fn first_report_waits_for_the_running_build_instead_of_returning_nothing() {
+        let src = FakeSource::new(EtwState::Demo);
+        let (_ms, clock) = manual_clock();
+        let p = Arc::new(AppProvider::with_clock(
+            Arc::clone(&src) as Arc<dyn BridgeSource>,
+            clock,
+        ));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *src.gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let p2 = Arc::clone(&p);
+        let first = std::thread::spawn(move || p2.report(5));
+        entered_rx.recv().unwrap();
+        let p3 = Arc::clone(&p);
+        let second = std::thread::spawn(move || p3.report(5));
+        release_tx.send(()).unwrap();
+        let a = first.join().unwrap();
+        let b = second.join().unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.disks.len(), 1);
+        assert_eq!(src.builds.load(Ordering::SeqCst), 1);
+    }
+
+    // --- integration: a real server on a unique pipe ---
+
+    #[test]
+    fn a_real_bridge_applies_the_ceiling_to_a_real_client() {
+        let name = format!(
+            r"\\.\pipe\diskwatch-gui-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        assert_ne!(name, PIPE_NAME);
+        let source: Arc<dyn BridgeSource> = Arc::new(Source::new(true));
+        let mut st = BridgeState::new(source, real_start_named(name.clone()));
+        st.set_enabled(true);
+        assert_eq!(st.status(), BridgeStatus::Running(0), "{:?}", st.status());
+
+        let mut client = BridgeClient::connect_named(&name, false).expect("connect");
+        let r = client.report(5).expect("report");
+        assert_eq!(r.disks.len(), 3, "the demo has three disks");
+        assert!(r.etw_available);
+        let procs: usize = r.disks.iter().map(|d| d.top_processes.len()).sum();
+        let files: usize = r.disks.iter().map(|d| d.top_files.len()).sum();
+        assert!(procs > 0, "process names are shared by default");
+        assert_eq!(files, 0, "with the default ceiling the file rows are gone");
+        assert_eq!(client.status().expect("status"), "demo data");
+
+        // the user raises the ceiling while the client stays connected
+        st.settings.paths = PathChoice::Full;
+        st.sync_limits();
+        let r = client.report(5).expect("report");
+        let files: usize = r.disks.iter().map(|d| d.top_files.len()).sum();
+        assert!(files > 0, "full paths are allowed now");
+
+        drop(client);
+        st.set_enabled(false);
+        assert!(BridgeClient::connect_named(&name, false).is_none());
+    }
+
+    #[test]
+    fn a_second_server_on_the_same_name_is_an_error_not_running() {
+        let name = format!(r"\\.\pipe\diskwatch-gui-test-dup-{}", std::process::id());
+        let source: Arc<dyn BridgeSource> = Arc::new(Source::new(true));
+        let mut a = BridgeState::new(Arc::clone(&source), real_start_named(name.clone()));
+        let mut b = BridgeState::new(source, real_start_named(name));
+        a.set_enabled(true);
+        b.set_enabled(true);
+        assert!(a.enabled());
+        assert!(!b.enabled());
+        assert!(matches!(b.status(), BridgeStatus::Error(_)));
+    }
+}

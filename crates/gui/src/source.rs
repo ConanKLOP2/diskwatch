@@ -3,7 +3,9 @@
 
 use diskwatch::live::{disk_labels, now_ms, Live};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::watch::{Alert, ProcessLabeler, WatchConfig, Watchdog};
 use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, SortBy};
+use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
 use diskwatch_pdh::Sampler;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -56,7 +58,215 @@ pub struct Snapshot {
     pub lost_events: u64,
     pub unnamed_events: u64,
     pub unmapped_events: u64,
+    /// Active watchdog alerts (all of them; the UI decides whether to show them).
+    pub alerts: Vec<Alert>,
+    /// Alerts raised since the previous snapshot (for the one-time notification).
+    pub new_alerts: Vec<Alert>,
 }
+
+/// What `snapshot` needs from the watchdog; `Watchdog` implements it and tests use a fake.
+pub trait AlertEngine {
+    fn observe(
+        &mut self,
+        now_ms: u64,
+        agg: &Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_size: &dyn Fn(&str) -> Option<u64>,
+    );
+    fn alerts(&self) -> Vec<Alert>;
+    fn take_new(&mut self) -> Vec<Alert>;
+    fn dismiss(&mut self, key: &str, now_ms: u64);
+    fn ignore_process(&mut self, image: &str);
+}
+
+impl AlertEngine for Watchdog {
+    fn observe(
+        &mut self,
+        now_ms: u64,
+        agg: &Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_size: &dyn Fn(&str) -> Option<u64>,
+    ) {
+        Watchdog::observe(self, now_ms, agg, labeler, file_size);
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        Watchdog::alerts(self)
+    }
+    fn take_new(&mut self) -> Vec<Alert> {
+        Watchdog::take_new(self)
+    }
+    fn dismiss(&mut self, key: &str, now_ms: u64) {
+        Watchdog::dismiss(self, key, now_ms);
+    }
+    fn ignore_process(&mut self, image: &str) {
+        Watchdog::ignore_process(self, image);
+    }
+}
+
+/// One watchdog tick with an injected clock: feed the aggregator, return `(active, new)`.
+pub fn tick_watchdog<E: AlertEngine + ?Sized>(
+    engine: &mut E,
+    now_ms: u64,
+    agg: &Aggregator,
+    labeler: &dyn ProcessLabeler,
+    file_size: &dyn Fn(&str) -> Option<u64>,
+) -> (Vec<Alert>, Vec<Alert>) {
+    engine.observe(now_ms, agg, labeler, file_size);
+    (engine.alerts(), engine.take_new())
+}
+
+/// Most entries the file-size cache keeps.
+pub const SIZE_CACHE_MAX: usize = 1000;
+/// How long a cached size (or a cached "unknown") is trusted.
+pub const SIZE_CACHE_TTL_MS: u64 = 10 * 60 * 1000;
+
+/// `C:\...`: a letter, a colon and a backslash. UNC (`\\server\share`), `\\?\` and relative
+/// paths are not local drive paths: asking Windows about them could block on the network.
+pub fn is_local_drive_path(p: &str) -> bool {
+    matches!(p.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic())
+}
+
+/// Bounded, expiring cache of file sizes for the watchdog. `None` (unknown) is cached too, so a
+/// vanished file is not asked about every second. Time is passed in.
+#[derive(Default)]
+pub struct FileSizeCache {
+    /// path -> (time inserted in ms, size)
+    map: HashMap<String, (u64, Option<u64>)>,
+}
+
+impl FileSizeCache {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Cached answer for `path` while fresh: `Some(size)` is a known answer (the inner `None`
+    /// means "unknown", cached too). `None` means not cached or expired. Never touches the disk.
+    pub fn peek(&self, path: &str, now_ms: u64) -> Option<Option<u64>> {
+        let (at, size) = self.map.get(path)?;
+        (now_ms.saturating_sub(*at) < SIZE_CACHE_TTL_MS).then_some(*size)
+    }
+
+    /// Remember `size` for `path` (bounded: expired entries go first, then the oldest).
+    pub fn insert(&mut self, path: &str, now_ms: u64, size: Option<u64>) {
+        if self.map.len() >= SIZE_CACHE_MAX && !self.map.contains_key(path) {
+            self.map
+                .retain(|_, (at, _)| now_ms.saturating_sub(*at) < SIZE_CACHE_TTL_MS);
+            if self.map.len() >= SIZE_CACHE_MAX {
+                // still full: drop the oldest entry (ties broken by path, deterministic)
+                let oldest = self
+                    .map
+                    .iter()
+                    .min_by(|a, b| a.1 .0.cmp(&b.1 .0).then_with(|| a.0.cmp(b.0)))
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    self.map.remove(&k);
+                }
+            }
+        }
+        self.map.insert(path.to_string(), (now_ms, size));
+    }
+}
+
+/// Most paths waiting for the size worker.
+pub const SIZE_PENDING_MAX: usize = 256;
+
+/// What the watchdog's `file_size` closure reads on the UI thread: a cache and a queue of
+/// misses. It never touches the disk; a worker thread (`resolve_pending`) answers the queue.
+#[derive(Default)]
+pub struct SizeBook {
+    cache: FileSizeCache,
+    pending: VecDeque<String>,
+}
+
+impl SizeBook {
+    /// Non-blocking lookup. Non-local paths answer `None` and are ignored; a miss answers
+    /// `None` now and queues the path (bounded, no duplicates) for the worker.
+    pub fn lookup(&mut self, path: &str, now_ms: u64) -> Option<u64> {
+        if !is_local_drive_path(path) {
+            return None;
+        }
+        if let Some(known) = self.cache.peek(path, now_ms) {
+            return known;
+        }
+        if self.pending.len() < SIZE_PENDING_MAX && !self.pending.iter().any(|p| p == path) {
+            self.pending.push_back(path.to_string());
+        }
+        None
+    }
+
+    /// Take the whole queue.
+    fn take_pending(&mut self) -> Vec<String> {
+        self.pending.drain(..).collect()
+    }
+}
+
+/// Answer the queued paths. The blocking calls (`fixed`, `len`) run with NO lock held; only the
+/// short cache insert takes the lock. Paths on drives that are not fixed local disks (network,
+/// removable, optical, RAM) are never asked about and are cached as unknown.
+pub fn resolve_pending(
+    book: &Mutex<SizeBook>,
+    now_ms: u64,
+    fixed: &dyn Fn(&str) -> bool,
+    len: &dyn Fn(&str) -> Option<u64>,
+) {
+    let paths = match book.lock() {
+        Ok(mut b) => b.take_pending(),
+        Err(_) => return,
+    };
+    for p in paths {
+        let size = if fixed(&p) { len(&p) } else { None };
+        if let Ok(mut b) = book.lock() {
+            b.cache.insert(&p, now_ms, size);
+        }
+    }
+}
+
+/// True when the drive letter of `path` is a fixed local disk (`DRIVE_FIXED`).
+fn is_fixed_drive(path: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+    let Some(letter) = path.chars().next().filter(char::is_ascii_alphabetic) else {
+        return false;
+    };
+    let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
+    // SAFETY: `root` is a NUL-terminated UTF-16 string that outlives the call.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
+}
+
+/// Worker: resolve queued sizes every 200 ms, off the UI thread and outside every lock.
+fn size_loop(book: Arc<Mutex<SizeBook>>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        resolve_pending(&book, now_ms(), &is_fixed_drive, &fs_len);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn fs_len(path: &str) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|m| m.len())
+}
+
+/// Watchdog thresholds of the demo: an alert appears within two minutes.
+pub fn demo_watch_config() -> WatchConfig {
+    WatchConfig {
+        window_secs: 60,
+        sustained_warn_bps: 1024.0 * 1024.0,
+        repeat_read_bytes: 32 * 1024 * 1024,
+        ..WatchConfig::default()
+    }
+}
+
+/// The demo has no service control manager: it only knows the one demo service host.
+pub struct DemoLabeler;
+
+impl ProcessLabeler for DemoLabeler {
+    fn label(&self, pid: u32, _image: &str) -> Option<String> {
+        (pid == DEMO_SVCHOST_PID).then(|| "camsvc".to_string())
+    }
+}
+
+const DEMO_SVCHOST_PID: u32 = 4360;
 
 #[derive(Default)]
 struct PdhShared {
@@ -79,21 +289,18 @@ pub struct Source {
     thread: Option<JoinHandle<()>>,
     labels: HashMap<u32, String>,
     mode: Mode,
+    watch: Mutex<Box<dyn AlertEngine + Send>>,
+    sizes: Arc<Mutex<SizeBook>>,
+    labeler: Box<dyn ProcessLabeler + Send + Sync>,
 }
 
 impl Source {
     pub fn new(demo: bool) -> Self {
+        if demo {
+            return Self::demo(|c| Box::new(Watchdog::new(c)));
+        }
         let pdh = Arc::new(Mutex::new(PdhShared::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        if demo {
-            return Self {
-                pdh,
-                stop,
-                thread: None,
-                labels: HashMap::new(),
-                mode: Mode::Demo(Mutex::new(Demo::new())),
-            };
-        }
         let mode = Mode::Real(Box::new(
             match Live::start(Config {
                 history_secs: HISTORY_SECS as u64,
@@ -110,18 +317,72 @@ impl Source {
         // Detached on purpose: `GetDiskFreeSpaceExW` can block for a long time on a sleeping or
         // failing drive, and neither the UI nor `Drop` may wait for it.
         std::thread::spawn(move || space_loop(p2, s2));
+        let sizes = Arc::new(Mutex::new(SizeBook::default()));
+        let (b, s3) = (Arc::clone(&sizes), Arc::clone(&stop));
+        // Detached too: `fs::metadata` may block on a failing drive; only this thread waits.
+        std::thread::spawn(move || size_loop(b, s3));
         Self {
             pdh,
             stop,
             thread: Some(thread),
             labels: disk_labels(),
             mode,
+            watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
+            sizes,
+            labeler: Box::new(ServiceLabeler::new()),
+        }
+    }
+
+    /// The demo source: synthetic data, the demo's short watchdog thresholds and the demo
+    /// labeler. `make` builds the engine from those thresholds.
+    fn demo(make: impl FnOnce(WatchConfig) -> Box<dyn AlertEngine + Send>) -> Self {
+        Self {
+            pdh: Arc::new(Mutex::new(PdhShared::default())),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            labels: HashMap::new(),
+            mode: Mode::Demo(Mutex::new(Demo::new())),
+            watch: Mutex::new(make(demo_watch_config())),
+            sizes: Arc::new(Mutex::new(SizeBook::default())),
+            labeler: Box::new(DemoLabeler),
         }
     }
 
     /// Everything the UI needs for one frame: all disks and the tables of every disk.
     pub fn snapshot(&self, window: u64) -> Snapshot {
-        let now = now_ms();
+        self.snapshot_at(window, now_ms())
+    }
+
+    /// Like `snapshot` but READ-ONLY with respect to the watchdog: it does not tick it, does not
+    /// consume the "new alerts" list and queues nothing. For other threads (the bridge) that must
+    /// not disturb the UI's own alert state. `new_alerts` is always empty.
+    pub fn snapshot_readonly(&self, window: u64) -> Snapshot {
+        self.snapshot_inner(window, now_ms(), false)
+    }
+
+    /// The active alerts right now, without consuming anything.
+    pub fn alerts_now(&self) -> Vec<Alert> {
+        self.watch.lock().map(|w| w.alerts()).unwrap_or_default()
+    }
+
+    /// What the collector is doing, without taking a snapshot.
+    pub fn etw_state(&self) -> EtwState {
+        match &self.mode {
+            Mode::Demo(_) => EtwState::Demo,
+            Mode::Real(live) => match live.as_ref() {
+                Ok(_) => EtwState::Running,
+                Err(state) => state.clone(),
+            },
+        }
+    }
+
+    /// `snapshot` with an injected clock (the demo and the watchdog follow it).
+    fn snapshot_at(&self, window: u64, now: u64) -> Snapshot {
+        self.snapshot_inner(window, now, true)
+    }
+
+    /// `tick`: advance the watchdog (UI frame) or only read its active alerts (other threads).
+    fn snapshot_inner(&self, window: u64, now: u64, tick: bool) -> Snapshot {
         let window = window.max(1);
         match &self.mode {
             Mode::Demo(d) => {
@@ -131,6 +392,7 @@ impl Source {
                 d.step(now);
                 let disks = d.disks(now);
                 let tables = all_tables(&d.agg, &disks, now, window);
+                let (alerts, new_alerts) = self.alerts_for(&d.agg, now, tick);
                 Snapshot {
                     disks,
                     tables,
@@ -139,14 +401,19 @@ impl Source {
                     lost_events: 0,
                     unnamed_events: 0,
                     unmapped_events: 0,
+                    alerts,
+                    new_alerts,
                 }
             }
             Mode::Real(live) => {
                 let disks = self.pdh_disks();
                 match live.as_ref() {
                     Ok(l) => {
-                        let tables = l
-                            .with(|agg, n| all_tables(agg, &disks, n, window))
+                        let (tables, alerts, new_alerts) = l
+                            .with(|agg, n| {
+                                let (a, na) = self.alerts_for(agg, n, tick);
+                                (all_tables(agg, &disks, n, window), a, na)
+                            })
                             .unwrap_or_default();
                         let cs = l.stats();
                         let (lost_events, unnamed_events, unmapped_events) =
@@ -176,6 +443,8 @@ impl Source {
                             lost_events,
                             unnamed_events,
                             unmapped_events,
+                            alerts,
+                            new_alerts,
                         }
                     }
                     Err(state) => Snapshot {
@@ -186,9 +455,45 @@ impl Source {
                         lost_events: 0,
                         unnamed_events: 0,
                         unmapped_events: 0,
+                        alerts: Vec::new(),
+                        new_alerts: Vec::new(),
                     },
                 }
             }
+        }
+    }
+
+    /// `tick` runs the watchdog; otherwise only the active alerts are read (no new ones).
+    fn alerts_for(&self, agg: &Aggregator, now: u64, tick: bool) -> (Vec<Alert>, Vec<Alert>) {
+        if tick {
+            self.tick(agg, now)
+        } else {
+            (self.alerts_now(), Vec::new())
+        }
+    }
+
+    /// One watchdog tick at `now` (milliseconds). Returns `(active, new)` alerts.
+    fn tick(&self, agg: &Aggregator, now: u64) -> (Vec<Alert>, Vec<Alert>) {
+        let Ok(mut wd) = self.watch.lock() else {
+            return (Vec::new(), Vec::new());
+        };
+        // Cache-only: never touches the disk here (the aggregator lock is held by the caller).
+        let sizes = &self.sizes;
+        let size = |p: &str| sizes.lock().ok().and_then(|mut b| b.lookup(p, now));
+        tick_watchdog(&mut **wd, now, agg, self.labeler.as_ref(), &size)
+    }
+
+    /// The user dismissed the alert with this key (hidden for the watchdog's snooze time).
+    pub fn dismiss_alert(&self, key: &str) {
+        if let Ok(mut wd) = self.watch.lock() {
+            wd.dismiss(key, now_ms());
+        }
+    }
+
+    /// Never alert about this process image again (memory only).
+    pub fn ignore_process(&self, image: &str) {
+        if let Ok(mut wd) = self.watch.lock() {
+            wd.ignore_process(image);
         }
     }
 
@@ -244,6 +549,8 @@ fn empty(etw: EtwState) -> Snapshot {
         lost_events: 0,
         unnamed_events: 0,
         unmapped_events: 0,
+        alerts: Vec::new(),
+        new_alerts: Vec::new(),
     }
 }
 
@@ -382,7 +689,7 @@ impl Demo {
     }
 
     fn second(&mut self, sec: u64) {
-        let table: [(u32, &str, u32, &str, IoKind, u64); 8] = [
+        let table: [(u32, &str, u32, &str, IoKind, u64); 9] = [
             (
                 0,
                 "chrome.exe",
@@ -398,6 +705,14 @@ impl Demo {
                 r"C:\ProgramData\Microsoft\Windows\wer.db",
                 IoKind::Write,
                 200_000,
+            ),
+            (
+                0,
+                "svchost.exe",
+                DEMO_SVCHOST_PID,
+                r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe",
+                IoKind::Read,
+                5 * 1024 * 1024,
             ),
             (
                 0,
@@ -509,6 +824,368 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_local_drive_paths_are_local() {
+        assert!(is_local_drive_path(r"C:\Windows\x.exe"));
+        assert!(is_local_drive_path(r"d:\a"));
+        assert!(!is_local_drive_path(r"\\server\share\x.exe"));
+        assert!(!is_local_drive_path(r"\\?\UNC\server\share\x"));
+        assert!(!is_local_drive_path(r"\\?\C:\x"));
+        assert!(!is_local_drive_path("C:x"));
+        assert!(!is_local_drive_path("C:"));
+        assert!(!is_local_drive_path("1:\\x"));
+        assert!(!is_local_drive_path("relative\\x"));
+        assert!(!is_local_drive_path(""));
+    }
+
+    #[test]
+    fn size_book_refuses_non_local_paths_and_never_queues_them() {
+        let mut b = SizeBook::default();
+        assert_eq!(b.lookup(r"\\nas\share\f.bin", 0), None);
+        assert_eq!(b.lookup(r"\\?\UNC\nas\share\f.bin", 0), None);
+        assert!(b.pending.is_empty());
+        assert_eq!(b.cache.len(), 0);
+    }
+
+    #[test]
+    fn size_book_miss_queues_once_and_never_blocks() {
+        let mut b = SizeBook::default();
+        assert_eq!(b.lookup(r"C:\a", 0), None);
+        assert_eq!(b.lookup(r"C:\a", 1), None);
+        assert_eq!(b.lookup(r"C:\b", 1), None);
+        assert_eq!(b.take_pending(), [r"C:\a", r"C:\b"]);
+        assert!(b.take_pending().is_empty());
+    }
+
+    #[test]
+    fn size_book_pending_queue_is_bounded() {
+        let mut b = SizeBook::default();
+        for i in 0..(SIZE_PENDING_MAX + 50) {
+            b.lookup(&format!(r"C:\f{i}"), 0);
+        }
+        assert_eq!(b.pending.len(), SIZE_PENDING_MAX);
+    }
+
+    #[test]
+    fn resolve_pending_fills_the_cache_and_skips_non_fixed_drives() {
+        let book = Mutex::new(SizeBook::default());
+        for p in [r"C:\a", r"Z:\net", r"C:\gone"] {
+            book.lock().unwrap().lookup(p, 100);
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        resolve_pending(&book, 100, &|p| p.starts_with("C:"), &|p| {
+            asked.borrow_mut().push(p.to_string());
+            (p == r"C:\a").then_some(64)
+        });
+        // the network drive was never asked about
+        assert_eq!(*asked.borrow(), [r"C:\a", r"C:\gone"]);
+        let mut b = book.lock().unwrap();
+        assert_eq!(b.lookup(r"C:\a", 101), Some(64));
+        assert_eq!(b.lookup(r"Z:\net", 101), None);
+        assert_eq!(b.lookup(r"C:\gone", 101), None);
+        // all three are now answered from the cache: nothing is queued again
+        assert!(b.pending.is_empty());
+    }
+
+    #[test]
+    fn resolve_pending_runs_the_blocking_calls_without_the_book_lock() {
+        let book = Mutex::new(SizeBook::default());
+        book.lock().unwrap().lookup(r"C:\a", 0);
+        resolve_pending(&book, 0, &|_| true, &|_| {
+            assert!(book.try_lock().is_ok(), "lock held during a blocking call");
+            Some(1)
+        });
+        assert_eq!(book.lock().unwrap().lookup(r"C:\a", 1), Some(1));
+    }
+
+    #[test]
+    fn size_cache_hits_expire_with_the_injected_clock_and_cache_none() {
+        let mut c = FileSizeCache::default();
+        assert_eq!(c.peek(r"C:\a", 0), None);
+        c.insert(r"C:\a", 1_000, Some(7));
+        assert_eq!(
+            c.peek(r"C:\a", 1_000 + SIZE_CACHE_TTL_MS - 1),
+            Some(Some(7))
+        );
+        assert_eq!(c.peek(r"C:\a", 1_000 + SIZE_CACHE_TTL_MS), None);
+        // unknown is cached too
+        c.insert(r"C:\gone", 0, None);
+        assert_eq!(c.peek(r"C:\gone", 10), Some(None));
+    }
+
+    #[test]
+    fn size_cache_is_bounded_and_prefers_dropping_expired_then_oldest() {
+        let mut c = FileSizeCache::default();
+        for i in 0..SIZE_CACHE_MAX {
+            c.insert(&format!(r"C:\f{i}"), i as u64, Some(1));
+        }
+        assert_eq!(c.len(), SIZE_CACHE_MAX);
+        // all fresh: the oldest (f0) goes, size stays at the bound
+        c.insert(r"C:\new", 5_000, Some(2));
+        assert_eq!(c.len(), SIZE_CACHE_MAX);
+        assert_eq!(c.peek(r"C:\f0", 5_001), None, "oldest entry was evicted");
+        assert_eq!(c.peek(r"C:\f1", 5_001), Some(Some(1)));
+        // far in the future everything is expired: they are purged in one go
+        c.insert(r"C:\late", 10 * SIZE_CACHE_TTL_MS, Some(3));
+        assert_eq!(c.len(), 1);
+        // many more inserts than the bound never grow it
+        for i in 0..(3 * SIZE_CACHE_MAX) {
+            c.insert(&format!(r"C:\g{i}"), 11 * SIZE_CACHE_TTL_MS, None);
+            assert!(c.len() <= SIZE_CACHE_MAX);
+        }
+    }
+
+    #[test]
+    fn garbage_is_not_a_fixed_drive() {
+        assert!(!is_fixed_drive(""));
+        assert!(!is_fixed_drive(r"\\nas\share"));
+        assert!(!is_fixed_drive(r"1:\x"));
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        observed: Vec<u64>,
+        sized: Option<Option<u64>>,
+        new: Vec<Alert>,
+        active: Vec<Alert>,
+    }
+
+    impl AlertEngine for Fake {
+        fn observe(
+            &mut self,
+            now_ms: u64,
+            _agg: &Aggregator,
+            labeler: &dyn ProcessLabeler,
+            file_size: &dyn Fn(&str) -> Option<u64>,
+        ) {
+            self.observed.push(now_ms);
+            assert_eq!(
+                labeler.label(4360, "svchost.exe").as_deref(),
+                Some("camsvc")
+            );
+            self.sized = Some(file_size(r"\\nas\share\x"));
+        }
+        fn alerts(&self) -> Vec<Alert> {
+            self.active.clone()
+        }
+        fn take_new(&mut self) -> Vec<Alert> {
+            std::mem::take(&mut self.new)
+        }
+        fn dismiss(&mut self, _key: &str, _now_ms: u64) {}
+        fn ignore_process(&mut self, _image: &str) {}
+    }
+
+    fn an_alert() -> Alert {
+        Alert {
+            key: "k".into(),
+            severity: diskwatch_core::report::Severity::Warning,
+            code: "sustained_io",
+            disk: 0,
+            process: "svchost.exe".into(),
+            pid: 4360,
+            label: None,
+            file: None,
+            title: "t".into(),
+            detail: "d".into(),
+            suggestion: None,
+            first_seen_ms: 0,
+            last_seen_ms: 0,
+        }
+    }
+
+    #[test]
+    fn tick_observes_once_with_the_given_clock_and_returns_both_lists() {
+        let agg = Aggregator::new(Config::default());
+        let mut f = Fake {
+            new: vec![an_alert()],
+            active: vec![an_alert()],
+            ..Fake::default()
+        };
+        let (active, new) = tick_watchdog(&mut f, 123_456, &agg, &DemoLabeler, &|_| None);
+        assert_eq!(f.observed, vec![123_456]);
+        assert_eq!((active.len(), new.len()), (1, 1));
+        // the size closure given to the engine is the caller's
+        assert_eq!(f.sized, Some(None));
+        // new alerts are taken once
+        let (_, new2) = tick_watchdog(&mut f, 124_456, &agg, &DemoLabeler, &|_| None);
+        assert!(new2.is_empty());
+        assert_eq!(f.observed, vec![123_456, 124_456]);
+    }
+
+    #[test]
+    fn demo_labeler_only_knows_the_demo_service_host() {
+        assert_eq!(
+            DemoLabeler.label(4360, "svchost.exe").as_deref(),
+            Some("camsvc")
+        );
+        assert_eq!(DemoLabeler.label(1040, "svchost.exe"), None);
+    }
+
+    #[test]
+    fn demo_config_is_short_and_sensitive() {
+        let c = demo_watch_config();
+        assert_eq!(c.window_secs, 60);
+        assert_eq!(c.sustained_warn_bps, 1024.0 * 1024.0);
+        assert_eq!(c.repeat_read_bytes, 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn demo_reads_the_warp_executable_through_svchost_at_a_few_mib_per_second() {
+        let mut d = Demo::new();
+        let now = 10_000_000;
+        d.step(now);
+        let files = d
+            .agg
+            .top_files(0, now, 30, SortBy::Bytes, 50, &Filter::default());
+        let warp = files
+            .iter()
+            .find(|f| f.path.ends_with("warp-svc.exe"))
+            .expect("demo warp-svc.exe row");
+        let per_sec = warp.counters.read_bytes / 30;
+        assert!(
+            (2_000_000..12_000_000).contains(&per_sec),
+            "{per_sec} bytes/s"
+        );
+        let procs = d
+            .agg
+            .top_processes(0, now, 30, SortBy::Bytes, 50, &Filter::default());
+        assert!(procs
+            .iter()
+            .any(|p| p.pid == 4360 && &*p.process == "svchost.exe"));
+    }
+
+    /// Everything a `Rec` engine saw, shared with the test.
+    #[derive(Default)]
+    struct Seen {
+        observed: Vec<u64>,
+        config: Option<WatchConfig>,
+        camsvc_label: Option<Option<String>>,
+        unc_size: Option<Option<u64>>,
+        local_size: Option<Option<u64>>,
+        dismissed: Vec<(String, u64)>,
+        ignored: Vec<String>,
+        alerts: Vec<Alert>,
+        taken: usize,
+    }
+
+    struct Rec {
+        seen: Arc<Mutex<Seen>>,
+        probe: String,
+    }
+
+    impl AlertEngine for Rec {
+        fn observe(
+            &mut self,
+            now_ms: u64,
+            _agg: &Aggregator,
+            labeler: &dyn ProcessLabeler,
+            file_size: &dyn Fn(&str) -> Option<u64>,
+        ) {
+            let mut s = self.seen.lock().unwrap();
+            s.observed.push(now_ms);
+            s.camsvc_label = Some(labeler.label(DEMO_SVCHOST_PID, "svchost.exe"));
+            s.unc_size = Some(file_size(r"\\nas\share\x"));
+            s.local_size = Some(file_size(&self.probe));
+        }
+        fn alerts(&self) -> Vec<Alert> {
+            self.seen.lock().unwrap().alerts.clone()
+        }
+        fn take_new(&mut self) -> Vec<Alert> {
+            let mut s = self.seen.lock().unwrap();
+            s.taken += 1;
+            s.alerts.clone()
+        }
+        fn dismiss(&mut self, key: &str, now_ms: u64) {
+            self.seen
+                .lock()
+                .unwrap()
+                .dismissed
+                .push((key.to_string(), now_ms));
+        }
+        fn ignore_process(&mut self, image: &str) {
+            self.seen.lock().unwrap().ignored.push(image.to_string());
+        }
+    }
+
+    fn rec_source(probe: &str) -> (Source, Arc<Mutex<Seen>>) {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (s2, probe) = (Arc::clone(&seen), probe.to_string());
+        let src = Source::demo(move |c| {
+            s2.lock().unwrap().config = Some(c);
+            Box::new(Rec { seen: s2, probe })
+        });
+        (src, seen)
+    }
+
+    #[test]
+    fn demo_source_uses_the_demo_config_and_labeler_and_passes_the_clock() {
+        let (src, seen) = rec_source(r"C:\nope");
+        let snap = src.snapshot_at(5, 10_000_000);
+        assert_eq!(snap.disks.len(), 3);
+        let s = seen.lock().unwrap();
+        assert_eq!(s.observed, [10_000_000]);
+        let c = s.config.as_ref().expect("config");
+        let d = demo_watch_config();
+        assert_eq!(c.window_secs, d.window_secs);
+        assert_eq!(c.sustained_warn_bps, d.sustained_warn_bps);
+        assert_eq!(c.repeat_read_bytes, d.repeat_read_bytes);
+        assert_eq!(s.camsvc_label, Some(Some("camsvc".to_string())));
+    }
+
+    #[test]
+    fn tick_returns_the_engine_lists_in_the_snapshot() {
+        let (src, seen) = rec_source(r"C:\nope");
+        seen.lock().unwrap().alerts = vec![an_alert()];
+        let snap = src.snapshot_at(5, 10_000_000);
+        assert_eq!(snap.alerts.len(), 1);
+        assert_eq!(snap.new_alerts.len(), 1);
+    }
+
+    #[test]
+    fn readonly_snapshot_reads_alerts_without_ticking_or_consuming() {
+        let (src, seen) = rec_source(r"C:\nope");
+        seen.lock().unwrap().alerts = vec![an_alert()];
+        let snap = src.snapshot_readonly(5);
+        assert_eq!(snap.disks.len(), 3);
+        assert_eq!(snap.alerts.len(), 1);
+        assert!(snap.new_alerts.is_empty());
+        assert_eq!(src.alerts_now().len(), 1);
+        let s = seen.lock().unwrap();
+        assert!(s.observed.is_empty(), "the watchdog was ticked");
+        assert_eq!(s.taken, 0, "new alerts were consumed");
+        assert_eq!(src.etw_state(), EtwState::Demo);
+    }
+
+    #[test]
+    fn size_closure_is_cache_only_and_refuses_unc() {
+        // A real file: the closure must NOT read it on the calling thread.
+        let path = std::env::temp_dir().join(format!("dw-gui-size-{}.bin", std::process::id()));
+        std::fs::write(&path, [0u8; 123]).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let (src, seen) = rec_source(&p);
+        src.snapshot_at(5, 10_000_000);
+        let _ = std::fs::remove_file(&path);
+        let s = seen.lock().unwrap();
+        assert_eq!(s.unc_size, Some(None));
+        assert_eq!(s.local_size, Some(None), "metadata was read on the tick");
+        let b = src.sizes.lock().unwrap();
+        assert_eq!(b.pending, [p], "the miss is queued for the worker");
+    }
+
+    #[test]
+    fn dismiss_and_ignore_reach_the_engine_with_their_arguments() {
+        let (src, seen) = rec_source(r"C:\nope");
+        let before = now_ms();
+        src.dismiss_alert("sustained:4360");
+        src.ignore_process("backup.exe");
+        let after = now_ms();
+        let s = seen.lock().unwrap();
+        assert_eq!(s.dismissed.len(), 1);
+        assert_eq!(s.dismissed[0].0, "sustained:4360");
+        assert!((before..=after).contains(&s.dismissed[0].1));
+        assert_eq!(s.ignored, ["backup.exe"]);
+    }
+
+    #[test]
     fn demo_fills_three_separate_disks() {
         let mut d = Demo::new();
         let now = 10_000_000;
@@ -534,5 +1211,35 @@ mod tests {
         let before = d.agg.disk_totals(0, now, 60).counters;
         d.step(now);
         assert_eq!(d.agg.disk_totals(0, now, 60).counters, before);
+    }
+
+    /// The REAL watchdog on the demo data: the camsvc-style situation (svchost.exe reading one
+    /// 64 MB executable at ~5 MiB/s) must raise an alert within two minutes, with the service name.
+    #[test]
+    fn demo_data_raises_the_camsvc_alert_with_the_real_watchdog() {
+        let mut demo = Demo::new();
+        let mut wd = Watchdog::new(demo_watch_config());
+        let start_ms: u64 = 10_000_000_000;
+        let mut first: Option<(u64, Vec<Alert>)> = None;
+        for t in 0..150u64 {
+            let now = start_ms + t * 1000;
+            demo.step(now);
+            let (_active, new) = tick_watchdog(&mut wd, now, &demo.agg, &DemoLabeler, &|_| None);
+            if first.is_none() && !new.is_empty() {
+                first = Some((t, new));
+            }
+        }
+        let (t, new) = first.expect("no alert in 150 simulated seconds");
+        assert!(t <= 120, "first alert only after {t} s");
+        assert!(
+            new.iter().any(|a| a.process == "svchost.exe"
+                && a.label.as_deref() == Some("camsvc")
+                && a.pid == 4360),
+            "alerts: {new:?}"
+        );
+        // and it stays one alert per situation, not one per second
+        let active = wd.alerts();
+        let svc = active.iter().filter(|a| a.process == "svchost.exe").count();
+        assert!((1..=2).contains(&svc), "svchost alerts: {svc}");
     }
 }

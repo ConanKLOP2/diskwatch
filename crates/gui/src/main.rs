@@ -2,7 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai_panel;
+mod alerts;
 mod app;
+mod bridge_panel;
 mod elevate;
 mod findings;
 mod i18n;

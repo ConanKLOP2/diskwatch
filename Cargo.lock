@@ -1083,6 +1083,7 @@ dependencies = [
  "ctrlc",
  "diskwatch-core",
  "diskwatch-etw",
+ "diskwatch-ipc",
  "diskwatch-mcp",
  "diskwatch-pdh",
  "ratatui",
@@ -1119,10 +1120,20 @@ dependencies = [
  "diskwatch-ai",
  "diskwatch-core",
  "diskwatch-etw",
+ "diskwatch-ipc",
  "diskwatch-pdh",
  "eframe",
  "egui_dock",
  "egui_extras",
+ "windows 0.61.3",
+]
+
+[[package]]
+name = "diskwatch-ipc"
+version = "0.1.0"
+dependencies = [
+ "diskwatch-core",
+ "serde_json",
  "windows 0.61.3",
 ]
 

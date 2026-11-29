@@ -6,6 +6,7 @@ use diskwatch_core::model::Counters;
 use diskwatch_core::report::{
     analyze, redact, DiskReport, PathDetail, Redaction, Report, Severity,
 };
+use diskwatch_core::watch::Alert;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
@@ -56,7 +57,8 @@ pub(crate) fn definitions() -> Value {
             "name": "get_status",
             "description": "Overall state of the diskwatch data source: whether per-process and \
     per-file data (ETW, needs administrator rights) is available, how many disks are seen, counts of \
-    events the collector lost or could not attribute, and which privacy options the user granted. \
+    events the collector lost or could not attribute, how many watchdog alerts are active \
+    (active_alerts; details in get_alerts), and which privacy options the user granted. \
     Call this first.",
             "inputSchema": schema(json!({}), &[])
         },
@@ -121,6 +123,19 @@ pub(crate) fn definitions() -> Value {
     severity, disk (null for machine-wide), a stable code, a title and a detail text. Start here \
     to learn what deserves attention. Works without administrator rights, with fewer findings.",
             "inputSchema": schema(json!({"window_secs": window_prop("the analysis")}), &[])
+        },
+        {
+            "name": "get_alerts",
+            "description": "Long-term watchdog alerts: I/O that looks harmless second by second \
+    but is wrong over minutes (a process or service that keeps reading or writing for a long time, \
+    or re-reads the same file again and again). Per alert: severity, code (`sustained_io` or \
+    `repeated_read`), disk, title, detail, suggestion (advice text, null when none), process, pid, \
+    label (the Windows services a shared host such as svchost.exe runs, null when unknown), file \
+    (for repeated_read), first_seen_ms / last_seen_ms (milliseconds timestamps) and duration_secs. \
+    `watching` tells whether the watchdog is running (it needs ETW, i.e. administrator rights). \
+    Process names, labels and file names follow the user's privacy options; with hidden process \
+    names the text fields are generic. An empty list means nothing suspicious right now.",
+            "inputSchema": schema(json!({}), &[])
         }
     ])
 }
@@ -514,6 +529,10 @@ pub(crate) fn call(
             )?;
             Ok(find_anomalies(src, options, w))
         }
+        "get_alerts" => {
+            reject_unknown(args, &[])?;
+            Ok(get_alerts(src, options))
+        }
         _ => Err(RpcError::invalid_params(format!("unknown tool: {name}"))),
     }
 }
@@ -527,6 +546,7 @@ fn get_status(src: &dyn ReportSource, options: &ServerOptions) -> Value {
     m.insert("lost_events".into(), json!(report.lost_events));
     m.insert("unnamed_events".into(), json!(report.unnamed_events));
     m.insert("unmapped_events".into(), json!(report.unmapped_events));
+    m.insert("active_alerts".into(), json!(src.alerts().len()));
     m.insert(
         "privacy".into(),
         json!({"full_paths_allowed": options.allow_full_paths,
@@ -707,4 +727,132 @@ fn find_anomalies(src: &dyn ReportSource, options: &ServerOptions, window: u64) 
     );
     m.insert("findings".into(), Value::Array(findings));
     finish(m, "findings", MAX_TOOL_OUTPUT_BYTES)
+}
+
+// ---------------------------------------------------------------- alerts
+
+/// `C:\dir\Movie.MKV` -> `C:\*.mkv`; anything without a drive letter -> `*`. The result is
+/// passed through `guard_extension_path` before it leaves the server.
+fn extension_of(path: &str) -> String {
+    let b = path.as_bytes();
+    if !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+        return "*".to_string();
+    }
+    let drive = b[0].to_ascii_uppercase() as char;
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("");
+    let ext = match name.rfind('.') {
+        Some(i) if i > 0 => name.get(i.saturating_add(1)..).unwrap_or(""),
+        _ => "",
+    };
+    if !ext.is_empty()
+        && ext.len() <= MAX_EXTENSION_LEN
+        && ext.bytes().all(|c| c.is_ascii_alphanumeric())
+    {
+        format!("{drive}:\\*.{}", ext.to_ascii_lowercase())
+    } else {
+        format!("{drive}:\\*")
+    }
+}
+
+/// Numbers strings `process-1`, `process-2`... by first appearance; the same text always gets
+/// the same number.
+#[derive(Default)]
+struct Aliases(Vec<String>);
+
+impl Aliases {
+    fn get(&mut self, text: &str) -> String {
+        let idx = match self.0.iter().position(|n| n == text) {
+            Some(i) => i,
+            None => {
+                self.0.push(text.to_string());
+                self.0.len().saturating_sub(1)
+            }
+        };
+        format!("process-{}", idx.saturating_add(1))
+    }
+}
+
+fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Value {
+    let names_visible = options.process_names;
+    let file = a.file.as_deref().map(|f| {
+        if options.allow_full_paths {
+            f.to_string()
+        } else {
+            guard_extension_path(&extension_of(f))
+        }
+    });
+    // The original title/detail/suggestion embed names and paths. They are used as they are only
+    // when nothing in them is hidden; otherwise they are built again from the structured fields.
+    let text_is_safe = names_visible && (a.file.is_none() || options.allow_full_paths);
+    let duration_secs = a.last_seen_ms.saturating_sub(a.first_seen_ms) / 1000;
+    let (process, pid, label) = if names_visible {
+        (a.process.clone(), a.pid, a.label.clone())
+    } else {
+        (
+            aliases.get(&a.process),
+            0,
+            a.label.as_deref().map(|l| aliases.get(l)),
+        )
+    };
+    let (title, detail, suggestion) = if text_is_safe {
+        (a.title.clone(), a.detail.clone(), a.suggestion.clone())
+    } else {
+        let who = match &label {
+            Some(l) => format!("{process} ({l})"),
+            None => process.clone(),
+        };
+        let (title, tail) = match (a.code, &file) {
+            ("repeated_read", Some(f)) => (
+                format!("{who} keeps re-reading {f} on disk {}", a.disk),
+                "The same file was read again and again.",
+            ),
+            ("repeated_read", None) => (
+                format!("{who} keeps re-reading a file on disk {}", a.disk),
+                "The same file was read again and again.",
+            ),
+            _ => (
+                format!("{who} has kept disk {} busy for a long time", a.disk),
+                "The disk activity did not stop.",
+            ),
+        };
+        (
+            title,
+            format!("{tail} It has lasted {duration_secs} s so far."),
+            None,
+        )
+    };
+    json!({
+        "severity": severity_name(a.severity),
+        "code": a.code,
+        "disk": a.disk,
+        "title": title,
+        "detail": detail,
+        "suggestion": suggestion,
+        "process": process,
+        "pid": pid,
+        "label": label,
+        "file": file,
+        "first_seen_ms": a.first_seen_ms,
+        "last_seen_ms": a.last_seen_ms,
+        "duration_secs": duration_secs,
+    })
+}
+
+fn get_alerts(src: &dyn ReportSource, options: &ServerOptions) -> Value {
+    let alerts = src.alerts();
+    // The watchdog is fed by ETW, so it runs exactly when ETW does.
+    let watching = src.report(DEFAULT_WINDOW_SECS).etw_available;
+    let mut aliases = Aliases::default();
+    let items: Vec<Value> = alerts
+        .iter()
+        .map(|a| alert_json(a, options, &mut aliases))
+        .collect();
+    let mut m = Map::new();
+    m.insert("count".into(), json!(items.len()));
+    m.insert("watching".into(), json!(watching));
+    if !watching {
+        m.insert("note".into(), json!(ETW_NOTE));
+    }
+    m.insert("alerts".into(), Value::Array(items));
+    finish(m, "alerts", MAX_TOOL_OUTPUT_BYTES)
 }

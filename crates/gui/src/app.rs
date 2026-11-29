@@ -2,6 +2,10 @@
 //! rearrange freely (drag tabs to split, move, group or float them; `+` adds panels).
 
 use crate::ai_panel::AiState;
+use crate::alerts::{
+    alert_view, alerts_section_ui, apply_alert_actions, banner_model, banner_ui, AlertAction,
+};
+use crate::bridge_panel::{bridge_ui, real_start, BridgeState, BridgeStatus};
 use crate::elevate::relaunch_as_admin;
 use crate::findings::findings_ui;
 use crate::i18n::{t, Lang, Text};
@@ -13,12 +17,14 @@ use crate::report_build::build_report;
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source, HISTORY_SECS};
 use diskwatch::render::human_bytes;
 use diskwatch_core::report::analyze;
+use diskwatch_core::watch::Alert;
 use eframe::egui::{
     self, Color32, RichText, Sense, Shape, Stroke, Ui, ViewportBuilder, ViewportId,
 };
 use egui_dock::{DockArea, DockState, NodeIndex, Style, SurfaceIndex, TabViewer};
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 const READ_COLOR: Color32 = Color32::from_rgb(60, 200, 90);
@@ -68,6 +74,26 @@ pub enum Pane {
     Findings,
     /// Opt-in AI analysis (never part of a preset).
     Ai,
+    /// Opt-in MCP bridge to the unprivileged `diskwatch mcp` (never part of a preset).
+    Bridge,
+}
+
+/// The panes of the "+" menu that do not belong to one disk, with their titles.
+pub const ADD_MENU: [(Text, Pane); 4] = [
+    (Text::PaneStorage, Pane::Storage),
+    (Text::PaneFindings, Pane::Findings),
+    (Text::PaneAi, Pane::Ai),
+    (Text::PaneBridge, Pane::Bridge),
+];
+
+/// The title text of a pane that does not belong to one disk.
+pub fn global_pane_text(pane: Pane) -> Option<Text> {
+    ADD_MENU.iter().find(|(_, p)| *p == pane).map(|(t, _)| *t)
+}
+
+/// Panes that keep state under a fixed id: they can be open only once.
+pub fn is_single_instance(pane: Pane) -> bool {
+    matches!(pane, Pane::Findings | Pane::Ai | Pane::Bridge)
 }
 
 /// Show `pane`: select its tab when it is already open, otherwise add it to the focused group.
@@ -161,7 +187,8 @@ impl Default for PanelState {
 }
 
 pub struct App {
-    source: Source,
+    /// Shared with the bridge's pipe threads (read-only accessors only).
+    source: Arc<Source>,
     snap: Snapshot,
     dock: DockState<Pane>,
     /// The dock is filled with the starting preset once the disks are known.
@@ -172,13 +199,20 @@ pub struct App {
     detached: Vec<u32>,
     lang: Lang,
     ai: AiState,
+    /// The MCP bridge: off at every start, never remembered.
+    bridge: BridgeState,
+    /// Global switch: when off, no banner, no alert list, no taskbar flash.
+    alerts_on: bool,
+    /// Ask the operating system to flash the taskbar on a new alert.
+    flash: bool,
 }
 
 impl App {
     pub fn new(demo: bool, preset: Preset, detached: Vec<u32>, lang: Lang) -> Self {
-        let source = Source::new(demo);
+        let source = Arc::new(Source::new(demo));
         let window = 5;
         let snap = source.snapshot(window);
+        let bridge = BridgeState::new(Arc::clone(&source) as _, real_start());
         Self {
             source,
             snap,
@@ -189,6 +223,9 @@ impl App {
             detached,
             lang,
             ai: AiState::default(),
+            bridge,
+            alerts_on: true,
+            flash: true,
         }
     }
 
@@ -200,7 +237,11 @@ impl App {
 /// What the dock needs to draw its tabs, plus what a tab may ask the app to do.
 struct Viewer<'a> {
     snap: &'a Snapshot,
+    /// Alerts the user may see (empty when the switch is off), most severe first.
+    alerts: &'a [Alert],
+    alert_actions: &'a mut Vec<AlertAction>,
     ai: &'a mut AiState,
+    bridge: &'a mut BridgeState,
     panels: &'a mut HashMap<u32, PanelState>,
     lang: Lang,
     window: u64,
@@ -228,9 +269,10 @@ impl TabViewer for Viewer<'_> {
             format!("Disk {d} {l}")
         };
         match *tab {
-            Pane::Storage => t(lang, Text::PaneStorage).into(),
-            Pane::Findings => t(lang, Text::PaneFindings).into(),
-            Pane::Ai => t(lang, Text::PaneAi).into(),
+            Pane::Storage | Pane::Findings | Pane::Ai | Pane::Bridge => {
+                let key = global_pane_text(*tab).unwrap_or(Text::PaneStorage);
+                t(lang, key).into()
+            }
             Pane::Disk(d) => label(d).into(),
             Pane::Graph(d) => format!("{} · {}", t(lang, Text::PaneGraph), label(d)).into(),
             Pane::Processes(d) => format!("{} · {}", t(lang, Text::PaneProcesses), label(d)).into(),
@@ -248,6 +290,7 @@ impl TabViewer for Viewer<'_> {
         let w = window.max(1) as f64;
         let Some(d) = (match *tab {
             Pane::Findings => {
+                alerts_section_ui(ui, lang, self.alerts, self.alert_actions);
                 let report = build_report(self.snap, window);
                 findings_ui(ui, lang, &analyze(&report), &self.snap.disks);
                 return;
@@ -255,6 +298,10 @@ impl TabViewer for Viewer<'_> {
             Pane::Ai => {
                 let (snap, window) = (self.snap, window);
                 self.ai.ui(ui, lang, &|| build_report(snap, window));
+                return;
+            }
+            Pane::Bridge => {
+                bridge_ui(ui, lang, self.bridge);
                 return;
             }
             Pane::Storage => None,
@@ -270,7 +317,7 @@ impl TabViewer for Viewer<'_> {
         let tables = self.snap.tables.get(&d);
         let st = self.panels.entry(d).or_default();
         match *tab {
-            Pane::Storage | Pane::Findings | Pane::Ai => {}
+            Pane::Storage | Pane::Findings | Pane::Ai | Pane::Bridge => {}
             Pane::Disk(_) => {
                 if disk_panel(
                     ui,
@@ -329,11 +376,7 @@ impl TabViewer for Viewer<'_> {
         ui.set_min_width(180.0);
         ui.label(RichText::new(t(lang, Text::AddPanel)).strong());
         ui.horizontal_wrapped(|ui| {
-            for (text, pane) in [
-                (Text::PaneStorage, Pane::Storage),
-                (Text::PaneFindings, Pane::Findings),
-                (Text::PaneAi, Pane::Ai),
-            ] {
+            for (text, pane) in ADD_MENU {
                 if ui.button(t(lang, text)).clicked() {
                     self.added.push((surface, node, pane));
                     ui.close_menu();
@@ -365,6 +408,19 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.snap = self.source.snapshot(self.window);
         ctx.request_repaint_after(Duration::from_millis(500));
+        let view = alert_view(
+            self.alerts_on,
+            self.flash,
+            &self.snap.alerts,
+            &self.snap.new_alerts,
+        );
+        let alerts = view.visible;
+        if view.flash {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+        let mut alert_actions = Vec::new();
 
         // Fill the dock with the starting preset as soon as the disks are known.
         if self.preset.is_some() && !self.snap.disks.is_empty() {
@@ -385,6 +441,11 @@ impl eframe::App for App {
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ui, ctx));
+        if let Some(b) = banner_model(&alerts) {
+            egui::TopBottomPanel::top("alert_banner").show(ctx, |ui| {
+                alert_actions.extend(banner_ui(ui, self.lang, &b));
+            });
+        }
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.snap.stats);
@@ -403,7 +464,10 @@ impl eframe::App for App {
         {
             let mut viewer = Viewer {
                 snap: &self.snap,
+                alerts: &alerts,
+                alert_actions: &mut alert_actions,
                 ai: &mut self.ai,
+                bridge: &mut self.bridge,
                 panels: &mut self.panels,
                 lang: self.lang,
                 window: self.window,
@@ -420,9 +484,18 @@ impl eframe::App for App {
         if restart && relaunch_as_admin() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        let source = &self.source;
+        let show_details = apply_alert_actions(
+            alert_actions,
+            &mut |key| source.dismiss_alert(key),
+            &mut |image| source.ignore_process(image),
+        );
+        if show_details {
+            focus_or_add(&mut self.dock, Pane::Findings);
+        }
         for (surface, node, pane) in added {
             // These two panes keep state under a fixed id: open each only once.
-            if matches!(pane, Pane::Findings | Pane::Ai) && self.dock.find_tab(&pane).is_some() {
+            if is_single_instance(pane) && self.dock.find_tab(&pane).is_some() {
                 focus_or_add(&mut self.dock, pane);
                 continue;
             }
@@ -497,6 +570,19 @@ impl App {
             if ui.button(t(self.lang, Text::PaneAi)).clicked() {
                 focus_or_add(&mut self.dock, Pane::Ai);
             }
+            let running = matches!(self.bridge.status(), BridgeStatus::Running(_));
+            if ui
+                .button(bridge_button_label(running, t(self.lang, Text::PaneBridge)))
+                .clicked()
+            {
+                focus_or_add(&mut self.dock, Pane::Bridge);
+            }
+            ui.separator();
+            ui.checkbox(&mut self.alerts_on, t(self.lang, Text::AlertsSwitch));
+            ui.add_enabled(
+                self.alerts_on,
+                egui::Checkbox::new(&mut self.flash, t(self.lang, Text::FlashTaskbar)),
+            );
             ui.separator();
             ui.label(t(self.lang, Text::AvgWindow));
             for w in WINDOWS {
@@ -542,6 +628,15 @@ impl App {
                 }
             }
         });
+    }
+}
+
+/// Top-bar label of the bridge button: a dot shows that the bridge is serving data.
+fn bridge_button_label(running: bool, name: &str) -> String {
+    if running {
+        format!("\u{25cf} {name}")
+    } else {
+        name.to_string()
     }
 }
 
@@ -1107,6 +1202,52 @@ mod tests {
                 assert_eq!(group, vec![Pane::Storage, Pane::Findings], "{kind:?}");
             }
         }
+    }
+
+    #[test]
+    fn bridge_pane_is_titled_in_the_plus_menu_and_never_a_preset() {
+        assert_eq!(global_pane_text(Pane::Bridge), Some(Text::PaneBridge));
+        assert!(ADD_MENU.contains(&(Text::PaneBridge, Pane::Bridge)));
+        assert_eq!(
+            ADD_MENU.iter().filter(|(_, p)| *p == Pane::Bridge).count(),
+            1
+        );
+        assert_eq!(global_pane_text(Pane::Disk(0)), None);
+        assert!(is_single_instance(Pane::Bridge));
+        assert!(!is_single_instance(Pane::Disk(0)));
+        for lang in [Lang::En, Lang::Vi, Lang::Zh, Lang::Ja] {
+            assert!(!t(lang, Text::PaneBridge).is_empty());
+        }
+        for kind in [Preset::Tabs, Preset::SideBySide, Preset::Monitor] {
+            for disks in [&[][..], &[7], &[0, 1, 2]] {
+                assert!(
+                    !panes(kind, disks).contains(&Pane::Bridge),
+                    "the bridge is never a preset pane ({kind:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_pane_has_its_own_id_and_opens_once() {
+        let id = |p: Pane| egui::Id::new(("pane", p));
+        for other in [Pane::Storage, Pane::Findings, Pane::Ai, Pane::Disk(0)] {
+            assert_ne!(id(Pane::Bridge), id(other));
+        }
+        let mut dock = DockState::new(vec![Pane::Storage]);
+        focus_or_add(&mut dock, Pane::Bridge);
+        focus_or_add(&mut dock, Pane::Bridge);
+        let n = dock
+            .iter_all_tabs()
+            .filter(|(_, p)| **p == Pane::Bridge)
+            .count();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn bridge_button_shows_a_dot_only_while_running() {
+        assert_eq!(bridge_button_label(false, "AI bridge"), "AI bridge");
+        assert_eq!(bridge_button_label(true, "AI bridge"), "\u{25cf} AI bridge");
     }
 
     #[test]

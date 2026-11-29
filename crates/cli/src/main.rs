@@ -36,6 +36,24 @@ enum Format {
     Json,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum MinSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+impl MinSeverity {
+    fn level(self) -> diskwatch_core::report::Severity {
+        use diskwatch_core::report::Severity;
+        match self {
+            MinSeverity::Info => Severity::Info,
+            MinSeverity::Warning => Severity::Warning,
+            MinSeverity::Critical => Severity::Critical,
+        }
+    }
+}
+
 #[derive(clap::Args)]
 struct Filters {
     /// Only processes whose name contains this text (case-insensitive)
@@ -74,7 +92,8 @@ enum Cmd {
         #[command(flatten)]
         filters: Filters,
     },
-    /// MCP server on stdin/stdout so an AI agent can query the disks (local only, no network)
+    /// MCP server on stdin/stdout so an AI agent can query the disks and the watchdog alerts
+    /// (local only, no network)
     Mcp {
         /// Let the agent ask for full file paths (default: only drive and extension)
         #[arg(long)]
@@ -82,6 +101,19 @@ enum Cmd {
         /// Replace process names by process-1, process-2...
         #[arg(long)]
         hide_process_names: bool,
+        /// Do not look for a running diskwatch app; collect locally only
+        #[arg(long)]
+        no_bridge: bool,
+    },
+    /// Long-term watchdog: print an alert when a process or service keeps reading or writing
+    /// for minutes, or re-reads the same file (needs an elevated terminal; Ctrl+C to stop)
+    Watch {
+        /// Stop after this many seconds (0 = until Ctrl+C)
+        #[arg(long, default_value_t = 0)]
+        duration: u64,
+        /// Only print alerts of at least this severity
+        #[arg(long, value_enum, default_value = "info")]
+        min_severity: MinSeverity,
     },
     /// Interactive terminal UI with one tab per disk (needs an elevated terminal)
     Tui,
@@ -136,10 +168,15 @@ fn run(cmd: Cmd) -> i32 {
     match cmd {
         Cmd::Disks => disks(),
         Cmd::Tui => tui(),
+        Cmd::Watch {
+            duration,
+            min_severity,
+        } => watch(duration, min_severity.level()),
         Cmd::Mcp {
             allow_full_paths,
             hide_process_names,
-        } => mcp(allow_full_paths, hide_process_names),
+            no_bridge,
+        } => mcp(allow_full_paths, hide_process_names, no_bridge),
         Cmd::Top {
             disk,
             by,
@@ -368,6 +405,63 @@ fn export(
     }
 }
 
+/// Seconds between the "still watching" lines on stderr.
+#[cfg(windows)]
+const WATCH_STATUS_SECS: u64 = 60;
+
+#[cfg(windows)]
+fn watch(duration: u64, min_severity: diskwatch_core::report::Severity) -> i32 {
+    use diskwatch::live::{now_ms, Live};
+    use diskwatch::monitor::{watch_tick, SizeCache};
+    use diskwatch::render::{alert_text, clock_utc};
+    use diskwatch_core::watch::{WatchConfig, Watchdog};
+    use diskwatch_etw::services::ServiceLabeler;
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    let stop = install_ctrlc();
+    let live = match Live::start(Config::default()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let mut watchdog = Watchdog::new(WatchConfig::default());
+    let labeler = ServiceLabeler::new();
+    let sizes = SizeCache::new();
+    let start = Instant::now();
+    let mut next_status = Duration::from_secs(WATCH_STATUS_SECS);
+    eprintln!("watching... (Ctrl+C to stop)");
+    while !stop.load(Ordering::SeqCst) {
+        watch_tick(&live, &mut watchdog, &labeler, &sizes);
+        for a in watchdog.take_new() {
+            if a.severity >= min_severity {
+                let mut out = std::io::stdout().lock();
+                let _ = write!(out, "{}", alert_text(&a, &clock_utc(now_ms())));
+                let _ = out.flush();
+            }
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= next_status {
+            eprintln!("watching... {} active alerts", watchdog.alerts().len());
+            next_status = next_status.saturating_add(Duration::from_secs(WATCH_STATUS_SECS));
+        }
+        if duration != 0 && elapsed >= Duration::from_secs(duration) {
+            break;
+        }
+        // One tick per second, in short steps so Ctrl+C is noticed quickly.
+        for _ in 0..10 {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    drop(live);
+    0
+}
+
 #[cfg(windows)]
 fn tui() -> i32 {
     use diskwatch::live::{disk_labels, Live};
@@ -392,11 +486,11 @@ fn tui() -> i32 {
 }
 
 #[cfg(windows)]
-fn mcp(allow_full_paths: bool, hide_process_names: bool) -> i32 {
-    use diskwatch::monitor::LiveSource;
+fn mcp(allow_full_paths: bool, hide_process_names: bool, no_bridge: bool) -> i32 {
+    use diskwatch::bridge_source::ChainSource;
     use diskwatch_mcp::{serve, ServerOptions};
     // stdout carries only protocol messages; anything human goes to stderr.
-    let source = LiveSource::start();
+    let source = ChainSource::new(!no_bridge);
     eprintln!(
         "diskwatch mcp: {}",
         diskwatch_mcp::ReportSource::status(&source)

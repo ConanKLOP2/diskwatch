@@ -5,6 +5,8 @@ pub mod export;
 pub mod render;
 
 #[cfg(windows)]
+pub mod bridge_source;
+#[cfg(windows)]
 pub mod live;
 #[cfg(windows)]
 pub mod monitor;

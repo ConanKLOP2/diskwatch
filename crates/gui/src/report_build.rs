@@ -118,6 +118,8 @@ mod tests {
             lost_events: 7,
             unnamed_events: 8,
             unmapped_events: 9,
+            alerts: Vec::new(),
+            new_alerts: Vec::new(),
         }
     }
 

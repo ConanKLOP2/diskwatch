@@ -37,9 +37,21 @@ Không có quyền Administrator thì cửa sổ vẫn hiện số liệu theo �
 
 Lọc: `--process <chữ>` và `--path <chữ>` (không phân biệt hoa thường).
 
+## Cảnh báo khi có chuyện bất thường kéo dài
+
+Có những chuyện chỉ thấy khi nhìn theo phút: một dịch vụ cứ đọc đi đọc lại một file, một process ghi liên tục. diskwatch theo dõi 5 phút gần nhất và cảnh báo:
+
+- **Dùng ổ đĩa liên tục** (`sustained_io`): trung bình từ 2 MiB/s (Warning) hoặc 20 MiB/s (Critical), hoạt động ít nhất 80% thời gian.
+- **Đọc lặp lại một file** (`repeated_read`): từ 256 MiB, và khi biết kích thước file thì từ 10 lần kích thước đó.
+- `svchost.exe` được gắn tên dịch vụ nó đang chạy, ví dụ `svchost.exe (camsvc)`, nên biết ngay thủ phạm.
+- Không báo trong 1 phút đầu; tự hết khi tình trạng chấm dứt; không báo lặp từng giây; "Dismiss" ẩn 1 giờ; "Ignore process" bỏ qua process đó (chỉ trong phiên chạy).
+- Mỗi cảnh báo có **gợi ý bằng chữ** (ví dụ `Restart-Service camsvc` chạy trong PowerShell Administrator) kèm nút Copy. **diskwatch không bao giờ tự chạy lệnh nào.**
+
+Hiện ở: dải cảnh báo trong giao diện (có thể nhấp nháy thanh taskbar, tắt được), mục Alerts của panel Findings, lệnh `diskwatch watch` (in từng cảnh báo mới ra màn hình, `--duration`, `--min-severity`), và công cụ MCP `get_alerts`. Cần quyền Administrator vì dùng dữ liệu process và file.
+
 ## Cho AI agent dùng (MCP)
 
-`diskwatch mcp` là một MCP server chạy qua stdin/stdout (không mở cổng mạng, không gửi gì ra ngoài). Agent của bạn (Claude Code, Claude Desktop...) hỏi được ổ nào đang bận, process và file nào đang dùng ổ đó, và các bất thường. Công cụ: `get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`.
+`diskwatch mcp` là một MCP server chạy qua stdin/stdout (không mở cổng mạng, không gửi gì ra ngoài). Agent của bạn (Claude Code, Claude Desktop...) hỏi được ổ nào đang bận, process và file nào đang dùng ổ đó, và các bất thường. Công cụ: `get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`.
 
 ```
 claude mcp add diskwatch -- C:\đường\dẫn\diskwatch.exe mcp
@@ -49,6 +61,7 @@ Hoặc trong file cấu hình MCP của agent: `{"mcpServers":{"diskwatch":{"com
 
 - Muốn có process và file thì tiến trình phải chạy bằng quyền Administrator (chạy agent hoặc terminal elevated). Không có quyền thì vẫn có số liệu theo ổ và `get_status` nói rõ lý do.
 - Mặc định agent chỉ thấy ổ đĩa và đuôi file (`C:\*.mkv`), không thấy tên file. `--allow-full-paths` cho phép đường dẫn đầy đủ; `--hide-process-names` đổi tên process thành `process-1`, `process-2`...
+- **Dùng dữ liệu của app đang chạy bằng quyền Administrator (cầu nối).** Agent thường khởi động `diskwatch mcp` không có quyền admin nên không thấy process/file. Trong giao diện (đang elevated), mở panel **MCP bridge** (nút trên thanh trên cùng) và tick "Allow AI agents to read disk data". Khi đó `diskwatch mcp` tự nối vào app qua một named pipe cục bộ và có đủ dữ liệu. **Tắt mặc định** ở mỗi lần mở app, không nhớ lại, không ghi ra đĩa. Bạn đặt **mức tối đa** (mặc định: không có tên file; có thể chọn đuôi file hoặc đường dẫn đầy đủ; bật/tắt tên process); app áp mức đó lên mọi câu trả lời nên agent không thể vượt. Lưu ý thật: khi bật, mọi tiến trình của cùng tài khoản Windows của bạn (kể cả agent) đọc được những gì mức đó cho phép. `--no-bridge` bỏ qua cầu nối.
 - Tên file và tên process có thể được agent gửi tiếp cho dịch vụ AI của nó: chỉ bật những tùy chọn đó khi bạn chấp nhận điều này.
 
 ## Phân tích bằng AI ngay trong ứng dụng

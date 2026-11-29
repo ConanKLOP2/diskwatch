@@ -17,3 +17,4 @@ diskwatch-etw = { path = "../etw" }
 diskwatch-pdh = { path = "../pdh" }
 ratatui = "0.30"
 diskwatch-mcp = { path = "../mcp" }
+diskwatch-ipc = { path = "../ipc" }
