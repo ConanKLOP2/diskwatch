@@ -898,3 +898,170 @@ fn key_normalization_trims_and_rejects_blank() {
     assert_eq!(normalize_key(Some("   \t".into())), None);
     assert_eq!(normalize_key(None), None);
 }
+
+// ---- mutation hardening ----
+
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn api_key_from_env_reads_trims_and_rejects_blank() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let name = "ANTHROPIC_API_KEY";
+    let saved = std::env::var_os(name);
+    std::env::remove_var(name);
+    assert_eq!(api_key_from_env(), None);
+    std::env::set_var(name, "");
+    assert_eq!(api_key_from_env(), None);
+    std::env::set_var(name, "   ");
+    assert_eq!(api_key_from_env(), None);
+    std::env::set_var(name, "  sk-ant-test-env-value \n");
+    assert_eq!(api_key_from_env().as_deref(), Some("sk-ant-test-env-value"));
+    match saved {
+        Some(v) => std::env::set_var(name, v),
+        None => std::env::remove_var(name),
+    }
+}
+
+#[test]
+fn disk_header_prints_exact_whole_byte_rates() {
+    let mut d = disk(0, 0, 0);
+    d.read_bps = 1234.9;
+    d.write_bps = 99.0;
+    let text = prompt::user_message(&report(vec![d]), &[]);
+    assert!(text.contains("read=1234 B/s write=99 B/s queue="), "{text}");
+    let mut d = disk(0, 0, 0);
+    d.read_bps = -5.0;
+    d.write_bps = 0.0;
+    let text = prompt::user_message(&report(vec![d]), &[]);
+    assert!(text.contains("read=0 B/s write=0 B/s queue="), "{text}");
+    let mut d = disk(0, 0, 0);
+    d.read_bps = 0.5;
+    d.write_bps = 1.0;
+    let text = prompt::user_message(&report(vec![d]), &[]);
+    assert!(text.contains("read=0 B/s write=1 B/s queue="), "{text}");
+}
+
+#[test]
+fn history_values_are_rendered_as_whole_numbers() {
+    let mut d = disk(0, 0, 0);
+    d.history = vec![(1500.7, 20.0), (-3.0, 0.0), (f64::NAN, 7.0)];
+    let text = prompt::user_message(&report(vec![d]), &[]);
+    assert!(
+        text.contains(
+            "history (3 points from 3 s, read/write B/s, oldest first): 1500/20 0/0 0/7\n"
+        ),
+        "{text}"
+    );
+}
+
+fn series(len: usize, wmul: f64) -> Vec<(f64, f64)> {
+    (0..len).map(|i| (i as f64, wmul * i as f64)).collect()
+}
+
+#[test]
+fn downsample_61_points_merges_only_the_last_two() {
+    let d = downsample(&series(61, 10.0));
+    assert_eq!(d.len(), 60);
+    for (i, p) in d.iter().enumerate().take(59) {
+        assert_eq!(*p, (i as f64, 10.0 * i as f64), "slice {i}");
+    }
+    assert_eq!(d[59], (59.5, 595.0));
+}
+
+#[test]
+fn downsample_120_points_averages_pairs() {
+    let d = downsample(&series(120, 10.0));
+    assert_eq!(d.len(), 60);
+    for (i, p) in d.iter().enumerate() {
+        let x = 2.0 * i as f64 + 0.5;
+        assert_eq!(*p, (x, 10.0 * x), "slice {i}");
+    }
+}
+
+#[test]
+fn downsample_90_points_uses_alternating_slice_sizes() {
+    let d = downsample(&series(90, 10.0));
+    assert_eq!(d.len(), 60);
+    for (i, p) in d.iter().enumerate() {
+        let x = 1.5 * i as f64;
+        assert_eq!(*p, (x, 10.0 * x), "slice {i}");
+    }
+}
+
+#[test]
+fn downsample_ignores_non_finite_values_in_both_columns() {
+    let mut h = series(120, 10.0);
+    h[0] = (f64::NAN, f64::INFINITY);
+    h[1] = (4.0, 6.0);
+    let d = downsample(&h);
+    assert_eq!(d[0], (2.0, 3.0));
+    assert_eq!(d[1], (2.5, 25.0));
+}
+
+#[test]
+fn empty_history_prints_no_history_line() {
+    let text = prompt::user_message(&report(vec![disk(0, 2, 0)]), &[]);
+    assert!(!text.contains("history"), "{text}");
+}
+
+#[test]
+fn dropping_history_keeps_whole_findings_and_prints_no_zero_omitted_note() {
+    let r = report(vec![disk(0, 0, 300)]);
+    let findings: Vec<Finding> = (0..3).map(finding).collect();
+    let full = prompt::user_message(&r, &findings);
+    assert!(full.contains("history ("));
+    let text = user_message_capped(&r, &findings, full.len() - 1);
+    assert!(!text.contains("history"), "{text}");
+    assert!(text.contains("== Disk 0 "), "{text}");
+    assert!(text.contains("Title 2"), "{text}");
+    assert!(!text.contains("omitted"), "{text}");
+    assert!(text.len() < full.len());
+}
+
+#[test]
+fn omitted_findings_are_counted_exactly() {
+    let r = report(vec![disk(0, 0, 0)]);
+    let findings: Vec<Finding> = (0..10).map(finding).collect();
+    let full = prompt::user_message(&r, &findings);
+    let one_line = full.lines().find(|l| l.contains("Title 0")).unwrap().len() + 1;
+    let text = user_message_capped(&r, &findings, full.len() - 3 * one_line);
+    let kept = text.lines().filter(|l| l.contains("Title ")).count();
+    assert!(kept > 0 && kept < 10, "{text}");
+    assert!(
+        text.contains(&format!(
+            "({} findings omitted to fit the size limit)",
+            10 - kept
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn omitted_disks_are_counted_exactly() {
+    let r = report(vec![disk(0, 0, 0), disk(1, 0, 0), disk(2, 0, 0)]);
+    let findings: Vec<Finding> = (0..5).map(finding).collect();
+    let without_findings = prompt::user_message(&r, &[]);
+    let text = user_message_capped(&r, &findings, without_findings.len() - 1);
+    assert!(text.contains("== Disk 0 "), "{text}");
+    assert!(text.contains("== Disk 1 "), "{text}");
+    assert!(!text.contains("== Disk 2 "), "{text}");
+    assert!(
+        text.contains("(1 disks omitted to fit the size limit)"),
+        "{text}"
+    );
+    assert!(!text.contains("Title"), "{text}");
+}
+
+#[test]
+fn tiny_cap_keeps_text_that_fits_exactly() {
+    let r = report(vec![]);
+    let full = prompt::user_message(&r, &[]);
+    let lines: Vec<&str> = full.lines().collect();
+    assert!(lines.len() >= 3, "{full}");
+    let cap = lines[0].len() + 1 + lines[1].len() + 1;
+    let text = user_message_capped(&r, &[], cap);
+    assert_eq!(text.len(), cap);
+    assert_eq!(text, format!("{}\n{}\n", lines[0], lines[1]));
+    let one = user_message_capped(&r, &[], lines[0].len() + 1);
+    assert_eq!(one, format!("{}\n", lines[0]));
+}
