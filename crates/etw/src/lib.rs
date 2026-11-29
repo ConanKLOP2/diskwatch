@@ -11,4 +11,6 @@ pub mod services;
 #[cfg(windows)]
 pub mod session;
 #[cfg(windows)]
+pub mod sessions;
+#[cfg(windows)]
 pub mod volumes;
