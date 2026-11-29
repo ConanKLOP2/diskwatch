@@ -71,6 +71,13 @@ Giao diện có hai panel (thêm bằng nút `+`, hoặc nút "AI analysis" trê
 - **Findings**: phát hiện bất thường ngay trên máy (Active time cao, hàng đợi dài, phản hồi chậm, sắp hết dung lượng, đột biến throughput, một process chiếm gần hết lưu lượng, file phản hồi chậm, dữ liệu bị mất). Không dùng mạng.
 - **AI analysis**: gửi báo cáo tóm tắt cho API của Anthropic để đánh giá toàn diện. **Tắt mặc định, chỉ chạy khi bạn tick đồng ý và bấm "Analyze now"** (hoặc bật tự động, tối thiểu 5 phút một lần). Khóa API chỉ nằm trong bộ nhớ (có nút "Use ANTHROPIC_API_KEY" và "Forget key"), không ghi ra đĩa. Mặc định không gửi tên file; nút "Preview" hiện đúng nội dung sẽ gửi. Chỉ dùng https. Bạn chịu chi phí gọi API.
 
+Kiểm tra khóa API (không gửi dữ liệu thật nào của máy bạn, chỉ một báo cáo tự bịa):
+
+```
+$env:ANTHROPIC_API_KEY = "sk-ant-..."
+cargo run -p diskwatch-ai --example check
+```
+
 ## Quyền riêng tư
 Tên file cho biết bạn đang làm gì, nên dữ liệu chỉ nằm trong bộ nhớ. diskwatch không ghi gì ra đĩa trừ khi bạn dùng `--output`, không dùng mạng trừ khi bạn tự bật phân tích AI (xem trên), và luôn dừng/xóa phiên ETW (`diskwatch-kernel-file`) khi thoát; phiên cũ còn sót do sự cố sẽ được dọn ở lần chạy sau.
 

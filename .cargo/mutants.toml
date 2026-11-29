@@ -11,4 +11,31 @@ exclude_re = [
   'space\.rs:10:51',
   # `x < requested` vs `x <= requested` in actual_bytes: x == requested gives the same size.
   'decode\.rs:243:26',
+
+  # --- watchdog (core/src/watch.rs) ---
+  # observe(): the guard `target <= last` -> false: the fall-through arm yields an empty range.
+  'watch\.rs:234:27',
+  # ingest(): `>` -> `==` / `<` on the heaviest-row comparison of PROCESS series: rows arrive
+  # sorted by bytes descending, so the first row already holds the heaviest pid.
+  'watch\.rs:275:26: replace > with (==|<) in',
+  # evict_and_cap(): `len > cap` -> `>=`: at len == cap nothing is removed, only a sort is wasted.
+  'watch\.rs:349:26',
+
+  # --- report rules (core/src/report.rs) ---
+  # dominant(): a tie for the maximum would need two processes that each hold >= 80%.
+  'report\.rs:236:31',
+  # analyze_disk(): total == 0 gives no severity either way (free*100 is never < 0).
+  'report\.rs:331:18',
+
+  # --- MCP (mcp/src/lib.rs) ---
+  # ReportSource::alerts default `Vec::new()` -> `vec![]` is the same empty vector.
+  'lib\.rs:53:9: replace ReportSource::alerts -> Vec<diskwatch_core::watch::Alert> with vec!\[\]',
+
+  # --- AI prompt (ai/src/prompt.rs) ---
+  # bps(): `>` -> `>=` differ only at 0.0 and both branches give 0.
+  'prompt\.rs:80:27: replace > with >= in bps',
+  # render(): `>` -> `>=`: the extra "(0 disks omitted)" line is the first one the truncation removes.
+  'prompt\.rs:247:27: replace > with >= in render',
+  # user_message_capped(): the `if` only guards a loop with the same condition.
+  'prompt\.rs:339:19: replace > with >= in user_message_capped',
 ]
