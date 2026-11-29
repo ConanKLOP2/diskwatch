@@ -1003,8 +1003,19 @@ mod pipe {
         )
     }
 
+    /// Connect, retrying for a while: the server recycles a finished connection's pipe instance
+    /// in the background, and on a loaded (CI) machine that can take longer than the client's
+    /// own short busy-retry. The product behaviour (a bounded wait, then `None`) is tested
+    /// separately.
     fn client(r: &Rig) -> BridgeClient {
-        BridgeClient::connect_named(&r.name, false).expect("connect")
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(c) = BridgeClient::connect_named(&r.name, false) {
+                return c;
+            }
+            assert!(Instant::now() < end, "could not connect within 15 s");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// A bare connection speaking lines, to send what a well-behaved client never would.
