@@ -1,5 +1,7 @@
 //! The named-pipe server: one accept thread, one thread per connection, at most `MAX_CONNS`
-//! connections (and pipe instances) at a time.
+//! connections at a time. The pipe allows one instance more than that: the spare one is always
+//! listening, and a client that lands on it while all slots are taken gets a "too many
+//! connections" error line.
 
 use super::io::{connect, new_event, raw, set_event, write_all, IoEnd, LineReader, ReadErr};
 use super::sec::PipeSecurity;
@@ -23,9 +25,11 @@ use windows::Win32::System::Pipes::{
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 
-/// Most simultaneous connections, and the `nMaxInstances` of the pipe. With every instance in
-/// use the OS itself answers `ERROR_PIPE_BUSY` to further clients: no thread, no buffer.
+/// Most simultaneous connections served.
 pub(crate) const MAX_CONNS: usize = 4;
+/// `nMaxInstances` of the pipe: the connections plus the one listening instance that turns
+/// surplus clients away with an error line (no thread, no buffer).
+pub(crate) const MAX_INSTANCES: usize = MAX_CONNS + 1;
 /// Pipe buffer size in each direction.
 const BUFFER_BYTES: u32 = 64 * 1024;
 /// A request line is at most this long.
@@ -35,6 +39,18 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub(crate) const PIPE_MODE: NAMED_PIPE_MODE = NAMED_PIPE_MODE(
     PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0 | PIPE_REJECT_REMOTE_CLIENTS.0,
 );
+
+/// The mode `create_instance` passes to `CreateNamedPipeW`; tests record it through
+/// `LAST_MODE`.
+fn pipe_mode() -> NAMED_PIPE_MODE {
+    #[cfg(test)]
+    LAST_MODE.store(PIPE_MODE.0, Ordering::SeqCst);
+    PIPE_MODE
+}
+
+/// The most recent mode handed to the OS (test builds only).
+#[cfg(test)]
+pub(crate) static LAST_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub(crate) fn wide(name: &str) -> io::Result<Vec<u16>> {
     if name.contains('\0') {
@@ -66,8 +82,8 @@ pub(crate) fn create_instance(
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
             open,
-            PIPE_MODE,
-            u32::try_from(MAX_CONNS).unwrap_or(4),
+            pipe_mode(),
+            u32::try_from(MAX_INSTANCES).unwrap_or(5),
             BUFFER_BYTES,
             BUFFER_BYTES,
             0,
@@ -202,12 +218,24 @@ fn accept_loop(sh: &Arc<Shared>, first: OwnedHandle) {
         let deadline = Instant::now() + Duration::from_secs(1);
         match connect(&pipe, &sh.stop, deadline) {
             Ok(IoEnd::Done(_)) => {
-                let live = sh.conns.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                if sh.conns.load(Ordering::SeqCst) >= MAX_CONNS {
+                    // Every slot is taken: say so and close, then listen again.
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    let _ = write_all(
+                        &pipe,
+                        &error_line("too many connections"),
+                        Some(&sh.stop),
+                        deadline,
+                    );
+                    // Closed (not reset) so the client can still read the line.
+                    drop(pipe);
+                    listener = take_spare(sh);
+                    continue;
+                }
+                sh.conns.fetch_add(1, Ordering::SeqCst);
                 let slot = ConnSlot(sh.clone());
                 // The next listening instance exists BEFORE this one is handed over.
-                if live < MAX_CONNS {
-                    listener = take_spare(sh);
-                }
+                listener = take_spare(sh);
                 let sh2 = sh.clone();
                 if let Ok(h) = std::thread::Builder::new()
                     .name("diskwatch-bridge-conn".into())
@@ -244,7 +272,7 @@ fn take_spare(sh: &Shared) -> Option<OwnedHandle> {
     if let Some(p) = sh.spare.lock().ok().and_then(|mut v| v.pop()) {
         return Some(p);
     }
-    if sh.conns.load(Ordering::SeqCst) >= MAX_CONNS {
+    if sh.conns.load(Ordering::SeqCst) > MAX_CONNS {
         return None;
     }
     create_instance(&sh.name, false, &sh.sec).ok()

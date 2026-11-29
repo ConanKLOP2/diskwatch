@@ -69,8 +69,7 @@ pub(crate) fn open_pipe(name: &str) -> Option<OwnedHandle> {
     let start = Instant::now();
     loop {
         let r = OpenOptions::new()
-            .read(true)
-            .write(true)
+            .access_mode(super::sec::CLIENT_ACCESS)
             .custom_flags(FILE_FLAG_OVERLAPPED.0)
             // The server may learn who we are but never act as us.
             .security_qos_flags(SECURITY_IDENTIFICATION.0)

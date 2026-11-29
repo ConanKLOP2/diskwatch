@@ -763,6 +763,53 @@ impl BridgeProvider for Panicky {
     }
 }
 
+/// A provider that lowers the ceiling while it is "working" on the request.
+struct Lowering {
+    inner: Arc<Fake>,
+    limits: Arc<Mutex<BridgeLimits>>,
+}
+
+impl BridgeProvider for Lowering {
+    fn report(&self, w: u64) -> Report {
+        *self.limits.lock().unwrap() = limits(PathDetail::None, false);
+        self.inner.report(w)
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        *self.limits.lock().unwrap() = limits(PathDetail::None, false);
+        self.inner.alerts()
+    }
+    fn status(&self) -> String {
+        self.inner.status()
+    }
+}
+
+#[test]
+fn a_ceiling_lowered_during_the_provider_call_applies_to_that_response() {
+    for op in ["report", "alerts"] {
+        let l = shared(limits(PathDetail::Full, true));
+        let p = Lowering {
+            inner: Fake::new(sample_report(), sample_alerts()),
+            limits: l.clone(),
+        };
+        let out = respond(format!(r#"{{"op":"{op}"}}"#).as_bytes(), &p, &l);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(r#""ok":true"#), "{op}: {text}");
+        // Neither the original paths nor the process names may be in the response.
+        for secret in [
+            SECRET_PROC,
+            SECRET_PROC2,
+            SECRET_PATH,
+            SECRET_PATH2,
+            SECRET_LABEL,
+        ] {
+            assert!(
+                !text.contains(&serde_json::to_string(secret).unwrap()[1..secret.len() + 1]),
+                "{op}: leaked {secret}"
+            );
+        }
+    }
+}
+
 #[test]
 fn respond_turns_a_provider_panic_into_an_error() {
     let l = shared(BridgeLimits::default());
@@ -893,8 +940,9 @@ mod pipe {
     use super::*;
     use crate::win::client::{image_name_allowed, open_pipe};
     use crate::win::io::{write_all, LineReader, ReadErr};
-    use crate::win::sec::{current_user_sid_string, PipeSecurity};
-    use crate::win::server::{create_instance, wide, PIPE_MODE};
+    use crate::win::sec::{current_user_sid_string, PipeSecurity, CLIENT_ACCESS};
+    use crate::win::server::{create_instance, wide, LAST_MODE, PIPE_MODE};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, OwnedHandle};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -1161,6 +1209,12 @@ mod pipe {
         let t = Instant::now();
         assert!(BridgeClient::connect_named(&r.name, false).is_none());
         assert!(t.elapsed() < Duration::from_secs(5));
+        // The surplus client is told why, then closed.
+        let mut extra = Raw::open(&r.name);
+        let j = extra.json();
+        assert_eq!(j["ok"], false);
+        assert_eq!(j["error"], "too many connections");
+        assert!(extra.closed());
         assert_eq!(r.server.connections(), 4);
         // They still work.
         assert_eq!(held[0].status().unwrap(), "ETW running");
@@ -1501,55 +1555,171 @@ mod pipe {
         out
     }
 
-    #[test]
-    fn the_pipe_grants_access_to_the_current_user_only() {
-        let r = rig("dacl");
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&r.name)
-            .unwrap();
-        let sddl = dacl_of(HANDLE(file.as_raw_handle()));
-        let me = current_user_sid_string().unwrap();
-        assert!(me.starts_with("S-1-5-"), "{me}");
-        // Exactly one ACE: allow, to my SID.
+    /// The ACEs of an SDDL string as `[type, flags, rights, .., trustee]` field lists.
+    fn aces_of(sddl: &str) -> Vec<Vec<String>> {
         let start = sddl.find('(').expect("an ACE");
-        let aces: Vec<&str> = sddl[start..]
+        sddl[start..]
             .split(')')
             .filter(|s| !s.is_empty())
-            .map(|s| s.trim_start_matches('('))
-            .collect();
-        assert_eq!(aces.len(), 1, "{sddl}");
-        let f: Vec<&str> = aces[0].split(';').collect();
-        assert_eq!(f.len(), 6, "{sddl}");
-        assert_eq!(f[0], "A", "must be an allow ACE: {sddl}");
-        assert_eq!(f[5], me, "{sddl}");
-        // No wildcard principal, spelled out anyway.
+            .map(|s| {
+                s.trim_start_matches('(')
+                    .split(';')
+                    .map(String::from)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Rights of an ACE as a number (`0x...` form or the two-letter form used here).
+    fn rights_of(ace: &[String]) -> u32 {
+        let r = ace[2].as_str();
+        if let Some(h) = r.strip_prefix("0x") {
+            return u32::from_str_radix(h, 16).unwrap();
+        }
+        match r {
+            "RC" => 0x0002_0000,
+            other => panic!("unexpected rights {other}"),
+        }
+    }
+
+    fn assert_dacl_is_ours(sddl: &str, me: &str) {
+        let aces = aces_of(sddl);
+        let elevated = crate::win::sec::is_elevated();
+        assert_eq!(aces.len(), if elevated { 3 } else { 2 }, "{sddl}");
+        for a in &aces {
+            assert_eq!(a.len(), 6, "{sddl}");
+            assert_eq!(a[0], "A", "must be an allow ACE: {sddl}");
+            // Nobody may rewrite the DACL or take ownership.
+            assert_eq!(
+                rights_of(a) & 0x000C_0000,
+                0,
+                "WRITE_DAC/OWNER granted: {sddl}"
+            );
+        }
+        // Wildcard principals, spelled out.
         for who in [
-            "WD", "AU", "AN", "BU", "S-1-1-0", "S-1-5-11", "S-1-5-7", "IU", "NU",
+            "WD",
+            "AU",
+            "AN",
+            "BU",
+            "S-1-1-0",
+            "S-1-5-11",
+            "S-1-5-7",
+            "IU",
+            "NU",
+            "S-1-5-32-545",
         ] {
             assert!(
-                !aces[0].split(';').any(|x| x == who),
+                !aces.iter().any(|a| a[5] == who),
                 "{who} must not be granted: {sddl}"
             );
         }
-        // No SACL or other parts snuck in.
+        let user = aces.iter().find(|a| a[5] == me).expect("the user's ACE");
+        let want = if elevated {
+            CLIENT_ACCESS
+        } else {
+            crate::win::sec::SERVER_ACCESS
+        };
+        assert_eq!(rights_of(user), want, "{sddl}");
+        // Elevated: the user cannot add instances, only the administrators group (the elevated
+        // server token) can.
+        let ba = aces.iter().filter(|a| a[5] == "BA").count();
+        assert_eq!(ba, usize::from(elevated), "{sddl}");
+        // OWNER RIGHTS present and read-only: no implicit WRITE_DAC for the owner.
+        let ow = aces
+            .iter()
+            .find(|a| a[5] == "OW")
+            .expect("OWNER RIGHTS ACE");
+        assert_eq!(rights_of(ow), 0x0002_0000, "{sddl}");
         assert!(!sddl.contains("S:"), "{sddl}");
+    }
+
+    #[test]
+    fn every_pipe_instance_grants_access_to_the_current_user_only() {
+        let r = rig("dacl");
+        let me = current_user_sid_string().unwrap();
+        assert!(me.starts_with("S-1-5-"), "{me}");
+        // Four open clients land on four different instances (the fifth instance is the
+        // listening spare). The SD of each, read back through its own handle, must be ours.
+        let held: Vec<OwnedHandle> = (0..4)
+            .map(|_| open_pipe(&r.name).expect("open instance"))
+            .collect();
+        wait_until("four connections", || r.server.connections() == 4);
+        for (i, h) in held.iter().enumerate() {
+            let sddl = dacl_of(HANDLE(h.as_raw_handle()));
+            eprintln!("instance {i}: {sddl}");
+            assert_dacl_is_ours(&sddl, &me);
+        }
+    }
+
+    #[test]
+    fn the_sddl_text_for_both_token_kinds() {
+        use crate::win::sec::sddl_for;
+        let sid = "S-1-5-21-1-2-3-1001";
+        let plain = sddl_for(sid, false).unwrap();
+        assert_eq!(
+            plain,
+            format!("D:(A;;0x0012019f;;;{sid})(A;;0x00020000;;;OW)")
+        );
+        let elevated = sddl_for(sid, true).unwrap();
+        assert_eq!(
+            elevated,
+            format!("D:(A;;0x0012019b;;;{sid})(A;;0x0012019f;;;BA)(A;;0x00020000;;;OW)")
+        );
+        assert!(sddl_for("S-1-5-1;(A;;GA;;;WD)", true).is_err());
+        assert_eq!(CLIENT_ACCESS & 0x4, 0);
+        assert_eq!(CLIENT_ACCESS & 0x000C_0000, 0);
+    }
+
+    #[test]
+    fn a_same_user_process_cannot_rewrite_the_dacl_or_add_instances() {
+        // Live server: nobody gets WRITE_DAC / WRITE_OWNER / GENERIC_ALL, not even the owner.
+        let r = rig("nowritedac");
+        for extra in [0x0004_0000u32, 0x0008_0000, 0x1000_0000] {
+            let e = std::fs::OpenOptions::new()
+                .access_mode(CLIENT_ACCESS | extra)
+                .open(&r.name);
+            assert!(e.is_err(), "access 0x{extra:x} must be refused");
+        }
+        // Model of an elevated server (administrators-only create ACE) against this process,
+        // which plays the plain same-user attacker: it cannot add an instance under the name.
+        let n = name("squat");
+        let w = wide(&n).unwrap();
+        let sec = PipeSecurity::build(true).unwrap();
+        let _first = create_instance(&w, true, &sec).unwrap();
+        if crate::win::sec::is_elevated() {
+            eprintln!("skipped: this test process is elevated and would be allowed");
+        } else {
+            let e = create_instance(&w, false, &sec).expect_err("extra instance must be refused");
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+        }
+        let e = std::fs::OpenOptions::new()
+            .access_mode(CLIENT_ACCESS | 0x0004_0000)
+            .open(&n);
+        assert!(e.is_err(), "WRITE_DAC must be refused");
     }
 
     #[test]
     fn the_pipe_mode_rejects_remote_clients() {
         // The OS does not report PIPE_REJECT_REMOTE_CLIENTS back (GetNamedPipeInfo returns only
-        // the end and type flags), so the flag cannot be read from a live pipe. Guard the mode
-        // constant that `CreateNamedPipeW` is called with, and that it stays a byte-mode, waiting
-        // pipe.
-        assert_ne!(PIPE_MODE.0 & PIPE_REJECT_REMOTE_CLIENTS.0, 0);
-        assert_eq!(
-            PIPE_MODE.0 & 0x4,
-            0,
-            "message mode flag (PIPE_TYPE_MESSAGE) must be off"
-        );
-        assert_eq!(PIPE_MODE.0 & 0x2, 0, "message read mode must be off");
-        assert_eq!(PIPE_MODE.0 & 0x1, 0, "no nowait");
+        // the end and type flags) and a loopback SMB open depends on the machine's services, so
+        // the flag cannot be read from a live pipe. Instead `create_instance` has a single
+        // `CreateNamedPipeW` call site and records the mode it hands over; that is checked here.
+        let r = rig("mode");
+        drop(client(&r));
+        let m = LAST_MODE.load(std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(m & PIPE_REJECT_REMOTE_CLIENTS.0, 0, "mode 0x{m:x}");
+        assert_eq!(m & 0x4, 0, "message type must be off");
+        assert_eq!(m & 0x2, 0, "message read mode must be off");
+        assert_eq!(m & 0x1, 0, "no nowait");
+        assert_eq!(m, PIPE_MODE.0);
+        // A later instance (not the first) goes through the same path.
+        LAST_MODE.store(0, std::sync::atomic::Ordering::SeqCst);
+        let held: Vec<_> = (0..2).map(|_| client(&r)).collect();
+        wait_until("two connections", || r.server.connections() == 2);
+        wait_until("mode recorded again", || {
+            LAST_MODE.load(std::sync::atomic::Ordering::SeqCst) == PIPE_MODE.0
+        });
+        drop(held);
     }
 }

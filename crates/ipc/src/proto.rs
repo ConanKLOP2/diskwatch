@@ -148,6 +148,11 @@ fn window_secs(req: &Value) -> Result<u64, &'static str> {
     }
 }
 
+/// The CURRENT ceiling. A poisoned lock still holds a valid `Copy` value.
+fn current(limits: &Mutex<BridgeLimits>) -> BridgeLimits {
+    *limits.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Answer one request line (without its newline). Always returns exactly one line.
 pub(crate) fn respond(
     line: &[u8],
@@ -160,9 +165,8 @@ pub(crate) fn respond(
     let Some(op) = req.get("op").and_then(Value::as_str) else {
         return error_line("unknown op");
     };
-    // The CURRENT ceiling, read at request time so a change by the user applies at once.
-    // A poisoned lock still holds a valid `Copy` value.
-    let lim = *limits.lock().unwrap_or_else(|e| e.into_inner());
+    // The ceiling is read AFTER the provider returns (see `current`), so a change by the user
+    // applies even to a request that is already in flight.
     match op {
         "hello" => encode(&json!({"ok": true, "app": "diskwatch", "protocol": PROTOCOL})),
         "report" => {
@@ -171,18 +175,21 @@ pub(crate) fn respond(
                 Err(e) => return error_line(e),
             };
             match catch_unwind(AssertUnwindSafe(|| provider.report(secs))) {
-                Ok(r) => report_response(&redact(
-                    &r,
-                    Redaction {
-                        paths: lim.paths,
-                        process_names: lim.process_names,
-                    },
-                )),
+                Ok(r) => {
+                    let lim = current(limits);
+                    report_response(&redact(
+                        &r,
+                        Redaction {
+                            paths: lim.paths,
+                            process_names: lim.process_names,
+                        },
+                    ))
+                }
                 Err(_) => error_line("internal error"),
             }
         }
         "alerts" => match catch_unwind(AssertUnwindSafe(|| provider.alerts())) {
-            Ok(a) => alerts_response(limit_alerts(&a, lim)),
+            Ok(a) => alerts_response(limit_alerts(&a, current(limits))),
             Err(_) => error_line("internal error"),
         },
         "status" => match catch_unwind(AssertUnwindSafe(|| provider.status())) {
