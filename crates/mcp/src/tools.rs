@@ -227,7 +227,7 @@ fn rate(count: u64, window: u64) -> f64 {
 
 /// Serialise `obj` with the list under `list_key`, dropping list items from the end until the
 /// text fits in `max` bytes. Sets `"truncated": true` when anything was dropped.
-fn finish(mut obj: Map<String, Value>, list_key: &str, max: usize) -> Value {
+pub(crate) fn finish(mut obj: Map<String, Value>, list_key: &str, max: usize) -> Value {
     let items = match obj.remove(list_key) {
         Some(Value::Array(a)) => a,
         _ => Vec::new(),
@@ -733,7 +733,7 @@ fn find_anomalies(src: &dyn ReportSource, options: &ServerOptions, window: u64) 
 
 /// `C:\dir\Movie.MKV` -> `C:\*.mkv`; anything without a drive letter -> `*`. The result is
 /// passed through `guard_extension_path` before it leaves the server.
-fn extension_of(path: &str) -> String {
+pub(crate) fn extension_of(path: &str) -> String {
     let b = path.as_bytes();
     if !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
         return "*".to_string();

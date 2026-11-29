@@ -1238,3 +1238,305 @@ fn garbage_through_serve_never_panics() {
         assert!(v.get("error").is_some());
     }
 }
+
+// ------------------------------------------------------------ mutation-hardening tests
+
+struct StatusFake {
+    status: String,
+}
+
+impl ReportSource for StatusFake {
+    fn report(&self, _window_secs: u64) -> Report {
+        report()
+    }
+    fn status(&self) -> String {
+        self.status.clone()
+    }
+}
+
+#[test]
+fn line_limit_is_exactly_one_mebibyte() {
+    assert_eq!(MAX_LINE_BYTES, 1_048_576);
+    assert_eq!(MAX_TOOL_OUTPUT_BYTES, 65_536);
+    // A 100 KiB request is far below the limit and must be parsed.
+    let src = fake();
+    let pad = "a".repeat(100 * 1024);
+    let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"ping","x":"{pad}"}}"#);
+    let r = send(&src, &ServerOptions::default(), &line).unwrap();
+    assert_eq!(r["result"], json!({}));
+}
+
+fn serve_one_line(len: usize, with_newline: bool) -> Value {
+    let mut input = vec![b'z'; len];
+    if with_newline {
+        input.push(b'\n');
+    }
+    let mut out = Vec::new();
+    serve(
+        &fake(),
+        Cursor::new(input),
+        &mut out,
+        &ServerOptions::default(),
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    serde_json::from_str(text.trim()).unwrap()
+}
+
+#[test]
+fn serve_line_limit_boundary_is_exact() {
+    for nl in [true, false] {
+        // Exactly 1 MiB is accepted (and is garbage: parse error); one more byte is too long.
+        assert_eq!(code(&serve_one_line(1_048_576, nl)), -32700, "nl={nl}");
+        assert_eq!(code(&serve_one_line(1_048_577, nl)), -32600, "nl={nl}");
+    }
+}
+
+#[test]
+fn batch_request_gets_the_batch_message() {
+    let r = send(&fake(), &ServerOptions::default(), "[1,2]").unwrap();
+    assert_eq!(code(&r), -32600);
+    assert_eq!(r["error"]["message"], "batch requests are not supported");
+    let r = send(&fake(), &ServerOptions::default(), "5").unwrap();
+    assert_eq!(r["error"]["message"], "request must be a JSON object");
+}
+
+#[test]
+fn disk_parameter_schema_is_described() {
+    let list = send(
+        &fake(),
+        &ServerOptions::default(),
+        &rpc("tools/list", json!({})),
+    )
+    .unwrap();
+    for t in list["result"]["tools"].as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        if ["disk_history", "top_processes", "top_files"].contains(&name) {
+            let d = &t["inputSchema"]["properties"]["disk"];
+            assert_eq!(d["type"], "integer", "{name}");
+            assert_eq!(d["minimum"], 0, "{name}");
+            assert!(d["description"].as_str().unwrap().contains("list_disks"));
+        }
+    }
+}
+
+#[test]
+fn finish_cap_boundary_is_exact() {
+    let mut obj = Map::new();
+    obj.insert("a".into(), json!("x"));
+    obj.insert("l".into(), json!(["y".repeat(100)]));
+    let base = json!({"a": "x", "l": [], "truncated": false})
+        .to_string()
+        .len();
+    // The head item does not fit, so the list is empty and `true` is one byte shorter than
+    // `false`: the text is exactly base - 1 bytes.
+    let r = tools::finish(obj.clone(), "l", base - 1);
+    assert_eq!(r["isError"], false);
+    let text = r["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text.len(), base - 1);
+    let v: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["l"], json!([]));
+    // One byte less: even the empty list does not fit.
+    let r = tools::finish(obj, "l", base - 2);
+    assert_eq!(r["isError"], true);
+    assert!(r["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("output too large"));
+}
+
+#[test]
+fn get_status_cap_boundary_is_exact() {
+    let empty = {
+        let src = StatusFake {
+            status: String::new(),
+        };
+        let r = call_with(&src, &ServerOptions::default(), "get_status", json!({}));
+        tool_text(&r).len()
+    };
+    let fill = MAX_TOOL_OUTPUT_BYTES - empty;
+    let at = StatusFake {
+        status: "s".repeat(fill),
+    };
+    let r = call_with(&at, &ServerOptions::default(), "get_status", json!({}));
+    assert_eq!(tool_text(&r).len(), MAX_TOOL_OUTPUT_BYTES);
+    assert_eq!(tool_json(&r)["status"].as_str().unwrap().len(), fill);
+    let over = StatusFake {
+        status: "s".repeat(fill + 1),
+    };
+    let r = call_with(&over, &ServerOptions::default(), "get_status", json!({}));
+    let v: Value = serde_json::from_str(tool_text(&r)).unwrap();
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["error"], "status too long");
+}
+
+#[test]
+fn latency_sort_puts_unmeasured_rows_last() {
+    let mut rep = report();
+    // 0.5 ms measured first in input order, unmeasured (None) after it.
+    rep.disks[0].top_processes = vec![
+        proc_row(1, "measured.exe", counters(1, 1, 1, 500)),
+        proc_row(2, "unmeasured.exe", counters(1, 1, 1, 0)),
+    ];
+    rep.disks[0].top_files = vec![
+        file_row(r"C:\a.txt", 1, "measured.exe", counters(1, 1, 1, 500)),
+        file_row(r"C:\b.txt", 2, "unmeasured.exe", counters(1, 1, 1, 0)),
+    ];
+    let src = Fake { report: rep };
+    let o = ServerOptions::default();
+    let p = tool_json(&call_with(
+        &src,
+        &o,
+        "top_processes",
+        json!({"disk": 0, "sort_by": "latency"}),
+    ));
+    assert_eq!(p["processes"][0]["process"], "measured.exe");
+    assert_eq!(p["processes"][0]["avg_latency_ms"], 0.5);
+    assert_eq!(p["processes"][1]["avg_latency_ms"], Value::Null);
+    let f = tool_json(&call_with(
+        &src,
+        &o,
+        "top_files",
+        json!({"disk": 0, "sort_by": "latency"}),
+    ));
+    assert_eq!(f["files"][0]["pid"], 1);
+    assert_eq!(f["files"][1]["pid"], 2);
+}
+
+#[test]
+fn extension_shape_checks_each_part_on_its_own() {
+    for bad in [
+        r"1:\*.txt",  // not a drive letter
+        r"C;\*.txt",  // not a colon
+        r"C:x*.txt",  // not a separator
+        r"C:\x*.txt", // no star
+        r"CC\\*.txt",
+        r"C:\*.txt.exe",
+        r"C:\*.a+b c",
+    ] {
+        assert_eq!(tools::guard_extension_path(bad), "<redacted>", "{bad}");
+    }
+    for ok in [r"c:\*.a_b-c+d", r"Z:/*"] {
+        assert_eq!(tools::guard_extension_path(ok), ok);
+    }
+    // Longest allowed extension is 16 characters.
+    let at = format!(r"C:\*.{}", "a".repeat(16));
+    assert_eq!(tools::guard_extension_path(&at), at);
+    let over = format!(r"C:\*.{}", "a".repeat(17));
+    assert_eq!(tools::guard_extension_path(&over), "<redacted>");
+}
+
+#[test]
+fn note_only_when_empty_and_etw_missing() {
+    let o = ServerOptions::default();
+    let full = opts(true, true);
+    // Rows present but ETW flagged unavailable: no note.
+    let mut rep = report();
+    rep.etw_available = false;
+    let src = Fake { report: rep };
+    let p = tool_json(&call_with(&src, &o, "top_processes", json!({"disk": 0})));
+    assert!(!p["processes"].as_array().unwrap().is_empty());
+    assert!(p.get("note").is_none(), "{p}");
+    for (o, paths) in [(&o, "extension"), (&full, "full")] {
+        let f = tool_json(&call_with(
+            &src,
+            o,
+            "top_files",
+            json!({"disk": 0, "paths": paths}),
+        ));
+        assert!(!f["files"].as_array().unwrap().is_empty());
+        assert!(f.get("note").is_none(), "{f}");
+    }
+    // ETW available but nothing on the disk: no note either.
+    let mut rep = report();
+    rep.disks[0].top_processes.clear();
+    rep.disks[0].top_files.clear();
+    let src = Fake { report: rep };
+    let p = tool_json(&call_with(&src, &o, "top_processes", json!({"disk": 0})));
+    assert_eq!(p["processes"], json!([]));
+    assert!(p.get("note").is_none(), "{p}");
+    let f = tool_json(&call_with(&src, &o, "top_files", json!({"disk": 0})));
+    assert_eq!(f["files"], json!([]));
+    assert!(f.get("note").is_none(), "{f}");
+}
+
+#[test]
+fn extension_of_edge_cases() {
+    let ext = tools::extension_of;
+    assert_eq!(ext(r"C:\dir\Movie.MKV"), r"C:\*.mkv");
+    assert_eq!(ext(r"c:\a.txt"), r"C:\*.txt");
+    assert_eq!(ext("C:/dir/a.b"), r"C:\*.b");
+    // Not a drive path.
+    for no_drive in [
+        "",
+        "C",
+        "1:",
+        r"1:\a.txt",
+        r"Cx\a.txt",
+        r"\\host\a.txt",
+        "a.txt",
+    ] {
+        assert_eq!(ext(no_drive), "*", "{no_drive}");
+    }
+    assert_eq!(ext("C:"), r"C:\*");
+    // Leading dot only: a hidden file has no extension.
+    assert_eq!(ext(r"C:\dir\.bashrc"), r"C:\*");
+    assert_eq!(ext(r"C:\.git"), r"C:\*");
+    // No dot, trailing dot, dot in a directory only.
+    assert_eq!(ext(r"C:\dir\README"), r"C:\*");
+    assert_eq!(ext(r"C:\dir\a."), r"C:\*");
+    assert_eq!(ext(r"C:\dir.d\README"), r"C:\*");
+    assert_eq!(ext("C:/dir.d/README"), r"C:\*");
+    // The last dot wins.
+    assert_eq!(ext(r"C:\a.tar.gz"), r"C:\*.gz");
+    assert_eq!(ext(r"C:\.hidden.txt"), r"C:\*.txt");
+    // Only ASCII letters and digits are kept.
+    assert_eq!(ext(r"C:\a.t-x"), r"C:\*");
+    assert_eq!(ext(r"C:\a.t_x"), r"C:\*");
+    assert_eq!(ext("C:\\a.\u{f1}"), r"C:\*");
+    assert_eq!(ext("C:\\\u{e9}.\u{e9}x"), r"C:\*");
+    assert_eq!(ext(r"C:\a.7z"), r"C:\*.7z");
+    // Length limit: 16 kept, 17 dropped.
+    assert_eq!(
+        ext(&format!(r"C:\a.{}", "B".repeat(16))),
+        format!(r"C:\*.{}", "b".repeat(16))
+    );
+    assert_eq!(ext(&format!(r"C:\a.{}", "b".repeat(17))), r"C:\*");
+}
+
+#[test]
+fn repeated_read_without_a_file_is_described_generically() {
+    let mut a = repeated_alert();
+    a.file = None;
+    let src = alert_src(vec![a]);
+    let r = tool_json(&call_with(
+        &src,
+        &opts(false, false),
+        "get_alerts",
+        json!({}),
+    ));
+    let a = &r["alerts"][0];
+    assert_eq!(
+        a["title"],
+        "process-1 (process-2) keeps re-reading a file on disk 0"
+    );
+    assert_eq!(
+        a["detail"],
+        "The same file was read again and again. It has lasted 60 s so far."
+    );
+    assert_eq!(a["file"], Value::Null);
+    // The sustained alert keeps its own wording.
+    let src = alert_src(vec![sustained_alert()]);
+    let r = tool_json(&call_with(
+        &src,
+        &opts(false, false),
+        "get_alerts",
+        json!({}),
+    ));
+    assert_eq!(
+        r["alerts"][0]["title"],
+        "process-1 (process-2) has kept disk 0 busy for a long time"
+    );
+}
