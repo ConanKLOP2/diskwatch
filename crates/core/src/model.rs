@@ -19,6 +19,8 @@ pub struct IoEvent {
     pub file: Option<Arc<str>>,
     pub kind: IoKind,
     pub bytes: u64,
+    /// Response time of the operation in microseconds, when the collector could measure it.
+    pub latency_us: Option<u64>,
 }
 
 /// Read/write bytes and operation counts.
@@ -28,6 +30,9 @@ pub struct Counters {
     pub write_bytes: u64,
     pub read_ops: u64,
     pub write_ops: u64,
+    /// Sum of the measured response times (microseconds) and how many operations had one.
+    pub latency_us_sum: u64,
+    pub latency_ops: u64,
 }
 
 impl Counters {
@@ -44,7 +49,25 @@ impl Counters {
         }
     }
 
+    /// Record the response time of one operation.
+    pub fn add_latency(&mut self, us: u64) {
+        self.latency_us_sum = self.latency_us_sum.saturating_add(us);
+        self.latency_ops = self.latency_ops.saturating_add(1);
+    }
+
+    /// Average response time in milliseconds over the operations that had one.
+    pub fn avg_latency_ms(&self) -> Option<f64> {
+        if self.latency_ops == 0 {
+            None
+        } else {
+            // Precision loss above 2^53 is irrelevant for a display value.
+            Some(self.latency_us_sum as f64 / self.latency_ops as f64 / 1000.0)
+        }
+    }
+
     pub fn merge(&mut self, o: &Counters) {
+        self.latency_us_sum = self.latency_us_sum.saturating_add(o.latency_us_sum);
+        self.latency_ops = self.latency_ops.saturating_add(o.latency_ops);
         self.read_bytes = self.read_bytes.saturating_add(o.read_bytes);
         self.write_bytes = self.write_bytes.saturating_add(o.write_bytes);
         self.read_ops = self.read_ops.saturating_add(o.read_ops);

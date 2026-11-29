@@ -182,6 +182,8 @@ struct Viewer<'a> {
     window: u64,
     /// A tab asked to open this disk in its own window.
     detach: &'a mut Option<u32>,
+    /// The user pressed "Restart as Administrator" in a panel.
+    restart: &'a mut bool,
     /// Panels picked in a "+" menu, with the group they were picked in.
     added: &'a mut Vec<(SurfaceIndex, NodeIndex, Pane)>,
 }
@@ -234,7 +236,17 @@ impl TabViewer for Viewer<'_> {
         match *tab {
             Pane::Storage => {}
             Pane::Disk(_) => {
-                if disk_panel(ui, lang, &disk, tables, st, window, &self.snap.etw, true) {
+                if disk_panel(
+                    ui,
+                    lang,
+                    &disk,
+                    tables,
+                    st,
+                    window,
+                    &self.snap.etw,
+                    true,
+                    self.restart,
+                ) {
                     *self.detach = Some(d);
                 }
             }
@@ -255,7 +267,7 @@ impl TabViewer for Viewer<'_> {
             Pane::Processes(_) => {
                 filter_row(ui, lang, &mut st.filter);
                 let Some(tb) = tables else {
-                    needs_admin(ui, lang, &self.snap.etw);
+                    needs_admin(ui, lang, &self.snap.etw, self.restart);
                     return;
                 };
                 let mut rows = filter_processes(&tb.procs, &st.filter);
@@ -266,7 +278,7 @@ impl TabViewer for Viewer<'_> {
             Pane::Files(_) => {
                 filter_row(ui, lang, &mut st.filter);
                 let Some(tb) = tables else {
-                    needs_admin(ui, lang, &self.snap.etw);
+                    needs_admin(ui, lang, &self.snap.etw, self.restart);
                     return;
                 };
                 let mut rows = filter_files(&tb.files, &st.filter);
@@ -331,6 +343,7 @@ impl eframe::App for App {
         });
 
         let mut detach = None;
+        let mut restart = false;
         let mut added = Vec::new();
         {
             let mut viewer = Viewer {
@@ -339,6 +352,7 @@ impl eframe::App for App {
                 lang: self.lang,
                 window: self.window,
                 detach: &mut detach,
+                restart: &mut restart,
                 added: &mut added,
             };
             DockArea::new(&mut self.dock)
@@ -346,6 +360,9 @@ impl eframe::App for App {
                 .show_add_buttons(true)
                 .show_add_popup(true)
                 .show(ctx, &mut viewer);
+        }
+        if restart && relaunch_as_admin() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         for (surface, node, pane) in added {
             self.dock.set_focused_node_and_surface((surface, node));
@@ -359,6 +376,7 @@ impl eframe::App for App {
 
         // Operating-system windows: one per detached disk.
         let mut closed = Vec::new();
+        let mut window_restart = false;
         for d in self.detached.clone() {
             let Some(disk) = self.snap.disks.iter().find(|x| x.disk == d).cloned() else {
                 continue;
@@ -385,6 +403,7 @@ impl eframe::App for App {
                             window,
                             &snap.etw,
                             false,
+                            &mut window_restart,
                         );
                     });
                     if ctx.input(|i| i.viewport().close_requested()) {
@@ -394,6 +413,9 @@ impl eframe::App for App {
             );
         }
         self.detached.retain(|d| !closed.contains(d));
+        if window_restart && relaunch_as_admin() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
 
@@ -458,9 +480,20 @@ impl App {
     }
 }
 
-fn needs_admin(ui: &mut Ui, lang: Lang, etw: &EtwState) {
+/// Notice shown instead of process/file data when the ETW collector is not running.
+fn needs_admin(ui: &mut Ui, lang: Lang, etw: &EtwState, restart: &mut bool) {
     if matches!(etw, EtwState::NeedsAdmin) {
-        ui.label(t(lang, Text::NeedsAdminPanel));
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(60, 44, 10))
+            .show(ui, |ui| {
+                ui.colored_label(
+                    Color32::from_rgb(240, 180, 60),
+                    t(lang, Text::NeedsAdminPanel),
+                );
+                if ui.button(t(lang, Text::RestartAdmin)).clicked() {
+                    *restart = true;
+                }
+            });
     }
 }
 
@@ -566,6 +599,12 @@ fn percent(v: Option<f64>) -> String {
     format!("{v:.0} %")
 }
 
+/// Average response time as `1.9 ms`, or `-` when no operation was measured.
+fn latency_text(c: &diskwatch_core::Counters) -> String {
+    c.avg_latency_ms()
+        .map_or_else(|| "-".to_string(), |ms| format!("{ms:.1} ms"))
+}
+
 /// Bytes as `1.5 GiB`, or `-` when unknown.
 fn space_text(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| "-".to_string(), |b| human_bytes(b as f64))
@@ -587,6 +626,7 @@ fn disk_panel(
     window: u64,
     etw: &EtwState,
     can_detach: bool,
+    restart: &mut bool,
 ) -> bool {
     let mut detach = false;
     ui.push_id(("disk-panel", disk.disk), |ui| {
@@ -630,12 +670,11 @@ fn disk_panel(
             }
         });
 
-        let Some(tb) = tables else {
-            if matches!(etw, EtwState::NeedsAdmin) {
-                ui.label(t(lang, Text::NeedsAdminPanel));
-            }
-            return;
-        };
+        // The sections are always shown (empty when there is no data), so it is clear that
+        // process and file tables exist; a notice explains why they are empty.
+        needs_admin(ui, lang, etw, restart);
+        let empty = DiskTables::default();
+        let tb = tables.unwrap_or(&empty);
         let w = window.max(1) as f64;
         let mut procs = filter_processes(&tb.procs, &st.filter);
         sort_processes(&mut procs, st.proc_sort);
@@ -685,8 +724,10 @@ fn header_cell<C: Copy + PartialEq>(
 }
 
 /// Below this width the tables drop the Total and IOPS columns so a panel stays readable.
-const COMPACT_BELOW: f32 = 560.0;
+const COMPACT_BELOW: f32 = 640.0;
 const GAP: f32 = 8.0;
+/// Width of the response time column.
+const RESP_W: f32 = 72.0;
 
 fn process_table(
     ui: &mut Ui,
@@ -701,7 +742,7 @@ fn process_table(
     let fixed = if compact {
         42.0 + 76.0 * 2.0 + GAP * 3.0
     } else {
-        46.0 * 2.0 + 80.0 * 3.0 + GAP * 5.0
+        46.0 * 2.0 + 80.0 * 3.0 + RESP_W + GAP * 6.0
     };
     let name_w = (ui.available_width() - fixed).max(70.0);
     ui.push_id("proc-table", |ui| {
@@ -714,7 +755,10 @@ fn process_table(
             .column(Column::exact(if compact { 76.0 } else { 80.0 }))
             .column(Column::exact(if compact { 76.0 } else { 80.0 }));
         if !compact {
-            tb = tb.column(Column::exact(80.0)).column(Column::exact(46.0));
+            tb = tb
+                .column(Column::exact(80.0))
+                .column(Column::exact(RESP_W))
+                .column(Column::exact(46.0));
         }
         tb.header(20.0, |mut h| {
             h.col(|ui| header_cell(ui, t(lang, Text::ColName), ProcCol::Image, sort, true));
@@ -723,6 +767,15 @@ fn process_table(
             h.col(|ui| header_cell(ui, t(lang, Text::ColWrite), ProcCol::Write, sort, false));
             if !compact {
                 h.col(|ui| header_cell(ui, t(lang, Text::ColTotal), ProcCol::Total, sort, false));
+                h.col(|ui| {
+                    header_cell(
+                        ui,
+                        t(lang, Text::ColResponse),
+                        ProcCol::Response,
+                        sort,
+                        false,
+                    )
+                });
                 h.col(|ui| header_cell(ui, "IOPS", ProcCol::Iops, sort, false));
             }
         })
@@ -744,6 +797,9 @@ fn process_table(
                 if !compact {
                     row.col(|ui| {
                         ui.label(rate(r.counters.bytes() as f64 / w));
+                    });
+                    row.col(|ui| {
+                        ui.label(latency_text(&r.counters));
                     });
                     row.col(|ui| {
                         ui.label(format!("{:.1}", r.counters.ops() as f64 / w));
@@ -768,7 +824,7 @@ fn file_table(
     let fixed = if compact {
         42.0 + 76.0 * 2.0 + GAP * 4.0
     } else {
-        46.0 * 2.0 + 80.0 * 3.0 + GAP * 6.0
+        46.0 * 2.0 + 80.0 * 3.0 + RESP_W + GAP * 7.0
     } + proc_w;
     let path_w = (ui.available_width() - fixed).max(70.0);
     ui.push_id("file-table", |ui| {
@@ -782,7 +838,10 @@ fn file_table(
             .column(Column::exact(if compact { 76.0 } else { 80.0 }))
             .column(Column::exact(if compact { 76.0 } else { 80.0 }));
         if !compact {
-            tb = tb.column(Column::exact(80.0)).column(Column::exact(46.0));
+            tb = tb
+                .column(Column::exact(80.0))
+                .column(Column::exact(RESP_W))
+                .column(Column::exact(46.0));
         }
         tb.header(20.0, |mut h| {
             h.col(|ui| header_cell(ui, t(lang, Text::ColFile), FileCol::File, sort, true));
@@ -792,6 +851,15 @@ fn file_table(
             h.col(|ui| header_cell(ui, t(lang, Text::ColWrite), FileCol::Write, sort, false));
             if !compact {
                 h.col(|ui| header_cell(ui, t(lang, Text::ColTotal), FileCol::Total, sort, false));
+                h.col(|ui| {
+                    header_cell(
+                        ui,
+                        t(lang, Text::ColResponse),
+                        FileCol::Response,
+                        sort,
+                        false,
+                    )
+                });
                 h.col(|ui| header_cell(ui, "IOPS", FileCol::Iops, sort, false));
             }
         })
@@ -816,6 +884,9 @@ fn file_table(
                 if !compact {
                     row.col(|ui| {
                         ui.label(rate(r.counters.bytes() as f64 / w));
+                    });
+                    row.col(|ui| {
+                        ui.label(latency_text(&r.counters));
                     });
                     row.col(|ui| {
                         ui.label(format!("{:.1}", r.counters.ops() as f64 / w));
@@ -955,5 +1026,14 @@ mod tests {
         assert_eq!(space_text(None), "-");
         assert_eq!(space_text(Some(0)), "0 B");
         assert_eq!(space_text(Some(1536)), "1.5 KiB");
+    }
+
+    #[test]
+    fn latency_text_shows_average_or_dash() {
+        let mut c = diskwatch_core::Counters::default();
+        assert_eq!(latency_text(&c), "-");
+        c.add_latency(1_000);
+        c.add_latency(3_000);
+        assert_eq!(latency_text(&c), "2.0 ms");
     }
 }

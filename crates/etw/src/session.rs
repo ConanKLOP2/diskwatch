@@ -4,7 +4,8 @@
 //! stopped before starting, and the session is stopped when `Collector` is dropped.
 
 use crate::decode::{
-    DecodeStats, Decoder, RawEvent, EVENT_CREATE, EVENT_NAME_CREATE, EVENT_READ, EVENT_WRITE,
+    DecodeStats, Decoder, RawEvent, EVENT_CREATE, EVENT_NAME_CREATE, EVENT_OP_END, EVENT_READ,
+    EVENT_WRITE,
 };
 use crate::elevation::is_elevated;
 use diskwatch_core::{IoEvent, IoKind, VolumeMap};
@@ -23,6 +24,7 @@ use windows::Win32::System::Diagnostics::Etw::{
     ControlTraceW, EnableTraceEx2, CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_CAPTURE_STATE,
     EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
 };
+use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -30,8 +32,9 @@ use windows::Win32::System::Threading::{
 /// Fixed session name: lets a later run clean up a stale session.
 pub const SESSION_NAME: &str = "diskwatch-kernel-file";
 const KERNEL_FILE_GUID: &str = "edd08927-9cc4-4e65-b970-c2560fb5c289";
-/// Keywords: FILENAME 0x10 | CREATE 0x80 | READ 0x100 | WRITE 0x200.
-const KEYWORDS: u64 = 0x10 | 0x80 | 0x100 | 0x200;
+/// Keywords: FILENAME 0x10 | OP_END 0x40 | CREATE 0x80 | READ 0x100 | WRITE 0x200.
+/// OP_END gives the end of each operation, whose distance from the start is the response time.
+const KEYWORDS: u64 = 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
 const NAME_TABLE_CAP: usize = 200_000;
 const PROCESS_CACHE_CAP: usize = 8192;
 
@@ -89,7 +92,7 @@ impl Collector {
         let _ = stop_trace_by_name(SESSION_NAME);
 
         let shared = Arc::new(Shared {
-            decoder: Mutex::new(Decoder::new(volumes, NAME_TABLE_CAP)),
+            decoder: Mutex::new(Decoder::new(volumes, NAME_TABLE_CAP, qpc_frequency())),
             procs: Mutex::new(HashMap::new()),
             tx,
             backpressure: AtomicU64::new(0),
@@ -148,6 +151,17 @@ impl Drop for Collector {
     }
 }
 
+/// Ticks per second of the QPC clock the session timestamps use (`ClientContext = 1`).
+fn qpc_frequency() -> u64 {
+    let mut freq = 0i64;
+    // SAFETY: `freq` is a valid out-pointer; the call cannot fail on Windows XP and later.
+    let ok = unsafe { QueryPerformanceFrequency(&mut freq) }.is_ok();
+    u64::try_from(freq)
+        .ok()
+        .filter(|f| ok && *f > 0)
+        .unwrap_or(10_000_000)
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -160,7 +174,7 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
     let id = rec.event_id();
     if !matches!(
         id,
-        EVENT_NAME_CREATE | EVENT_CREATE | EVENT_READ | EVENT_WRITE
+        EVENT_NAME_CREATE | EVENT_CREATE | EVENT_READ | EVENT_WRITE | EVENT_OP_END
     ) {
         return;
     }
@@ -177,6 +191,14 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
         EVENT_CREATE => match (ptr("FileObject"), p.try_parse::<String>("FileName")) {
             (Some(file_object), Ok(name)) => RawEvent::Create { file_object, name },
             _ => return,
+        },
+        EVENT_OP_END => match ptr("Irp") {
+            Some(irp) => RawEvent::OpEnd {
+                irp,
+                extra: ptr("ExtraInformation"),
+                status: p.try_parse::<u32>("Status").ok(),
+            },
+            None => return,
         },
         _ => {
             let (Some(file_object), Some(file_key), Ok(size)) = (
@@ -196,16 +218,24 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
                 file_object,
                 file_key,
                 size,
+                irp: ptr("Irp").unwrap_or(0),
             }
         }
     };
-    let event = {
+    let mut finished = Vec::new();
+    {
         let Ok(mut dec) = shared.decoder.lock() else {
             return;
         };
-        dec.feed(now_ms(), raw, |pid| process_name(shared, pid))
-    };
-    if let Some(ev) = event {
+        dec.feed(
+            now_ms(),
+            rec.raw_timestamp(),
+            raw,
+            |pid| process_name(shared, pid),
+            &mut finished,
+        );
+    }
+    for ev in finished {
         if shared.tx.try_send(ev).is_err() {
             shared.backpressure.fetch_add(1, Ordering::Relaxed);
         }

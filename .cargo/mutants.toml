@@ -9,4 +9,6 @@ exclude_re = [
   # `||` vs `&&` between the drive-letter checks in volume_space: GetDiskFreeSpaceExW itself
   # rejects "1:\" so the result is None either way.
   'space\.rs:10:51',
+  # `x < requested` vs `x <= requested` in actual_bytes: x == requested gives the same size.
+  'decode\.rs:243:26',
 ]

@@ -16,6 +16,7 @@ fn counters_json(c: &Counters) -> Value {
     json!({
         "read_bytes": c.read_bytes, "write_bytes": c.write_bytes,
         "read_ops": c.read_ops, "write_ops": c.write_ops,
+        "latency_ops": c.latency_ops, "avg_latency_ms": c.avg_latency_ms(),
     })
 }
 
@@ -80,19 +81,23 @@ fn csv_row(
     c: &Counters,
 ) {
     out.push_str(&format!(
-        "{disk},{kind},{},{pid},{},{},{},{},{}\n",
+        "{disk},{kind},{},{pid},{},{},{},{},{},{}\n",
         csv_field(name),
         csv_field(proc_),
         c.read_bytes,
         c.write_bytes,
         c.read_ops,
-        c.write_ops
+        c.write_ops,
+        c.avg_latency_ms()
+            .map(|ms| format!("{ms:.3}"))
+            .unwrap_or_default()
     ));
 }
 
 pub fn to_csv(agg: &Aggregator, o: &ExportOptions) -> String {
-    let mut out =
-        String::from("disk,kind,name,pid,process,read_bytes,write_bytes,read_ops,write_ops\n");
+    let mut out = String::from(
+        "disk,kind,name,pid,process,read_bytes,write_bytes,read_ops,write_ops,avg_latency_ms\n",
+    );
     for d in agg.disks() {
         let t = agg.disk_totals(d, o.now_ms, o.secs);
         csv_row(&mut out, d, "disk", "total", 0, "", &t.counters);
@@ -126,6 +131,7 @@ mod tests {
     fn agg() -> Aggregator {
         let mut a = Aggregator::new(Config::default());
         a.record(&IoEvent {
+            latency_us: None,
             ts_ms: 2000,
             disk: 1,
             pid: 7,
@@ -161,7 +167,7 @@ mod tests {
         let csv = to_csv(&agg(), &opts());
         let lines: Vec<&str> = csv.lines().collect();
         assert!(lines[0].starts_with("disk,kind,name,pid,process,"));
-        assert!(lines.contains(&"1,disk,total,0,,0,100,0,1"));
+        assert!(lines.contains(&"1,disk,total,0,,0,100,0,1,"));
         assert!(csv.contains("1,file,\"C:\\dir\\a,b.txt\",7,"));
         assert!(csv.contains("'=evil"), "formula guard missing: {csv}");
         assert_eq!(lines.iter().filter(|l| l.contains(",history,")).count(), 3);
@@ -184,5 +190,30 @@ mod tests {
         o.filter.path = Some("nomatch".into());
         let csv = to_csv(&agg(), &o);
         assert!(!csv.contains(",file,"));
+    }
+
+    #[test]
+    fn latency_is_exported_when_measured() {
+        let mut a = Aggregator::new(Config::default());
+        for us in [1_000u64, 3_000] {
+            a.record(&IoEvent {
+                latency_us: Some(us),
+                ts_ms: 2000,
+                disk: 1,
+                pid: 7,
+                process: Arc::from("p.exe"),
+                file: Some(Arc::from("C:\\f")),
+                kind: IoKind::Read,
+                bytes: 10,
+            });
+        }
+        let csv = to_csv(&a, &opts());
+        assert!(csv.contains("1,disk,total,0,,20,0,2,0,2.000"), "{csv}");
+        let v: Value = serde_json::from_str(&to_json(&a, &opts())).unwrap();
+        assert_eq!(v["disks"][0]["totals"]["avg_latency_ms"], 2.0);
+        assert_eq!(v["disks"][0]["totals"]["latency_ops"], 2);
+        // an unmeasured disk exports null, not 0
+        let none: Value = serde_json::from_str(&to_json(&agg(), &opts())).unwrap();
+        assert!(none["disks"][0]["totals"]["avg_latency_ms"].is_null());
     }
 }

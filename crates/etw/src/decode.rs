@@ -1,7 +1,12 @@
 //! Pure conversion of decoded Kernel-File events into core `IoEvent`s.
+//!
+//! A read or write is held as *pending* until its `OperationEnd` event (same `Irp`) arrives;
+//! the time between the two is the response time of the operation. Operations that never end
+//! (lost event) are flushed without a latency after a few seconds, so their bytes still count.
 
 use crate::names::NameTable;
 use diskwatch_core::{IoEvent, IoKind, VolumeMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// `Microsoft-Windows-Kernel-File` event ids (checked against the provider manifest).
@@ -9,6 +14,14 @@ pub const EVENT_NAME_CREATE: u16 = 10;
 pub const EVENT_CREATE: u16 = 12;
 pub const EVENT_READ: u16 = 15;
 pub const EVENT_WRITE: u16 = 16;
+pub const EVENT_OP_END: u16 = 24;
+
+/// Pending operations kept at most; beyond this everything pending is flushed without latency.
+const PENDING_CAP: usize = 100_000;
+/// An operation without an end event is flushed after this many seconds.
+const PENDING_MAX_AGE_SECS: u64 = 5;
+/// Look for stale pending operations every this many events.
+const SWEEP_EVERY: u32 = 2048;
 
 /// Fields already extracted from an ETW record by the Windows glue.
 #[derive(Debug, Clone)]
@@ -27,6 +40,15 @@ pub enum RawEvent {
         file_object: u64,
         file_key: u64,
         size: u32,
+        /// I/O request packet; 0 for fast I/O (no end event to wait for).
+        irp: u64,
+    },
+    OpEnd {
+        irp: u64,
+        /// `ExtraInformation`: bytes actually transferred, when the operation succeeded.
+        extra: Option<u64>,
+        /// `Status` (NTSTATUS) of the operation.
+        status: Option<u32>,
     },
 }
 
@@ -39,20 +61,36 @@ pub struct DecodeStats {
     pub unmapped: u64,
     /// I/O of zero bytes.
     pub empty: u64,
+    /// I/O counted without a response time because its end event never arrived.
+    pub no_latency: u64,
+    /// Operations that ended with an error status or transferred nothing (not counted).
+    pub failed: u64,
+}
+
+struct Pending {
+    event: IoEvent,
+    start_ticks: i64,
 }
 
 pub struct Decoder {
     names: NameTable,
     volumes: VolumeMap,
     stats: DecodeStats,
+    pending: HashMap<u64, Pending>,
+    ticks_per_sec: u64,
+    since_sweep: u32,
 }
 
 impl Decoder {
-    pub fn new(volumes: VolumeMap, name_cap: usize) -> Self {
+    /// `ticks_per_sec` is the frequency of the session clock (QPC) used by event timestamps.
+    pub fn new(volumes: VolumeMap, name_cap: usize, ticks_per_sec: u64) -> Self {
         Self {
             names: NameTable::new(name_cap),
             volumes,
             stats: DecodeStats::default(),
+            pending: HashMap::new(),
+            ticks_per_sec: ticks_per_sec.max(1),
+            since_sweep: 0,
         }
     }
 
@@ -64,22 +102,30 @@ impl Decoder {
         self.names.evictions()
     }
 
-    /// Feed one event. Returns an `IoEvent` for a read/write that maps to a disk.
-    /// `process` is only called for events that will be returned.
+    /// Feed one event; finished operations are appended to `out`.
+    /// `ticks` is the event timestamp in session clock ticks. `process` is only called for
+    /// events that are kept.
     pub fn feed(
         &mut self,
         ts_ms: u64,
+        ticks: i64,
         raw: RawEvent,
         process: impl FnOnce(u32) -> Arc<str>,
-    ) -> Option<IoEvent> {
+        out: &mut Vec<IoEvent>,
+    ) {
+        // Count every event (also the ones dropped below), so overdue operations are found
+        // even while most traffic is unattributable.
+        self.since_sweep += 1;
+        if self.since_sweep >= SWEEP_EVERY {
+            self.since_sweep = 0;
+            self.sweep(ts_ms, ticks, out);
+        }
         match raw {
             RawEvent::NameCreate { file_key, name } => {
                 self.names.set_key(file_key, Arc::from(name));
-                None
             }
             RawEvent::Create { file_object, name } => {
                 self.names.set_object(file_object, Arc::from(name));
-                None
             }
             RawEvent::Io {
                 kind,
@@ -87,20 +133,21 @@ impl Decoder {
                 file_object,
                 file_key,
                 size,
+                irp,
             } => {
                 if size == 0 {
                     self.stats.empty = self.stats.empty.saturating_add(1);
-                    return None;
+                    return;
                 }
                 let Some(path) = self.names.lookup(file_object, file_key) else {
                     self.stats.unnamed = self.stats.unnamed.saturating_add(1);
-                    return None;
+                    return;
                 };
                 let Some(disk) = self.volumes.disk_for_path(&path) else {
                     self.stats.unmapped = self.stats.unmapped.saturating_add(1);
-                    return None;
+                    return;
                 };
-                Some(IoEvent {
+                let event = IoEvent {
                     ts_ms,
                     disk,
                     pid,
@@ -108,9 +155,95 @@ impl Decoder {
                     file: Some(Arc::from(self.volumes.friendly_path(&path))),
                     kind,
                     bytes: u64::from(size),
-                })
+                    latency_us: None,
+                };
+                if irp == 0 {
+                    out.push(event);
+                } else {
+                    if self.pending.len() >= PENDING_CAP {
+                        self.flush_all(ts_ms, out);
+                    }
+                    let old = self.pending.insert(
+                        irp,
+                        Pending {
+                            event,
+                            start_ticks: ticks,
+                        },
+                    );
+                    // The same Irp started again: the earlier operation lost its end event.
+                    if let Some(mut old) = old {
+                        self.stats.no_latency = self.stats.no_latency.saturating_add(1);
+                        old.event.ts_ms = ts_ms;
+                        out.push(old.event);
+                    }
+                }
+            }
+            RawEvent::OpEnd { irp, extra, status } => {
+                if let Some(p) = self.pending.remove(&irp) {
+                    let mut event = p.event;
+                    // Stamp with the completion time: the aggregator only accepts events of
+                    // seconds it still has (or can open), and a late start second may be gone.
+                    event.ts_ms = ts_ms;
+                    event.latency_us = self.latency_us(p.start_ticks, ticks);
+                    match actual_bytes(event.bytes, extra, status) {
+                        Some(bytes) => {
+                            event.bytes = bytes;
+                            out.push(event);
+                        }
+                        None => self.stats.failed = self.stats.failed.saturating_add(1),
+                    }
+                }
             }
         }
+    }
+
+    /// Microseconds between two tick values; `None` if the clock went backwards or overflows.
+    fn latency_us(&self, start: i64, end: i64) -> Option<u64> {
+        let dt = u64::try_from(end.checked_sub(start)?).ok()?;
+        let us = u128::from(dt).checked_mul(1_000_000)? / u128::from(self.ticks_per_sec);
+        u64::try_from(us).ok()
+    }
+
+    /// Flush operations whose end event is overdue, without a latency.
+    fn sweep(&mut self, ts_ms: u64, now_ticks: i64, out: &mut Vec<IoEvent>) {
+        let max_age = i64::try_from(self.ticks_per_sec.saturating_mul(PENDING_MAX_AGE_SECS))
+            .unwrap_or(i64::MAX);
+        let stale: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| now_ticks.saturating_sub(p.start_ticks) > max_age)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in stale {
+            if let Some(mut p) = self.pending.remove(&k) {
+                self.stats.no_latency = self.stats.no_latency.saturating_add(1);
+                p.event.ts_ms = ts_ms;
+                out.push(p.event);
+            }
+        }
+    }
+
+    fn flush_all(&mut self, ts_ms: u64, out: &mut Vec<IoEvent>) {
+        for (_, mut p) in self.pending.drain() {
+            self.stats.no_latency = self.stats.no_latency.saturating_add(1);
+            p.event.ts_ms = ts_ms;
+            out.push(p.event);
+        }
+    }
+}
+
+/// Bytes really transferred, from the end event. `None` when the operation failed or moved
+/// nothing. Without a status the requested size is kept (the end event may lack the fields).
+fn actual_bytes(requested: u64, extra: Option<u64>, status: Option<u32>) -> Option<u64> {
+    match status {
+        // NTSTATUS: the high bit marks an error (e.g. STATUS_END_OF_FILE 0xC0000011).
+        Some(st) if st & 0x8000_0000 != 0 => None,
+        Some(_) => match extra {
+            Some(0) => None,
+            Some(x) if x < requested => Some(x),
+            _ => Some(requested),
+        },
+        None => Some(requested),
     }
 }
 
@@ -118,20 +251,24 @@ impl Decoder {
 mod tests {
     use super::*;
 
+    /// 1 tick = 1 microsecond keeps the arithmetic obvious.
+    const HZ: u64 = 1_000_000;
+
     fn dec() -> Decoder {
         let mut v = VolumeMap::new();
         v.insert("\\Device\\HarddiskVolume3", vec![1]);
         v.insert("C:", vec![1]);
-        Decoder::new(v, 100)
+        Decoder::new(v, 100, HZ)
     }
 
-    fn io(kind: IoKind, obj: u64, key: u64, size: u32) -> RawEvent {
+    fn io(kind: IoKind, obj: u64, key: u64, size: u32, irp: u64) -> RawEvent {
         RawEvent::Io {
             kind,
             pid: 42,
             file_object: obj,
             file_key: key,
             size,
+            irp,
         }
     }
 
@@ -139,26 +276,138 @@ mod tests {
         Arc::from("x.exe")
     }
 
+    fn end(irp: u64) -> RawEvent {
+        RawEvent::OpEnd {
+            irp,
+            extra: None,
+            status: None,
+        }
+    }
+
+    fn name(d: &mut Decoder, key: u64, path: &str) {
+        let mut out = Vec::new();
+        d.feed(
+            0,
+            0,
+            RawEvent::NameCreate {
+                file_key: key,
+                name: path.into(),
+            },
+            who,
+            &mut out,
+        );
+        assert!(out.is_empty());
+    }
+
+    fn feed(d: &mut Decoder, ticks: i64, raw: RawEvent) -> Vec<IoEvent> {
+        let mut out = Vec::new();
+        d.feed(ticks as u64 / 1000, ticks, raw, who, &mut out);
+        out
+    }
+
     #[test]
-    fn name_then_io_gives_event_on_the_right_disk() {
+    fn io_is_held_until_its_end_event_and_gets_the_latency() {
         let mut d = dec();
-        assert!(d
-            .feed(
-                0,
-                RawEvent::NameCreate {
-                    file_key: 7,
-                    name: "\\Device\\HarddiskVolume3\\a.txt".into()
-                },
-                who
-            )
-            .is_none());
-        let e = d.feed(5000, io(IoKind::Write, 1, 7, 4096), who).unwrap();
-        assert_eq!(e.disk, 1);
-        assert_eq!(e.bytes, 4096);
-        assert_eq!(e.kind, IoKind::Write);
-        assert_eq!(e.pid, 42);
+        name(&mut d, 7, "\\Device\\HarddiskVolume3\\a.txt");
+        assert!(feed(&mut d, 1_000, io(IoKind::Write, 1, 7, 4096, 0xAA)).is_empty());
+        let out = feed(&mut d, 3_500, end(0xAA));
+        assert_eq!(out.len(), 1);
+        let e = &out[0];
+        assert_eq!(e.latency_us, Some(2_500));
+        assert_eq!(
+            (e.disk, e.bytes, e.kind, e.pid),
+            (1, 4096, IoKind::Write, 42)
+        );
         assert_eq!(e.file.as_deref(), Some("\\Device\\HarddiskVolume3\\a.txt"));
         assert_eq!(&*e.process, "x.exe");
+        // the end event of an unknown or finished Irp does nothing
+        assert!(feed(&mut d, 4_000, end(0xAA)).is_empty());
+        assert!(feed(&mut d, 4_000, end(0xBB)).is_empty());
+    }
+
+    #[test]
+    fn latency_uses_the_clock_frequency() {
+        let mut v = VolumeMap::new();
+        v.insert("C:", vec![0]);
+        let mut d = Decoder::new(v, 10, 10_000_000); // 100 ns ticks
+        name(&mut d, 1, "C:\\f");
+        feed(&mut d, 0, io(IoKind::Read, 0, 1, 10, 5));
+        let out = feed(&mut d, 25_000, end(5)); // 2.5 ms
+        assert_eq!(out[0].latency_us, Some(2_500));
+    }
+
+    #[test]
+    fn fast_io_without_irp_is_emitted_at_once_without_latency() {
+        let mut d = dec();
+        name(&mut d, 7, "C:\\a");
+        let out = feed(&mut d, 10, io(IoKind::Read, 0, 7, 8, 0));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].latency_us, None);
+    }
+
+    #[test]
+    fn backwards_clock_gives_no_latency_but_keeps_the_bytes() {
+        let mut d = dec();
+        name(&mut d, 7, "C:\\a");
+        feed(&mut d, 5_000, io(IoKind::Read, 0, 7, 8, 1));
+        let out = feed(&mut d, 4_000, end(1));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].latency_us, None);
+        assert_eq!(out[0].bytes, 8);
+    }
+
+    #[test]
+    fn reused_irp_flushes_the_earlier_operation_without_latency() {
+        let mut d = dec();
+        name(&mut d, 7, "C:\\a");
+        feed(&mut d, 0, io(IoKind::Read, 0, 7, 8, 9));
+        let out = feed(&mut d, 10, io(IoKind::Write, 0, 7, 16, 9));
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].bytes, out[0].latency_us), (8, None));
+        assert_eq!(d.stats().no_latency, 1);
+        let out = feed(&mut d, 30, end(9));
+        assert_eq!((out[0].bytes, out[0].latency_us), (16, Some(20)));
+    }
+
+    #[test]
+    fn operations_whose_end_never_arrives_are_swept_after_a_few_seconds() {
+        let mut d = dec();
+        name(&mut d, 7, "C:\\a");
+        feed(&mut d, 0, io(IoKind::Read, 0, 7, 8, 1));
+        // many unrelated events, far in the future, trigger the sweep
+        let late = (PENDING_MAX_AGE_SECS as i64 + 1) * HZ as i64;
+        let mut flushed = Vec::new();
+        for _ in 0..SWEEP_EVERY {
+            flushed.extend(feed(&mut d, late, io(IoKind::Read, 0, 7, 0, 0))); // size 0: ignored
+        }
+        assert_eq!(flushed.len(), 1);
+        assert_eq!((flushed[0].bytes, flushed[0].latency_us), (8, None));
+        assert_eq!(d.stats().no_latency, 1);
+    }
+
+    #[test]
+    fn recent_operations_are_not_swept() {
+        let mut d = dec();
+        name(&mut d, 7, "C:\\a");
+        feed(&mut d, 0, io(IoKind::Read, 0, 7, 8, 1));
+        let mut flushed = Vec::new();
+        for _ in 0..SWEEP_EVERY {
+            flushed.extend(feed(&mut d, HZ as i64, io(IoKind::Read, 0, 7, 0, 0)));
+        }
+        assert!(flushed.is_empty());
+        assert_eq!(feed(&mut d, HZ as i64, end(1)).len(), 1);
+    }
+
+    #[test]
+    fn pending_table_is_bounded() {
+        let mut d = dec();
+        name(&mut d, 7, "C:\\a");
+        let mut flushed = 0;
+        for irp in 1..=(PENDING_CAP as u64 + 10) {
+            flushed += feed(&mut d, 0, io(IoKind::Read, 0, 7, 1, irp)).len();
+        }
+        assert_eq!(flushed, PENDING_CAP);
+        assert!(d.pending.len() <= 10);
     }
 
     #[test]
@@ -166,83 +415,207 @@ mod tests {
         let mut v = VolumeMap::new();
         v.insert(r"\Device\HarddiskVolume3", vec![1]);
         v.insert_letter(r"\Device\HarddiskVolume3", "C:");
-        let mut d = Decoder::new(v, 10);
-        d.feed(
-            0,
-            RawEvent::NameCreate {
-                file_key: 1,
-                name: r"\Device\HarddiskVolume3\dir\g.bin".into(),
-            },
-            who,
-        );
-        let e = d.feed(0, io(IoKind::Read, 0, 1, 8), who).unwrap();
-        assert_eq!(e.file.as_deref(), Some(r"C:\dir\g.bin"));
-        assert_eq!(e.disk, 1);
+        let mut d = Decoder::new(v, 10, HZ);
+        name(&mut d, 1, r"\Device\HarddiskVolume3\dir\g.bin");
+        feed(&mut d, 0, io(IoKind::Read, 0, 1, 8, 3));
+        let out = feed(&mut d, 5, end(3));
+        assert_eq!(out[0].file.as_deref(), Some(r"C:\dir\g.bin"));
+        assert_eq!(out[0].disk, 1);
     }
 
     #[test]
     fn create_by_object_names_the_io() {
         let mut d = dec();
+        let mut out = Vec::new();
         d.feed(
+            0,
             0,
             RawEvent::Create {
                 file_object: 5,
                 name: "C:\\b.bin".into(),
             },
             who,
+            &mut out,
         );
-        let e = d.feed(0, io(IoKind::Read, 5, 99, 10), who).unwrap();
-        assert_eq!(e.disk, 1);
-        assert_eq!(e.kind, IoKind::Read);
+        let out = feed(&mut d, 0, io(IoKind::Read, 5, 99, 10, 0));
+        assert_eq!((out[0].disk, out[0].kind), (1, IoKind::Read));
     }
 
     #[test]
     fn unattributable_events_are_counted_not_dropped_silently() {
         let mut d = dec();
-        assert!(d.feed(0, io(IoKind::Read, 1, 1, 10), who).is_none());
+        assert!(feed(&mut d, 0, io(IoKind::Read, 1, 1, 10, 0)).is_empty());
+        let mut out = Vec::new();
         d.feed(
+            0,
             0,
             RawEvent::Create {
                 file_object: 2,
                 name: "\\\\server\\share\\f".into(),
             },
             who,
+            &mut out,
         );
-        assert!(d.feed(0, io(IoKind::Read, 2, 2, 10), who).is_none());
-        assert!(d.feed(0, io(IoKind::Read, 2, 2, 0), who).is_none());
+        assert!(feed(&mut d, 0, io(IoKind::Read, 2, 2, 10, 0)).is_empty());
+        assert!(feed(&mut d, 0, io(IoKind::Read, 2, 2, 0, 0)).is_empty());
         assert_eq!(
             d.stats(),
             &DecodeStats {
                 unnamed: 1,
                 unmapped: 1,
-                empty: 1
+                empty: 1,
+                no_latency: 0,
+                failed: 0
             }
         );
     }
 
     #[test]
+    fn process_lookup_only_for_returned_events() {
+        let mut d = dec();
+        let mut out = Vec::new();
+        d.feed(
+            0,
+            0,
+            io(IoKind::Read, 1, 1, 10, 0),
+            |_| panic!("process must not be resolved for dropped events"),
+            &mut out,
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn name_table_evictions_are_reported() {
-        let mut d = Decoder::new(VolumeMap::new(), 1);
+        let mut d = Decoder::new(VolumeMap::new(), 1, HZ);
         assert_eq!(d.name_evictions(), 0);
         for k in 0..3 {
-            d.feed(
-                0,
-                RawEvent::NameCreate {
-                    file_key: k,
-                    name: "x".into(),
-                },
-                who,
-            );
+            name(&mut d, k, "x");
         }
         assert_eq!(d.name_evictions(), 2);
     }
 
     #[test]
-    fn process_lookup_only_for_returned_events() {
+    fn emitted_events_carry_the_completion_time() {
         let mut d = dec();
-        let e = d.feed(0, io(IoKind::Read, 1, 1, 10), |_| {
-            panic!("process must not be resolved for dropped events")
-        });
-        assert!(e.is_none());
+        name(&mut d, 7, "C:\\a");
+        let mut out = Vec::new();
+        d.feed(
+            1_000,
+            1_000_000,
+            io(IoKind::Read, 0, 7, 8, 1),
+            who,
+            &mut out,
+        );
+        d.feed(4_000, 4_000_000, end(1), who, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ts_ms, 4_000, "must not keep the start second");
+        assert_eq!(out[0].latency_us, Some(3_000_000));
+    }
+
+    #[test]
+    fn failed_or_empty_operations_are_not_counted_and_partial_ones_use_the_real_size() {
+        let end_with = |extra: Option<u64>, status: Option<u32>| RawEvent::OpEnd {
+            irp: 1,
+            extra,
+            status,
+        };
+        let mut d = dec();
+        name(&mut d, 7, "C:\\a");
+        // error status (end of file): nothing transferred
+        feed(&mut d, 0, io(IoKind::Read, 0, 7, 1_048_576, 1));
+        assert!(feed(&mut d, 10, end_with(Some(0), Some(0xC000_0011))).is_empty());
+        // success but zero bytes
+        feed(&mut d, 0, io(IoKind::Read, 0, 7, 100, 1));
+        assert!(feed(&mut d, 10, end_with(Some(0), Some(0))).is_empty());
+        // error status with a non-zero byte count (e.g. a failed write that reports partial data)
+        feed(&mut d, 0, io(IoKind::Write, 0, 7, 100, 1));
+        assert!(feed(&mut d, 10, end_with(Some(40), Some(0xC000_0022))).is_empty());
+        assert_eq!(d.stats().failed, 3);
+        // partial transfer
+        feed(&mut d, 0, io(IoKind::Read, 0, 7, 100, 1));
+        assert_eq!(feed(&mut d, 10, end_with(Some(40), Some(0)))[0].bytes, 40);
+        // extra larger than requested keeps the requested size
+        feed(&mut d, 0, io(IoKind::Read, 0, 7, 100, 1));
+        assert_eq!(feed(&mut d, 10, end_with(Some(500), Some(0)))[0].bytes, 100);
+        // no status: requested size
+        feed(&mut d, 0, io(IoKind::Read, 0, 7, 100, 1));
+        assert_eq!(feed(&mut d, 10, end_with(Some(7), None))[0].bytes, 100);
+        // STATUS_PENDING-like success codes are not errors
+        feed(&mut d, 0, io(IoKind::Read, 0, 7, 100, 1));
+        assert_eq!(
+            feed(&mut d, 10, end_with(Some(100), Some(0x103)))[0].bytes,
+            100
+        );
+    }
+
+    #[test]
+    fn sweep_boundary_is_exclusive_and_swept_operations_do_not_come_back() {
+        let hz = HZ as i64;
+        let age = PENDING_MAX_AGE_SECS as i64;
+        for (now, swept) in [(age * hz, false), (age * hz + 1, true)] {
+            let mut d = dec();
+            name(&mut d, 7, "C:\\a");
+            feed(&mut d, 0, io(IoKind::Read, 0, 7, 8, 1));
+            let mut out = Vec::new();
+            for _ in 0..SWEEP_EVERY {
+                d.feed(
+                    now as u64 / 1000,
+                    now,
+                    io(IoKind::Read, 0, 7, 0, 0),
+                    who,
+                    &mut out,
+                );
+            }
+            assert_eq!(!out.is_empty(), swept, "now = {now}");
+            if swept {
+                assert!(d.pending.is_empty());
+                assert_eq!(
+                    out[0].ts_ms,
+                    now as u64 / 1000,
+                    "stamped with the sweep time"
+                );
+                // a late end event for the swept operation must not count it twice
+                assert!(feed(&mut d, now + 10, end(1)).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn cap_overflow_flushes_with_stats_and_no_latency() {
+        let mut d = dec();
+        name(&mut d, 7, "C:\\a");
+        let mut out = Vec::new();
+        for irp in 1..=(PENDING_CAP as u64 + 1) {
+            d.feed(5, 0, io(IoKind::Read, 0, 7, 1, irp), who, &mut out);
+        }
+        assert_eq!(out.len(), PENDING_CAP);
+        assert!(out.iter().all(|e| e.latency_us.is_none() && e.ts_ms == 5));
+        assert_eq!(d.stats().no_latency, PENDING_CAP as u64);
+    }
+
+    #[test]
+    fn huge_tick_distance_does_not_overflow_and_zero_frequency_does_not_panic() {
+        let mut d = dec();
+        name(&mut d, 7, "C:\\a");
+        feed(&mut d, 0, io(IoKind::Read, 0, 7, 8, 1));
+        let out = feed(&mut d, i64::MAX, end(1));
+        assert_eq!(out[0].latency_us, Some(i64::MAX as u64)); // 1 tick = 1 us here
+                                                              // a zero frequency is treated as 1 tick per second instead of dividing by zero
+        let mut v = VolumeMap::new();
+        v.insert("C:", vec![0]);
+        let mut z = Decoder::new(v, 10, 0);
+        name(&mut z, 1, "C:\\f");
+        feed(&mut z, 0, io(IoKind::Read, 0, 1, 8, 2));
+        assert_eq!(feed(&mut z, 2, end(2))[0].latency_us, Some(2_000_000));
+    }
+
+    #[test]
+    fn latency_truncates_to_whole_microseconds() {
+        let mut v = VolumeMap::new();
+        v.insert("C:", vec![0]);
+        let mut d = Decoder::new(v, 10, 3_000_000); // 3 ticks per microsecond
+        name(&mut d, 1, "C:\\f");
+        feed(&mut d, 0, io(IoKind::Read, 0, 1, 8, 1));
+        assert_eq!(feed(&mut d, 5, end(1))[0].latency_us, Some(1)); // 5/3 us
     }
 }
