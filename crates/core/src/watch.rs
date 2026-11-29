@@ -253,16 +253,19 @@ impl Watchdog {
             type Acc = (u64, u64, u32, u64, String, Option<String>);
             let mut procs: HashMap<SeriesKey, Acc> = HashMap::new();
             for row in agg.top_processes(disk, at_ms, 1, SortBy::Bytes, TOP_ROWS, &f) {
-                let image: &str = &row.process;
                 let bytes = row.counters.bytes();
-                if image == OTHER || bytes == 0 {
+                if &*row.process == OTHER || bytes == 0 {
                     continue;
                 }
+                // The labeler gets the raw name; everything shown or keyed gets the clean one.
+                let raw_image: &str = &row.process;
+                let clean_image = clean_text(raw_image);
+                let image: &str = &clean_image;
                 let lc = image.to_lowercase();
                 if self.ignored.contains(&lc) {
                     continue;
                 }
-                let label = clean_label(labeler.label(row.pid, image));
+                let label = clean_label(labeler.label(row.pid, raw_image));
                 let key = (disk, lc, label.clone().unwrap_or_default());
                 let e = procs
                     .entry(key)
@@ -288,18 +291,24 @@ impl Watchdog {
 
             let mut files: HashMap<SeriesKey, Acc> = HashMap::new();
             for row in agg.top_files(disk, at_ms, 1, SortBy::Bytes, TOP_ROWS, &f) {
-                let image: &str = &row.process;
                 let read = row.counters.read_bytes;
-                if image == OTHER || &*row.path == UNKNOWN_FILE || &*row.path == OTHER || read == 0
+                if &*row.process == OTHER
+                    || &*row.path == UNKNOWN_FILE
+                    || &*row.path == OTHER
+                    || read == 0
                 {
                     continue;
                 }
+                let raw_image: &str = &row.process;
+                let clean_image = clean_text(raw_image);
+                let image: &str = &clean_image;
+                let clean_path = clean_text(&row.path);
                 let lc = image.to_lowercase();
                 if self.ignored.contains(&lc) {
                     continue;
                 }
-                let label = clean_label(labeler.label(row.pid, image));
-                let e = files.entry((disk, lc, row.path.to_string())).or_insert((
+                let label = clean_label(labeler.label(row.pid, raw_image));
+                let e = files.entry((disk, lc, clean_path)).or_insert((
                     0,
                     0,
                     row.pid,
@@ -474,7 +483,7 @@ impl Watchdog {
     /// Never alert about this process image name again (case-insensitive), e.g. a backup tool
     /// the user knows is heavy. Kept in memory only.
     pub fn ignore_process(&mut self, image: &str) {
-        let lc = image.to_lowercase();
+        let lc = clean_text(image).to_lowercase();
         self.procs.retain(|k, _| k.1 != lc);
         self.files.retain(|k, _| k.1 != lc);
         let gone: Vec<AlertId> = self
@@ -494,12 +503,18 @@ impl Watchdog {
     }
 }
 
+/// Image names and paths come from the event stream and any process can choose them: replace
+/// control characters (newlines, ESC) so they cannot forge lines or terminal escapes in the
+/// CLI or MCP output.
+fn clean_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// Labels come from the OS: drop control characters and empty strings before showing them.
 fn clean_label(label: Option<String>) -> Option<String> {
-    let l: String = label?
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
+    let l = clean_text(&label?);
     let l = l.trim().to_string();
     if l.is_empty() {
         None
@@ -1307,6 +1322,274 @@ mod tests {
             &[wr(10, "a.exe", MIB), rd(10, "a.exe", "C:\\f", 300 * MIB)],
         );
         let _ = r.wd.alerts();
+    }
+
+    fn has_ctl(a: &Alert) -> bool {
+        let bad = |s: &str| s.chars().any(char::is_control);
+        bad(&a.key)
+            || bad(&a.title)
+            || bad(&a.detail)
+            || bad(&a.process)
+            || a.file.as_deref().is_some_and(bad)
+            || a.label.as_deref().is_some_and(bad)
+            || a.suggestion.as_deref().is_some_and(bad)
+    }
+
+    #[test]
+    fn hostile_image_and_path_carry_no_control_characters() {
+        let image = "evil\n\x1b[2J.exe";
+        let path = "C:\\d\nir\x1b[0m\\f.dat";
+        let mut r = Rig::new(small_read_cfg());
+        r.run(60, &[rd(10, image, path, 3 * MIB)]);
+        let alerts = r.wd.alerts();
+        assert!(alerts.iter().any(|a| a.code == "sustained_io"));
+        assert!(alerts.iter().any(|a| a.code == "repeated_read"));
+        for a in &alerts {
+            assert!(!has_ctl(a), "control character in {a:?}");
+        }
+        let rep = alerts.iter().find(|a| a.code == "repeated_read").unwrap();
+        assert_eq!(rep.process, "evil  [2J.exe");
+        assert_eq!(rep.file.as_deref(), Some("C:\\d ir [0m\\f.dat"));
+        // The same hostile name can be ignored, in raw or cleaned form.
+        r.wd.ignore_process(image);
+        r.run(5, &[rd(10, image, path, 3 * MIB)]);
+        assert!(r.wd.alerts().is_empty());
+        assert!(r.wd.procs.is_empty() && r.wd.files.is_empty());
+    }
+
+    #[test]
+    fn two_svchost_instances_with_different_labels_are_two_alerts() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.labels = Labels(vec![(4, "camsvc"), (5, "Dhcp")]);
+        r.run(
+            60,
+            &[wr(4, "svchost.exe", 5 * MIB), wr(5, "svchost.exe", 5 * MIB)],
+        );
+        let mut keys: Vec<String> = r.wd.alerts().into_iter().map(|a| a.key).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "sustained_io:0:svchost.exe:Dhcp",
+                "sustained_io:0:svchost.exe:camsvc"
+            ]
+        );
+        let a = r.wd.alerts();
+        let cam = a
+            .iter()
+            .find(|a| a.label.as_deref() == Some("camsvc"))
+            .unwrap();
+        assert_eq!(cam.pid, 4);
+        assert!(
+            cam.detail.contains("5.0 MiB/s"),
+            "not merged: {}",
+            cam.detail
+        );
+    }
+
+    #[test]
+    fn file_writes_do_not_count_as_repeated_reads() {
+        // Write-only traffic never raises repeated_read.
+        let mut r = Rig::new(small_read_cfg());
+        r.run(
+            60,
+            &[ev(
+                0,
+                10,
+                "a.exe",
+                Some("C:\\f.dat"),
+                IoKind::Write,
+                1 << 30,
+            )],
+        );
+        assert!(r.wd.alerts().iter().all(|a| a.code != "repeated_read"));
+        // 6000 bytes read (below the 60_000 threshold) next to 54 000 bytes written to the
+        // same file.
+        let mut r = Rig::new(small_read_cfg());
+        r.run(
+            60,
+            &[
+                rd(10, "a.exe", "C:\\f.dat", 100),
+                ev(0, 10, "a.exe", Some("C:\\f.dat"), IoKind::Write, 900),
+            ],
+        );
+        assert!(r.wd.alerts().iter().all(|a| a.code != "repeated_read"));
+        assert_eq!(r.wd.files.values().next().unwrap().total, 6000);
+    }
+
+    #[test]
+    fn same_process_on_two_disks_is_two_alerts() {
+        let mut r = Rig::new(small_read_cfg());
+        r.run(
+            60,
+            &[
+                ev(0, 10, "a.exe", Some("C:\\f.dat"), IoKind::Read, 3 * MIB),
+                ev(1, 10, "a.exe", Some("C:\\f.dat"), IoKind::Read, 3 * MIB),
+            ],
+        );
+        let alerts = r.wd.alerts();
+        let mut sustained: Vec<&str> = alerts
+            .iter()
+            .filter(|a| a.code == "sustained_io")
+            .map(|a| a.title.as_str())
+            .collect();
+        sustained.sort_unstable();
+        assert_eq!(
+            sustained,
+            ["a.exe keeps using Disk 0", "a.exe keeps using Disk 1"]
+        );
+        let mut repeated: Vec<u32> = alerts
+            .iter()
+            .filter(|a| a.code == "repeated_read")
+            .map(|a| a.disk)
+            .collect();
+        repeated.sort_unstable();
+        assert_eq!(repeated, [0, 1]);
+        let keys: HashSet<&str> = alerts.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys.len(), 4);
+    }
+
+    #[test]
+    fn sustained_detail_has_exact_read_and_write_rates() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.run(
+            60,
+            &[
+                ev(0, 10, "a.exe", None, IoKind::Read, 3 * MIB),
+                wr(10, "a.exe", MIB),
+            ],
+        );
+        let a = r.wd.alerts().remove(0);
+        assert_eq!(
+            a.detail,
+            "4.0 MiB/s on average over the last minute (3.0 MiB/s read, 1.0 MiB/s write), active 100% of the time."
+        );
+    }
+
+    #[test]
+    fn other_and_unknown_file_rows_are_never_alerted() {
+        // With one key per bucket, the second process folds into <other>.
+        let mut r = Rig::new(small_read_cfg());
+        r.agg = Aggregator::new(Config {
+            history_secs: 600,
+            max_keys_per_bucket: 1,
+        });
+        r.run(
+            60,
+            &[
+                wr(1, "first.exe", 1),
+                rd(2, "big.exe", "C:\\big.dat", 5 * MIB),
+            ],
+        );
+        assert!(r.wd.alerts().is_empty(), "{:?}", r.wd.alerts());
+        assert!(r.wd.files.is_empty());
+        // Reads without a file name land on <unknown>: no repeated_read series.
+        let mut r = Rig::new(small_read_cfg());
+        r.run(60, &[ev(0, 10, "a.exe", None, IoKind::Read, 3 * MIB)]);
+        assert!(r.wd.files.is_empty());
+        let codes: Vec<&str> = r.wd.alerts().iter().map(|a| a.code).collect();
+        assert_eq!(codes, ["sustained_io"]);
+    }
+
+    #[test]
+    fn ignore_process_also_drops_file_series_and_their_alerts() {
+        let mut r = Rig::new(small_read_cfg());
+        r.run(60, &[rd(10, "A.exe", "C:\\f.dat", 1000)]);
+        assert!(r.wd.alerts().iter().any(|a| a.code == "repeated_read"));
+        r.wd.ignore_process("a.EXE");
+        assert!(r.wd.files.is_empty() && r.wd.procs.is_empty());
+        assert!(r.wd.alerts().is_empty());
+        assert!(r.wd.take_new().is_empty());
+        // A leftover file series would raise the alert again on the next tick.
+        r.run(3, &[]);
+        assert!(r.wd.alerts().is_empty());
+    }
+
+    fn repeated_cfg60() -> WatchConfig {
+        WatchConfig {
+            window_secs: 60,
+            repeat_read_bytes: 60_000,
+            ..WatchConfig::default()
+        }
+    }
+
+    #[test]
+    fn repeated_read_clear_needs_sixty_seconds_below_seventy_percent() {
+        let mut r = Rig::new(repeated_cfg60());
+        r.run(60, &[rd(10, "a.exe", "C:\\f.dat", 1000)]);
+        assert_eq!(r.wd.alerts().len(), 1);
+        // The window read total (1000 * (60 - k)) first drops below 70 % of 60_000 at k = 19
+        // (41_000; k = 18 is exactly 42_000), so 59 s below is k = 77.
+        r.run(77, &[]);
+        assert_eq!(r.wd.alerts().len(), 1, "59 s below 70 % must not clear");
+        r.tick(&[]);
+        assert!(r.wd.alerts().is_empty(), "60 s below 70 % clears");
+    }
+
+    #[test]
+    fn repeated_read_hysteresis_zone_resets_the_clear_counter() {
+        let mut r = Rig::new(repeated_cfg60());
+        r.run(60, &[rd(10, "a.exe", "C:\\f.dat", 1000)]);
+        // 22 s below 70 % (the window read total is 20_000 after 40 quiet seconds), then 15
+        // busy seconds at 3000 B/s bring it back to 50_000: the zone, neither hold nor below.
+        r.run(40, &[]);
+        r.run(15, &[rd(10, "a.exe", "C:\\f.dat", 3000)]);
+        // The busy seconds age out of the window and the total falls below 70 % again after 46
+        // quiet seconds: 59 s below (105 in all) must not clear, and without the reset the
+        // alert would have cleared about 40 s earlier.
+        r.run(46 + 59, &[]);
+        assert_eq!(r.wd.alerts().len(), 1);
+        r.tick(&[]);
+        assert!(r.wd.alerts().is_empty());
+    }
+
+    #[test]
+    fn repeated_read_escalates_to_critical_once() {
+        let mut r = Rig::new(repeated_cfg60());
+        r.run(60, &[rd(10, "a.exe", "C:\\f.dat", 1000)]);
+        let n = r.wd.take_new();
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].severity, Severity::Warning);
+        let first = n[0].first_seen_ms;
+        // 5000 B/s for a full window is 300_000 B, at least four times the threshold.
+        r.run(60, &[rd(10, "a.exe", "C:\\f.dat", 5000)]);
+        let n = r.wd.take_new();
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].severity, Severity::Critical);
+        assert_eq!(n[0].code, "repeated_read");
+        assert_eq!(n[0].first_seen_ms, first);
+        assert!(r.wd.take_new().is_empty());
+    }
+
+    #[test]
+    fn alerts_pending_and_snoozed_stay_bounded() {
+        let cfg = WatchConfig {
+            max_series: 5,
+            ..WatchConfig::default()
+        };
+        let mut r = Rig::new(cfg);
+        for t in 0..150u64 {
+            // 12 steady processes of different weight: only the 5 heaviest are kept.
+            let evs: Vec<IoEvent> = (0..12u32)
+                .map(|i| wr(100 + i, &format!("p{i}.exe"), u64::from(i + 3) * MIB))
+                .collect();
+            r.tick(&evs);
+            if t % 10 == 0 {
+                for a in r.wd.alerts() {
+                    r.wd.dismiss(&a.key, r.now());
+                }
+            }
+            assert!(r.wd.alerts.len() <= 5);
+            assert!(r.wd.pending.len() <= 5);
+            assert!(r.wd.snoozed.len() <= 5);
+        }
+        let mut names: Vec<String> =
+            r.wd.alerts
+                .values()
+                .map(|s| s.alert.process.clone())
+                .collect();
+        names.sort();
+        assert_eq!(names, ["p10.exe", "p11.exe", "p7.exe", "p8.exe", "p9.exe"]);
     }
 
     #[test]
