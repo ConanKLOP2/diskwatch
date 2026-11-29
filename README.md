@@ -37,8 +37,29 @@ Không có quyền Administrator thì cửa sổ vẫn hiện số liệu theo �
 
 Lọc: `--process <chữ>` và `--path <chữ>` (không phân biệt hoa thường).
 
+## Cho AI agent dùng (MCP)
+
+`diskwatch mcp` là một MCP server chạy qua stdin/stdout (không mở cổng mạng, không gửi gì ra ngoài). Agent của bạn (Claude Code, Claude Desktop...) hỏi được ổ nào đang bận, process và file nào đang dùng ổ đó, và các bất thường. Công cụ: `get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`.
+
+```
+claude mcp add diskwatch -- C:\đường\dẫn\diskwatch.exe mcp
+```
+
+Hoặc trong file cấu hình MCP của agent: `{"mcpServers":{"diskwatch":{"command":"C:\đường\dẫn\diskwatch.exe","args":["mcp"]}}}`.
+
+- Muốn có process và file thì tiến trình phải chạy bằng quyền Administrator (chạy agent hoặc terminal elevated). Không có quyền thì vẫn có số liệu theo ổ và `get_status` nói rõ lý do.
+- Mặc định agent chỉ thấy ổ đĩa và đuôi file (`C:\*.mkv`), không thấy tên file. `--allow-full-paths` cho phép đường dẫn đầy đủ; `--hide-process-names` đổi tên process thành `process-1`, `process-2`...
+- Tên file và tên process có thể được agent gửi tiếp cho dịch vụ AI của nó: chỉ bật những tùy chọn đó khi bạn chấp nhận điều này.
+
+## Phân tích bằng AI ngay trong ứng dụng
+
+Giao diện có hai panel (thêm bằng nút `+`, hoặc nút "AI analysis" trên thanh trên cùng):
+
+- **Findings**: phát hiện bất thường ngay trên máy (Active time cao, hàng đợi dài, phản hồi chậm, sắp hết dung lượng, đột biến throughput, một process chiếm gần hết lưu lượng, file phản hồi chậm, dữ liệu bị mất). Không dùng mạng.
+- **AI analysis**: gửi báo cáo tóm tắt cho API của Anthropic để đánh giá toàn diện. **Tắt mặc định, chỉ chạy khi bạn tick đồng ý và bấm "Analyze now"** (hoặc bật tự động, tối thiểu 5 phút một lần). Khóa API chỉ nằm trong bộ nhớ (có nút "Use ANTHROPIC_API_KEY" và "Forget key"), không ghi ra đĩa. Mặc định không gửi tên file; nút "Preview" hiện đúng nội dung sẽ gửi. Chỉ dùng https. Bạn chịu chi phí gọi API.
+
 ## Quyền riêng tư
-Tên file cho biết bạn đang làm gì, nên dữ liệu chỉ nằm trong bộ nhớ. diskwatch không ghi gì ra đĩa trừ khi bạn dùng `--output`, không dùng mạng, và luôn dừng/xóa phiên ETW (`diskwatch-kernel-file`) khi thoát; phiên cũ còn sót do sự cố sẽ được dọn ở lần chạy sau.
+Tên file cho biết bạn đang làm gì, nên dữ liệu chỉ nằm trong bộ nhớ. diskwatch không ghi gì ra đĩa trừ khi bạn dùng `--output`, không dùng mạng trừ khi bạn tự bật phân tích AI (xem trên), và luôn dừng/xóa phiên ETW (`diskwatch-kernel-file`) khi thoát; phiên cũ còn sót do sự cố sẽ được dọn ở lần chạy sau.
 
 ## Giới hạn (nói thẳng)
 - I/O mức file gồm cả cache; I/O vật lý của disk thì không. Số theo file có thể lớn hơn số của disk (so với `diskwatch disks`).

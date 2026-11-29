@@ -1116,6 +1116,7 @@ name = "diskwatch-gui"
 version = "0.1.0"
 dependencies = [
  "diskwatch",
+ "diskwatch-ai",
  "diskwatch-core",
  "diskwatch-etw",
  "diskwatch-pdh",
