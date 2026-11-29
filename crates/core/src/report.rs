@@ -1,8 +1,10 @@
 //! A point-in-time report of what every disk is doing: the single data structure shared by the
 //! local anomaly detector, the MCP server and the AI analysis. Pure data, no I/O.
 //!
-//! STATUS: interface skeleton. `analyze` and `redact` are implemented by the anomaly work item;
-//! their documented behaviour is the contract other crates rely on.
+//! `analyze` runs the local anomaly rules, `redact` strips what must not leave the machine.
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::aggregate::{FileRow, ProcessRow};
 
@@ -92,13 +94,1370 @@ impl Default for Redaction {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Local anomaly rules
+// ---------------------------------------------------------------------------------------------
+
+const MIB: f64 = 1024.0 * 1024.0;
+
+/// `high_active_time`: busy-time percentage for a warning / critical finding (inclusive).
+pub const ACTIVE_WARN_PERCENT: f64 = 90.0;
+pub const ACTIVE_CRIT_PERCENT: f64 = 98.0;
+/// `high_queue`: average queue length (inclusive).
+pub const QUEUE_WARN: f64 = 4.0;
+pub const QUEUE_CRIT: f64 = 16.0;
+/// `high_latency`: physical response time in milliseconds (inclusive).
+pub const LATENCY_WARN_MS: f64 = 50.0;
+pub const LATENCY_CRIT_MS: f64 = 200.0;
+/// `low_free_space`: free space as a percentage of the volume size (strictly below).
+pub const FREE_WARN_PERCENT: u64 = 10;
+pub const FREE_CRIT_PERCENT: u64 = 5;
+/// `throughput_spike`: seconds in the recent part of the history.
+pub const SPIKE_RECENT_SECS: usize = 5;
+/// `throughput_spike`: minimum seconds in the earlier part of the history.
+pub const SPIKE_MIN_EARLIER_SECS: usize = 20;
+/// `throughput_spike`: recent mean must be at least this multiple of the earlier median.
+pub const SPIKE_FACTOR: f64 = 4.0;
+/// `throughput_spike`: recent mean must be at least this many bytes per second.
+pub const SPIKE_MIN_BPS: f64 = 10.0 * MIB;
+/// `dominant_process`: share of the disk's bytes in percent (inclusive).
+pub const DOMINANT_SHARE_PERCENT: u64 = 80;
+/// `dominant_process`: the disk must move at least this many bytes per second in the window.
+pub const DOMINANT_MIN_BPS: f64 = MIB;
+/// `slow_file_response`: average response time in milliseconds (inclusive).
+pub const SLOW_RESPONSE_MS: f64 = 100.0;
+/// `slow_file_response`: minimum number of measured operations.
+pub const SLOW_MIN_OPS: u64 = 5;
+
+fn tier(value: f64, warn: f64, crit: f64) -> Option<Severity> {
+    // NaN fails both comparisons and yields `None`.
+    if value >= crit {
+        Some(Severity::Critical)
+    } else if value >= warn {
+        Some(Severity::Warning)
+    } else {
+        None
+    }
+}
+
+fn finding(
+    severity: Severity,
+    disk: Option<u32>,
+    code: &'static str,
+    title: String,
+    detail: String,
+) -> Finding {
+    Finding {
+        severity,
+        disk,
+        code,
+        title,
+        detail,
+    }
+}
+
+fn disk_name(d: &DiskReport) -> String {
+    if d.label.is_empty() {
+        format!("Disk {}", d.disk)
+    } else {
+        format!("Disk {} ({})", d.disk, d.label)
+    }
+}
+
+/// Negative, NaN and infinite samples count as zero.
+fn clean(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn median(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let mid = n / 2;
+    if n % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    }
+}
+
+fn spike(d: &DiskReport, what: &str, pick: impl Fn(&(f64, f64)) -> f64, out: &mut Vec<Finding>) {
+    let Some(split) = d.history.len().checked_sub(SPIKE_RECENT_SECS) else {
+        return;
+    };
+    if split < SPIKE_MIN_EARLIER_SECS {
+        return;
+    }
+    let (earlier, recent) = d.history.split_at(split);
+    let mut base: Vec<f64> = earlier.iter().map(|s| clean(pick(s))).collect();
+    base.sort_by(f64::total_cmp);
+    let med = median(&base);
+    let mean = recent.iter().map(|s| clean(pick(s))).sum::<f64>() / SPIKE_RECENT_SECS as f64;
+    if mean >= SPIKE_MIN_BPS && mean >= SPIKE_FACTOR * med {
+        out.push(finding(
+            Severity::Warning,
+            Some(d.disk),
+            "throughput_spike",
+            format!("{}: {what} throughput spike", disk_name(d)),
+            format!(
+                "The {what} rate averaged {:.1} MiB/s over the last {SPIKE_RECENT_SECS} seconds, \
+                 versus a median of {:.1} MiB/s over the {} seconds before (spike factor \
+                 {SPIKE_FACTOR}).",
+                mean / MIB,
+                med / MIB,
+                earlier.len(),
+            ),
+        ));
+    }
+}
+
+fn dominant(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
+    if d.top_processes.is_empty() || window == 0 {
+        return;
+    }
+    let total = d.top_processes.iter().fold(0u128, |a, p| {
+        a.saturating_add(u128::from(p.counters.bytes()))
+    });
+    if total == 0 {
+        return;
+    }
+    // Precision loss above 2^53 is irrelevant for a rate threshold.
+    let bps = total as f64 / window as f64;
+    if bps < DOMINANT_MIN_BPS {
+        return;
+    }
+    let mut top = &d.top_processes[0];
+    for p in &d.top_processes {
+        if p.counters.bytes() > top.counters.bytes() {
+            top = p;
+        }
+    }
+    let tb = top.counters.bytes();
+    if u128::from(tb) * 100 >= total.saturating_mul(u128::from(DOMINANT_SHARE_PERCENT)) {
+        let share = u128::from(tb) * 100 / total;
+        out.push(finding(
+            Severity::Info,
+            Some(d.disk),
+            "dominant_process",
+            format!("{}: {} dominates the traffic", disk_name(d), top.process),
+            format!(
+                "{} (pid {}) caused {share}% of the {:.1} MiB/s this disk moved over the last \
+                 {window} seconds.",
+                top.process,
+                top.pid,
+                bps / MIB
+            ),
+        ));
+    }
+}
+
+fn slow(d: &DiskReport, out: &mut Vec<Finding>) {
+    let mut check = |kind: &str, name: &str, pid: u32, c: &crate::model::Counters| {
+        if c.latency_ops < SLOW_MIN_OPS {
+            return;
+        }
+        if let Some(ms) = c.avg_latency_ms() {
+            if ms >= SLOW_RESPONSE_MS {
+                out.push(finding(
+                    Severity::Warning,
+                    Some(d.disk),
+                    "slow_file_response",
+                    format!("{}: slow response for {name}", disk_name(d)),
+                    format!(
+                        "The {kind} {name} (pid {pid}) averaged {ms:.1} ms per operation over {} \
+                         measured operations (threshold {SLOW_RESPONSE_MS} ms).",
+                        c.latency_ops
+                    ),
+                ));
+            }
+        }
+    };
+    for p in &d.top_processes {
+        check("process", &p.process, p.pid, &p.counters);
+    }
+    for f in &d.top_files {
+        check("file", &f.path, f.pid, &f.counters);
+    }
+}
+
+fn analyze_disk(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
+    let name = disk_name(d);
+    if let Some(p) = d.active_percent {
+        if let Some(sev) = tier(p, ACTIVE_WARN_PERCENT, ACTIVE_CRIT_PERCENT) {
+            out.push(finding(
+                sev,
+                Some(d.disk),
+                "high_active_time",
+                format!("{name}: high active time"),
+                format!(
+                    "The disk was busy {p:.1}% of the time (warning at {ACTIVE_WARN_PERCENT}%, \
+                     critical at {ACTIVE_CRIT_PERCENT}%)."
+                ),
+            ));
+        }
+    }
+    if let Some(sev) = tier(d.queue, QUEUE_WARN, QUEUE_CRIT) {
+        out.push(finding(
+            sev,
+            Some(d.disk),
+            "high_queue",
+            format!("{name}: long disk queue"),
+            format!(
+                "The average queue length is {:.1} (warning at {QUEUE_WARN}, critical at \
+                 {QUEUE_CRIT}).",
+                d.queue
+            ),
+        ));
+    }
+    if let Some(sev) = tier(d.latency_ms, LATENCY_WARN_MS, LATENCY_CRIT_MS) {
+        out.push(finding(
+            sev,
+            Some(d.disk),
+            "high_latency",
+            format!("{name}: high response time"),
+            format!(
+                "The average response time is {:.1} ms (warning at {LATENCY_WARN_MS} ms, \
+                 critical at {LATENCY_CRIT_MS} ms).",
+                d.latency_ms
+            ),
+        ));
+    }
+    if let (Some(free), Some(total)) = (d.free_bytes, d.total_bytes) {
+        if total > 0 {
+            let f = u128::from(free) * 100;
+            let sev = if f < u128::from(total) * u128::from(FREE_CRIT_PERCENT) {
+                Some(Severity::Critical)
+            } else if f < u128::from(total) * u128::from(FREE_WARN_PERCENT) {
+                Some(Severity::Warning)
+            } else {
+                None
+            };
+            if let Some(sev) = sev {
+                let pct = f / u128::from(total);
+                out.push(finding(
+                    sev,
+                    Some(d.disk),
+                    "low_free_space",
+                    format!("{name}: low free space"),
+                    format!(
+                        "Only {free} of {total} bytes are free ({pct}%; warning below \
+                         {FREE_WARN_PERCENT}%, critical below {FREE_CRIT_PERCENT}%)."
+                    ),
+                ));
+            }
+        }
+    }
+    spike(d, "read", |s| s.0, out);
+    spike(d, "write", |s| s.1, out);
+    dominant(d, window, out);
+    slow(d, out);
+}
+
 /// Run the local anomaly rules over a report. Pure and deterministic; findings are sorted by
-/// severity (critical first), then disk, then code. See `anomaly` rules in the work item.
-pub fn analyze(_report: &Report) -> Vec<Finding> {
-    Vec::new() // TODO(anomaly work item)
+/// severity (critical first), then disk (machine-wide last), then code.
+pub fn analyze(report: &Report) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for d in &report.disks {
+        analyze_disk(d, report.window_secs, &mut out);
+    }
+    let lost = report.lost_events;
+    let unknown = report.unnamed_events.saturating_add(report.unmapped_events);
+    if lost > 0 || unknown > 0 {
+        out.push(finding(
+            Severity::Info,
+            None,
+            "data_quality",
+            "Some events could not be used".to_string(),
+            format!(
+                "{lost} events were lost, {} had no file name and {} could not be mapped to a \
+                 disk, so process and file totals may be incomplete.",
+                report.unnamed_events, report.unmapped_events
+            ),
+        ));
+    }
+    if !report.etw_available {
+        out.push(finding(
+            Severity::Info,
+            None,
+            "etw_unavailable",
+            "Process and file data is missing".to_string(),
+            "The ETW collector is not running, so there is no per-process or per-file data. \
+             Run diskwatch as Administrator to enable it."
+                .to_string(),
+        ));
+    }
+    out.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then(a.disk.is_none().cmp(&b.disk.is_none()))
+            .then(a.disk.cmp(&b.disk))
+            .then(a.code.cmp(b.code))
+    });
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------------------------
+
+/// Longest extension (in bytes) that is kept; anything longer or odd is dropped.
+const MAX_EXT_LEN: usize = 16;
+
+/// `C:\dir\Movie.MKV` -> `C:\*.mkv`; no extension -> `C:\*`; no drive letter -> `*`.
+fn extension_path(path: &str) -> String {
+    let b = path.as_bytes();
+    if !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+        return "*".to_string();
+    }
+    let drive = b[0].to_ascii_uppercase() as char;
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("");
+    // A leading dot alone (`.gitignore`) is a name, not an extension.
+    let ext = match name.rfind('.') {
+        Some(i) if i > 0 => &name[i + 1..],
+        _ => "",
+    };
+    if !ext.is_empty() && ext.len() <= MAX_EXT_LEN && ext.bytes().all(|c| c.is_ascii_alphanumeric())
+    {
+        format!("{drive}:\\*.{}", ext.to_ascii_lowercase())
+    } else {
+        format!("{drive}:\\*")
+    }
+}
+
+fn sort_files(rows: &mut [FileRow]) {
+    rows.sort_by_key(|r| std::cmp::Reverse(r.counters.bytes()));
+}
+
+/// Merge rows with the same key, keeping the order of first appearance.
+fn merge_files(rows: Vec<FileRow>) -> Vec<FileRow> {
+    let mut index: HashMap<(Arc<str>, u32, Arc<str>), usize> = HashMap::new();
+    let mut out: Vec<FileRow> = Vec::new();
+    for r in rows {
+        let key = (r.path.clone(), r.pid, r.process.clone());
+        match index.get(&key) {
+            Some(&i) => out[i].counters.merge(&r.counters),
+            None => {
+                index.insert(key, out.len());
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+fn merge_processes(rows: Vec<ProcessRow>) -> Vec<ProcessRow> {
+    let mut index: HashMap<(u32, Arc<str>), usize> = HashMap::new();
+    let mut out: Vec<ProcessRow> = Vec::new();
+    for r in rows {
+        let key = (r.pid, r.process.clone());
+        match index.get(&key) {
+            Some(&i) => out[i].counters.merge(&r.counters),
+            None => {
+                index.insert(key, out.len());
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+fn anonymise_processes(disks: &mut [DiskReport]) {
+    // Step 1: forget pids and merge, so that the renaming below is a plain relabelling and the
+    // result is stable when redacted again.
+    for d in disks.iter_mut() {
+        for p in &mut d.top_processes {
+            p.pid = 0;
+        }
+        for f in &mut d.top_files {
+            f.pid = 0;
+        }
+        d.top_processes = merge_processes(std::mem::take(&mut d.top_processes));
+        let mut files = merge_files(std::mem::take(&mut d.top_files));
+        sort_files(&mut files);
+        d.top_files = files;
+    }
+    // Step 2: number the names by first appearance, the processes of the whole report first.
+    let mut numbers: HashMap<Arc<str>, Arc<str>> = HashMap::new();
+    let names = disks
+        .iter()
+        .flat_map(|d| d.top_processes.iter().map(|p| p.process.clone()))
+        .chain(
+            disks
+                .iter()
+                .flat_map(|d| d.top_files.iter().map(|f| f.process.clone())),
+        );
+    for n in names {
+        if !numbers.contains_key(&n) {
+            let label: Arc<str> = Arc::from(format!("process-{}", numbers.len().saturating_add(1)));
+            numbers.insert(n, label);
+        }
+    }
+    for d in disks.iter_mut() {
+        for p in &mut d.top_processes {
+            if let Some(n) = numbers.get(&p.process) {
+                p.process = n.clone();
+            }
+        }
+        for f in &mut d.top_files {
+            if let Some(n) = numbers.get(&f.process) {
+                f.process = n.clone();
+            }
+        }
+    }
 }
 
 /// A copy of the report that is safe to send elsewhere under `r`. Never adds information.
-pub fn redact(report: &Report, _r: Redaction) -> Report {
-    report.clone() // TODO(anomaly work item)
+pub fn redact(report: &Report, r: Redaction) -> Report {
+    let mut out = report.clone();
+    for d in &mut out.disks {
+        match r.paths {
+            PathDetail::None => d.top_files.clear(),
+            PathDetail::Extension => {
+                for f in &mut d.top_files {
+                    f.path = Arc::from(extension_path(&f.path));
+                }
+                let mut files = merge_files(std::mem::take(&mut d.top_files));
+                sort_files(&mut files);
+                d.top_files = files;
+            }
+            PathDetail::Full => {}
+        }
+    }
+    if !r.process_names {
+        anonymise_processes(&mut out.disks);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Counters;
+
+    const M: f64 = MIB;
+
+    fn disk(n: u32) -> DiskReport {
+        DiskReport {
+            disk: n,
+            label: "C:".into(),
+            read_bps: 0.0,
+            write_bps: 0.0,
+            queue: 0.0,
+            latency_ms: 0.0,
+            active_percent: Some(0.0),
+            free_bytes: Some(500),
+            total_bytes: Some(1000),
+            history: vec![],
+            top_processes: vec![],
+            top_files: vec![],
+        }
+    }
+
+    fn report(d: DiskReport) -> Report {
+        Report {
+            window_secs: 10,
+            disks: vec![d],
+            etw_available: true,
+            ..Report::default()
+        }
+    }
+
+    fn codes(r: &Report) -> Vec<(&'static str, Severity)> {
+        analyze(r).iter().map(|f| (f.code, f.severity)).collect()
+    }
+
+    fn counters(read: u64, write: u64) -> Counters {
+        Counters {
+            read_bytes: read,
+            write_bytes: write,
+            read_ops: 1,
+            write_ops: 1,
+            ..Counters::default()
+        }
+    }
+
+    fn prow(pid: u32, name: &str, bytes: u64) -> ProcessRow {
+        ProcessRow {
+            pid,
+            process: Arc::from(name),
+            counters: counters(bytes, 0),
+        }
+    }
+
+    fn frow(path: &str, pid: u32, name: &str, bytes: u64) -> FileRow {
+        FileRow {
+            path: Arc::from(path),
+            pid,
+            process: Arc::from(name),
+            counters: counters(bytes, 0),
+        }
+    }
+
+    /// Check a threshold rule: nothing just below, `warn` at the warning threshold, `crit` at
+    /// the critical one, and still critical above.
+    fn check_tiers(
+        code: &str,
+        set: impl Fn(&mut DiskReport, f64),
+        below_warn: f64,
+        warn: f64,
+        below_crit: f64,
+        crit: f64,
+        above: f64,
+    ) {
+        let run = |v: f64| {
+            let mut d = disk(0);
+            set(&mut d, v);
+            let r = report(d);
+            analyze(&r)
+                .into_iter()
+                .filter(|f| f.code == code)
+                .map(|f| f.severity)
+                .collect::<Vec<_>>()
+        };
+        assert!(run(below_warn).is_empty(), "{code} below warn");
+        assert_eq!(run(warn), vec![Severity::Warning], "{code} at warn");
+        assert_eq!(
+            run(below_crit),
+            vec![Severity::Warning],
+            "{code} below crit"
+        );
+        assert_eq!(run(crit), vec![Severity::Critical], "{code} at crit");
+        assert_eq!(run(above), vec![Severity::Critical], "{code} above crit");
+    }
+
+    #[test]
+    fn healthy_idle_disk_has_no_finding() {
+        assert!(analyze(&report(disk(0))).is_empty());
+    }
+
+    #[test]
+    fn active_time_thresholds() {
+        check_tiers(
+            "high_active_time",
+            |d, v| d.active_percent = Some(v),
+            89.9,
+            90.0,
+            97.9,
+            98.0,
+            100.0,
+        );
+        let mut d = disk(0);
+        d.active_percent = None;
+        assert!(analyze(&report(d)).is_empty());
+    }
+
+    #[test]
+    fn queue_thresholds() {
+        check_tiers("high_queue", |d, v| d.queue = v, 3.9, 4.0, 15.9, 16.0, 40.0);
+    }
+
+    #[test]
+    fn latency_thresholds() {
+        check_tiers(
+            "high_latency",
+            |d, v| d.latency_ms = v,
+            49.9,
+            50.0,
+            199.9,
+            200.0,
+            500.0,
+        );
+    }
+
+    #[test]
+    fn free_space_thresholds() {
+        let run = |free: u64, total: u64| {
+            let mut d = disk(0);
+            d.free_bytes = Some(free);
+            d.total_bytes = Some(total);
+            codes(&report(d))
+        };
+        assert!(run(100, 1000).is_empty(), "exactly 10% is fine");
+        assert_eq!(run(99, 1000), vec![("low_free_space", Severity::Warning)]);
+        assert_eq!(run(50, 1000), vec![("low_free_space", Severity::Warning)]);
+        assert_eq!(run(49, 1000), vec![("low_free_space", Severity::Critical)]);
+        assert_eq!(run(0, 1000), vec![("low_free_space", Severity::Critical)]);
+        assert!(run(900, 1000).is_empty());
+        // free larger than total and huge values do not overflow or trigger
+        assert!(run(u64::MAX, 1000).is_empty());
+        assert!(run(u64::MAX, u64::MAX).is_empty());
+        assert_eq!(
+            run(u64::MAX / 100, u64::MAX),
+            vec![("low_free_space", Severity::Critical)]
+        );
+    }
+
+    #[test]
+    fn free_space_skipped_when_unknown_or_empty() {
+        for (free, total) in [(None, Some(1000)), (Some(1), None), (Some(0), Some(0))] {
+            let mut d = disk(0);
+            d.free_bytes = free;
+            d.total_bytes = total;
+            assert!(analyze(&report(d)).is_empty());
+        }
+    }
+
+    fn history(earlier: usize, base: f64, recent: f64) -> Vec<(f64, f64)> {
+        let mut h = vec![(base, 0.0); earlier];
+        h.extend(vec![(recent, 0.0); SPIKE_RECENT_SECS]);
+        h
+    }
+
+    fn spikes(h: Vec<(f64, f64)>) -> Vec<Finding> {
+        let mut d = disk(0);
+        d.history = h;
+        analyze(&report(d))
+            .into_iter()
+            .filter(|f| f.code == "throughput_spike")
+            .collect()
+    }
+
+    #[test]
+    fn spike_factor_boundary() {
+        let base = 5.0 * M;
+        // recent mean 20 MiB/s = exactly 4x
+        assert_eq!(spikes(history(20, base, 4.0 * base)).len(), 1);
+        // just below 4x
+        assert!(spikes(history(20, base, 4.0 * base - 1.0)).is_empty());
+        // above
+        assert_eq!(spikes(history(20, base, 4.0 * base + 1.0)).len(), 1);
+    }
+
+    #[test]
+    fn spike_minimum_rate_boundary() {
+        // 4x of a tiny baseline but under 10 MiB/s
+        assert!(spikes(history(20, M, 10.0 * M - 1.0)).is_empty());
+        assert_eq!(spikes(history(20, M, 10.0 * M)).len(), 1);
+        assert_eq!(spikes(history(20, M, 10.0 * M + 1.0)).len(), 1);
+        // idle baseline
+        assert_eq!(spikes(history(20, 0.0, 10.0 * M)).len(), 1);
+    }
+
+    #[test]
+    fn spike_history_length_boundary() {
+        assert!(spikes(history(19, 0.0, 50.0 * M)).is_empty());
+        assert_eq!(spikes(history(20, 0.0, 50.0 * M)).len(), 1);
+        assert_eq!(spikes(history(21, 0.0, 50.0 * M)).len(), 1);
+        assert!(spikes(vec![]).is_empty());
+        assert!(spikes(vec![(50.0 * M, 0.0); 3]).is_empty());
+    }
+
+    #[test]
+    fn spike_uses_median_not_mean_and_only_last_five() {
+        // earlier: 11 seconds idle, 9 seconds very busy -> median 0, a mean-based rule would not fire
+        let mut h = vec![(0.0, 0.0); 11];
+        h.extend(vec![(500.0 * M, 0.0); 9]);
+        h.extend(vec![(20.0 * M, 0.0); 5]);
+        assert_eq!(spikes(h).len(), 1);
+        // a burst of only 4 recent seconds is averaged with an older idle second
+        let mut h = vec![(0.0, 0.0); 21];
+        h.extend(vec![(12.0 * M, 0.0); 4]);
+        assert!(spikes(h).is_empty(), "mean 9.6 MiB/s");
+    }
+
+    #[test]
+    fn spike_even_count_median_and_read_write_separate() {
+        let mut d = disk(0);
+        // earlier 20 values, median of (a, b) = mean of the two middle values
+        let mut h: Vec<(f64, f64)> = vec![(0.0, 0.0); 10];
+        h.extend(vec![(10.0 * M, 0.0); 10]); // median = 5 MiB/s
+        h.extend(vec![(19.0 * M, 30.0 * M); 5]);
+        d.history = h;
+        let f: Vec<_> = analyze(&report(d))
+            .into_iter()
+            .filter(|f| f.code == "throughput_spike")
+            .collect();
+        // read 19 < 4 * 5 = 20 -> no; write 30 MiB/s vs idle -> yes
+        assert_eq!(f.len(), 1);
+        assert!(f[0].detail.contains("write"), "{}", f[0].detail);
+        assert!(f[0].detail.contains("30.0"), "{}", f[0].detail);
+        let mut d = disk(0);
+        d.history = vec![(30.0 * M, 0.0); 25];
+        d.history.splice(20..25, vec![(200.0 * M, 0.0); 5]);
+        let f = spikes(d.history);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].detail.contains("read"));
+    }
+
+    #[test]
+    fn spike_robust_to_odd_samples() {
+        let odd = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0, f64::MAX];
+        for v in odd {
+            let _ = spikes(history(20, v, v));
+            let _ = spikes(history(20, 0.0, v));
+            let _ = spikes(history(20, v, 0.0));
+        }
+        // NaN/inf/negative count as zero, never as a huge value
+        assert!(spikes(history(20, 0.0, f64::INFINITY)).is_empty());
+        assert!(spikes(history(20, 0.0, f64::NAN)).is_empty());
+        assert!(spikes(history(20, 0.0, -1.0)).is_empty());
+    }
+
+    fn dom(window: u64, rows: Vec<ProcessRow>) -> Vec<Finding> {
+        let mut d = disk(0);
+        d.top_processes = rows;
+        let mut r = report(d);
+        r.window_secs = window;
+        analyze(&r)
+            .into_iter()
+            .filter(|f| f.code == "dominant_process")
+            .collect()
+    }
+
+    #[test]
+    fn dominant_share_boundary() {
+        let mib = 1024 * 1024;
+        // total 100 MiB over 10 s = 10 MiB/s; 80 of 100 is exactly 80%
+        let f = dom(
+            10,
+            vec![prow(1, "a.exe", 80 * mib), prow(2, "b.exe", 20 * mib)],
+        );
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].severity, Severity::Info);
+        assert_eq!(f[0].disk, Some(0));
+        assert!(f[0].detail.contains("a.exe") && f[0].detail.contains("80%"));
+        // 79.99...% is not dominant
+        assert!(dom(
+            10,
+            vec![
+                prow(1, "a.exe", 80 * mib - 1),
+                prow(2, "b.exe", 20 * mib + 1)
+            ]
+        )
+        .is_empty());
+        let f = dom(
+            10,
+            vec![prow(1, "a.exe", 81 * mib), prow(2, "b.exe", 19 * mib)],
+        );
+        assert_eq!(f.len(), 1);
+        // smaller row listed first does not hide the dominant one
+        let f = dom(
+            10,
+            vec![prow(2, "b.exe", 19 * mib), prow(1, "a.exe", 81 * mib)],
+        );
+        assert!(f[0].detail.contains("a.exe"));
+    }
+
+    #[test]
+    fn dominant_rate_boundary_and_skips() {
+        let mib = 1024 * 1024;
+        // exactly 1 MiB/s over 10 s
+        assert_eq!(dom(10, vec![prow(1, "a.exe", 10 * mib)]).len(), 1);
+        assert!(dom(10, vec![prow(1, "a.exe", 10 * mib - 1)]).is_empty());
+        assert!(dom(10, vec![]).is_empty());
+        assert!(dom(0, vec![prow(1, "a.exe", 10 * mib)]).is_empty());
+        assert!(dom(10, vec![prow(1, "a.exe", 0)]).is_empty());
+        // overflow-safe
+        assert_eq!(
+            dom(
+                1,
+                vec![prow(1, "a.exe", u64::MAX), prow(2, "b.exe", u64::MAX)]
+            )
+            .len(),
+            0,
+            "50% each"
+        );
+        assert_eq!(dom(u64::MAX, vec![prow(1, "a.exe", u64::MAX)]).len(), 0);
+        assert_eq!(dom(1, vec![prow(1, "a.exe", u64::MAX)]).len(), 1);
+    }
+
+    fn slow_rows(avg_ms: u64, ops: u64) -> Counters {
+        Counters {
+            latency_us_sum: avg_ms.saturating_mul(1000).saturating_mul(ops),
+            latency_ops: ops,
+            ..Counters::default()
+        }
+    }
+
+    fn slow_findings(c: Counters, file: bool) -> Vec<Finding> {
+        let mut d = disk(0);
+        if file {
+            d.top_files = vec![FileRow {
+                path: Arc::from("C:\\x.bin"),
+                pid: 4,
+                process: Arc::from("p.exe"),
+                counters: c,
+            }];
+        } else {
+            d.top_processes = vec![ProcessRow {
+                pid: 4,
+                process: Arc::from("p.exe"),
+                counters: c,
+            }];
+        }
+        let mut r = report(d);
+        r.window_secs = 0; // keep dominant_process out of the way
+        analyze(&r)
+            .into_iter()
+            .filter(|f| f.code == "slow_file_response")
+            .collect()
+    }
+
+    #[test]
+    fn slow_response_boundaries() {
+        for file in [false, true] {
+            assert!(slow_findings(slow_rows(99, 5), file).is_empty());
+            let mut c = slow_rows(100, 5);
+            c.latency_us_sum -= 1; // 99.9998 ms average
+            assert!(slow_findings(c, file).is_empty());
+            let f = slow_findings(slow_rows(100, 5), file);
+            assert_eq!(f.len(), 1);
+            assert_eq!(f[0].severity, Severity::Warning);
+            assert!(f[0].detail.contains("100.0 ms"), "{}", f[0].detail);
+            assert_eq!(slow_findings(slow_rows(101, 5), file).len(), 1);
+            // too few measured operations
+            assert!(slow_findings(slow_rows(5000, 4), file).is_empty());
+            assert_eq!(slow_findings(slow_rows(5000, 6), file).len(), 1);
+            assert!(slow_findings(Counters::default(), file).is_empty());
+        }
+    }
+
+    #[test]
+    fn slow_response_saturated_counters_do_not_panic() {
+        let c = Counters {
+            latency_us_sum: u64::MAX,
+            latency_ops: u64::MAX,
+            ..Counters::default()
+        };
+        let _ = slow_findings(c, true);
+    }
+
+    #[test]
+    fn data_quality_boundaries() {
+        let mut r = report(disk(0));
+        assert!(analyze(&r).is_empty());
+        r.lost_events = 1;
+        let f = analyze(&r);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].code, f[0].severity, f[0].disk),
+            ("data_quality", Severity::Info, None)
+        );
+        assert!(
+            f[0].detail.starts_with("1 events were lost"),
+            "{}",
+            f[0].detail
+        );
+        r.lost_events = 0;
+        r.unnamed_events = 3;
+        let f = analyze(&r);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].detail.contains("3 had no file name"));
+        r.unnamed_events = 0;
+        r.unmapped_events = 7;
+        let f = analyze(&r);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].detail.contains("7 could not be mapped"));
+        r.unnamed_events = u64::MAX;
+        r.unmapped_events = u64::MAX;
+        r.lost_events = u64::MAX;
+        assert_eq!(analyze(&r).len(), 1);
+    }
+
+    #[test]
+    fn etw_unavailable_rule() {
+        let mut r = report(disk(0));
+        r.etw_available = false;
+        let f = analyze(&r);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].code, f[0].severity, f[0].disk),
+            ("etw_unavailable", Severity::Info, None)
+        );
+        assert!(f[0].detail.contains("Administrator"));
+        assert!(analyze(&Report {
+            etw_available: true,
+            ..Report::default()
+        })
+        .is_empty());
+        // an empty default report has no ETW: exactly that finding
+        assert_eq!(
+            codes(&Report::default()),
+            vec![("etw_unavailable", Severity::Info)]
+        );
+    }
+
+    #[test]
+    fn findings_are_sorted() {
+        let mut a = disk(2);
+        a.queue = 20.0; // critical
+        a.latency_ms = 60.0; // warning
+        a.active_percent = Some(91.0); // warning
+        let mut b = disk(1);
+        b.latency_ms = 60.0; // warning
+        b.free_bytes = Some(1); // critical
+        let mut r = report(a);
+        r.disks.push(b);
+        r.etw_available = false; // info, machine-wide
+        r.lost_events = 1; // info, machine-wide
+        let got: Vec<_> = analyze(&r)
+            .iter()
+            .map(|f| (f.severity, f.disk, f.code))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Severity::Critical, Some(1), "low_free_space"),
+                (Severity::Critical, Some(2), "high_queue"),
+                (Severity::Warning, Some(1), "high_latency"),
+                (Severity::Warning, Some(2), "high_active_time"),
+                (Severity::Warning, Some(2), "high_latency"),
+                (Severity::Info, None, "data_quality"),
+                (Severity::Info, None, "etw_unavailable"),
+            ]
+        );
+    }
+
+    #[test]
+    fn info_with_disk_sorts_before_machine_wide_info() {
+        let mib = 1024 * 1024;
+        let mut d = disk(5);
+        d.top_processes = vec![prow(1, "a.exe", 100 * mib)];
+        let mut r = report(d);
+        r.lost_events = 1;
+        let got: Vec<_> = analyze(&r).iter().map(|f| (f.disk, f.code)).collect();
+        assert_eq!(
+            got,
+            vec![(Some(5), "dominant_process"), (None, "data_quality")]
+        );
+    }
+
+    #[test]
+    fn analyze_is_deterministic_and_has_numbers_in_text() {
+        let mut d = disk(3);
+        d.queue = 7.5;
+        let r = report(d);
+        let a = analyze(&r);
+        assert_eq!(a, analyze(&r));
+        assert!(a[0].detail.contains("7.5"));
+        assert!(a[0].title.contains("Disk 3"));
+    }
+
+    #[test]
+    fn analyze_survives_odd_numbers() {
+        let odd = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            f64::MAX,
+            f64::MIN,
+        ];
+        for v in odd {
+            let mut d = disk(u32::MAX);
+            d.read_bps = v;
+            d.write_bps = v;
+            d.queue = v;
+            d.latency_ms = v;
+            d.active_percent = Some(v);
+            d.free_bytes = Some(u64::MAX);
+            d.total_bytes = Some(u64::MAX);
+            d.history = vec![(v, v); 100];
+            d.top_processes = vec![prow(u32::MAX, "x", u64::MAX), prow(1, "", u64::MAX)];
+            d.top_files = vec![frow("", 0, "", u64::MAX)];
+            let mut r = report(d);
+            r.window_secs = u64::MAX;
+            r.lost_events = u64::MAX;
+            let _ = analyze(&r);
+        }
+        // NaN never triggers a threshold
+        let mut d = disk(0);
+        d.queue = f64::NAN;
+        d.latency_ms = f64::NAN;
+        d.active_percent = Some(f64::NAN);
+        assert!(analyze(&report(d)).is_empty());
+        // infinity and negative values
+        let mut d = disk(0);
+        d.queue = f64::INFINITY;
+        d.latency_ms = -3.0;
+        assert_eq!(codes(&report(d)), vec![("high_queue", Severity::Critical)]);
+        let _ = analyze(&Report::default());
+    }
+
+    // ----- redaction -----
+
+    fn sample() -> Report {
+        let mut a = disk(0);
+        a.top_processes = vec![
+            prow(10, "chrome.exe", 500),
+            prow(11, "chrome.exe", 300),
+            prow(20, "secret-tool.exe", 100),
+        ];
+        a.top_files = vec![
+            frow("C:\\Users\\Alice\\Docs\\tax-2025.PDF", 10, "chrome.exe", 10),
+            frow("C:\\Users\\Alice\\Docs\\other.pdf", 10, "chrome.exe", 20),
+            frow("C:\\Users\\Alice\\video.mkv", 30, "player.exe", 900),
+            frow("C:\\Users\\Alice\\Makefile", 30, "player.exe", 5),
+            frow("C:\\Users\\Alice\\.gitignore", 30, "player.exe", 6),
+            frow(
+                "\\Device\\HarddiskVolume9\\hidden\\a.txt",
+                31,
+                "other.exe",
+                7,
+            ),
+            frow("D:\\x\\y.", 31, "other.exe", 1),
+            frow("C:\\a\\weird.ex e", 31, "other.exe", 2),
+        ];
+        let mut b = disk(1);
+        b.label = "D:".into();
+        b.top_processes = vec![prow(30, "player.exe", 50)];
+        b.top_files = vec![frow("D:\\Private\\notes.txt", 99, "notepad.exe", 4)];
+        Report {
+            window_secs: 10,
+            disks: vec![a, b],
+            etw_available: true,
+            lost_events: 3,
+            unnamed_events: 4,
+            unmapped_events: 5,
+        }
+    }
+
+    fn all_text(r: &Report) -> String {
+        let mut s = String::new();
+        for d in &r.disks {
+            for f in &d.top_files {
+                s.push_str(&f.path);
+                s.push('\n');
+            }
+        }
+        s
+    }
+
+    fn bytes_total(r: &Report) -> u64 {
+        r.disks
+            .iter()
+            .flat_map(|d| d.top_files.iter().map(|f| f.counters.bytes()))
+            .sum()
+    }
+
+    #[test]
+    fn defaults_are_safe() {
+        let r = Redaction::default();
+        assert_eq!(r.paths, PathDetail::None);
+        assert!(r.process_names);
+        assert_eq!(PathDetail::default(), PathDetail::None);
+    }
+
+    #[test]
+    fn full_is_unchanged() {
+        let rep = sample();
+        let out = redact(
+            &rep,
+            Redaction {
+                paths: PathDetail::Full,
+                process_names: true,
+            },
+        );
+        assert_eq!(out, rep);
+    }
+
+    #[test]
+    fn none_clears_files_but_keeps_everything_else() {
+        let rep = sample();
+        let out = redact(&rep, Redaction::default());
+        assert!(out.disks.iter().all(|d| d.top_files.is_empty()));
+        assert_eq!(out.disks[0].top_processes, rep.disks[0].top_processes);
+        assert_eq!(out.disks[0].label, "C:");
+        assert_eq!(out.disks[1].label, "D:");
+        assert_eq!(out.lost_events, 3);
+        assert_eq!(out.window_secs, 10);
+        assert_eq!(out.disks[0].queue, rep.disks[0].queue);
+    }
+
+    #[test]
+    fn extension_keeps_only_drive_and_extension() {
+        let rep = sample();
+        let out = redact(
+            &rep,
+            Redaction {
+                paths: PathDetail::Extension,
+                process_names: true,
+            },
+        );
+        let text = all_text(&out);
+        for secret in [
+            "Alice",
+            "Docs",
+            "tax",
+            "other",
+            "video",
+            "Makefile",
+            "gitignore",
+            "hidden",
+            "Private",
+            "notes",
+            "weird",
+            "Users",
+            "HarddiskVolume",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked in {text}");
+        }
+        let paths: Vec<String> = out.disks[0]
+            .top_files
+            .iter()
+            .map(|f| f.path.to_string())
+            .collect();
+        // sorted by bytes: mkv 900 (pid 30), pdf rows merged by (path,pid,process), ...
+        assert_eq!(paths[0], "C:\\*.mkv");
+        assert!(paths.contains(&"C:\\*.pdf".to_string()));
+        assert!(
+            paths.contains(&"C:\\*".to_string()),
+            "Makefile / .gitignore / odd ext"
+        );
+        assert!(
+            paths.contains(&"*".to_string()),
+            "device path has no drive letter"
+        );
+        assert!(paths.contains(&"D:\\*".to_string()), "trailing dot");
+        assert_eq!(out.disks[1].top_files[0].path.as_ref(), "D:\\*.txt");
+        let sorted = out.disks[0]
+            .top_files
+            .windows(2)
+            .all(|w| w[0].counters.bytes() >= w[1].counters.bytes());
+        assert!(sorted);
+    }
+
+    #[test]
+    fn extension_lowercases_and_merges_same_key_only() {
+        let mut d = disk(0);
+        d.top_files = vec![
+            frow("C:\\a\\One.PDF", 1, "p.exe", 10),
+            frow("C:\\b\\two.pdf", 1, "p.exe", 30),
+            frow("C:\\c\\three.pdf", 2, "p.exe", 5),
+            frow("C:\\c\\four.pdf", 1, "q.exe", 4),
+        ];
+        let out = redact(
+            &report(d),
+            Redaction {
+                paths: PathDetail::Extension,
+                process_names: true,
+            },
+        );
+        let rows = &out.disks[0].top_files;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].path.as_ref(), "C:\\*.pdf");
+        assert_eq!((rows[0].pid, rows[0].process.as_ref()), (1, "p.exe"));
+        assert_eq!(rows[0].counters.read_bytes, 40, "merged sum");
+        assert_eq!(rows[0].counters.read_ops, 2);
+        assert_eq!(rows[1].counters.read_bytes, 5);
+        assert_eq!(rows[2].counters.read_bytes, 4);
+    }
+
+    #[test]
+    fn extension_drive_letter_is_upper_cased_and_odd_paths_are_safe() {
+        assert_eq!(extension_path("c:/dir/a.Mp4"), "C:\\*.mp4");
+        assert_eq!(extension_path(""), "*");
+        assert_eq!(extension_path("C:"), "C:\\*");
+        assert_eq!(extension_path("C:\\"), "C:\\*");
+        assert_eq!(extension_path("relative\\x.doc"), "*");
+        assert_eq!(extension_path("\\\\server\\share\\x.doc"), "*");
+        assert_eq!(extension_path("C:\\dir.d\\file"), "C:\\*");
+        assert_eq!(extension_path("C:\\a.tar.gz"), "C:\\*.gz");
+        assert_eq!(extension_path("C:\\a.\u{e9}\u{e9}"), "C:\\*");
+        assert_eq!(extension_path("\u{e9}:\\a.txt"), "*");
+        assert_eq!(extension_path("C:\\a.abcdefghijklmnopq"), "C:\\*");
+        assert_eq!(
+            extension_path("C:\\a.abcdefghijklmnop"),
+            "C:\\*.abcdefghijklmnop"
+        );
+    }
+
+    #[test]
+    fn process_names_are_numbered_consistently() {
+        let rep = sample();
+        let out = redact(
+            &rep,
+            Redaction {
+                paths: PathDetail::Full,
+                process_names: false,
+            },
+        );
+        // processes first: chrome.exe (merged, pid 0), secret-tool.exe, then disk 1 player.exe
+        let p0: Vec<_> = out.disks[0]
+            .top_processes
+            .iter()
+            .map(|p| (p.pid, p.process.to_string(), p.counters.bytes()))
+            .collect();
+        assert_eq!(
+            p0,
+            vec![
+                (0, "process-1".to_string(), 800),
+                (0, "process-2".to_string(), 100)
+            ]
+        );
+        assert_eq!(out.disks[1].top_processes[0].process.as_ref(), "process-3");
+        // the files table agrees: player.exe is 3, files-only names come after
+        for d in &out.disks {
+            for f in &d.top_files {
+                assert_eq!(f.pid, 0);
+                assert!(f.process.starts_with("process-"));
+            }
+        }
+        let name_of = |disk: usize, path: &str| {
+            out.disks[disk]
+                .top_files
+                .iter()
+                .find(|f| f.path.as_ref() == path)
+                .map(|f| f.process.to_string())
+                .unwrap()
+        };
+        assert_eq!(name_of(0, "C:\\Users\\Alice\\video.mkv"), "process-3");
+        assert_eq!(name_of(0, "C:\\Users\\Alice\\Docs\\other.pdf"), "process-1");
+        assert_eq!(
+            name_of(0, "\\Device\\HarddiskVolume9\\hidden\\a.txt"),
+            "process-4"
+        );
+        assert_eq!(name_of(1, "D:\\Private\\notes.txt"), "process-5");
+        let text = format!("{out:?}");
+        for original in ["chrome", "secret-tool", "player", "other.exe", "notepad"] {
+            assert!(!text.contains(original), "{original} survived");
+        }
+    }
+
+    #[test]
+    fn anonymising_merges_rows_and_keeps_sums() {
+        let mut d = disk(0);
+        d.top_processes = vec![
+            prow(1, "a.exe", 10),
+            prow(2, "a.exe", 20),
+            prow(3, "b.exe", 5),
+        ];
+        d.top_files = vec![
+            frow("C:\\f", 1, "a.exe", 3),
+            frow("C:\\f", 2, "a.exe", 4),
+            frow("C:\\f", 3, "b.exe", 100),
+        ];
+        let rep = report(d);
+        let out = redact(
+            &rep,
+            Redaction {
+                paths: PathDetail::Full,
+                process_names: false,
+            },
+        );
+        let d = &out.disks[0];
+        assert_eq!(d.top_processes.len(), 2);
+        assert_eq!(d.top_processes[0].counters.read_bytes, 30);
+        assert_eq!(d.top_processes[0].counters.read_ops, 2);
+        assert_eq!(d.top_files.len(), 2);
+        assert_eq!(
+            d.top_files[0].counters.read_bytes, 100,
+            "re-sorted by bytes"
+        );
+        assert_eq!(d.top_files[0].process.as_ref(), "process-2");
+        assert_eq!(d.top_files[1].counters.read_bytes, 7);
+        assert_eq!(bytes_total(&out), bytes_total(&rep));
+    }
+
+    #[test]
+    fn extension_and_anonymised_together_keep_byte_sums() {
+        let rep = sample();
+        let total = bytes_total(&rep);
+        let out = redact(
+            &rep,
+            Redaction {
+                paths: PathDetail::Extension,
+                process_names: false,
+            },
+        );
+        assert_eq!(bytes_total(&out), total);
+        let procs: u64 = out
+            .disks
+            .iter()
+            .flat_map(|d| d.top_processes.iter().map(|p| p.counters.bytes()))
+            .sum();
+        let orig: u64 = rep
+            .disks
+            .iter()
+            .flat_map(|d| d.top_processes.iter().map(|p| p.counters.bytes()))
+            .sum();
+        assert_eq!(procs, orig);
+    }
+
+    #[test]
+    fn redaction_is_deterministic_and_idempotent() {
+        let rep = sample();
+        for paths in [PathDetail::None, PathDetail::Extension, PathDetail::Full] {
+            for process_names in [true, false] {
+                let r = Redaction {
+                    paths,
+                    process_names,
+                };
+                let once = redact(&rep, r);
+                assert_eq!(
+                    once,
+                    redact(&rep, r),
+                    "deterministic {paths:?} {process_names}"
+                );
+                assert_eq!(
+                    once,
+                    redact(&once, r),
+                    "idempotent {paths:?} {process_names}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn idempotent_when_file_only_processes_change_order() {
+        // processes that only appear in the files table, where merging re-orders rows
+        let mut d = disk(0);
+        d.top_files = vec![
+            frow("C:\\a.txt", 1, "small.exe", 1),
+            frow("C:\\b.txt", 2, "big.exe", 100),
+            frow("C:\\c.txt", 3, "small.exe", 1),
+        ];
+        let r = Redaction {
+            paths: PathDetail::Extension,
+            process_names: false,
+        };
+        let once = redact(&report(d), r);
+        assert_eq!(once, redact(&once, r));
+        assert_eq!(once.disks[0].top_files[0].process.as_ref(), "process-1");
+    }
+
+    #[test]
+    fn redact_never_adds_information() {
+        let rep = sample();
+        for paths in [PathDetail::None, PathDetail::Extension, PathDetail::Full] {
+            for process_names in [true, false] {
+                let out = redact(
+                    &rep,
+                    Redaction {
+                        paths,
+                        process_names,
+                    },
+                );
+                for (o, i) in out.disks.iter().zip(&rep.disks) {
+                    assert!(o.top_files.len() <= i.top_files.len());
+                    assert!(o.top_processes.len() <= i.top_processes.len());
+                    assert_eq!(o.history, i.history);
+                    assert_eq!(o.disk, i.disk);
+                }
+                assert_eq!(out.disks.len(), rep.disks.len());
+            }
+        }
+    }
+
+    #[test]
+    fn redact_handles_empty_and_saturating_data() {
+        let r = Redaction {
+            paths: PathDetail::Extension,
+            process_names: false,
+        };
+        assert_eq!(redact(&Report::default(), r), Report::default());
+        let mut d = disk(0);
+        d.top_files = vec![
+            frow("C:\\a.txt", 1, "p", u64::MAX),
+            frow("C:\\b.txt", 1, "p", u64::MAX),
+        ];
+        let out = redact(&report(d), r);
+        assert_eq!(out.disks[0].top_files.len(), 1);
+        assert_eq!(out.disks[0].top_files[0].counters.read_bytes, u64::MAX);
+    }
 }
