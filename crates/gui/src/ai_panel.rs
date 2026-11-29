@@ -131,6 +131,16 @@ impl Job {
 
 type Outcome = Result<String, String>;
 
+/// The settings a preview was built under. A preview is only shown while these still match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreviewKey {
+    paths: PathDetail,
+    process_names: bool,
+    model: String,
+    max_tokens: u32,
+    lang: String,
+}
+
 pub struct AiState {
     /// Typed or loaded from the environment; memory only.
     pub api_key: String,
@@ -144,12 +154,16 @@ pub struct AiState {
     pub status: Status,
     pub answer: String,
     pub preview: Option<String>,
+    /// Settings the stored preview was built under.
+    preview_key: Option<PreviewKey>,
     /// Shown when "Use ANTHROPIC_API_KEY" finds nothing.
     pub env_missing: bool,
     /// When the last request finished OK, on the app clock.
     last_ok: Option<Duration>,
     /// When the last request started (rate limit and auto timer), on the app clock.
     last_start: Option<Duration>,
+    /// When the last request really started: the rate limiter's own clock, for the wait text.
+    last_sent: Option<Duration>,
     limiter: RateLimiter,
     epoch: Instant,
     transport: SharedTransport,
@@ -193,9 +207,11 @@ impl AiState {
             status: Status::Idle,
             answer: String::new(),
             preview: None,
+            preview_key: None,
             env_missing: false,
             last_ok: None,
             last_start: None,
+            last_sent: None,
             limiter: RateLimiter::new(MIN_REQUEST_GAP),
             epoch,
             transport,
@@ -232,6 +248,33 @@ impl AiState {
         self.env_missing = false;
         self.auto = false;
         self.preview = None;
+        self.preview_key = None;
+    }
+
+    fn key_for(&self, lang: &str) -> PreviewKey {
+        PreviewKey {
+            paths: self.paths,
+            process_names: self.process_names,
+            model: self.model.trim().to_string(),
+            max_tokens: self.max_tokens,
+            lang: lang.to_string(),
+        }
+    }
+
+    /// Build and store the preview for `report` under the current settings.
+    pub fn make_preview(&mut self, report: &Report, lang: &str) {
+        self.preview = Some(self.preview_for(report, lang));
+        self.preview_key = Some(self.key_for(lang));
+    }
+
+    /// The stored preview, only while the settings still match the ones it was built under.
+    /// A stale preview is dropped so the box never shows something other than what is sent.
+    pub fn current_preview(&mut self, lang: &str) -> Option<&str> {
+        if self.preview_key.as_ref() != Some(&self.key_for(lang)) {
+            self.preview = None;
+            self.preview_key = None;
+        }
+        self.preview.as_deref()
     }
 
     /// Fill the key from `ANTHROPIC_API_KEY`.
@@ -271,10 +314,13 @@ impl AiState {
         }
         let at = self.since_epoch(now);
         if !self.limiter.allow(at) {
-            self.status = Status::RateLimited(wait_secs(at, self.last_start, MIN_REQUEST_GAP));
+            self.status = Status::RateLimited(wait_secs(at, self.last_sent, MIN_REQUEST_GAP));
             return false;
         }
         self.last_start = Some(at);
+        self.last_sent = Some(at);
+        // The preview box now shows exactly what this request sends.
+        self.make_preview(report, lang);
         let job = Job {
             cfg: self.config(),
             report: redact(report, self.redaction()),
@@ -425,7 +471,7 @@ impl AiState {
                 ui.checkbox(&mut self.consent, t(lang, Text::AiConsent));
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(t(lang, Text::AiPreview)).clicked() {
-                        self.preview = Some(self.preview_for(&report(), code));
+                        self.make_preview(&report(), code);
                     }
                     let can = can_send(&self.api_key, self.consent) && !self.busy();
                     if ui
@@ -452,7 +498,8 @@ impl AiState {
                 });
                 let (text, color) = self.status_text(lang, now);
                 ui.colored_label(color, text);
-                if let Some(p) = &self.preview {
+                let shown = self.current_preview(code).map(str::to_string);
+                if let Some(p) = &shown {
                     ui.separator();
                     ui.label(RichText::new(t(lang, Text::AiPreviewTitle)).strong());
                     egui::ScrollArea::vertical()
@@ -657,6 +704,69 @@ mod tests {
             wait_secs(Duration::from_millis(29_500), Some(s(0)), s(30)),
             1
         );
+    }
+
+    #[test]
+    fn preview_is_dropped_when_a_setting_changes() {
+        let fake = Fake::ok("x");
+        let (mut s, _) = state(&fake);
+        s.paths = PathDetail::Full;
+        s.make_preview(&report(), "en");
+        assert!(s.current_preview("en").is_some());
+        s.paths = PathDetail::None;
+        assert!(s.current_preview("en").is_none(), "stale after paths");
+        for change in 0..4 {
+            s.make_preview(&report(), "en");
+            assert!(s.current_preview("en").is_some());
+            match change {
+                0 => s.process_names = !s.process_names,
+                1 => s.model.push('x'),
+                2 => s.max_tokens += 1,
+                _ => {}
+            }
+            let lang = if change == 3 { "vi" } else { "en" };
+            assert!(
+                s.current_preview(lang).is_none(),
+                "stale after change {change}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_replaces_the_preview_with_what_it_sent() {
+        let fake = Fake::ok("x");
+        let (mut s, t0) = state(&fake);
+        s.api_key = KEY.to_string();
+        s.consent = true;
+        s.paths = PathDetail::Full;
+        s.make_preview(&report(), "en");
+        s.paths = PathDetail::None; // preview is now stale
+        assert!(s.start(&report(), "en", t0));
+        wait(&mut s, t0);
+        let shown = s
+            .current_preview("en")
+            .expect("preview of the sent request")
+            .to_string();
+        let seen = fake.seen.lock().unwrap();
+        assert!(!shown.contains("diary.txt"));
+        assert!(!shown.contains(KEY));
+        assert!(!seen[0].2.contains("diary.txt"));
+    }
+
+    #[test]
+    fn rate_limit_wait_ignores_the_auto_timer() {
+        let fake = Fake::ok("x");
+        let (mut s, t0) = state(&fake);
+        s.api_key = KEY.to_string();
+        s.consent = true;
+        assert!(s.start(&report(), "en", t0)); // real request at t=0
+        wait(&mut s, t0);
+        s.set_auto(true, t0 + Duration::from_secs(20)); // moves the auto timer only
+        let t25 = t0 + Duration::from_secs(25);
+        assert!(!s.start(&report(), "en", t25));
+        assert_eq!(s.status, Status::RateLimited(5));
+        let t31 = t0 + Duration::from_secs(31);
+        assert!(s.start(&report(), "en", t31));
     }
 
     #[test]
