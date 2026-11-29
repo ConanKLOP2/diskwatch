@@ -230,6 +230,12 @@ fn process_name(shared: &Shared, pid: u32) -> Arc<str> {
 }
 
 fn image_name(pid: u32) -> Option<String> {
+    // Kernel pseudo processes cannot be opened.
+    match pid {
+        0 => return Some("Idle".into()),
+        4 => return Some("System".into()),
+        _ => {}
+    }
     // SAFETY: plain query-limited open of a process by id; the handle is closed below.
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buf = [0u16; 1024];

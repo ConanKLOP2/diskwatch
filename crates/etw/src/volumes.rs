@@ -50,6 +50,7 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
         return;
     }
     // Device name, e.g. `\Device\HarddiskVolume3`, via QueryDosDevice("Volume{...}").
+    let mut device_name: Option<String> = None;
     let trimmed = guid.strip_prefix(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
     if let Some(dev_key) = trimmed {
         let mut key: Vec<u16> = dev_key.to_vec();
@@ -62,7 +63,9 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
         let n = unsafe { QueryDosDeviceW(PCWSTR(key.as_ptr()), Some(&mut buf)) };
         if n > 0 {
             let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
-            map.insert(&String::from_utf16_lossy(&buf[..end]), disks.clone());
+            let dev = String::from_utf16_lossy(&buf[..end]);
+            map.insert(&dev, disks.clone());
+            device_name = Some(dev);
         }
     }
     // Drive letters / mount points.
@@ -84,6 +87,9 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
             // Only plain drive roots (`C:\`) are useful as path prefixes.
             if s.len() == 3 && s.ends_with(":\\") {
                 map.insert(&s[..2], disks.clone());
+                if let Some(dev) = &device_name {
+                    map.insert_letter(dev, &s[..2]);
+                }
             }
         }
     }

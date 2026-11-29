@@ -31,6 +31,8 @@ pub fn split_volume(path: &str) -> Option<(String, &str)> {
 #[derive(Debug, Default, Clone)]
 pub struct VolumeMap {
     map: HashMap<String, Vec<u32>>,
+    /// Device key (lower case) -> drive letter (`C:`), to show friendly paths.
+    letters: HashMap<String, String>,
 }
 
 impl VolumeMap {
@@ -41,6 +43,25 @@ impl VolumeMap {
     /// `key` is a drive letter (`C:`) or a device name; both are normalised.
     pub fn insert(&mut self, key: &str, disks: Vec<u32>) {
         self.map.insert(normalise(key), disks);
+    }
+
+    /// Remember that the device `device` (e.g. `\Device\HarddiskVolume3`) is drive `letter` (`C:`).
+    pub fn insert_letter(&mut self, device: &str, letter: &str) {
+        self.letters
+            .insert(normalise(device), letter.to_ascii_uppercase());
+    }
+
+    /// `\Device\HarddiskVolume3\a.txt` -> `C:\a.txt` when the drive letter is known;
+    /// any other path is returned unchanged.
+    pub fn friendly_path(&self, path: &str) -> String {
+        if let Some((key, rest)) = split_volume(path) {
+            if key.starts_with('\\') {
+                if let Some(letter) = self.letters.get(&normalise(&key)) {
+                    return format!("{letter}{rest}");
+                }
+            }
+        }
+        path.to_string()
     }
 
     /// Disk for a path: the first extent's disk (D4). `None` if unknown or no extents.
@@ -88,6 +109,23 @@ mod tests {
     fn multibyte_char_straddling_the_prefix_does_not_panic() {
         // byte 8 falls inside the second `é`
         assert_eq!(split_volume(r"\Deviéé\x"), None);
+    }
+
+    #[test]
+    fn friendly_path_uses_the_drive_letter_only_when_known() {
+        let mut m = VolumeMap::new();
+        m.insert_letter(r"\Device\HarddiskVolume3", "c:");
+        assert_eq!(
+            m.friendly_path(r"\Device\HarddiskVolume3\Users\a.txt"),
+            r"C:\Users\a.txt"
+        );
+        assert_eq!(m.friendly_path(r"\device\harddiskvolume3\x"), r"C:\x");
+        assert_eq!(
+            m.friendly_path(r"\Device\HarddiskVolume9\x"),
+            r"\Device\HarddiskVolume9\x"
+        );
+        assert_eq!(m.friendly_path(r"D:\x"), r"D:\x");
+        assert_eq!(m.friendly_path(""), "");
     }
 
     #[test]

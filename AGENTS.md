@@ -9,7 +9,8 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 | `crates/core` | pure aggregation (no Windows dependency): events, ring buffers, per-disk/process/file counters, top-N, path-to-volume parsing |
 | `crates/etw` | ETW collector (thin unsafe, M3) |
 | `crates/pdh` | PDH per-disk counters (M2) |
-| `crates/cli` | `diskwatch` binary (M4) |
+| `crates/cli` | `diskwatch` binary and library (tables, export, live collector, TUI) |
+| `crates/gui` | `diskwatch-gui` (egui): one panel per disk, tabs / side by side / own window, texts in `i18n.rs` (English default, vi, zh, ja) |
 
 ## Rules
 - `cargo fmt --all` before every commit; `cargo clippy --workspace --all-targets -- -D warnings` must pass; `cargo test --workspace --no-fail-fast`.
