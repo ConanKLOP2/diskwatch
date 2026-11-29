@@ -1,0 +1,37 @@
+# Security and privacy model
+
+diskwatch watches what the user does on their disks (process names, file names). Everything below
+follows from one rule: **that data stays on the machine unless the user explicitly sends it
+somewhere, and the user decides how much.**
+
+## What is collected and where it lives
+- Per-disk numbers come from Windows performance counters (PDH, no administrator rights).
+- Process and file data come from an ETW real-time session (needs administrator rights). It is a
+  memory-only session: no `.etl` file is written. Each collector has its own session name
+  (`diskwatch-kernel-file-<pid>-<n>`); a session is stopped on exit, and at start only sessions of
+  **dead** owners are cleaned (D32).
+- Everything is kept in memory. Nothing is written to disk unless the user asks (`--output`).
+
+## What can leave the process
+| Channel | Default | Who decides | What is enforced |
+|---|---|---|---|
+| `diskwatch mcp` (stdio) | on when an agent starts it | the agent's operator | file names hidden by default (drive + extension only); `--allow-full-paths`, `--hide-process-names`; 1 MiB input / 64 KiB output caps; local only, no sockets |
+| MCP bridge (named pipe) | **off at every start**, never remembered | the user, in the elevated app | the user's ceiling (paths None/Extension/Full, process names) is applied by the **server** on every response with `redact` / `limit_alerts`; DACL: current user (+ Administrators for the elevated server's own instances); remote clients rejected; first-instance flag; ≤ 4 instances; 30 s idle timeout; size caps |
+| AI analysis (Anthropic API) | **off**, per use | the user (consent checkbox + key) | redacted report only (no file names by default), exact preview before sending, https only, 30 s minimum between requests, auto mode off and never faster than 5 min, key in memory only and scrubbed from every error |
+| Alerts | on (can be switched off) | the user | text only; diskwatch never runs a command; a `Restart-Service <name>` suggestion is only built from a validated service name |
+
+## Honest limits
+- While the bridge is on, **every process of the same Windows account** (including an AI agent)
+  can read what the ceiling allows. That is the point of the feature and the reason it is off by
+  default and starts at "no file names". If UAC elevates through a different administrator
+  account the SIDs differ and the unprivileged client cannot connect.
+- ETW data is file-level: it includes cache hits and cannot see everything the disk does.
+- Process names are taken by pid when first seen; a reused pid can show a stale name.
+- Alert titles and details are produced in English only.
+- The Anthropic API was never called with a real key by the authors; it is tested with fake
+  transports and a loopback server.
+- ETW and the bridge across an elevation boundary were verified on a CI runner (which is elevated)
+  and with fake servers, not by a human on a daily-driver machine.
+
+## Reporting a problem
+Open an issue on the repository without private data (no file paths from your machine).

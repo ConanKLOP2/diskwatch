@@ -6,10 +6,11 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 ## Layout
 | Path | Content |
 |---|---|
-| `crates/core` | pure aggregation (no Windows dependency): events, ring buffers, per-disk/process/file counters, top-N, path-to-volume parsing |
+| `crates/core` | pure aggregation + `report` (anomaly rules, redaction) + `watch` (long-term watchdog) (no Windows dependency): events, ring buffers, per-disk/process/file counters, top-N, path-to-volume parsing |
 | `crates/etw` | ETW collector (thin unsafe, M3) |
 | `crates/pdh` | PDH per-disk counters (M2) |
 | `crates/cli` | `diskwatch` binary and library (tables, export, live collector, TUI) |
+| `crates/ipc` | named-pipe bridge: the elevated app serves its data to an unprivileged `diskwatch mcp` (opt-in, ceiling enforced by the server) |
 | `crates/mcp` | MCP server over stdio (`diskwatch mcp`): JSON-RPC, six read-only tools, privacy enforced by `core::report::redact` |
 | `crates/ai` | Anthropic Messages API client: request building, preview, parsing, rate limit, key never logged |
 | `crates/gui` | `diskwatch-gui` (egui): one panel per disk, tabs / side by side / own window, texts in `i18n.rs` (English default, vi, zh, ja) |
@@ -27,3 +28,6 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 - **Always auto-merge, never ask** (the user, 2026-11-28): for every PR the lead session opens, including docs-only ones, do not end a turn with "merge now?". Open the PR, wait for green on its exact head (`until gh pr checks N | grep -E "^check\s+(pass|fail)"`), then `gh pr merge N --merge --match-head-commit <sha>` and report. Stop only for a red or pending check, a conflict, or a permission denial. Do not change repository or branch-protection settings without asking.
 - **Always auto-fix** (the user, 2026-11-28): when CI is red, a review comment asks for a change, or the branch conflicts with `master`, fix it on the same branch (merge `master` in, never force-push), push, and wait for green again without asking. Fix the root cause, never skip or weaken a test or lint to get green. Ask only if the fix needs a design decision or touches something outside the PR's scope.
 - Commit messages: English, end with the session attribution line. PR body in Vietnamese with **Đã kiểm chứng** and **Chưa kiểm chứng**.
+
+- Privacy model and threat model: `docs/SECURITY.md`. Anything that can leave the machine goes through `core::report::redact` / `limit_alerts`; never send raw reports.
+- Parallel work: agents work in git worktrees, one crate each, never staging `Cargo.lock`; the lead merges and reruns fmt, clippy and the tests. E2E tests (`crates/cli/tests/e2e.rs`) run the real binary and must pass on both an elevated and a non-elevated machine.
