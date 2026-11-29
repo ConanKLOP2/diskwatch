@@ -38,4 +38,15 @@ exclude_re = [
   'prompt\.rs:247:27: replace > with >= in render',
   # user_message_capped(): the `if` only guards a loop with the same condition.
   'prompt\.rs:339:19: replace > with >= in user_message_capped',
+
+  # --- bridge (ipc/src/wire.rs) ---
+  # f64_value(): the `is_finite` guard is unreachable for a parsed serde_json number (it is always
+  # finite); the writing side turning NaN/inf into null is tested separately.
+  'wire\.rs:187:24',
+
+  # --- bridge panel (gui/src/bridge_panel.rs) ---
+  # <Source as BridgeSource>::alerts_now: a one-line adapter over the watchdog; killing it needs
+  # a Source with a live alert, which only the private demo constructor can produce (60 s of the
+  # real clock). The adapter is covered through the provider tests with a fake BridgeSource.
+  'bridge_panel\.rs:36:9',
 ]

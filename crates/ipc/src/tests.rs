@@ -1729,3 +1729,258 @@ mod pipe {
         drop(held);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Boundaries and exact counts (mutation hardening)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn limit_alerts_detail_text_per_code_and_duration_boundaries() {
+    let l = limits(PathDetail::None, true);
+    let mut a = alert("repeated_read", "x.exe", None, 3);
+    a.severity = Severity::Critical;
+    let d = &limit_alerts(&[a], l)[0].detail;
+    assert_eq!(
+        d,
+        "Critical severity: the same file has been read repeatedly on Disk 3 for about 12 minutes."
+    );
+    let a = alert("sustained_io", "x.exe", None, 3);
+    let d = &limit_alerts(&[a], l)[0].detail;
+    assert_eq!(
+        d,
+        "Warning severity: sustained disk activity on Disk 3 for about 12 minutes."
+    );
+    let a = alert("other_code", "x.exe", None, 3);
+    let out = &limit_alerts(&[a], l)[0];
+    assert_eq!(
+        out.detail,
+        "Warning severity: unusual disk activity on Disk 3 for about 12 minutes."
+    );
+    assert_eq!(out.title, "x.exe is active on Disk 3");
+    let mut i = alert("sustained_io", "x.exe", None, 1);
+    i.severity = Severity::Info;
+    assert!(limit_alerts(&[i], l)[0]
+        .detail
+        .starts_with("Info severity:"));
+
+    // 59 s / 60 s and 3599 s / 3600 s sit on the unit boundaries.
+    for (secs, want) in [
+        (0u64, "0 seconds"),
+        (59, "59 seconds"),
+        (60, "1 minutes"),
+        (61, "1 minutes"),
+        (3599, "59 minutes"),
+        (3600, "1 hours"),
+        (7200, "2 hours"),
+    ] {
+        let mut a = alert("sustained_io", "x.exe", None, 0);
+        a.first_seen_ms = 5_000;
+        a.last_seen_ms = 5_000 + secs * 1000;
+        let d = &limit_alerts(&[a], l)[0].detail;
+        assert!(d.ends_with(&format!("for about {want}.")), "{secs}: {d}");
+    }
+    // last before first saturates to zero.
+    let mut a = alert("sustained_io", "x.exe", None, 0);
+    a.first_seen_ms = 9_000;
+    a.last_seen_ms = 1_000;
+    assert!(limit_alerts(&[a], l)[0]
+        .detail
+        .ends_with("about 0 seconds."));
+}
+
+#[test]
+fn every_severity_string_roundtrips() {
+    for s in [Severity::Info, Severity::Warning, Severity::Critical] {
+        let mut a = alert("sustained_io", "x.exe", None, 1);
+        a.severity = s;
+        let v = alerts_to_json(&[a]);
+        assert_eq!(alerts_from_json(&v).unwrap()[0].severity, s);
+    }
+    let mut v = alerts_to_json(&[alert("sustained_io", "x.exe", None, 1)]);
+    v[0]["severity"] = json!("info");
+    assert_eq!(alerts_from_json(&v).unwrap()[0].severity, Severity::Info);
+    v[0]["severity"] = json!("Info");
+    assert!(alerts_from_json(&v).is_err());
+}
+
+#[test]
+fn ok_data_size_boundary_is_exact() {
+    use crate::proto::ok_data;
+    let overhead = serde_json::to_vec(&json!({"ok": true, "data": ""}))
+        .unwrap()
+        .len()
+        + 1;
+    let at = ok_data(json!("x".repeat(MAX_LINE_BYTES - overhead)));
+    assert_eq!(at.len(), MAX_LINE_BYTES);
+    let v: Value = serde_json::from_slice(&at).unwrap();
+    assert_eq!(v["ok"], true);
+    let over = ok_data(json!("x".repeat(MAX_LINE_BYTES - overhead + 1)));
+    let v: Value = serde_json::from_slice(&over).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"], "response too large");
+    let below = ok_data(json!("x".repeat(MAX_LINE_BYTES - overhead - 1)));
+    assert_eq!(below.len(), MAX_LINE_BYTES - 1);
+}
+
+fn disk_with(history: usize, procs: usize, files: usize) -> DiskReport {
+    let mut d = disk(0);
+    d.history = (0..history).map(|i| (i as f64, 0.0)).collect();
+    d.top_processes = (0..procs)
+        .map(|i| prow(u32::try_from(i).unwrap(), "p.exe", 1))
+        .collect();
+    d.top_files = (0..files)
+        .map(|i| frow("C:\\a.bin", u32::try_from(i).unwrap(), "p.exe", 1))
+        .collect();
+    d
+}
+
+fn report_of(disks: Vec<DiskReport>) -> Report {
+    Report {
+        disks,
+        ..Report::default()
+    }
+}
+
+#[test]
+fn clamp_caps_each_cap_is_exact() {
+    use crate::proto::clamp_caps;
+    // Exactly at every cap: nothing dropped.
+    let mut r = report_of(
+        (0..MAX_DISKS as u32)
+            .map(|_| disk_with(MAX_HISTORY, MAX_ROWS, MAX_ROWS))
+            .collect(),
+    );
+    assert!(!clamp_caps(&mut r));
+    assert_eq!(r.disks.len(), MAX_DISKS);
+    assert_eq!(r.disks[0].history.len(), MAX_HISTORY);
+    assert_eq!(r.disks[0].top_processes.len(), MAX_ROWS);
+    assert_eq!(r.disks[0].top_files.len(), MAX_ROWS);
+
+    // Disks: one over, and two over.
+    for extra in [1usize, 2] {
+        let mut r = report_of((0..(MAX_DISKS + extra) as u32).map(disk).collect());
+        assert!(clamp_caps(&mut r));
+        assert_eq!(r.disks.len(), MAX_DISKS);
+        assert_eq!(r.disks[MAX_DISKS - 1].disk, MAX_DISKS as u32 - 1);
+    }
+    // History keeps the newest samples.
+    for extra in [1usize, 2] {
+        let mut r = report_of(vec![disk_with(MAX_HISTORY + extra, 0, 0)]);
+        assert!(clamp_caps(&mut r));
+        let h = &r.disks[0].history;
+        assert_eq!(h.len(), MAX_HISTORY);
+        assert_eq!(h[0].0, extra as f64);
+        assert_eq!(h[MAX_HISTORY - 1].0, (MAX_HISTORY + extra - 1) as f64);
+    }
+    // Processes and files, independently.
+    for extra in [1usize, 2] {
+        let mut r = report_of(vec![disk_with(0, MAX_ROWS + extra, 0)]);
+        assert!(clamp_caps(&mut r));
+        assert_eq!(r.disks[0].top_processes.len(), MAX_ROWS);
+        let mut r = report_of(vec![disk_with(0, 0, MAX_ROWS + extra)]);
+        assert!(clamp_caps(&mut r));
+        assert_eq!(r.disks[0].top_files.len(), MAX_ROWS);
+    }
+    // Just below each cap: untouched.
+    let mut r = report_of(vec![disk_with(MAX_HISTORY - 1, MAX_ROWS - 1, MAX_ROWS - 1)]);
+    assert!(!clamp_caps(&mut r));
+}
+
+#[test]
+fn shrink_drops_half_in_the_documented_order() {
+    use crate::proto::shrink;
+    let counts = |r: &Report| -> Vec<(usize, usize, usize)> {
+        r.disks
+            .iter()
+            .map(|d| (d.history.len(), d.top_processes.len(), d.top_files.len()))
+            .collect()
+    };
+    let mut r = report_of(vec![
+        disk_with(5, 7, 5),
+        disk_with(4, 3, 1),
+        disk_with(2, 2, 0),
+    ]);
+    // Files first (floor of half), everything else untouched.
+    assert!(shrink(&mut r));
+    assert_eq!(counts(&r), vec![(5, 7, 2), (4, 3, 0), (2, 2, 0)]);
+    assert!(shrink(&mut r));
+    assert_eq!(counts(&r), vec![(5, 7, 1), (4, 3, 0), (2, 2, 0)]);
+    assert!(shrink(&mut r));
+    assert_eq!(counts(&r), vec![(5, 7, 0), (4, 3, 0), (2, 2, 0)]);
+    // Then processes.
+    assert!(shrink(&mut r));
+    assert_eq!(counts(&r), vec![(5, 3, 0), (4, 1, 0), (2, 1, 0)]);
+    assert!(shrink(&mut r));
+    assert_eq!(counts(&r), vec![(5, 1, 0), (4, 0, 0), (2, 0, 0)]);
+    assert!(shrink(&mut r));
+    assert_eq!(counts(&r), vec![(5, 0, 0), (4, 0, 0), (2, 0, 0)]);
+    // Then history: the newest half survives.
+    assert!(shrink(&mut r));
+    assert_eq!(counts(&r), vec![(2, 0, 0), (2, 0, 0), (1, 0, 0)]);
+    assert_eq!(r.disks[0].history[0].0, 3.0);
+    assert!(shrink(&mut r));
+    assert_eq!(counts(&r), vec![(1, 0, 0), (1, 0, 0), (0, 0, 0)]);
+    assert!(shrink(&mut r));
+    assert_eq!(counts(&r), vec![(0, 0, 0), (0, 0, 0), (0, 0, 0)]);
+    // Then disks.
+    assert!(shrink(&mut r));
+    assert_eq!(r.disks.len(), 1);
+    assert!(shrink(&mut r));
+    assert!(r.disks.is_empty());
+    assert!(!shrink(&mut r));
+}
+
+#[test]
+fn shrink_single_category_cases() {
+    use crate::proto::shrink;
+    let mut r = report_of(vec![disk_with(5, 0, 0)]);
+    assert!(shrink(&mut r));
+    assert_eq!(r.disks[0].history.len(), 2);
+    assert_eq!(r.disks[0].history[0].0, 3.0);
+    let mut r = report_of(vec![
+        disk_with(0, 0, 0),
+        disk_with(0, 0, 0),
+        disk_with(0, 0, 0),
+    ]);
+    assert!(shrink(&mut r));
+    assert_eq!(r.disks.len(), 1);
+    let mut r = report_of(vec![disk_with(9, 5, 0)]);
+    assert!(shrink(&mut r));
+    assert_eq!(r.disks[0].top_processes.len(), 2);
+    assert_eq!(r.disks[0].history.len(), 9);
+}
+
+#[test]
+fn alerts_response_truncates_and_halves_exactly() {
+    use crate::proto::alerts_response;
+    let count = |out: &[u8]| -> usize {
+        let v: Value = serde_json::from_slice(out).unwrap();
+        v["data"].as_array().unwrap().len()
+    };
+    let many: Vec<Alert> = (0..MAX_ALERTS as u32 + 7)
+        .map(|i| alert("sustained_io", "a.exe", None, i))
+        .collect();
+    assert_eq!(count(&alerts_response(many.clone())), MAX_ALERTS);
+    assert_eq!(
+        count(&alerts_response(many[..MAX_ALERTS].to_vec())),
+        MAX_ALERTS
+    );
+    assert_eq!(count(&alerts_response(many[..3].to_vec())), 3);
+    // Too big for one line: halved until it fits (100 -> 50 -> 25).
+    let big: Vec<Alert> = (0..100u32)
+        .map(|i| {
+            let mut a = alert("sustained_io", "a.exe", None, i);
+            a.title = "t".repeat(100_000);
+            a
+        })
+        .collect();
+    let out = alerts_response(big);
+    assert!(out.len() <= MAX_LINE_BYTES);
+    assert_eq!(count(&out), 25);
+    // A single alert that can never fit is dropped, leaving an empty (valid) list.
+    let mut one = alert("sustained_io", "a.exe", None, 0);
+    one.title = "t".repeat(MAX_LINE_BYTES);
+    let v: Value = serde_json::from_slice(&alerts_response(vec![one])).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["data"], json!([]));
+}
