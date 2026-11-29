@@ -360,6 +360,11 @@ fn analyze_disk(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
 
 /// Run the local anomaly rules over a report. Pure and deterministic; findings are sorted by
 /// severity (critical first), then disk (machine-wide last), then code.
+///
+/// The `title` and `detail` of a finding quote process names, pids and file paths found in the
+/// report, so findings are as sensitive as the report they come from. Findings that leave the
+/// machine must come from `analyze_redacted` (or from `analyze` run on an already redacted
+/// report), never from `analyze` on the raw report.
 pub fn analyze(report: &Report) -> Vec<Finding> {
     let mut out = Vec::new();
     for d in &report.disks {
@@ -399,6 +404,14 @@ pub fn analyze(report: &Report) -> Vec<Finding> {
             .then(a.code.cmp(b.code))
     });
     out
+}
+
+/// Findings that are safe to send elsewhere under `r`: the rules run on `redact(report, r)`, so
+/// no title or detail can quote a path or process name that the redaction removed. Rules that
+/// need removed data (for example `slow_file_response` on files when no paths are kept) simply
+/// do not fire.
+pub fn analyze_redacted(report: &Report, r: Redaction) -> Vec<Finding> {
+    analyze(&redact(report, r))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1077,6 +1090,119 @@ mod tests {
         d.latency_ms = -3.0;
         assert_eq!(codes(&report(d)), vec![("high_queue", Severity::Critical)]);
         let _ = analyze(&Report::default());
+    }
+
+    #[test]
+    fn negative_samples_count_as_zero() {
+        let n = 20.0 * M;
+        // Earlier half: 10 negative and 10 large samples. Floored to zero the median is
+        // n / 2 = 10 MiB/s, so a 30 MiB/s burst is below 4x and is no spike; left negative the
+        // median would be far below zero and the burst would be flagged.
+        let mut d = disk(0);
+        let mut h = vec![(-100.0 * M, 0.0); 10];
+        h.extend(vec![(n, 0.0); 10]);
+        h.extend(vec![(30.0 * M, 0.0); SPIKE_RECENT_SECS]);
+        d.history = h;
+        assert!(codes(&report(d)).is_empty(), "negative earlier samples");
+        // Recent half: one hugely negative sample must not cancel the burst of the others,
+        // 4 x 20 MiB/s / 5 = 16 MiB/s against a 1 MiB/s median.
+        let mut d = disk(0);
+        let mut h = vec![(M, 0.0); 20];
+        h.extend(vec![(-1000.0 * M, 0.0)]);
+        h.extend(vec![(20.0 * M, 0.0); SPIKE_RECENT_SECS - 1]);
+        d.history = h;
+        assert_eq!(
+            codes(&report(d)),
+            vec![("throughput_spike", Severity::Warning)],
+            "negative recent sample"
+        );
+    }
+
+    #[test]
+    fn equal_severity_findings_on_one_disk_sort_by_code() {
+        let mut d = disk(0);
+        d.queue = 5.0; // high_queue, Warning (rule runs first)
+        d.latency_ms = 60.0; // high_latency, Warning
+        d.active_percent = Some(95.0); // high_active_time, Warning
+        let got: Vec<_> = analyze(&report(d)).iter().map(|f| f.code).collect();
+        assert_eq!(got, vec!["high_active_time", "high_latency", "high_queue"]);
+    }
+
+    fn leaky_report() -> Report {
+        let mib = 1024 * 1024;
+        let mut d = disk(0);
+        let slow = Counters {
+            read_bytes: 100 * mib,
+            read_ops: 5,
+            latency_ops: 5,
+            latency_us_sum: 5_000_000,
+            ..Counters::default()
+        };
+        d.top_processes = vec![ProcessRow {
+            pid: 4242,
+            process: Arc::from("secretproc.exe"),
+            counters: slow,
+        }];
+        d.top_files = vec![FileRow {
+            path: Arc::from(r"C:\Users\bob\secret.docx"),
+            pid: 4242,
+            process: Arc::from("secretproc.exe"),
+            counters: slow,
+        }];
+        report(d)
+    }
+
+    fn finding_text(findings: &[Finding]) -> String {
+        findings
+            .iter()
+            .map(|f| format!("{} {}", f.title, f.detail))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+    }
+
+    #[test]
+    fn analyze_on_the_raw_report_quotes_names() {
+        // Documents why `analyze_redacted` exists: the raw findings carry the originals.
+        let text = finding_text(&analyze(&leaky_report()));
+        assert!(text.contains("secret.docx"), "{text}");
+        assert!(text.contains("secretproc.exe"), "{text}");
+        assert!(text.contains("4242"), "{text}");
+    }
+
+    #[test]
+    fn redacted_findings_do_not_leak_paths_or_names() {
+        let raw = leaky_report();
+        // default: no paths, names kept, so the process may still be named but never the file
+        let text = finding_text(&analyze_redacted(&raw, Redaction::default()));
+        assert!(
+            !text.contains("secret.docx") && !text.contains("bob"),
+            "{text}"
+        );
+        assert!(
+            text.contains("secretproc.exe"),
+            "process names are kept: {text}"
+        );
+        // anonymised: neither the file, the process name nor its pid
+        let r = Redaction {
+            paths: PathDetail::Full,
+            process_names: false,
+        };
+        let findings = analyze_redacted(&raw, r);
+        let text = finding_text(&findings);
+        assert!(!text.contains("secretproc"), "{text}");
+        assert!(!text.contains("4242"), "{text}");
+        assert!(text.contains("process-1"), "{text}");
+        // extension only: the directory and file name are gone
+        let r = Redaction {
+            paths: PathDetail::Extension,
+            process_names: false,
+        };
+        let text = finding_text(&analyze_redacted(&raw, r));
+        assert!(!text.contains("secret") && !text.contains("bob"), "{text}");
+        assert!(text.contains(r"C:\*.docx"), "{text}");
     }
 
     // ----- redaction -----
