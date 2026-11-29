@@ -4,6 +4,7 @@ pub mod aggregate;
 pub mod model;
 pub mod report;
 pub mod volume;
+pub mod watch;
 
 pub use aggregate::{Aggregator, Config, Filter, SortBy};
 pub use model::{Counters, IoEvent, IoKind, Totals};
