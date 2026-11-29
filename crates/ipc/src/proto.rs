@@ -29,7 +29,7 @@ pub(crate) fn error_line(msg: &str) -> Vec<u8> {
     encode(&json!({"ok": false, "error": msg}))
 }
 
-fn ok_data(data: Value) -> Vec<u8> {
+pub(crate) fn ok_data(data: Value) -> Vec<u8> {
     let b = encode(&json!({"ok": true, "data": data}));
     if b.len() > MAX_LINE_BYTES {
         return error_line("response too large");
@@ -38,7 +38,7 @@ fn ok_data(data: Value) -> Vec<u8> {
 }
 
 /// Clamp a report to the wire caps. Returns true when something was dropped.
-fn clamp_caps(r: &mut Report) -> bool {
+pub(crate) fn clamp_caps(r: &mut Report) -> bool {
     let mut cut = false;
     if r.disks.len() > MAX_DISKS {
         r.disks.truncate(MAX_DISKS);
@@ -65,7 +65,7 @@ fn clamp_caps(r: &mut Report) -> bool {
 
 /// Drop about half of the largest remaining category (files, then processes, then history,
 /// then disks). False when there is nothing left to drop.
-fn shrink(r: &mut Report) -> bool {
+pub(crate) fn shrink(r: &mut Report) -> bool {
     if r.disks.iter().any(|d| !d.top_files.is_empty()) {
         for d in &mut r.disks {
             d.top_files.truncate(d.top_files.len() / 2);
@@ -116,7 +116,7 @@ fn report_response(report: &Report) -> Vec<u8> {
     }
 }
 
-fn alerts_response(mut alerts: Vec<diskwatch_core::watch::Alert>) -> Vec<u8> {
+pub(crate) fn alerts_response(mut alerts: Vec<diskwatch_core::watch::Alert>) -> Vec<u8> {
     alerts.truncate(MAX_ALERTS);
     loop {
         let b = encode(&json!({"ok": true, "data": alerts_to_json(&alerts)}));
