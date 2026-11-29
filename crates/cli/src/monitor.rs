@@ -4,11 +4,14 @@
 use crate::live::Live;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::report::{DiskReport, Report};
+use diskwatch_core::watch::{Alert, ProcessLabeler, WatchConfig, Watchdog};
 use diskwatch_core::{Config, Filter, SortBy};
+use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
 use diskwatch_mcp::ReportSource;
 use diskwatch_pdh::{DiskSample, Sampler};
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -20,6 +23,61 @@ const HISTORY_SECS: usize = 300;
 const REPORT_ROWS: usize = 50;
 /// How long the first report waits for the first PDH sample.
 const FIRST_SAMPLE_WAIT: Duration = Duration::from_secs(5);
+
+/// How many file sizes the watchdog's size cache keeps before it starts over.
+const SIZE_CACHE_MAX: usize = 1024;
+
+/// File sizes for the watchdog, read with `std::fs::metadata` and remembered (also when the file
+/// is missing), so a file that is read over and over is looked up once. Only paths on a local
+/// drive letter (`C:\...`) are looked at: never a UNC path, a device path or a relative path.
+pub struct SizeCache {
+    sizes: RefCell<HashMap<String, Option<u64>>>,
+}
+
+impl SizeCache {
+    pub fn new() -> Self {
+        Self {
+            sizes: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// The size of `path`, or `None` when it is not a plain drive-letter path or cannot be read.
+    pub fn get(&self, path: &str) -> Option<u64> {
+        if !is_drive_path(path) {
+            return None;
+        }
+        let mut map = self.sizes.borrow_mut();
+        if let Some(v) = map.get(path) {
+            return *v;
+        }
+        let size = std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
+        if map.len() >= SIZE_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(path.to_string(), size);
+        size
+    }
+}
+
+impl Default for SizeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `X:\...` or `X:/...` with an ASCII drive letter.
+fn is_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+/// Feed the watchdog one tick from the live aggregator.
+pub fn watch_tick(live: &Live, wd: &mut Watchdog, labeler: &dyn ProcessLabeler, sizes: &SizeCache) {
+    let _ = live.with(|agg, now| wd.observe(now, agg, labeler, &|p: &str| sizes.get(p)));
+}
 
 #[derive(Default)]
 struct State {
@@ -33,7 +91,10 @@ pub struct LiveSource {
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    live: Result<Live, String>,
+    /// The thread that feeds the watchdog once per second (only while ETW runs).
+    watch_thread: Option<JoinHandle<()>>,
+    watchdog: Arc<Mutex<Watchdog>>,
+    live: Result<Arc<Live>, String>,
 }
 
 impl LiveSource {
@@ -44,6 +105,7 @@ impl LiveSource {
             history_secs: 3600,
             ..Config::default()
         })
+        .map(Arc::new)
         .map_err(|e| match e {
             EtwError::NotElevated => {
                 "not elevated: per-disk totals only; run the agent or terminal as Administrator \
@@ -57,10 +119,17 @@ impl LiveSource {
         let (s2, st2) = (Arc::clone(&state), Arc::clone(&stop));
         // Detached: GetDiskFreeSpaceExW may block on a sleeping drive and nothing may wait on it.
         std::thread::spawn(move || space_loop(s2, st2));
+        let watchdog = Arc::new(Mutex::new(Watchdog::new(WatchConfig::default())));
+        let watch_thread = live.as_ref().ok().map(|l| {
+            let (l, w, st) = (Arc::clone(l), Arc::clone(&watchdog), Arc::clone(&stop));
+            std::thread::spawn(move || watch_loop(&l, &w, &st))
+        });
         Self {
             state,
             stop,
             thread: Some(thread),
+            watch_thread,
+            watchdog,
             live,
         }
     }
@@ -85,6 +154,9 @@ impl Drop for LiveSource {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.watch_thread.take() {
             let _ = t.join();
         }
         // `Live` stops and deletes the ETW session when dropped.
@@ -141,7 +213,7 @@ impl ReportSource for LiveSource {
                 });
             }
         }
-        let stats = self.live.as_ref().ok().and_then(Live::stats);
+        let stats = self.live.as_ref().ok().and_then(|l| l.stats());
         Report {
             window_secs,
             disks,
@@ -152,10 +224,30 @@ impl ReportSource for LiveSource {
         }
     }
 
+    fn alerts(&self) -> Vec<Alert> {
+        self.watchdog.lock().map(|w| w.alerts()).unwrap_or_default()
+    }
+
     fn status(&self) -> String {
         match &self.live {
             Ok(_) => "ETW running: per-disk totals plus process and file data".to_string(),
             Err(e) => e.clone(),
+        }
+    }
+}
+
+fn watch_loop(live: &Live, watchdog: &Mutex<Watchdog>, stop: &AtomicBool) {
+    let labeler = ServiceLabeler::new();
+    let sizes = SizeCache::new();
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(mut wd) = watchdog.lock() {
+            watch_tick(live, &mut wd, &labeler, &sizes);
+        }
+        for _ in 0..10 {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -218,5 +310,56 @@ fn space_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>) {
             std::thread::sleep(Duration::from_millis(200));
             waited += Duration::from_millis(200);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_drive_letter_paths_are_looked_at() {
+        assert!(is_drive_path(r"C:\Windows\x.exe"));
+        assert!(is_drive_path("d:/a/b"));
+        for bad in [
+            "",
+            "C:",
+            r"C:\",
+            r"\\server\share\x.exe",
+            r"\Device\HarddiskVolume3\x.exe",
+            r"relative\x.exe",
+            r"1:\x.exe",
+        ] {
+            assert!(!is_drive_path(bad), "{bad}");
+        }
+        let c = SizeCache::new();
+        assert_eq!(c.get(r"\\server\share\x.exe"), None);
+    }
+
+    #[test]
+    fn sizes_are_read_and_remembered() {
+        let dir = std::env::temp_dir().join(format!("dw-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.bin");
+        std::fs::write(&file, [0u8; 123]).unwrap();
+        let path = file.to_string_lossy().to_string();
+        let c = SizeCache::new();
+        assert_eq!(c.get(&path), Some(123));
+        // Remembered: the answer does not change when the file does.
+        std::fs::write(&file, [0u8; 5]).unwrap();
+        assert_eq!(c.get(&path), Some(123));
+        // A directory is not a file; a missing file is remembered as unknown.
+        assert_eq!(c.get(&dir.to_string_lossy()), None);
+        assert_eq!(c.get(&format!("{path}.missing")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_stays_bounded() {
+        let c = SizeCache::new();
+        for i in 0..(SIZE_CACHE_MAX * 2 + 5) {
+            let _ = c.get(&format!(r"Z:\no\such\{i}.bin"));
+        }
+        assert!(c.sizes.borrow().len() <= SIZE_CACHE_MAX);
     }
 }

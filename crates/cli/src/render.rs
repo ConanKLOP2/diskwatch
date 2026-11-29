@@ -1,6 +1,8 @@
 //! Plain-text tables for the terminal.
 
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::report::Severity;
+use diskwatch_core::watch::Alert;
 use diskwatch_core::Counters;
 
 /// `1536` -> `1.5 KiB`.
@@ -99,10 +101,180 @@ pub fn file_table(rows: &[FileRow], secs: u64, path_width: usize) -> String {
     out
 }
 
+/// Upper-case tag of a severity as printed by `diskwatch watch`.
+pub fn severity_tag(s: Severity) -> &'static str {
+    match s {
+        Severity::Info => "INFO",
+        Severity::Warning => "WARNING",
+        Severity::Critical => "CRITICAL",
+    }
+}
+
+/// `HH:MM:SS UTC` of a Unix time in milliseconds.
+pub fn clock_utc(ms: u64) -> String {
+    let secs = ms / 1000 % 86_400;
+    format!(
+        "{:02}:{:02}:{:02} UTC",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+/// Process names and paths come from the system: show control characters (escape sequences...)
+/// as `?` so they cannot drive the terminal. Newlines survive only when `keep_newlines`.
+fn printable(text: &str, keep_newlines: bool) -> String {
+    text.chars()
+        .map(|c| {
+            if c == '\n' && keep_newlines {
+                c
+            } else if c.is_control() {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// One alert as a readable block that ends with a newline: a header line with the timestamp,
+/// the severity tag and the title, then process, file, detail and suggestion lines indented.
+/// `ts_text` is the already formatted timestamp. Nothing is cut: long texts stay whole.
+pub fn alert_text(a: &Alert, ts_text: &str) -> String {
+    let mut out = format!(
+        "[{}] {:<8} {}\n",
+        printable(ts_text, false),
+        severity_tag(a.severity),
+        printable(&a.title, false)
+    );
+    let process = printable(&a.process, false);
+    let who = match &a.label {
+        Some(l) => format!("{process} ({})", printable(l, false)),
+        None => process,
+    };
+    out.push_str(&format!(
+        "    Process: {who}, pid {}, disk {}\n",
+        a.pid, a.disk
+    ));
+    if let Some(f) = &a.file {
+        out.push_str(&format!("    File:    {}\n", printable(f, false)));
+    }
+    for line in printable(&a.detail, true).lines() {
+        out.push_str(&format!("    {line}\n"));
+    }
+    if let Some(s) = &a.suggestion {
+        let text = printable(s, true).replace('\n', "\n                ");
+        out.push_str(&format!("    Suggestion: {text}\n"));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn alert(sev: Severity) -> Alert {
+        Alert {
+            key: "k".into(),
+            severity: sev,
+            code: "repeated_read",
+            disk: 2,
+            process: "svchost.exe".into(),
+            pid: 1234,
+            label: Some("camsvc".into()),
+            file: Some("C:\\Program Files\\X\\x.exe".into()),
+            title: "svchost.exe keeps reading x.exe".into(),
+            detail: "Read 640 MiB in 5 minutes".into(),
+            suggestion: Some("Restart the service".into()),
+            first_seen_ms: 0,
+            last_seen_ms: 1000,
+        }
+    }
+
+    #[test]
+    fn clock_is_utc_time_of_day() {
+        assert_eq!(clock_utc(0), "00:00:00 UTC");
+        assert_eq!(clock_utc(86_399_999), "23:59:59 UTC");
+        assert_eq!(clock_utc(86_400_000 + 3_723_000), "01:02:03 UTC");
+    }
+
+    #[test]
+    fn alert_text_shows_every_severity() {
+        for (sev, tag) in [
+            (Severity::Info, "INFO"),
+            (Severity::Warning, "WARNING"),
+            (Severity::Critical, "CRITICAL"),
+        ] {
+            let t = alert_text(&alert(sev), "12:34:56");
+            let first = t.lines().next().unwrap();
+            assert!(first.starts_with(&format!("[12:34:56] {tag}")), "{first}");
+            assert!(
+                first.ends_with("svchost.exe keeps reading x.exe"),
+                "{first}"
+            );
+            assert!(t.ends_with('\n'));
+        }
+        assert_ne!(
+            severity_tag(Severity::Info),
+            severity_tag(Severity::Warning)
+        );
+        assert_ne!(
+            severity_tag(Severity::Warning),
+            severity_tag(Severity::Critical)
+        );
+    }
+
+    #[test]
+    fn alert_text_full_block() {
+        let t = alert_text(&alert(Severity::Warning), "t");
+        let expected = [
+            "[t] WARNING  svchost.exe keeps reading x.exe",
+            "    Process: svchost.exe (camsvc), pid 1234, disk 2",
+            "    File:    C:\\Program Files\\X\\x.exe",
+            "    Read 640 MiB in 5 minutes",
+            "    Suggestion: Restart the service",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(t, expected);
+    }
+
+    #[test]
+    fn alert_text_without_optional_parts() {
+        let mut a = alert(Severity::Info);
+        a.label = None;
+        a.file = None;
+        a.suggestion = None;
+        let t = alert_text(&a, "t");
+        assert!(t.contains("Process: svchost.exe, pid 1234"), "{t}");
+        assert!(!t.contains("(camsvc)") && !t.contains("File:") && !t.contains("Suggestion"));
+        assert_eq!(t.lines().count(), 3);
+    }
+
+    #[test]
+    fn alert_text_keeps_long_and_multiline_text() {
+        let mut a = alert(Severity::Critical);
+        a.title = "T".repeat(500);
+        a.detail = format!("line one\nline two\n{}", "d".repeat(400));
+        a.suggestion = Some("step 1\nstep 2".into());
+        let t = alert_text(&a, "t");
+        assert!(t.contains(&"T".repeat(500)));
+        assert!(t.contains(&"d".repeat(400)));
+        assert!(t.contains("\n    line one\n    line two\n    d"), "{t}");
+        assert!(t.contains("Suggestion: step 1\n"), "{t}");
+        assert!(t.contains("\n                step 2\n"), "{t}");
+    }
+
+    #[test]
+    fn alert_text_neutralises_control_characters() {
+        let mut a = alert(Severity::Warning);
+        a.process = "evil\x1b[2Jname.exe".into();
+        a.title = "t\x1b[31m".into();
+        a.detail = "d\x07".into();
+        let t = alert_text(&a, "t");
+        assert!(!t.contains('\x1b') && !t.contains('\x07'), "{t:?}");
+    }
 
     #[test]
     fn formats_bytes() {

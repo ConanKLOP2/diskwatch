@@ -3,7 +3,7 @@
 use super::*;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
-use diskwatch_core::report::DiskReport;
+use diskwatch_core::report::{DiskReport, Severity};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -176,9 +176,12 @@ fn full_conversation() {
             "disk_history",
             "top_processes",
             "top_files",
-            "find_anomalies"
+            "find_anomalies",
+            "get_alerts"
         ]
     );
+    assert_eq!(tools.len(), 7);
+    assert!(instr.contains("get_alerts"));
     for t in tools {
         assert!(t["description"].as_str().unwrap().len() > 40);
         assert_eq!(t["inputSchema"]["type"], "object");
@@ -218,6 +221,10 @@ fn full_conversation() {
 
     let anomalies = tool_json(&call_with(&src, &o, "find_anomalies", json!({})));
     assert!(anomalies["findings"].is_array());
+
+    let alerts = tool_json(&call_with(&src, &o, "get_alerts", json!({})));
+    assert_eq!(alerts["alerts"], json!([]));
+    assert_eq!(alerts["count"], 0);
 
     assert_eq!(
         send(&src, &o, &rpc("ping", json!({}))).unwrap()["result"],
@@ -382,6 +389,7 @@ fn parameter_validation() {
         ("top_files", json!({"disk": 0, "sort_by": "x"})),
         ("find_anomalies", json!({"window_secs": 0})),
         ("find_anomalies", json!({"disk": 0})),
+        ("get_alerts", json!({"disk": 0})),
     ];
     for (tool, args) in bad {
         let r = call(tool, args.clone());
@@ -448,6 +456,224 @@ fn schemas_match_what_is_enforced() {
         "extension"
     );
     assert_eq!(props("get_status")["properties"], json!({}));
+    assert_eq!(props("get_alerts")["properties"], json!({}));
+    assert_eq!(props("get_alerts")["additionalProperties"], false);
+}
+
+// ------------------------------------------------------------ alerts
+
+use diskwatch_core::watch::Alert;
+
+struct AlertFake {
+    report: Report,
+    alerts: Vec<Alert>,
+}
+
+impl ReportSource for AlertFake {
+    fn report(&self, _window_secs: u64) -> Report {
+        self.report.clone()
+    }
+    fn status(&self) -> String {
+        "fake source".to_string()
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        self.alerts.clone()
+    }
+}
+
+const ALERT_FILE: &str = r"C:\Users\alice\private\holiday.mkv";
+
+fn sustained_alert() -> Alert {
+    Alert {
+        key: "sustained_io:0:svchost.exe:camsvc".into(),
+        severity: Severity::Warning,
+        code: "sustained_io",
+        disk: 0,
+        process: "svchost.exe".into(),
+        pid: 1234,
+        label: Some("camsvc".into()),
+        file: None,
+        title: "svchost.exe (camsvc) keeps the disk busy".into(),
+        detail: "5.0 MiB/s for 12 minutes".into(),
+        suggestion: Some("Check what camsvc is doing".into()),
+        first_seen_ms: 1_000,
+        last_seen_ms: 721_000,
+    }
+}
+
+fn repeated_alert() -> Alert {
+    Alert {
+        key: format!("repeated_read:0:svchost.exe:{ALERT_FILE}"),
+        severity: Severity::Critical,
+        code: "repeated_read",
+        disk: 0,
+        process: "svchost.exe".into(),
+        pid: 1234,
+        label: Some("camsvc".into()),
+        file: Some(ALERT_FILE.into()),
+        title: format!("svchost.exe (camsvc) re-reads {ALERT_FILE}"),
+        detail: format!("{ALERT_FILE} was read 100 times"),
+        suggestion: Some(format!("Look at {ALERT_FILE}")),
+        first_seen_ms: 5_000,
+        last_seen_ms: 65_500,
+    }
+}
+
+fn alert_src(alerts: Vec<Alert>) -> AlertFake {
+    AlertFake {
+        report: report(),
+        alerts,
+    }
+}
+
+fn opts(full: bool, names: bool) -> ServerOptions {
+    ServerOptions {
+        allow_full_paths: full,
+        process_names: names,
+    }
+}
+
+#[test]
+fn default_source_has_no_alerts() {
+    assert!(fake().alerts().is_empty());
+    let r = tool_json(&call("get_alerts", json!({})));
+    assert_eq!(r["alerts"], json!([]));
+    assert_eq!(r["count"], 0);
+    assert_eq!(r["truncated"], false);
+    assert_eq!(r["watching"], true);
+}
+
+#[test]
+fn get_alerts_shape_and_visible_names() {
+    let src = alert_src(vec![sustained_alert()]);
+    let r = tool_json(&call_with(
+        &src,
+        &opts(false, true),
+        "get_alerts",
+        json!({}),
+    ));
+    assert_eq!(r["count"], 1);
+    let a = &r["alerts"][0];
+    assert_eq!(a["severity"], "warning");
+    assert_eq!(a["code"], "sustained_io");
+    assert_eq!(a["disk"], 0);
+    assert_eq!(a["process"], "svchost.exe");
+    assert_eq!(a["pid"], 1234);
+    assert_eq!(a["label"], "camsvc");
+    assert_eq!(a["file"], Value::Null);
+    assert_eq!(a["title"], "svchost.exe (camsvc) keeps the disk busy");
+    assert_eq!(a["detail"], "5.0 MiB/s for 12 minutes");
+    assert_eq!(a["suggestion"], "Check what camsvc is doing");
+    assert_eq!(a["first_seen_ms"], 1_000);
+    assert_eq!(a["last_seen_ms"], 721_000);
+    assert_eq!(a["duration_secs"], 720);
+}
+
+#[test]
+fn get_alerts_default_privacy_hides_the_path() {
+    let src = alert_src(vec![repeated_alert()]);
+    let r = call_with(&src, &opts(false, true), "get_alerts", json!({}));
+    let t = tool_text(&r);
+    for secret in ["alice", "holiday", "private"] {
+        assert!(!t.contains(secret), "{t}");
+    }
+    let a = &tool_json(&r)["alerts"][0];
+    assert_eq!(a["file"], r"C:\*.mkv");
+    assert_eq!(a["process"], "svchost.exe");
+    assert_eq!(a["label"], "camsvc");
+    assert_eq!(a["duration_secs"], 60);
+    assert_eq!(a["suggestion"], Value::Null);
+    assert!(a["title"].as_str().unwrap().contains(r"C:\*.mkv"));
+}
+
+#[test]
+fn get_alerts_full_paths_only_with_permission() {
+    let src = alert_src(vec![repeated_alert()]);
+    let r = tool_json(&call_with(&src, &opts(true, true), "get_alerts", json!({})));
+    let a = &r["alerts"][0];
+    assert_eq!(a["file"], ALERT_FILE);
+    assert!(a["title"].as_str().unwrap().contains(ALERT_FILE));
+    assert!(a["suggestion"].as_str().unwrap().contains(ALERT_FILE));
+}
+
+#[test]
+fn get_alerts_hidden_names_are_not_returned() {
+    let mut second = sustained_alert();
+    second.process = "other.exe".into();
+    second.label = None;
+    let src = alert_src(vec![sustained_alert(), repeated_alert(), second]);
+    for full in [false, true] {
+        let r = call_with(&src, &opts(full, false), "get_alerts", json!({}));
+        let t = tool_text(&r);
+        for secret in ["svchost", "camsvc", "other.exe", "1234"] {
+            assert!(!t.contains(secret), "full={full}: {t}");
+        }
+        if !full {
+            assert!(!t.contains("alice") && !t.contains("holiday"), "{t}");
+        }
+        let v = tool_json(&r);
+        let alerts = v["alerts"].as_array().unwrap();
+        assert_eq!(alerts.len(), 3);
+        // The same process gets the same alias; another process another one.
+        assert_eq!(alerts[0]["process"], alerts[1]["process"]);
+        assert_ne!(alerts[0]["process"], alerts[2]["process"]);
+        for a in alerts {
+            assert!(a["process"].as_str().unwrap().starts_with("process-"));
+            assert_eq!(a["pid"], 0);
+            assert_eq!(a["suggestion"], Value::Null);
+        }
+        assert_eq!(alerts[2]["label"], Value::Null);
+    }
+}
+
+#[test]
+fn get_alerts_is_capped_and_truncated() {
+    let many: Vec<Alert> = (0..2000)
+        .map(|i| {
+            let mut a = sustained_alert();
+            a.key = format!("k{i}");
+            a.detail = "x".repeat(200);
+            a
+        })
+        .collect();
+    let src = alert_src(many);
+    let r = call_with(&src, &opts(false, true), "get_alerts", json!({}));
+    assert!(tool_text(&r).len() <= MAX_TOOL_OUTPUT_BYTES);
+    let v = tool_json(&r);
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["count"], 2000);
+    let kept = v["alerts"].as_array().unwrap().len();
+    assert!(kept > 0 && kept < 2000);
+}
+
+#[test]
+fn get_alerts_reports_when_the_watchdog_cannot_run() {
+    let mut rep = report();
+    rep.etw_available = false;
+    let src = AlertFake {
+        report: rep,
+        alerts: Vec::new(),
+    };
+    let v = tool_json(&call_with(
+        &src,
+        &opts(false, true),
+        "get_alerts",
+        json!({}),
+    ));
+    assert_eq!(v["watching"], false);
+    assert!(v["note"].as_str().unwrap().contains("administrator"));
+}
+
+#[test]
+fn get_status_counts_active_alerts() {
+    let src = alert_src(vec![sustained_alert(), repeated_alert()]);
+    let v = tool_json(&call_with(
+        &src,
+        &opts(false, true),
+        "get_status",
+        json!({}),
+    ));
+    assert_eq!(v["active_alerts"], 2);
 }
 
 // ------------------------------------------------------------ negotiation

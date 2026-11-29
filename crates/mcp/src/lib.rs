@@ -47,6 +47,11 @@ pub trait ReportSource {
     /// Short human text about the data source, e.g. "ETW running" or
     /// "not elevated: per-disk totals only".
     fn status(&self) -> String;
+    /// Active long-term watchdog alerts (see `diskwatch_core::watch`). Sources without a
+    /// watchdog have none.
+    fn alerts(&self) -> Vec<diskwatch_core::watch::Alert> {
+        Vec::new()
+    }
 }
 
 /// What the server may reveal. The defaults are the safe ones.
@@ -98,7 +103,9 @@ their latency is the physical response time of the disk. Per-process and per-fil
 administrator (check get_status: etw_available); without elevation those lists are empty. \
 File-level response time is measured per request at the file system and is not the same as the \
 physical disk response time. File paths are withheld by default; the user decides what is \
-shared. Start with get_status, then list_disks and find_anomalies.";
+shared. get_alerts returns the long-term watchdog alerts (a process or service that keeps \
+reading or writing for minutes, or re-reads the same file); check it after find_anomalies. \
+Start with get_status, then list_disks, find_anomalies and get_alerts.";
 
 /// Handle one JSON-RPC message (one line). Returns the response line, or `None` for
 /// notifications. Pure: no I/O besides `src`.
