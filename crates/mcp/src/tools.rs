@@ -1,0 +1,710 @@
+//! The MCP tools: schemas, argument validation and the data they return.
+
+use crate::{ReportSource, RpcError, ServerOptions, MAX_TOOL_OUTPUT_BYTES};
+use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::model::Counters;
+use diskwatch_core::report::{
+    analyze, redact, DiskReport, PathDetail, Redaction, Report, Severity,
+};
+use serde_json::{json, Map, Value};
+use std::sync::Arc;
+
+const DEFAULT_WINDOW_SECS: u64 = 5;
+const MAX_WINDOW_SECS: u64 = 3600;
+const DEFAULT_HISTORY_SECS: u64 = 60;
+const MAX_HISTORY_SECS: u64 = 300;
+const DEFAULT_LIMIT: u64 = 10;
+const MAX_LIMIT: u64 = 100;
+
+const ETW_NOTE: &str = "No per-process or per-file data: the ETW collector is not running \
+(diskwatch needs administrator rights for it). Only per-disk totals are available.";
+
+// ---------------------------------------------------------------- schemas
+
+fn window_prop(what: &str) -> Value {
+    json!({
+        "type": "integer", "minimum": 1, "maximum": MAX_WINDOW_SECS, "default": DEFAULT_WINDOW_SECS,
+        "description": format!("Averaging window in seconds for {what}. Default {DEFAULT_WINDOW_SECS}.")
+    })
+}
+
+fn disk_prop() -> Value {
+    json!({"type": "integer", "minimum": 0,
+        "description": "Disk number as returned by list_disks (the `disk` field)."})
+}
+
+fn limit_prop() -> Value {
+    json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT,
+        "description": "Maximum number of rows to return. Default 10."})
+}
+
+fn sort_prop() -> Value {
+    json!({"type": "string", "enum": ["bytes", "iops", "latency"], "default": "bytes",
+        "description": "Ranking metric: `bytes` = read+write bytes, `iops` = read+write \
+operations, `latency` = average file-level response time in ms."})
+}
+
+fn schema(properties: Value, required: &[&str]) -> Value {
+    json!({"type": "object", "properties": properties, "required": required,
+        "additionalProperties": false})
+}
+
+/// The `tools/list` entries.
+pub(crate) fn definitions() -> Value {
+    json!([
+        {
+            "name": "get_status",
+            "description": "Overall state of the diskwatch data source: whether per-process and \
+    per-file data (ETW, needs administrator rights) is available, how many disks are seen, counts of \
+    events the collector lost or could not attribute, and which privacy options the user granted. \
+    Call this first.",
+            "inputSchema": schema(json!({}), &[])
+        },
+        {
+            "name": "list_disks",
+            "description": "One entry per physical disk with current activity: read_bps / \
+    write_bps / total_bps (bytes per second averaged over the window), queue (average queue length), \
+    latency_ms (PHYSICAL disk response time per transfer in milliseconds, from performance \
+    counters), active_percent (percentage of time busy, null if unknown), free_bytes and total_bytes \
+    (null if unknown). Works without administrator rights.",
+            "inputSchema": schema(json!({"window_secs": window_prop("the rates")}), &[])
+        },
+        {
+            "name": "disk_history",
+            "description": "Recent per-second throughput of one disk, oldest first, as \
+    [read_bps, write_bps] pairs in bytes per second (one pair per second). Use it to see bursts \
+    and trends. Works without administrator rights.",
+            "inputSchema": schema(json!({
+                "disk": disk_prop(),
+                "seconds": {"type": "integer", "minimum": 1, "maximum": MAX_HISTORY_SECS,
+                    "default": DEFAULT_HISTORY_SECS,
+                    "description": "How many seconds of history. Default 60, at most 300."}
+            }), &["disk"])
+        },
+        {
+            "name": "top_processes",
+            "description": "The processes doing the most I/O on one disk over the window. Per \
+    row: pid, process, read_bps and write_bps (bytes per second), iops (operations per second), \
+    avg_latency_ms (FILE-LEVEL response time of the process's requests in milliseconds; not the \
+    same as the physical disk latency_ms of list_disks, null when unmeasured). Needs ETW, i.e. \
+    administrator rights; otherwise the list is empty. Process names may be replaced by \
+    process-1, process-2... when the user chose to hide them.",
+            "inputSchema": schema(json!({
+                "disk": disk_prop(),
+                "window_secs": window_prop("the rates"),
+                "limit": limit_prop(),
+                "sort_by": sort_prop()
+            }), &["disk"])
+        },
+        {
+            "name": "top_files",
+            "description": "The files with the most I/O on one disk over the window. Per row: \
+    path, process, pid, read_bps and write_bps (bytes per second), iops (operations per second), \
+    avg_latency_ms (FILE-LEVEL response time in milliseconds, not the physical disk latency). Needs \
+    ETW, i.e. administrator rights; otherwise empty. File names reveal what the user does, so by \
+    default paths are reduced to drive and extension (`C:\\*.mkv`); `none` returns no file rows; \
+    `full` is refused unless the user started the server with full-path permission.",
+            "inputSchema": schema(json!({
+                "disk": disk_prop(),
+                "window_secs": window_prop("the rates"),
+                "limit": limit_prop(),
+                "sort_by": sort_prop(),
+                "paths": {"type": "string", "enum": ["none", "extension", "full"],
+                    "default": "extension",
+                    "description": "How much of each path to reveal. Default `extension`."}
+            }), &["disk"])
+        },
+        {
+            "name": "find_anomalies",
+            "description": "Runs the local anomaly rules (high active time, low free space, \
+    latency spikes...) and returns findings sorted by severity (critical first). Each finding has \
+    severity, disk (null for machine-wide), a stable code, a title and a detail text. Start here \
+    to learn what deserves attention. Works without administrator rights, with fewer findings.",
+            "inputSchema": schema(json!({"window_secs": window_prop("the analysis")}), &[])
+        }
+    ])
+}
+
+// ---------------------------------------------------------------- arguments
+
+fn reject_unknown(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), RpcError> {
+    for k in args.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(RpcError::invalid_params(format!("unknown argument: {k}")));
+        }
+    }
+    Ok(())
+}
+
+fn int_arg(
+    args: &Map<String, Value>,
+    key: &str,
+    range: std::ops::RangeInclusive<u64>,
+    default: Option<u64>,
+) -> Result<u64, RpcError> {
+    match args.get(key) {
+        None => default.ok_or_else(|| RpcError::invalid_params(format!("{key} is required"))),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                RpcError::invalid_params(format!("{key} must be a non-negative integer"))
+            })?;
+            if range.contains(&n) {
+                Ok(n)
+            } else {
+                Err(RpcError::invalid_params(format!(
+                    "{key} must be between {} and {}",
+                    range.start(),
+                    range.end()
+                )))
+            }
+        }
+    }
+}
+
+fn enum_arg<'a>(
+    args: &'a Map<String, Value>,
+    key: &str,
+    allowed: &[&'a str],
+    default: &'a str,
+) -> Result<&'a str, RpcError> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params(format!("{key} must be a string")))?;
+            allowed.iter().copied().find(|a| *a == s).ok_or_else(|| {
+                RpcError::invalid_params(format!("{key} must be one of: {}", allowed.join(", ")))
+            })
+        }
+    }
+}
+
+fn disk_arg(args: &Map<String, Value>) -> Result<u32, RpcError> {
+    let n = int_arg(args, "disk", 0..=u64::from(u32::MAX), None)?;
+    u32::try_from(n).map_err(|_| RpcError::invalid_params("disk out of range"))
+}
+
+// ---------------------------------------------------------------- output
+
+fn text_result(text: String, is_error: bool) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+}
+
+fn tool_error(message: &str) -> Value {
+    text_result(json!({"error": message}).to_string(), true)
+}
+
+/// A finite number rounded to two decimals, `null` otherwise.
+fn num(x: f64) -> Value {
+    if x.is_finite() {
+        json!((x * 100.0).round() / 100.0)
+    } else {
+        Value::Null
+    }
+}
+
+/// Bytes or operations per second. The u64 to f64 conversion may lose precision above 2^53,
+/// which is irrelevant for a rate shown to two decimals.
+fn rate(count: u64, window: u64) -> f64 {
+    count as f64 / window.max(1) as f64
+}
+
+/// Serialise `obj` with the list under `list_key`, dropping list items from the end until the
+/// text fits in `max` bytes. Sets `"truncated": true` when anything was dropped.
+fn finish(mut obj: Map<String, Value>, list_key: &str, max: usize) -> Value {
+    let items = match obj.remove(list_key) {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    obj.insert("truncated".into(), Value::Bool(false));
+    obj.insert(list_key.into(), Value::Array(Vec::new()));
+    let base = Value::Object(obj.clone()).to_string().len();
+    // Room for `"truncated":true` instead of false.
+    let mut used = base.saturating_add(1);
+    let mut keep = 0usize;
+    for item in &items {
+        let len = item.to_string().len().saturating_add(1);
+        match used.checked_add(len) {
+            Some(total) if total <= max => {
+                used = total;
+                keep = keep.saturating_add(1);
+            }
+            _ => break,
+        }
+    }
+    let truncated = keep < items.len();
+    obj.insert("truncated".into(), Value::Bool(truncated));
+    obj.insert(
+        list_key.into(),
+        Value::Array(items.into_iter().take(keep).collect()),
+    );
+    let text = Value::Object(obj).to_string();
+    if text.len() > max {
+        // Even the empty list does not fit (absurdly long scalar fields): say so, stay valid.
+        return text_result(
+            json!({"truncated": true, "error": "output too large"}).to_string(),
+            true,
+        );
+    }
+    text_result(text, false)
+}
+
+fn disk_json(d: &DiskReport) -> Value {
+    json!({
+        "disk": d.disk,
+        "label": d.label,
+        "read_bps": num(d.read_bps),
+        "write_bps": num(d.write_bps),
+        "total_bps": num(d.read_bps + d.write_bps),
+        "queue": num(d.queue),
+        "latency_ms": num(d.latency_ms),
+        "active_percent": d.active_percent.map_or(Value::Null, num),
+        "free_bytes": d.free_bytes,
+        "total_bytes": d.total_bytes,
+    })
+}
+
+fn unknown_disk(report: &Report, disk: u32) -> Value {
+    let valid: Vec<String> = report
+        .disks
+        .iter()
+        .map(|d| {
+            if d.label.is_empty() {
+                d.disk.to_string()
+            } else {
+                format!("{} ({})", d.disk, d.label)
+            }
+        })
+        .collect();
+    let list = if valid.is_empty() {
+        "none".to_string()
+    } else {
+        valid.join(", ")
+    };
+    tool_error(&format!("unknown disk {disk}; valid disks: {list}"))
+}
+
+fn counters_json(c: &Counters, window: u64) -> Vec<(&'static str, Value)> {
+    let ops = c.read_ops.saturating_add(c.write_ops);
+    vec![
+        ("read_bps", num(rate(c.read_bytes, window))),
+        ("write_bps", num(rate(c.write_bytes, window))),
+        ("iops", num(rate(ops, window))),
+        (
+            "avg_latency_ms",
+            c.avg_latency_ms().map_or(Value::Null, num),
+        ),
+    ]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sort {
+    Bytes,
+    Iops,
+    Latency,
+}
+
+impl Sort {
+    fn parse(s: &str) -> Self {
+        match s {
+            "iops" => Sort::Iops,
+            "latency" => Sort::Latency,
+            _ => Sort::Bytes,
+        }
+    }
+
+    fn key(self, c: &Counters) -> f64 {
+        match self {
+            // Only used for ordering, so f64 precision loss is harmless.
+            Sort::Bytes => c.read_bytes.saturating_add(c.write_bytes) as f64,
+            Sort::Iops => c.read_ops.saturating_add(c.write_ops) as f64,
+            Sort::Latency => c.avg_latency_ms().unwrap_or(-1.0),
+        }
+    }
+}
+
+fn sorted<T>(rows: &[T], sort: Sort, counters: impl Fn(&T) -> &Counters) -> Vec<&T> {
+    let mut v: Vec<&T> = rows.iter().collect();
+    v.sort_by(|a, b| sort.key(counters(b)).total_cmp(&sort.key(counters(a))));
+    v
+}
+
+fn process_json(p: &ProcessRow, window: u64) -> Value {
+    let mut m = Map::new();
+    m.insert("pid".into(), json!(p.pid));
+    m.insert("process".into(), json!(&*p.process));
+    for (k, v) in counters_json(&p.counters, window) {
+        m.insert(k.into(), v);
+    }
+    Value::Object(m)
+}
+
+/// The longest extension (without the dot) an `extension`-mode path may show.
+const MAX_EXTENSION_LEN: usize = 16;
+
+/// After `redact` an `extension` path has exactly the shape `C:\*.ext` (a drive, one separator,
+/// `*`, and an optional short extension). Anything else is replaced, so a faulty redaction can
+/// never leak a file or directory name through this tool.
+pub(crate) fn guard_extension_path(path: &str) -> String {
+    if is_extension_shape(path) {
+        path.to_string()
+    } else {
+        "<redacted>".to_string()
+    }
+}
+
+fn is_extension_shape(path: &str) -> bool {
+    let b = path.as_bytes();
+    // `X:` + separator, then `*`.
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || !matches!(b[2], b'\\' | b'/') {
+        return false;
+    }
+    let Some(rest) = path.get(3..) else {
+        return false;
+    };
+    let Some(ext) = rest.strip_prefix('*') else {
+        return false;
+    };
+    if ext.is_empty() {
+        return true;
+    }
+    let Some(ext) = ext.strip_prefix('.') else {
+        return false;
+    };
+    !ext.is_empty()
+        && ext.len() <= MAX_EXTENSION_LEN
+        && ext
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+}
+
+/// Replace every process name in the report by `process-1`, `process-2`... (numbered by first
+/// appearance, the same name always getting the same number). Defence in depth: `redact` is
+/// expected to do this, but the server does not rely on it for the process-name setting.
+pub(crate) fn anonymise_process_names(report: &mut Report) {
+    let mut names: Vec<Arc<str>> = Vec::new();
+    let mut alias = |name: &Arc<str>| -> Arc<str> {
+        let idx = match names.iter().position(|n| n == name) {
+            Some(i) => i,
+            None => {
+                names.push(Arc::clone(name));
+                names.len() - 1
+            }
+        };
+        Arc::from(format!("process-{}", idx.saturating_add(1)))
+    };
+    for d in &mut report.disks {
+        for p in &mut d.top_processes {
+            p.process = alias(&p.process);
+        }
+        for f in &mut d.top_files {
+            f.process = alias(&f.process);
+        }
+    }
+}
+
+fn file_json(f: &FileRow, window: u64, paths: PathDetail) -> Value {
+    let path = match paths {
+        PathDetail::Full => f.path.to_string(),
+        _ => guard_extension_path(&f.path),
+    };
+    let mut m = Map::new();
+    m.insert("path".into(), json!(path));
+    m.insert("process".into(), json!(&*f.process));
+    m.insert("pid".into(), json!(f.pid));
+    for (k, v) in counters_json(&f.counters, window) {
+        m.insert(k.into(), v);
+    }
+    Value::Object(m)
+}
+
+fn severity_name(s: Severity) -> &'static str {
+    match s {
+        Severity::Info => "info",
+        Severity::Warning => "warning",
+        Severity::Critical => "critical",
+    }
+}
+
+// ---------------------------------------------------------------- dispatch
+
+/// Run one tool. `Err` is a protocol error (-32602); tool failures are `Ok` with `isError`.
+pub(crate) fn call(
+    src: &dyn ReportSource,
+    name: &str,
+    args: &Map<String, Value>,
+    options: &ServerOptions,
+) -> Result<Value, RpcError> {
+    match name {
+        "get_status" => {
+            reject_unknown(args, &[])?;
+            Ok(get_status(src, options))
+        }
+        "list_disks" => {
+            reject_unknown(args, &["window_secs"])?;
+            let w = int_arg(
+                args,
+                "window_secs",
+                1..=MAX_WINDOW_SECS,
+                Some(DEFAULT_WINDOW_SECS),
+            )?;
+            Ok(list_disks(src, w))
+        }
+        "disk_history" => {
+            reject_unknown(args, &["disk", "seconds"])?;
+            let disk = disk_arg(args)?;
+            let secs = int_arg(
+                args,
+                "seconds",
+                1..=MAX_HISTORY_SECS,
+                Some(DEFAULT_HISTORY_SECS),
+            )?;
+            Ok(disk_history(src, disk, secs))
+        }
+        "top_processes" => {
+            reject_unknown(args, &["disk", "window_secs", "limit", "sort_by"])?;
+            let disk = disk_arg(args)?;
+            let w = int_arg(
+                args,
+                "window_secs",
+                1..=MAX_WINDOW_SECS,
+                Some(DEFAULT_WINDOW_SECS),
+            )?;
+            let limit = int_arg(args, "limit", 1..=MAX_LIMIT, Some(DEFAULT_LIMIT))?;
+            let sort = Sort::parse(enum_arg(
+                args,
+                "sort_by",
+                &["bytes", "iops", "latency"],
+                "bytes",
+            )?);
+            Ok(top_processes(src, options, disk, w, limit, sort))
+        }
+        "top_files" => {
+            reject_unknown(args, &["disk", "window_secs", "limit", "sort_by", "paths"])?;
+            let disk = disk_arg(args)?;
+            let w = int_arg(
+                args,
+                "window_secs",
+                1..=MAX_WINDOW_SECS,
+                Some(DEFAULT_WINDOW_SECS),
+            )?;
+            let limit = int_arg(args, "limit", 1..=MAX_LIMIT, Some(DEFAULT_LIMIT))?;
+            let sort = Sort::parse(enum_arg(
+                args,
+                "sort_by",
+                &["bytes", "iops", "latency"],
+                "bytes",
+            )?);
+            let paths = match enum_arg(args, "paths", &["none", "extension", "full"], "extension")?
+            {
+                "none" => PathDetail::None,
+                "full" => PathDetail::Full,
+                _ => PathDetail::Extension,
+            };
+            Ok(top_files(src, options, disk, w, limit, sort, paths))
+        }
+        "find_anomalies" => {
+            reject_unknown(args, &["window_secs"])?;
+            let w = int_arg(
+                args,
+                "window_secs",
+                1..=MAX_WINDOW_SECS,
+                Some(DEFAULT_WINDOW_SECS),
+            )?;
+            Ok(find_anomalies(src, options, w))
+        }
+        _ => Err(RpcError::invalid_params(format!("unknown tool: {name}"))),
+    }
+}
+
+fn get_status(src: &dyn ReportSource, options: &ServerOptions) -> Value {
+    let report = src.report(DEFAULT_WINDOW_SECS);
+    let mut m = Map::new();
+    m.insert("status".into(), json!(src.status()));
+    m.insert("etw_available".into(), json!(report.etw_available));
+    m.insert("disk_count".into(), json!(report.disks.len()));
+    m.insert("lost_events".into(), json!(report.lost_events));
+    m.insert("unnamed_events".into(), json!(report.unnamed_events));
+    m.insert("unmapped_events".into(), json!(report.unmapped_events));
+    m.insert(
+        "privacy".into(),
+        json!({"full_paths_allowed": options.allow_full_paths,
+               "process_names": options.process_names}),
+    );
+    if !report.etw_available {
+        m.insert("note".into(), json!(ETW_NOTE));
+    }
+    let mut text = Value::Object(m).to_string();
+    if text.len() > MAX_TOOL_OUTPUT_BYTES {
+        // Only an absurdly long status string can get here; keep the JSON valid.
+        text = json!({"truncated": true, "error": "status too long"}).to_string();
+    }
+    text_result(text, false)
+}
+
+fn list_disks(src: &dyn ReportSource, window: u64) -> Value {
+    let report = src.report(window);
+    let mut m = Map::new();
+    m.insert("window_secs".into(), json!(window));
+    m.insert("etw_available".into(), json!(report.etw_available));
+    m.insert(
+        "disks".into(),
+        Value::Array(report.disks.iter().map(disk_json).collect()),
+    );
+    finish(m, "disks", MAX_TOOL_OUTPUT_BYTES)
+}
+
+fn disk_history(src: &dyn ReportSource, disk: u32, seconds: u64) -> Value {
+    let report = src.report(seconds);
+    let Some(d) = report.disks.iter().find(|d| d.disk == disk) else {
+        return unknown_disk(&report, disk);
+    };
+    let want = usize::try_from(seconds).unwrap_or(usize::MAX);
+    let skip = d.history.len().saturating_sub(want);
+    let samples: Vec<Value> = d
+        .history
+        .iter()
+        .skip(skip)
+        .map(|(r, w)| json!([num(*r), num(*w)]))
+        .collect();
+    let mut m = Map::new();
+    m.insert("disk".into(), json!(disk));
+    m.insert("columns".into(), json!(["read_bps", "write_bps"]));
+    m.insert("seconds".into(), json!(samples.len()));
+    m.insert("samples".into(), Value::Array(samples));
+    finish(m, "samples", MAX_TOOL_OUTPUT_BYTES)
+}
+
+/// Fetch the report and redact it for the given detail. Returns the redacted report.
+fn redacted(
+    src: &dyn ReportSource,
+    options: &ServerOptions,
+    window: u64,
+    paths: PathDetail,
+) -> (Report, Redaction) {
+    let r = Redaction {
+        paths,
+        process_names: options.process_names,
+    };
+    let mut report = redact(&src.report(window), r);
+    if !options.process_names {
+        anonymise_process_names(&mut report);
+    }
+    (report, r)
+}
+
+fn effective_window(report: &Report, requested: u64) -> u64 {
+    if report.window_secs == 0 {
+        requested
+    } else {
+        report.window_secs
+    }
+}
+
+fn top_processes(
+    src: &dyn ReportSource,
+    options: &ServerOptions,
+    disk: u32,
+    window: u64,
+    limit: u64,
+    sort: Sort,
+) -> Value {
+    let (report, _) = redacted(src, options, window, PathDetail::None);
+    let Some(d) = report.disks.iter().find(|d| d.disk == disk) else {
+        return unknown_disk(&report, disk);
+    };
+    let win = effective_window(&report, window);
+    let take = usize::try_from(limit).unwrap_or(usize::MAX);
+    let rows: Vec<Value> = sorted(&d.top_processes, sort, |p| &p.counters)
+        .into_iter()
+        .take(take)
+        .map(|p| process_json(p, win))
+        .collect();
+    let mut m = Map::new();
+    m.insert("disk".into(), json!(disk));
+    m.insert("window_secs".into(), json!(win));
+    if rows.is_empty() && !report.etw_available {
+        m.insert("note".into(), json!(ETW_NOTE));
+    }
+    m.insert("processes".into(), Value::Array(rows));
+    finish(m, "processes", MAX_TOOL_OUTPUT_BYTES)
+}
+
+fn top_files(
+    src: &dyn ReportSource,
+    options: &ServerOptions,
+    disk: u32,
+    window: u64,
+    limit: u64,
+    sort: Sort,
+    paths: PathDetail,
+) -> Value {
+    if paths == PathDetail::Full && !options.allow_full_paths {
+        return tool_error(
+            "full paths were refused: the server was started without full-path permission; \
+use paths \"extension\" or \"none\", or ask the user to start diskwatch with full paths allowed",
+        );
+    }
+    let (report, _) = redacted(src, options, window, paths);
+    let Some(d) = report.disks.iter().find(|d| d.disk == disk) else {
+        return unknown_disk(&report, disk);
+    };
+    let win = effective_window(&report, window);
+    let take = usize::try_from(limit).unwrap_or(usize::MAX);
+    let rows: Vec<Value> = if paths == PathDetail::None {
+        // No file rows at all, whatever the report holds.
+        Vec::new()
+    } else {
+        sorted(&d.top_files, sort, |f| &f.counters)
+            .into_iter()
+            .take(take)
+            .map(|f| file_json(f, win, paths))
+            .collect()
+    };
+    let mut m = Map::new();
+    m.insert("disk".into(), json!(disk));
+    m.insert("window_secs".into(), json!(win));
+    m.insert(
+        "paths".into(),
+        json!(match paths {
+            PathDetail::None => "none",
+            PathDetail::Extension => "extension",
+            PathDetail::Full => "full",
+        }),
+    );
+    if paths == PathDetail::None {
+        m.insert(
+            "note".into(),
+            json!("paths is none: file rows are withheld."),
+        );
+    } else if rows.is_empty() && !report.etw_available {
+        m.insert("note".into(), json!(ETW_NOTE));
+    }
+    m.insert("files".into(), Value::Array(rows));
+    finish(m, "files", MAX_TOOL_OUTPUT_BYTES)
+}
+
+fn find_anomalies(src: &dyn ReportSource, options: &ServerOptions, window: u64) -> Value {
+    // Findings may quote process names, never paths.
+    let (report, _) = redacted(src, options, window, PathDetail::None);
+    let findings: Vec<Value> = analyze(&report)
+        .iter()
+        .map(|f| {
+            json!({
+                "severity": severity_name(f.severity),
+                "disk": f.disk,
+                "code": f.code,
+                "title": f.title,
+                "detail": f.detail,
+            })
+        })
+        .collect();
+    let mut m = Map::new();
+    m.insert(
+        "window_secs".into(),
+        json!(effective_window(&report, window)),
+    );
+    m.insert("findings".into(), Value::Array(findings));
+    finish(m, "findings", MAX_TOOL_OUTPUT_BYTES)
+}
