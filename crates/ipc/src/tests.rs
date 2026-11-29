@@ -1614,7 +1614,13 @@ mod pipe {
                 "{who} must not be granted: {sddl}"
             );
         }
-        let user = aces.iter().find(|a| a[5] == me).expect("the user's ACE");
+        // Reading an SD back, Windows prints some well-known accounts by alias: the built-in
+        // local administrator (RID 500, e.g. the CI runner's account) comes back as `LA`.
+        let alias = if me.ends_with("-500") { "LA" } else { me };
+        let user = aces
+            .iter()
+            .find(|a| a[5] == me || a[5] == alias)
+            .expect("the user's ACE");
         let want = if elevated {
             CLIENT_ACCESS
         } else {
