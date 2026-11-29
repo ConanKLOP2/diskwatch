@@ -10,6 +10,8 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 | `crates/etw` | ETW collector (thin unsafe, M3) |
 | `crates/pdh` | PDH per-disk counters (M2) |
 | `crates/cli` | `diskwatch` binary and library (tables, export, live collector, TUI) |
+| `crates/mcp` | MCP server over stdio (`diskwatch mcp`): JSON-RPC, six read-only tools, privacy enforced by `core::report::redact` |
+| `crates/ai` | Anthropic Messages API client: request building, preview, parsing, rate limit, key never logged |
 | `crates/gui` | `diskwatch-gui` (egui): one panel per disk, tabs / side by side / own window, texts in `i18n.rs` (English default, vi, zh, ja) |
 
 ## Rules

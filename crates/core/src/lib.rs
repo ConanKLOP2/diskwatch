@@ -2,6 +2,7 @@
 
 pub mod aggregate;
 pub mod model;
+pub mod report;
 pub mod volume;
 
 pub use aggregate::{Aggregator, Config, Filter, SortBy};

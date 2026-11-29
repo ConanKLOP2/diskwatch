@@ -74,6 +74,15 @@ enum Cmd {
         #[command(flatten)]
         filters: Filters,
     },
+    /// MCP server on stdin/stdout so an AI agent can query the disks (local only, no network)
+    Mcp {
+        /// Let the agent ask for full file paths (default: only drive and extension)
+        #[arg(long)]
+        allow_full_paths: bool,
+        /// Replace process names by process-1, process-2...
+        #[arg(long)]
+        hide_process_names: bool,
+    },
     /// Interactive terminal UI with one tab per disk (needs an elevated terminal)
     Tui,
     /// Collect for a while, then print CSV or JSON (stdout unless --output is given)
@@ -127,6 +136,10 @@ fn run(cmd: Cmd) -> i32 {
     match cmd {
         Cmd::Disks => disks(),
         Cmd::Tui => tui(),
+        Cmd::Mcp {
+            allow_full_paths,
+            hide_process_names,
+        } => mcp(allow_full_paths, hide_process_names),
         Cmd::Top {
             disk,
             by,
@@ -373,6 +386,32 @@ fn tui() -> i32 {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("terminal error: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(windows)]
+fn mcp(allow_full_paths: bool, hide_process_names: bool) -> i32 {
+    use diskwatch::monitor::LiveSource;
+    use diskwatch_mcp::{serve, ServerOptions};
+    // stdout carries only protocol messages; anything human goes to stderr.
+    let source = LiveSource::start();
+    eprintln!(
+        "diskwatch mcp: {}",
+        diskwatch_mcp::ReportSource::status(&source)
+    );
+    let options = ServerOptions {
+        allow_full_paths,
+        process_names: !hide_process_names,
+    };
+    let stdin = std::io::stdin();
+    let result = serve(&source, stdin.lock(), std::io::stdout().lock(), &options);
+    drop(source); // stops the ETW session
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("diskwatch mcp: {e}");
             1
         }
     }

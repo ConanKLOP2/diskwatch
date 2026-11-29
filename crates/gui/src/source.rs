@@ -52,6 +52,10 @@ pub struct Snapshot {
     pub tables: HashMap<u32, DiskTables>,
     pub etw: EtwState,
     pub stats: String,
+    /// Collector quality counters (0 in demo or without ETW).
+    pub lost_events: u64,
+    pub unnamed_events: u64,
+    pub unmapped_events: u64,
 }
 
 #[derive(Default)]
@@ -132,6 +136,9 @@ impl Source {
                     tables,
                     etw: EtwState::Demo,
                     stats: "demo data (synthetic)".into(),
+                    lost_events: 0,
+                    unnamed_events: 0,
+                    unmapped_events: 0,
                 }
             }
             Mode::Real(live) => {
@@ -141,8 +148,16 @@ impl Source {
                         let tables = l
                             .with(|agg, n| all_tables(agg, &disks, n, window))
                             .unwrap_or_default();
-                        let stats = l
-                            .stats()
+                        let cs = l.stats();
+                        let (lost_events, unnamed_events, unmapped_events) =
+                            cs.as_ref().map_or((0, 0, 0), |s| {
+                                (
+                                    s.etw_lost.unwrap_or(0).saturating_add(s.backpressure_drops),
+                                    s.decode.unnamed,
+                                    s.decode.unmapped,
+                                )
+                            });
+                        let stats = cs
                             .map(|s| {
                                 format!(
                                     "lost by ETW: {}   dropped: {}   unnamed: {}   unmapped: {}",
@@ -158,6 +173,9 @@ impl Source {
                             tables,
                             etw: EtwState::Running,
                             stats,
+                            lost_events,
+                            unnamed_events,
+                            unmapped_events,
                         }
                     }
                     Err(state) => Snapshot {
@@ -165,6 +183,9 @@ impl Source {
                         tables: HashMap::new(),
                         etw: state.clone(),
                         stats: String::new(),
+                        lost_events: 0,
+                        unnamed_events: 0,
+                        unmapped_events: 0,
                     },
                 }
             }
@@ -220,6 +241,9 @@ fn empty(etw: EtwState) -> Snapshot {
         tables: HashMap::new(),
         etw,
         stats: String::new(),
+        lost_events: 0,
+        unnamed_events: 0,
+        unmapped_events: 0,
     }
 }
 

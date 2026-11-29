@@ -1,10 +1,13 @@
 //! `diskwatch-gui`: Resource Monitor style window with one panel per disk.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_panel;
 mod app;
 mod elevate;
+mod findings;
 mod i18n;
 mod model;
+mod report_build;
 mod source;
 
 fn main() -> eframe::Result {

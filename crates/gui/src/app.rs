@@ -1,14 +1,18 @@
 //! The egui application: Resource Monitor style panels, one per disk, in a dock the user can
 //! rearrange freely (drag tabs to split, move, group or float them; `+` adds panels).
 
+use crate::ai_panel::AiState;
 use crate::elevate::relaunch_as_admin;
+use crate::findings::findings_ui;
 use crate::i18n::{t, Lang, Text};
 use crate::model::{
     filter_files, filter_processes, graph_points, nice_max, sort_files, sort_processes, FileCol,
     ProcCol, Sort,
 };
+use crate::report_build::build_report;
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source, HISTORY_SECS};
 use diskwatch::render::human_bytes;
+use diskwatch_core::report::analyze;
 use eframe::egui::{
     self, Color32, RichText, Sense, Shape, Stroke, Ui, ViewportBuilder, ViewportId,
 };
@@ -60,6 +64,20 @@ pub enum Pane {
     Processes(u32),
     /// Only the file table of one disk.
     Files(u32),
+    /// Local anomaly rules over the current report.
+    Findings,
+    /// Opt-in AI analysis (never part of a preset).
+    Ai,
+}
+
+/// Show `pane`: select its tab when it is already open, otherwise add it to the focused group.
+pub fn focus_or_add(dock: &mut DockState<Pane>, pane: Pane) {
+    if let Some(loc) = dock.find_tab(&pane) {
+        dock.set_active_tab(loc);
+        dock.set_focused_node_and_surface((loc.0, loc.1));
+    } else {
+        dock.push_to_focused_leaf(pane);
+    }
 }
 
 /// Ready-made arrangements; the user can start from one and change it freely.
@@ -76,20 +94,23 @@ pub enum Preset {
 /// Build the dock of a preset for the given disk numbers.
 pub fn preset(kind: Preset, disks: &[u32]) -> DockState<Pane> {
     let Some((&first, rest)) = disks.split_first() else {
-        return DockState::new(vec![Pane::Storage]);
+        return DockState::new(vec![Pane::Storage, Pane::Findings]);
     };
     match kind {
         Preset::Tabs => {
             let mut state = DockState::new(disks.iter().map(|d| Pane::Disk(*d)).collect());
-            state
-                .main_surface_mut()
-                .split_above(NodeIndex::root(), 0.2, vec![Pane::Storage]);
+            state.main_surface_mut().split_above(
+                NodeIndex::root(),
+                0.2,
+                vec![Pane::Storage, Pane::Findings],
+            );
             state
         }
         Preset::SideBySide => {
             let mut state = DockState::new(vec![Pane::Disk(first)]);
             let tree = state.main_surface_mut();
-            let [mut parent, _] = tree.split_above(NodeIndex::root(), 0.2, vec![Pane::Storage]);
+            let [mut parent, _] =
+                tree.split_above(NodeIndex::root(), 0.2, vec![Pane::Storage, Pane::Findings]);
             for (i, d) in rest.iter().enumerate() {
                 // `parent` keeps 1/remaining of the width; the new node gets the rest.
                 let remaining = (rest.len() + 1 - i) as f32;
@@ -110,7 +131,7 @@ pub fn preset(kind: Preset, disks: &[u32]) -> DockState<Pane> {
             }
             let [files, procs] = tree.split_above(left, 0.4, vec![Pane::Processes(first)]);
             let _ = files;
-            tree.split_above(procs, 0.25, vec![Pane::Storage]);
+            tree.split_above(procs, 0.25, vec![Pane::Storage, Pane::Findings]);
             state
         }
     }
@@ -150,6 +171,7 @@ pub struct App {
     /// Disks shown in an operating-system window of their own.
     detached: Vec<u32>,
     lang: Lang,
+    ai: AiState,
 }
 
 impl App {
@@ -166,6 +188,7 @@ impl App {
             panels: HashMap::new(),
             detached,
             lang,
+            ai: AiState::default(),
         }
     }
 
@@ -177,6 +200,7 @@ impl App {
 /// What the dock needs to draw its tabs, plus what a tab may ask the app to do.
 struct Viewer<'a> {
     snap: &'a Snapshot,
+    ai: &'a mut AiState,
     panels: &'a mut HashMap<u32, PanelState>,
     lang: Lang,
     window: u64,
@@ -205,6 +229,8 @@ impl TabViewer for Viewer<'_> {
         };
         match *tab {
             Pane::Storage => t(lang, Text::PaneStorage).into(),
+            Pane::Findings => t(lang, Text::PaneFindings).into(),
+            Pane::Ai => t(lang, Text::PaneAi).into(),
             Pane::Disk(d) => label(d).into(),
             Pane::Graph(d) => format!("{} · {}", t(lang, Text::PaneGraph), label(d)).into(),
             Pane::Processes(d) => format!("{} · {}", t(lang, Text::PaneProcesses), label(d)).into(),
@@ -221,6 +247,16 @@ impl TabViewer for Viewer<'_> {
         let window = self.window;
         let w = window.max(1) as f64;
         let Some(d) = (match *tab {
+            Pane::Findings => {
+                let report = build_report(self.snap, window);
+                findings_ui(ui, lang, &analyze(&report), &self.snap.disks);
+                return;
+            }
+            Pane::Ai => {
+                let (snap, window) = (self.snap, window);
+                self.ai.ui(ui, lang, &|| build_report(snap, window));
+                return;
+            }
             Pane::Storage => None,
             Pane::Disk(d) | Pane::Graph(d) | Pane::Processes(d) | Pane::Files(d) => Some(d),
         }) else {
@@ -234,7 +270,7 @@ impl TabViewer for Viewer<'_> {
         let tables = self.snap.tables.get(&d);
         let st = self.panels.entry(d).or_default();
         match *tab {
-            Pane::Storage => {}
+            Pane::Storage | Pane::Findings | Pane::Ai => {}
             Pane::Disk(_) => {
                 if disk_panel(
                     ui,
@@ -292,10 +328,18 @@ impl TabViewer for Viewer<'_> {
         let lang = self.lang;
         ui.set_min_width(180.0);
         ui.label(RichText::new(t(lang, Text::AddPanel)).strong());
-        if ui.button(t(lang, Text::PaneStorage)).clicked() {
-            self.added.push((surface, node, Pane::Storage));
-            ui.close_menu();
-        }
+        ui.horizontal_wrapped(|ui| {
+            for (text, pane) in [
+                (Text::PaneStorage, Pane::Storage),
+                (Text::PaneFindings, Pane::Findings),
+                (Text::PaneAi, Pane::Ai),
+            ] {
+                if ui.button(t(lang, text)).clicked() {
+                    self.added.push((surface, node, pane));
+                    ui.close_menu();
+                }
+            }
+        });
         for d in &self.snap.disks {
             ui.separator();
             ui.label(format!("Disk {} {}", d.disk, d.label));
@@ -329,6 +373,17 @@ impl eframe::App for App {
             }
         }
 
+        // Collect finished AI requests and start the automatic analysis when it is due (never
+        // when it is off, which is the default).
+        {
+            let (snap, window) = (&self.snap, self.window);
+            self.ai.tick(
+                std::time::Instant::now(),
+                || build_report(snap, window),
+                self.lang.code(),
+            );
+        }
+
         egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ui, ctx));
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -348,6 +403,7 @@ impl eframe::App for App {
         {
             let mut viewer = Viewer {
                 snap: &self.snap,
+                ai: &mut self.ai,
                 panels: &mut self.panels,
                 lang: self.lang,
                 window: self.window,
@@ -365,6 +421,11 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         for (surface, node, pane) in added {
+            // These two panes keep state under a fixed id: open each only once.
+            if matches!(pane, Pane::Findings | Pane::Ai) && self.dock.find_tab(&pane).is_some() {
+                focus_or_add(&mut self.dock, pane);
+                continue;
+            }
             self.dock.set_focused_node_and_surface((surface, node));
             self.dock.push_to_focused_leaf(pane);
         }
@@ -431,6 +492,10 @@ impl App {
                 if ui.button(t(self.lang, text)).clicked() {
                     self.dock = preset(kind, &self.disk_ids());
                 }
+            }
+            ui.separator();
+            if ui.button(t(self.lang, Text::PaneAi)).clicked() {
+                focus_or_add(&mut self.dock, Pane::Ai);
             }
             ui.separator();
             ui.label(t(self.lang, Text::AvgWindow));
@@ -963,8 +1028,9 @@ mod tests {
     #[test]
     fn side_by_side_has_one_column_per_disk_and_a_storage_table() {
         let p = panes(Preset::SideBySide, &[0, 1, 2]);
-        assert_eq!(p.len(), 4);
+        assert_eq!(p.len(), 5);
         assert!(p.contains(&Pane::Storage));
+        assert!(p.contains(&Pane::Findings));
         for d in 0..3 {
             assert_eq!(p.iter().filter(|x| **x == Pane::Disk(d)).count(), 1);
         }
@@ -974,7 +1040,7 @@ mod tests {
     fn tabs_preset_groups_all_disks_in_one_node() {
         let state = preset(Preset::Tabs, &[0, 1, 2]);
         let p: Vec<Pane> = state.iter_all_tabs().map(|(_, p)| *p).collect();
-        assert_eq!(p.len(), 4);
+        assert_eq!(p.len(), 5);
         let disk_nodes: HashSet<_> = state
             .iter_all_tabs()
             .filter(|(_, p)| matches!(p, Pane::Disk(_)))
@@ -986,9 +1052,10 @@ mod tests {
     #[test]
     fn monitor_preset_has_tables_left_and_a_graph_per_disk() {
         let p = panes(Preset::Monitor, &[0, 1]);
-        assert_eq!(p.len(), 5);
+        assert_eq!(p.len(), 6);
         for want in [
             Pane::Storage,
+            Pane::Findings,
             Pane::Processes(0),
             Pane::Files(0),
             Pane::Graph(0),
@@ -1001,8 +1068,13 @@ mod tests {
     #[test]
     fn presets_survive_zero_one_and_many_disks() {
         for kind in [Preset::Tabs, Preset::SideBySide, Preset::Monitor] {
-            assert_eq!(panes(kind, &[]), vec![Pane::Storage]);
+            assert_eq!(panes(kind, &[]), vec![Pane::Storage, Pane::Findings]);
             assert!(panes(kind, &[7]).contains(&Pane::Storage));
+            assert!(panes(kind, &[7]).contains(&Pane::Findings));
+            assert!(
+                !panes(kind, &[7]).contains(&Pane::Ai),
+                "AI is never a preset pane"
+            );
             let ids: Vec<u32> = (0..12).collect();
             let all = panes(kind, &ids);
             for d in &ids {
@@ -1012,6 +1084,48 @@ mod tests {
                 assert!(has_disk_view, "{kind:?}: disk {d} has no panel");
             }
         }
+    }
+
+    #[test]
+    fn findings_is_the_second_tab_next_to_storage_in_every_preset() {
+        for kind in [Preset::Tabs, Preset::SideBySide, Preset::Monitor] {
+            for disks in [&[][..], &[0][..], &[0, 1, 2][..]] {
+                let state = preset(kind, disks);
+                let node_of = |pane: Pane| {
+                    state
+                        .iter_all_tabs()
+                        .find(|(_, p)| **p == pane)
+                        .map(|((s, n), _)| (s, n))
+                };
+                assert_eq!(node_of(Pane::Storage), node_of(Pane::Findings));
+                assert!(node_of(Pane::Findings).is_some());
+                let group: Vec<Pane> = state
+                    .iter_all_tabs()
+                    .filter(|((s, n), _)| Some((*s, *n)) == node_of(Pane::Storage))
+                    .map(|(_, p)| *p)
+                    .collect();
+                assert_eq!(group, vec![Pane::Storage, Pane::Findings], "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn focus_or_add_never_duplicates_a_pane() {
+        let mut dock = preset(Preset::Tabs, &[0, 1]);
+        focus_or_add(&mut dock, Pane::Ai);
+        focus_or_add(&mut dock, Pane::Ai);
+        let n = dock
+            .iter_all_tabs()
+            .filter(|(_, p)| **p == Pane::Ai)
+            .count();
+        assert_eq!(n, 1);
+        // an existing pane is selected, not added again
+        focus_or_add(&mut dock, Pane::Findings);
+        let n = dock
+            .iter_all_tabs()
+            .filter(|(_, p)| **p == Pane::Findings)
+            .count();
+        assert_eq!(n, 1);
     }
 
     #[test]
