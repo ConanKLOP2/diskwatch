@@ -1,6 +1,7 @@
 //! ETW session for `Microsoft-Windows-Kernel-File` (administrator only).
 //!
-//! The session has a fixed name. A stale session with that name (left by a crash) is
+//! Each `Collector` owns a session named `diskwatch-kernel-file-<pid>-<n>` (see `sessions`), so
+//! several collectors and processes coexist. Stale sessions of dead owners (left by a crash) are
 //! stopped before starting, and the session is stopped when `Collector` is dropped.
 
 use crate::decode::{
@@ -8,6 +9,7 @@ use crate::decode::{
     EVENT_WRITE,
 };
 use crate::elevation::is_elevated;
+use crate::sessions::{cleanup_stale_sessions, next_session_name};
 use diskwatch_core::{IoEvent, IoKind, VolumeMap};
 use ferrisetw::parser::{Parser, Pointer};
 use ferrisetw::provider::Provider;
@@ -29,7 +31,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-/// Fixed session name: lets a later run clean up a stale session.
+/// Prefix of every session name (the bare prefix is the legacy fixed name); each collector's own
+/// name is built by `sessions::next_session_name`.
 pub const SESSION_NAME: &str = "diskwatch-kernel-file";
 const KERNEL_FILE_GUID: &str = "edd08927-9cc4-4e65-b970-c2560fb5c289";
 /// Keywords: FILENAME 0x10 | OP_END 0x40 | CREATE 0x80 | READ 0x100 | WRITE 0x200.
@@ -80,6 +83,16 @@ pub struct CollectorStats {
 pub struct Collector {
     trace: Option<UserTrace>,
     shared: Arc<Shared>,
+    /// This collector's own session name; the only one it ever queries or stops.
+    name: String,
+    /// Stops a session by name (`stop_trace_by_name`; a fake in tests).
+    stop_fn: StopFn,
+}
+
+type StopFn = Box<dyn Fn(&str) + Send + Sync>;
+
+fn real_stop(name: &str) {
+    let _ = stop_trace_by_name(name);
 }
 
 impl Collector {
@@ -88,8 +101,9 @@ impl Collector {
         if !is_elevated() {
             return Err(Error::NotElevated);
         }
-        // Clean a stale session of a previous crashed run; "not found" is the normal case.
-        let _ = stop_trace_by_name(SESSION_NAME);
+        // Clean sessions of dead diskwatch processes only; live ones keep tracing.
+        cleanup_stale_sessions(&mut real_stop);
+        let name = next_session_name();
 
         let shared = Arc::new(Shared {
             decoder: Mutex::new(Decoder::new(volumes, NAME_TABLE_CAP, qpc_frequency())),
@@ -105,16 +119,18 @@ impl Collector {
             })
             .build();
         let trace = UserTrace::new()
-            .named(SESSION_NAME.to_string())
+            .named(name.clone())
             .enable(provider)
             .start_and_process()
             .map_err(|e| Error::Trace(format!("{e:?}")))?;
         // Best effort (D10): ask the provider to replay names of files that are already open,
         // so I/O on them can be attributed. A failure only leaves those files unnamed.
-        request_rundown();
+        request_rundown(&name);
         Ok(Self {
             trace: Some(trace),
             shared,
+            name,
+            stop_fn: Box::new(real_stop),
         })
     }
 
@@ -127,16 +143,19 @@ impl Collector {
             decode,
             name_evictions,
             backpressure_drops: self.shared.backpressure.load(Ordering::Relaxed),
-            etw_lost: query_events_lost(),
+            etw_lost: query_events_lost(&self.name),
         }
     }
 
     /// Stop the session now (also done on drop). Returns an error if ETW refuses.
     pub fn stop(mut self) -> Result<(), Error> {
-        match self.trace.take() {
+        let res = match self.trace.take() {
             Some(t) => t.stop().map_err(|e| Error::Trace(format!("{e:?}"))),
             None => Ok(()),
-        }
+        };
+        // Our own name only; `Drop` repeats this harmlessly.
+        (self.stop_fn)(&self.name);
+        res
     }
 }
 
@@ -146,8 +165,8 @@ impl Drop for Collector {
             // `UserTrace` also stops on drop; this makes it explicit and survives a double stop.
             let _ = t.stop();
         }
-        // Belt and braces: make sure no session with our name stays alive.
-        let _ = stop_trace_by_name(SESSION_NAME);
+        // Belt and braces: make sure our own session stays dead (never another instance's).
+        (self.stop_fn)(&self.name);
     }
 }
 
@@ -292,8 +311,8 @@ fn image_name(pid: u32) -> Option<String> {
     Some(full.rsplit('\\').next().unwrap_or(&full).to_string())
 }
 
-/// Query our session; returns `(session handle, events lost)`.
-fn query_session() -> Option<(u64, u64)> {
+/// Query the session called `session`; returns `(session handle, events lost)`.
+fn query_session(session: &str) -> Option<(u64, u64)> {
     const NAME_BYTES: usize = 1024; // room for the session name (wide)
     let header = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
     let total = header.checked_add(NAME_BYTES)?.checked_add(NAME_BYTES)?;
@@ -307,7 +326,7 @@ fn query_session() -> Option<(u64, u64)> {
         (*props).LoggerNameOffset = u32::try_from(header).ok()?;
         (*props).LogFileNameOffset = u32::try_from(header.checked_add(NAME_BYTES)?).ok()?;
     }
-    let mut name: Vec<u16> = SESSION_NAME.encode_utf16().collect();
+    let mut name: Vec<u16> = session.encode_utf16().collect();
     name.push(0);
     // SAFETY: `props` points to a properly sized buffer; `name` is NUL-terminated; a zero handle
     // with a name queries that session.
@@ -333,13 +352,13 @@ fn query_session() -> Option<(u64, u64)> {
 }
 
 /// Ask ETW how many events the session lost (buffer overflow).
-fn query_events_lost() -> Option<u64> {
-    query_session().map(|(_, lost)| lost)
+fn query_events_lost(session: &str) -> Option<u64> {
+    query_session(session).map(|(_, lost)| lost)
 }
 
 /// Ask the provider for a rundown (state capture) of our session. Errors are ignored.
-fn request_rundown() {
-    let Some((handle, _)) = query_session() else {
+fn request_rundown(session: &str) {
+    let Some((handle, _)) = query_session(session) else {
         return;
     };
     let guid = windows::core::GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
@@ -362,6 +381,80 @@ fn request_rundown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sessions::{list_session_names, parse_session_owner, SessionOwner};
+    use std::sync::mpsc::sync_channel;
+
+    fn fake_collector(name: &str, log: Arc<Mutex<Vec<String>>>) -> Collector {
+        let (tx, _rx) = sync_channel(1);
+        Collector {
+            trace: None,
+            shared: Arc::new(Shared {
+                decoder: Mutex::new(Decoder::new(VolumeMap::new(), 8, 10_000_000)),
+                procs: Mutex::new(HashMap::new()),
+                tx,
+                backpressure: AtomicU64::new(0),
+            }),
+            name: name.to_string(),
+            stop_fn: Box::new(move |n| log.lock().unwrap().push(n.to_string())),
+        }
+    }
+
+    #[test]
+    fn drop_stops_only_the_instance_name() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        drop(fake_collector(
+            "diskwatch-kernel-file-1-9",
+            Arc::clone(&log),
+        ));
+        let got = log.lock().unwrap().clone();
+        assert!(!got.is_empty());
+        assert!(
+            got.iter().all(|n| n == "diskwatch-kernel-file-1-9"),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn stop_stops_only_the_instance_name() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        fake_collector("diskwatch-kernel-file-2-5", Arc::clone(&log))
+            .stop()
+            .unwrap();
+        let got = log.lock().unwrap().clone();
+        assert!(!got.is_empty());
+        assert!(
+            got.iter().all(|n| n == "diskwatch-kernel-file-2-5"),
+            "{got:?}"
+        );
+    }
+
+    /// Two collectors in one process coexist; stopping one leaves the other (needs admin).
+    #[test]
+    fn two_collectors_coexist() {
+        if !is_elevated() {
+            eprintln!("skipped: ETW needs administrator rights");
+            return;
+        }
+        let (tx1, _rx1) = sync_channel(16);
+        let (tx2, _rx2) = sync_channel(16);
+        let a = Collector::start(VolumeMap::new(), tx1).expect("first collector");
+        let b = Collector::start(VolumeMap::new(), tx2).expect("second collector");
+        assert_ne!(a.name, b.name);
+        let names = list_session_names();
+        assert!(names.contains(&a.name) && names.contains(&b.name));
+        assert!(matches!(
+            parse_session_owner(&a.name),
+            SessionOwner::Instance(_)
+        ));
+        let keep = b.name.clone();
+        drop(a);
+        assert!(
+            list_session_names().contains(&keep),
+            "dropping one collector stopped the other"
+        );
+        drop(b);
+        assert!(!list_session_names().contains(&keep));
+    }
 
     /// Without administrator rights, start must fail with a clear error and start nothing.
     /// On an elevated machine (e.g. CI) there is nothing to assert, so the test returns early.
