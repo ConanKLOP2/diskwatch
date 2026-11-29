@@ -64,7 +64,12 @@ pub const MAX_OUTPUT_TOKENS: u32 = 8192;
 
 /// The API key from `ANTHROPIC_API_KEY`, trimmed; `None` when unset or empty.
 pub fn api_key_from_env() -> Option<String> {
-    let v = std::env::var("ANTHROPIC_API_KEY").ok()?;
+    normalize_key(std::env::var("ANTHROPIC_API_KEY").ok())
+}
+
+/// Trims a raw key value; `None` when absent or blank.
+pub fn normalize_key(raw: Option<String>) -> Option<String> {
+    let v = raw?;
     let v = v.trim();
     (!v.is_empty()).then(|| v.to_string())
 }
@@ -357,6 +362,14 @@ impl RateLimiter {
     }
 }
 
+/// Removes every header value (the API key) from a transport error text.
+fn scrub_headers(mut m: String, headers: &[(String, String)]) -> String {
+    for (_, v) in headers {
+        m = scrub(&m, v);
+    }
+    m
+}
+
 /// Largest response body read, in bytes.
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
@@ -371,13 +384,7 @@ impl Transport for UreqTransport {
         body: &str,
         timeout: Duration,
     ) -> Result<(u16, String), String> {
-        let fail = |e: ureq::Error| {
-            let mut m = e.to_string();
-            for (_, v) in headers {
-                m = scrub(&m, v);
-            }
-            m
-        };
+        let fail = |e: ureq::Error| scrub_headers(e.to_string(), headers);
         if !url_allowed(url) {
             return Err("refusing a non-https URL".to_string());
         }

@@ -630,13 +630,139 @@ fn analyze_allows_http_to_loopback() {
 #[test]
 fn real_transport_refuses_plain_http_before_any_network_use() {
     let r = UreqTransport.post(
-        "http://example.com/v1/messages",
+        "http://example.invalid/v1/messages",
         &[("x-api-key".into(), KEY.into())],
         "{}",
         Duration::from_secs(1),
     );
-    let e = r.unwrap_err();
-    assert!(!e.contains(KEY));
+    assert_eq!(r, Err("refusing a non-https URL".to_string()));
+}
+
+/// One-shot loopback HTTP server: reads one request, answers with `raw`, and returns the request
+/// text through the join handle.
+fn serve_once(raw: Vec<u8>) -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/messages", l.local_addr().unwrap());
+    let h = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = s.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&got).to_string();
+            if let Some(i) = text.find("\r\n\r\n") {
+                let len = text[..i]
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap_or(0))
+                    })
+                    .unwrap_or(0usize);
+                if got.len() >= i + 4 + len {
+                    break;
+                }
+            }
+        }
+        let _ = s.write_all(&raw);
+        let _ = s.flush();
+        String::from_utf8_lossy(&got).to_string()
+    });
+    (url, h)
+}
+
+fn http_response(status_line: &str, extra: &str, body: &[u8]) -> Vec<u8> {
+    let mut raw = format!(
+        "HTTP/1.1 {status_line}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(body);
+    raw
+}
+
+fn real_post(url: &str) -> Result<(u16, String), String> {
+    UreqTransport.post(
+        url,
+        &request_headers(KEY),
+        "{\"a\":1}",
+        Duration::from_secs(5),
+    )
+}
+
+#[test]
+fn real_transport_sends_headers_and_body_and_reads_ok() {
+    let (url, h) = serve_once(http_response("200 OK", "", b"hello"));
+    assert_eq!(real_post(&url), Ok((200, "hello".to_string())));
+    let req = h.join().unwrap();
+    assert!(
+        req.to_ascii_lowercase().starts_with("post /v1/messages"),
+        "{req}"
+    );
+    assert!(req.contains(&format!("x-api-key: {KEY}")), "{req}");
+    assert!(req.ends_with("{\"a\":1}"), "{req}");
+}
+
+#[test]
+fn real_transport_does_not_follow_redirects() {
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let target = format!("http://{}/steal", other.local_addr().unwrap());
+    let (url, h) = serve_once(http_response(
+        "302 Found",
+        &format!("location: {target}\r\n"),
+        b"",
+    ));
+    let (status, _) = real_post(&url).unwrap();
+    assert_eq!(status, 302);
+    h.join().unwrap();
+    assert!(
+        matches!(other.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the redirect target must never be contacted"
+    );
+}
+
+#[test]
+fn real_transport_returns_error_statuses_with_their_body() {
+    for (status, line) in [
+        (401, "401 Unauthorized"),
+        (429, "429 Too Many Requests"),
+        (500, "500 Internal Server Error"),
+    ] {
+        let body = r#"{"type":"error"}"#;
+        let (url, h) = serve_once(http_response(line, "", body.as_bytes()));
+        assert_eq!(real_post(&url), Ok((status, body.to_string())));
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn real_transport_bounds_the_response_size() {
+    let (url, h) = serve_once(http_response("200 OK", "", &vec![b'a'; 1024 * 1024 + 1]));
+    assert!(real_post(&url).is_err());
+    h.join().unwrap();
+
+    // Exactly at the limit is still accepted.
+    let (url, h) = serve_once(http_response("200 OK", "", &vec![b'a'; 1024 * 1024]));
+    assert_eq!(
+        real_post(&url).map(|(s, t)| (s, t.len())),
+        Ok((200, 1024 * 1024))
+    );
+    h.join().unwrap();
+}
+
+#[test]
+fn transport_error_text_is_scrubbed_of_header_values() {
+    let headers = request_headers(KEY);
+    let m = scrub_headers(format!("failed for {KEY} and {KEY}"), &headers);
+    assert!(!m.contains(KEY), "{m}");
+    assert_eq!(scrub_headers("plain".to_string(), &headers), "plain");
 }
 
 // ---- parse_response ----
@@ -765,10 +891,10 @@ fn error_display_never_panics_and_is_readable() {
 }
 
 #[test]
-fn env_key_is_trimmed_and_empty_is_none() {
-    // Only the pure behaviour is checked; the variable itself belongs to the machine.
-    if let Some(k) = api_key_from_env() {
-        assert_eq!(k, k.trim());
-        assert!(!k.is_empty());
-    }
+fn key_normalization_trims_and_rejects_blank() {
+    assert_eq!(normalize_key(Some("  k \n".into())), Some("k".to_string()));
+    assert_eq!(normalize_key(Some("k".into())), Some("k".to_string()));
+    assert_eq!(normalize_key(Some(String::new())), None);
+    assert_eq!(normalize_key(Some("   \t".into())), None);
+    assert_eq!(normalize_key(None), None);
 }
