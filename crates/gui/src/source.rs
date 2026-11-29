@@ -353,8 +353,36 @@ impl Source {
         self.snapshot_at(window, now_ms())
     }
 
+    /// Like `snapshot` but READ-ONLY with respect to the watchdog: it does not tick it, does not
+    /// consume the "new alerts" list and queues nothing. For other threads (the bridge) that must
+    /// not disturb the UI's own alert state. `new_alerts` is always empty.
+    pub fn snapshot_readonly(&self, window: u64) -> Snapshot {
+        self.snapshot_inner(window, now_ms(), false)
+    }
+
+    /// The active alerts right now, without consuming anything.
+    pub fn alerts_now(&self) -> Vec<Alert> {
+        self.watch.lock().map(|w| w.alerts()).unwrap_or_default()
+    }
+
+    /// What the collector is doing, without taking a snapshot.
+    pub fn etw_state(&self) -> EtwState {
+        match &self.mode {
+            Mode::Demo(_) => EtwState::Demo,
+            Mode::Real(live) => match live.as_ref() {
+                Ok(_) => EtwState::Running,
+                Err(state) => state.clone(),
+            },
+        }
+    }
+
     /// `snapshot` with an injected clock (the demo and the watchdog follow it).
     fn snapshot_at(&self, window: u64, now: u64) -> Snapshot {
+        self.snapshot_inner(window, now, true)
+    }
+
+    /// `tick`: advance the watchdog (UI frame) or only read its active alerts (other threads).
+    fn snapshot_inner(&self, window: u64, now: u64, tick: bool) -> Snapshot {
         let window = window.max(1);
         match &self.mode {
             Mode::Demo(d) => {
@@ -364,7 +392,7 @@ impl Source {
                 d.step(now);
                 let disks = d.disks(now);
                 let tables = all_tables(&d.agg, &disks, now, window);
-                let (alerts, new_alerts) = self.tick(&d.agg, now);
+                let (alerts, new_alerts) = self.alerts_for(&d.agg, now, tick);
                 Snapshot {
                     disks,
                     tables,
@@ -383,7 +411,7 @@ impl Source {
                     Ok(l) => {
                         let (tables, alerts, new_alerts) = l
                             .with(|agg, n| {
-                                let (a, na) = self.tick(agg, n);
+                                let (a, na) = self.alerts_for(agg, n, tick);
                                 (all_tables(agg, &disks, n, window), a, na)
                             })
                             .unwrap_or_default();
@@ -432,6 +460,15 @@ impl Source {
                     },
                 }
             }
+        }
+    }
+
+    /// `tick` runs the watchdog; otherwise only the active alerts are read (no new ones).
+    fn alerts_for(&self, agg: &Aggregator, now: u64, tick: bool) -> (Vec<Alert>, Vec<Alert>) {
+        if tick {
+            self.tick(agg, now)
+        } else {
+            (self.alerts_now(), Vec::new())
         }
     }
 
@@ -1027,6 +1064,7 @@ mod tests {
         dismissed: Vec<(String, u64)>,
         ignored: Vec<String>,
         alerts: Vec<Alert>,
+        taken: usize,
     }
 
     struct Rec {
@@ -1052,7 +1090,9 @@ mod tests {
             self.seen.lock().unwrap().alerts.clone()
         }
         fn take_new(&mut self) -> Vec<Alert> {
-            self.seen.lock().unwrap().alerts.clone()
+            let mut s = self.seen.lock().unwrap();
+            s.taken += 1;
+            s.alerts.clone()
         }
         fn dismiss(&mut self, key: &str, now_ms: u64) {
             self.seen
@@ -1098,6 +1138,21 @@ mod tests {
         let snap = src.snapshot_at(5, 10_000_000);
         assert_eq!(snap.alerts.len(), 1);
         assert_eq!(snap.new_alerts.len(), 1);
+    }
+
+    #[test]
+    fn readonly_snapshot_reads_alerts_without_ticking_or_consuming() {
+        let (src, seen) = rec_source(r"C:\nope");
+        seen.lock().unwrap().alerts = vec![an_alert()];
+        let snap = src.snapshot_readonly(5);
+        assert_eq!(snap.disks.len(), 3);
+        assert_eq!(snap.alerts.len(), 1);
+        assert!(snap.new_alerts.is_empty());
+        assert_eq!(src.alerts_now().len(), 1);
+        let s = seen.lock().unwrap();
+        assert!(s.observed.is_empty(), "the watchdog was ticked");
+        assert_eq!(s.taken, 0, "new alerts were consumed");
+        assert_eq!(src.etw_state(), EtwState::Demo);
     }
 
     #[test]
