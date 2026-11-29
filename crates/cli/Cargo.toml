@@ -16,3 +16,4 @@ serde_json = "1"
 diskwatch-etw = { path = "../etw" }
 diskwatch-pdh = { path = "../pdh" }
 ratatui = "0.30"
+diskwatch-mcp = { path = "../mcp" }
