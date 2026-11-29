@@ -44,6 +44,7 @@ pub struct Sampler {
     write: PDH_HCOUNTER,
     queue: PDH_HCOUNTER,
     latency: PDH_HCOUNTER,
+    idle: PDH_HCOUNTER,
 }
 
 impl Sampler {
@@ -58,11 +59,13 @@ impl Sampler {
             write: PDH_HCOUNTER::default(),
             queue: PDH_HCOUNTER::default(),
             latency: PDH_HCOUNTER::default(),
+            idle: PDH_HCOUNTER::default(),
         };
         s.read = add(query, w!("\\PhysicalDisk(*)\\Disk Read Bytes/sec"))?;
         s.write = add(query, w!("\\PhysicalDisk(*)\\Disk Write Bytes/sec"))?;
         s.queue = add(query, w!("\\PhysicalDisk(*)\\Avg. Disk Queue Length"))?;
         s.latency = add(query, w!("\\PhysicalDisk(*)\\Avg. Disk sec/Transfer"))?;
+        s.idle = add(query, w!("\\PhysicalDisk(*)\\% Idle Time"))?;
         Ok(s)
     }
 
@@ -72,29 +75,19 @@ impl Sampler {
         check(unsafe { PdhCollectQueryData(self.query) })?;
         let mut rows: BTreeMap<u32, DiskSample> = BTreeMap::new();
         for (counter, which) in [
-            (self.read, 0u8),
-            (self.write, 1),
-            (self.queue, 2),
-            (self.latency, 3),
+            (self.read, crate::COUNTER_READ),
+            (self.write, crate::COUNTER_WRITE),
+            (self.queue, crate::COUNTER_QUEUE),
+            (self.latency, crate::COUNTER_LATENCY),
+            (self.idle, crate::COUNTER_IDLE),
         ] {
             for (name, value) in read_array(counter)? {
                 let Some((disk, volumes)) = parse_instance(&name) else {
                     continue;
                 };
-                let row = rows.entry(disk).or_insert_with(|| DiskSample {
-                    disk,
-                    volumes,
-                    read_bytes_per_sec: 0.0,
-                    write_bytes_per_sec: 0.0,
-                    queue_length: 0.0,
-                    sec_per_transfer: 0.0,
-                });
-                match which {
-                    0 => row.read_bytes_per_sec = value,
-                    1 => row.write_bytes_per_sec = value,
-                    2 => row.queue_length = value,
-                    _ => row.sec_per_transfer = value,
-                }
+                rows.entry(disk)
+                    .or_insert_with(|| DiskSample::new(disk, volumes))
+                    .set(which, value);
             }
         }
         Ok(rows.into_values().collect())
@@ -202,6 +195,9 @@ mod tests {
         for d in &disks {
             assert!(d.read_bytes_per_sec >= 0.0 && d.write_bytes_per_sec >= 0.0);
             assert!(d.queue_length >= 0.0 && d.sec_per_transfer >= 0.0);
+            if let Some(a) = d.active_percent {
+                assert!((0.0..=100.0).contains(&a), "active {a}");
+            }
         }
     }
 }
