@@ -1,0 +1,360 @@
+//! JSON <-> `Report` / `Alert`: the wire format. Everything read here comes from a peer and is
+//! treated as hostile: wrong types and missing fields are errors naming the field, arrays are
+//! capped, integers must be integers (no negatives, no floats), nothing panics.
+
+use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::model::Counters;
+use diskwatch_core::report::{DiskReport, Report, Severity};
+use diskwatch_core::watch::Alert;
+use serde_json::{Map, Value};
+use std::sync::Arc;
+
+/// Most disks in one report.
+pub const MAX_DISKS: usize = 64;
+/// Most process rows (and most file rows) per disk.
+pub const MAX_ROWS: usize = 500;
+/// Most history samples per disk.
+pub const MAX_HISTORY: usize = 3600;
+/// Most alerts in one list.
+pub const MAX_ALERTS: usize = 500;
+
+fn num(v: f64) -> Value {
+    // Non-finite values have no JSON form: they become null (read back as 0.0 / None).
+    serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number)
+}
+
+fn opt_num(v: Option<f64>) -> Value {
+    v.map_or(Value::Null, num)
+}
+
+fn opt_u64(v: Option<u64>) -> Value {
+    v.map_or(Value::Null, Value::from)
+}
+
+fn counters_into(m: &mut Map<String, Value>, c: &Counters) {
+    m.insert("read_bytes".into(), Value::from(c.read_bytes));
+    m.insert("write_bytes".into(), Value::from(c.write_bytes));
+    m.insert("read_ops".into(), Value::from(c.read_ops));
+    m.insert("write_ops".into(), Value::from(c.write_ops));
+    m.insert("latency_us_sum".into(), Value::from(c.latency_us_sum));
+    m.insert("latency_ops".into(), Value::from(c.latency_ops));
+}
+
+fn process_row_to_json(p: &ProcessRow) -> Value {
+    let mut m = Map::new();
+    m.insert("pid".into(), Value::from(p.pid));
+    m.insert("process".into(), Value::from(&*p.process));
+    counters_into(&mut m, &p.counters);
+    Value::Object(m)
+}
+
+fn file_row_to_json(f: &FileRow) -> Value {
+    let mut m = Map::new();
+    m.insert("path".into(), Value::from(&*f.path));
+    m.insert("pid".into(), Value::from(f.pid));
+    m.insert("process".into(), Value::from(&*f.process));
+    counters_into(&mut m, &f.counters);
+    Value::Object(m)
+}
+
+fn disk_to_json(d: &DiskReport) -> Value {
+    let mut m = Map::new();
+    m.insert("disk".into(), Value::from(d.disk));
+    m.insert("label".into(), Value::from(d.label.as_str()));
+    m.insert("read_bps".into(), num(d.read_bps));
+    m.insert("write_bps".into(), num(d.write_bps));
+    m.insert("queue".into(), num(d.queue));
+    m.insert("latency_ms".into(), num(d.latency_ms));
+    m.insert("active_percent".into(), opt_num(d.active_percent));
+    m.insert("free_bytes".into(), opt_u64(d.free_bytes));
+    m.insert("total_bytes".into(), opt_u64(d.total_bytes));
+    m.insert(
+        "history".into(),
+        Value::Array(
+            d.history
+                .iter()
+                .map(|&(r, w)| Value::Array(vec![num(r), num(w)]))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "top_processes".into(),
+        Value::Array(d.top_processes.iter().map(process_row_to_json).collect()),
+    );
+    m.insert(
+        "top_files".into(),
+        Value::Array(d.top_files.iter().map(file_row_to_json).collect()),
+    );
+    Value::Object(m)
+}
+
+/// `Report` -> JSON. Findings are not part of a report, so they are never sent.
+pub fn report_to_json(r: &Report) -> Value {
+    let mut m = Map::new();
+    m.insert("window_secs".into(), Value::from(r.window_secs));
+    m.insert(
+        "disks".into(),
+        Value::Array(r.disks.iter().map(disk_to_json).collect()),
+    );
+    m.insert("etw_available".into(), Value::from(r.etw_available));
+    m.insert("lost_events".into(), Value::from(r.lost_events));
+    m.insert("unnamed_events".into(), Value::from(r.unnamed_events));
+    m.insert("unmapped_events".into(), Value::from(r.unmapped_events));
+    Value::Object(m)
+}
+
+fn severity_str(s: Severity) -> &'static str {
+    match s {
+        Severity::Info => "info",
+        Severity::Warning => "warning",
+        Severity::Critical => "critical",
+    }
+}
+
+/// `Alert`s -> a JSON array.
+pub fn alerts_to_json(a: &[Alert]) -> Value {
+    Value::Array(
+        a.iter()
+            .map(|x| {
+                let mut m = Map::new();
+                m.insert("key".into(), Value::from(x.key.as_str()));
+                m.insert("severity".into(), Value::from(severity_str(x.severity)));
+                m.insert("code".into(), Value::from(x.code));
+                m.insert("disk".into(), Value::from(x.disk));
+                m.insert("process".into(), Value::from(x.process.as_str()));
+                m.insert("pid".into(), Value::from(x.pid));
+                m.insert(
+                    "label".into(),
+                    x.label.as_deref().map_or(Value::Null, Value::from),
+                );
+                m.insert(
+                    "file".into(),
+                    x.file.as_deref().map_or(Value::Null, Value::from),
+                );
+                m.insert("title".into(), Value::from(x.title.as_str()));
+                m.insert("detail".into(), Value::from(x.detail.as_str()));
+                m.insert(
+                    "suggestion".into(),
+                    x.suggestion.as_deref().map_or(Value::Null, Value::from),
+                );
+                m.insert("first_seen_ms".into(), Value::from(x.first_seen_ms));
+                m.insert("last_seen_ms".into(), Value::from(x.last_seen_ms));
+                Value::Object(m)
+            })
+            .collect(),
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------------
+
+type Obj = Map<String, Value>;
+
+fn obj<'a>(v: &'a Value, what: &str) -> Result<&'a Obj, String> {
+    v.as_object()
+        .ok_or_else(|| format!("{what} must be an object"))
+}
+
+fn field<'a>(o: &'a Obj, name: &str) -> Result<&'a Value, String> {
+    o.get(name).ok_or_else(|| format!("missing field {name}"))
+}
+
+fn get_u64(o: &Obj, name: &str) -> Result<u64, String> {
+    field(o, name)?
+        .as_u64()
+        .ok_or_else(|| format!("field {name} must be an unsigned integer"))
+}
+
+fn get_u32(o: &Obj, name: &str) -> Result<u32, String> {
+    u32::try_from(get_u64(o, name)?).map_err(|_| format!("field {name} is out of range"))
+}
+
+fn get_opt_u64(o: &Obj, name: &str) -> Result<Option<u64>, String> {
+    match field(o, name)? {
+        Value::Null => Ok(None),
+        v => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("field {name} must be an unsigned integer or null")),
+    }
+}
+
+fn f64_value(v: &Value, name: &str) -> Result<f64, String> {
+    match v {
+        Value::Null => Ok(0.0),
+        Value::Number(n) => match n.as_f64() {
+            Some(f) if f.is_finite() => Ok(f),
+            _ => Ok(0.0),
+        },
+        _ => Err(format!("field {name} must be a number")),
+    }
+}
+
+fn get_f64(o: &Obj, name: &str) -> Result<f64, String> {
+    f64_value(field(o, name)?, name)
+}
+
+fn get_opt_f64(o: &Obj, name: &str) -> Result<Option<f64>, String> {
+    match field(o, name)? {
+        Value::Null => Ok(None),
+        v => f64_value(v, name).map(Some),
+    }
+}
+
+fn get_str<'a>(o: &'a Obj, name: &str) -> Result<&'a str, String> {
+    field(o, name)?
+        .as_str()
+        .ok_or_else(|| format!("field {name} must be a string"))
+}
+
+fn get_opt_str(o: &Obj, name: &str) -> Result<Option<String>, String> {
+    match field(o, name)? {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        _ => Err(format!("field {name} must be a string or null")),
+    }
+}
+
+fn get_bool(o: &Obj, name: &str) -> Result<bool, String> {
+    field(o, name)?
+        .as_bool()
+        .ok_or_else(|| format!("field {name} must be a boolean"))
+}
+
+fn get_arr<'a>(o: &'a Obj, name: &str, cap: usize) -> Result<&'a [Value], String> {
+    let a = field(o, name)?
+        .as_array()
+        .ok_or_else(|| format!("field {name} must be an array"))?;
+    if a.len() > cap {
+        return Err(format!("field {name} has more than {cap} entries"));
+    }
+    Ok(a)
+}
+
+fn counters_from(o: &Obj) -> Result<Counters, String> {
+    Ok(Counters {
+        read_bytes: get_u64(o, "read_bytes")?,
+        write_bytes: get_u64(o, "write_bytes")?,
+        read_ops: get_u64(o, "read_ops")?,
+        write_ops: get_u64(o, "write_ops")?,
+        latency_us_sum: get_u64(o, "latency_us_sum")?,
+        latency_ops: get_u64(o, "latency_ops")?,
+    })
+}
+
+fn process_row_from(v: &Value) -> Result<ProcessRow, String> {
+    let o = obj(v, "process row")?;
+    Ok(ProcessRow {
+        pid: get_u32(o, "pid")?,
+        process: Arc::from(get_str(o, "process")?),
+        counters: counters_from(o)?,
+    })
+}
+
+fn file_row_from(v: &Value) -> Result<FileRow, String> {
+    let o = obj(v, "file row")?;
+    Ok(FileRow {
+        path: Arc::from(get_str(o, "path")?),
+        pid: get_u32(o, "pid")?,
+        process: Arc::from(get_str(o, "process")?),
+        counters: counters_from(o)?,
+    })
+}
+
+fn history_from(a: &[Value]) -> Result<Vec<(f64, f64)>, String> {
+    a.iter()
+        .map(|s| match s.as_array().map(Vec::as_slice) {
+            Some([r, w]) => Ok((f64_value(r, "history")?, f64_value(w, "history")?)),
+            _ => Err("field history entries must be [read, write] pairs".to_string()),
+        })
+        .collect()
+}
+
+fn disk_from(v: &Value) -> Result<DiskReport, String> {
+    let o = obj(v, "disk")?;
+    Ok(DiskReport {
+        disk: get_u32(o, "disk")?,
+        label: get_str(o, "label")?.to_string(),
+        read_bps: get_f64(o, "read_bps")?,
+        write_bps: get_f64(o, "write_bps")?,
+        queue: get_f64(o, "queue")?,
+        latency_ms: get_f64(o, "latency_ms")?,
+        active_percent: get_opt_f64(o, "active_percent")?,
+        free_bytes: get_opt_u64(o, "free_bytes")?,
+        total_bytes: get_opt_u64(o, "total_bytes")?,
+        history: history_from(get_arr(o, "history", MAX_HISTORY)?)?,
+        top_processes: get_arr(o, "top_processes", MAX_ROWS)?
+            .iter()
+            .map(process_row_from)
+            .collect::<Result<_, _>>()?,
+        top_files: get_arr(o, "top_files", MAX_ROWS)?
+            .iter()
+            .map(file_row_from)
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+/// JSON -> `Report`. Unknown extra fields (such as `truncated`) are ignored.
+pub fn report_from_json(v: &Value) -> Result<Report, String> {
+    let o = obj(v, "report")?;
+    Ok(Report {
+        window_secs: get_u64(o, "window_secs")?,
+        disks: get_arr(o, "disks", MAX_DISKS)?
+            .iter()
+            .map(disk_from)
+            .collect::<Result<_, _>>()?,
+        etw_available: get_bool(o, "etw_available")?,
+        lost_events: get_u64(o, "lost_events")?,
+        unnamed_events: get_u64(o, "unnamed_events")?,
+        unmapped_events: get_u64(o, "unmapped_events")?,
+    })
+}
+
+fn severity_from(s: &str) -> Result<Severity, String> {
+    match s {
+        "info" => Ok(Severity::Info),
+        "warning" => Ok(Severity::Warning),
+        "critical" => Ok(Severity::Critical),
+        _ => Err("field severity has an unknown value".to_string()),
+    }
+}
+
+/// Alert codes are `&'static str`: only the known ones can be read back.
+fn code_from(s: &str) -> Result<&'static str, String> {
+    match s {
+        "sustained_io" => Ok("sustained_io"),
+        "repeated_read" => Ok("repeated_read"),
+        _ => Err("field code has an unknown value".to_string()),
+    }
+}
+
+fn alert_from(v: &Value) -> Result<Alert, String> {
+    let o = obj(v, "alert")?;
+    Ok(Alert {
+        key: get_str(o, "key")?.to_string(),
+        severity: severity_from(get_str(o, "severity")?)?,
+        code: code_from(get_str(o, "code")?)?,
+        disk: get_u32(o, "disk")?,
+        process: get_str(o, "process")?.to_string(),
+        pid: get_u32(o, "pid")?,
+        label: get_opt_str(o, "label")?,
+        file: get_opt_str(o, "file")?,
+        title: get_str(o, "title")?.to_string(),
+        detail: get_str(o, "detail")?.to_string(),
+        suggestion: get_opt_str(o, "suggestion")?,
+        first_seen_ms: get_u64(o, "first_seen_ms")?,
+        last_seen_ms: get_u64(o, "last_seen_ms")?,
+    })
+}
+
+/// JSON array -> `Alert`s.
+pub fn alerts_from_json(v: &Value) -> Result<Vec<Alert>, String> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| "alerts must be an array".to_string())?;
+    if a.len() > MAX_ALERTS {
+        return Err(format!("more than {MAX_ALERTS} alerts"));
+    }
+    a.iter().map(alert_from).collect()
+}

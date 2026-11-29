@@ -10,15 +10,53 @@
 //! instance flag prevents name squatting, (4) requests and responses are size-capped and
 //! time-limited, (5) nothing is written to disk.
 //!
-//! STATUS: interface skeleton, implemented by the ipc work item.
+//! How each point is met:
+//! - The ceiling is read from the shared `Mutex<BridgeLimits>` at the moment of EACH request
+//!   (`proto::respond`), so a change by the user applies to the next response. Requests carry no
+//!   privacy options at all; unknown request fields are ignored.
+//! - The pipe is created with the SDDL `D:(A;;GA;;;<current user SID>)` (a single ACE: no
+//!   Everyone, no Authenticated Users, no ANONYMOUS), `PIPE_REJECT_REMOTE_CLIENTS`, and
+//!   `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance, so starting fails when another
+//!   process already owns the name. At most 4 instances exist; with all in use the OS answers
+//!   "busy" to further clients. The name never lapses while the server runs.
+//!   (`GetNamedPipeInfo` does not report the remote-clients flag, so that flag is covered by a
+//!   test of the mode constant only; the SDDL is read back from the live pipe in tests.)
+//! - Request lines are capped at 64 KiB, response lines at `MAX_LINE_BYTES` (rows are dropped
+//!   and `"truncated": true` set inside `data` rather than sending broken JSON). Every pipe wait
+//!   has a deadline (idle 30 s per request) and is cancelled with `CancelIoEx`, so a silent
+//!   client cannot hold a thread. The client has a 10 s deadline per exchange.
+//! - Peer data is parsed defensively: integers must be integers, arrays are capped, nothing
+//!   panics. The server never writes to disk and never opens a network socket.
+//! - `BridgeClient::connect` can verify that the pipe is served by `diskwatch-gui.exe` or
+//!   `diskwatch.exe` (best effort: a same-user process cannot be told apart by a name alone).
+//!
+//! Limits of the model: any process of the SAME user can read what the ceiling allows (that is
+//! the purpose: an unprivileged agent reads it). The ceiling, not the ACL, is what the user
+//! should think about. Status text comes from the provider and is sent as is (control characters
+//! removed, 512 characters at most): providers must keep it generic.
+
+mod limit;
+mod proto;
+#[cfg(windows)]
+mod win;
+mod wire;
+
+#[cfg(test)]
+mod tests;
+
+pub use limit::limit_alerts;
+pub use wire::{
+    alerts_from_json, alerts_to_json, report_from_json, report_to_json, MAX_ALERTS, MAX_DISKS,
+    MAX_HISTORY, MAX_ROWS,
+};
 
 use diskwatch_core::report::{PathDetail, Report};
 use diskwatch_core::watch::Alert;
-use serde_json::Value;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-/// Name of the pipe (`\.\pipe\...`).
-pub const PIPE_NAME: &str = r"\.\pipe\diskwatch-bridge";
+/// Name of the pipe (`\\.\pipe\...`).
+pub const PIPE_NAME: &str = r"\\.\pipe\diskwatch-bridge";
 /// Largest request or response line accepted, in bytes.
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -47,70 +85,141 @@ pub trait BridgeProvider: Send + Sync {
     fn status(&self) -> String;
 }
 
-/// JSON <-> `Report` / `Alert` (the wire format; round-trips exactly for valid data).
-pub fn report_to_json(_r: &Report) -> Value {
-    Value::Null // TODO(ipc work item)
-}
-pub fn report_from_json(_v: &Value) -> Result<Report, String> {
-    Err("not implemented".into()) // TODO(ipc work item)
-}
-pub fn alerts_to_json(_a: &[Alert]) -> Value {
-    Value::Null // TODO(ipc work item)
-}
-pub fn alerts_from_json(_v: &Value) -> Result<Vec<Alert>, String> {
-    Err("not implemented".into()) // TODO(ipc work item)
+/// Server timing. The defaults are the product values; tests shorten them.
+#[derive(Debug, Clone, Copy)]
+pub struct ServerConfig {
+    /// A connection that sends no complete request line within this time is dropped (30 s).
+    pub idle_timeout: Duration,
+    /// A client that does not read its response within this time is dropped (10 s).
+    pub write_timeout: Duration,
 }
 
-/// Apply the ceiling to an alert list: file paths and process names beyond `limits` are removed
-/// or generalised (the text is rebuilt from the structured fields, never regex-scrubbed).
-pub fn limit_alerts(alerts: &[Alert], _limits: BridgeLimits) -> Vec<Alert> {
-    alerts.to_vec() // TODO(ipc work item)
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(10),
+        }
+    }
 }
 
 /// The pipe server. Dropping it stops it and closes every connection.
 pub struct BridgeServer {
-    // state is added by the work item
+    #[cfg(windows)]
+    inner: win::server::ServerInner,
 }
 
 impl BridgeServer {
-    /// Start serving. `limits` can be changed while running (the user edits the setting).
-    /// Fails (never panics) when the pipe cannot be created, e.g. another process already owns
-    /// the name.
+    /// Start serving on `PIPE_NAME`. `limits` can be changed while running (the user edits the
+    /// setting). Fails (never panics) when the pipe cannot be created, e.g. another process
+    /// already owns the name.
     #[cfg(windows)]
     pub fn start(
-        _provider: Arc<dyn BridgeProvider>,
-        _limits: Arc<Mutex<BridgeLimits>>,
+        provider: Arc<dyn BridgeProvider>,
+        limits: Arc<Mutex<BridgeLimits>>,
     ) -> std::io::Result<BridgeServer> {
-        Err(std::io::Error::other("not implemented")) // TODO(ipc work item)
+        Self::start_named(PIPE_NAME, provider, limits)
+    }
+
+    /// Like `start` on another pipe name (`\\.\pipe\...`), for tests.
+    #[cfg(windows)]
+    pub fn start_named(
+        name: &str,
+        provider: Arc<dyn BridgeProvider>,
+        limits: Arc<Mutex<BridgeLimits>>,
+    ) -> std::io::Result<BridgeServer> {
+        Self::start_with(name, provider, limits, ServerConfig::default())
+    }
+
+    /// Like `start_named` with explicit timing.
+    #[cfg(windows)]
+    pub fn start_with(
+        name: &str,
+        provider: Arc<dyn BridgeProvider>,
+        limits: Arc<Mutex<BridgeLimits>>,
+        config: ServerConfig,
+    ) -> std::io::Result<BridgeServer> {
+        Ok(BridgeServer {
+            inner: win::server::ServerInner::start(name, provider, limits, config)?,
+        })
     }
 
     /// How many clients are connected right now.
     pub fn connections(&self) -> usize {
-        0 // TODO(ipc work item)
+        #[cfg(windows)]
+        {
+            self.inner.connections()
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
     }
 }
 
 /// A client of the bridge (used by `diskwatch mcp`).
 pub struct BridgeClient {
-    // state is added by the work item
+    #[cfg(windows)]
+    inner: win::client::ClientInner,
 }
 
 impl BridgeClient {
     /// Connect to the running app, `None` when there is none (or it is not a diskwatch app).
     #[cfg(windows)]
     pub fn connect() -> Option<BridgeClient> {
-        None // TODO(ipc work item)
+        Self::connect_named(PIPE_NAME, true)
     }
 
-    pub fn report(&mut self, _window_secs: u64) -> Result<Report, String> {
-        Err("not implemented".into()) // TODO(ipc work item)
+    /// Like `connect` on another pipe name. With `verify_server` the pipe's server process must
+    /// be `diskwatch-gui.exe` or `diskwatch.exe`.
+    #[cfg(windows)]
+    pub fn connect_named(name: &str, verify_server: bool) -> Option<BridgeClient> {
+        win::client::ClientInner::connect(name, verify_server).map(|inner| BridgeClient { inner })
     }
 
+    /// The report for the last `window_secs` seconds (the server clamps it to 1..=3600), already
+    /// redacted to the server's ceiling.
+    pub fn report(&mut self, window_secs: u64) -> Result<Report, String> {
+        #[cfg(windows)]
+        {
+            let req = serde_json::json!({"op": "report", "window_secs": window_secs});
+            let resp = self.inner.call(&req.to_string())?;
+            report_from_json(resp.get("data").ok_or("missing field data")?)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = window_secs;
+            Err("the bridge needs Windows".into())
+        }
+    }
+
+    /// The active alerts, already limited to the server's ceiling.
     pub fn alerts(&mut self) -> Result<Vec<Alert>, String> {
-        Err("not implemented".into()) // TODO(ipc work item)
+        #[cfg(windows)]
+        {
+            let resp = self.inner.call("{\"op\":\"alerts\"}")?;
+            alerts_from_json(resp.get("data").ok_or("missing field data")?)
+        }
+        #[cfg(not(windows))]
+        {
+            Err("the bridge needs Windows".into())
+        }
     }
 
+    /// The app's one-line status text.
     pub fn status(&mut self) -> Result<String, String> {
-        Err("not implemented".into()) // TODO(ipc work item)
+        #[cfg(windows)]
+        {
+            let resp = self.inner.call("{\"op\":\"status\"}")?;
+            resp.get("data")
+                .and_then(|d| d.get("text"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| "missing field text".to_string())
+        }
+        #[cfg(not(windows))]
+        {
+            Err("the bridge needs Windows".into())
+        }
     }
 }

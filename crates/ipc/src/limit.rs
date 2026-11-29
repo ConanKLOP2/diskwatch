@@ -1,0 +1,138 @@
+//! Applying the user's ceiling to alerts. Reports go through `diskwatch_core::report::redact`;
+//! alerts need their own pass because they embed names and paths in free text.
+
+use crate::BridgeLimits;
+use diskwatch_core::aggregate::FileRow;
+use diskwatch_core::model::Counters;
+use diskwatch_core::report::{redact, DiskReport, PathDetail, Redaction, Report, Severity};
+use diskwatch_core::watch::Alert;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// `C:\dir\Movie.MKV` -> `C:\*.mkv`, using the one implementation of the extension rule that
+/// lives in `core::report` (reached through `redact`, so the two can never disagree).
+fn extension_pattern(path: &str) -> String {
+    let report = Report {
+        disks: vec![DiskReport {
+            disk: 0,
+            label: String::new(),
+            read_bps: 0.0,
+            write_bps: 0.0,
+            queue: 0.0,
+            latency_ms: 0.0,
+            active_percent: None,
+            free_bytes: None,
+            total_bytes: None,
+            history: Vec::new(),
+            top_processes: Vec::new(),
+            top_files: vec![FileRow {
+                path: Arc::from(path),
+                pid: 0,
+                process: Arc::from("p"),
+                counters: Counters::default(),
+            }],
+        }],
+        ..Report::default()
+    };
+    let out = redact(
+        &report,
+        Redaction {
+            paths: PathDetail::Extension,
+            process_names: true,
+        },
+    );
+    out.disks
+        .first()
+        .and_then(|d| d.top_files.first())
+        .map_or_else(|| "*".to_string(), |f| f.path.to_string())
+}
+
+fn duration_text(first_ms: u64, last_ms: u64) -> String {
+    let secs = last_ms.saturating_sub(first_ms) / 1000;
+    if secs < 60 {
+        format!("{secs} seconds")
+    } else if secs < 3600 {
+        format!("{} minutes", secs / 60)
+    } else {
+        format!("{} hours", secs / 3600)
+    }
+}
+
+fn severity_word(s: Severity) -> &'static str {
+    match s {
+        Severity::Info => "Info",
+        Severity::Warning => "Warning",
+        Severity::Critical => "Critical",
+    }
+}
+
+/// Apply the ceiling to an alert list: file paths and process names beyond `limits` are removed
+/// or generalised. The free text (title, detail, suggestion) embeds names and paths and cannot be
+/// scrubbed safely, so it is rebuilt from the structured fields.
+pub fn limit_alerts(alerts: &[Alert], limits: BridgeLimits) -> Vec<Alert> {
+    if limits.paths == PathDetail::Full && limits.process_names {
+        return alerts.to_vec();
+    }
+    let mut numbers: HashMap<&str, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(alerts.len());
+    for (index, a) in alerts.iter().enumerate() {
+        let (process, label, pid, subject) = if limits.process_names {
+            (a.process.clone(), a.label.clone(), a.pid, a.process.clone())
+        } else {
+            let next = numbers.len().saturating_add(1);
+            let n = *numbers.entry(a.process.as_str()).or_insert(next);
+            (format!("process-{n}"), None, 0, "A process".to_string())
+        };
+        let file = match (limits.paths, a.file.as_deref()) {
+            (PathDetail::None, _) | (_, None) => None,
+            (PathDetail::Extension, Some(f)) => Some(extension_pattern(f)),
+            (PathDetail::Full, Some(f)) => Some(f.to_string()),
+        };
+        let disk = a.disk;
+        let title = match a.code {
+            "repeated_read" => {
+                let what = match (limits.paths, file.as_deref()) {
+                    (PathDetail::Extension, Some(p)) if p != "*" => format!("a file ({p})"),
+                    _ => "a file".to_string(),
+                };
+                format!("{subject} keeps reading {what} on Disk {disk}")
+            }
+            "sustained_io" => format!("{subject} keeps using Disk {disk}"),
+            _ => format!("{subject} is active on Disk {disk}"),
+        };
+        let duration = duration_text(a.first_seen_ms, a.last_seen_ms);
+        let sev = severity_word(a.severity);
+        let detail = match a.code {
+            "repeated_read" => format!(
+                "{sev} severity: the same file has been read repeatedly on Disk {disk} for about {duration}."
+            ),
+            "sustained_io" => format!(
+                "{sev} severity: sustained disk activity on Disk {disk} for about {duration}."
+            ),
+            _ => format!("{sev} severity: unusual disk activity on Disk {disk} for about {duration}."),
+        };
+        let mut key = format!("{}:{}:{}", a.code, disk, process);
+        if let Some(f) = &file {
+            key.push(':');
+            key.push_str(f);
+        }
+        key.push('#');
+        key.push_str(&index.to_string());
+        out.push(Alert {
+            key,
+            severity: a.severity,
+            code: a.code,
+            disk,
+            process,
+            pid,
+            label,
+            file,
+            title,
+            detail,
+            suggestion: None,
+            first_seen_ms: a.first_seen_ms,
+            last_seen_ms: a.last_seen_ms,
+        });
+    }
+    out
+}
