@@ -110,6 +110,71 @@ mod tests {
         assert_eq!(t(Lang::En, Text::SevCritical), "Critical");
     }
 
+    /// Every text one headless frame of `findings_ui` draws.
+    fn drawn(findings: &[Finding], disks: &[DiskInfo]) -> Vec<String> {
+        use eframe::egui::{Pos2, RawInput, Rect, Shape, Vec2};
+        fn walk(s: &Shape, v: &mut Vec<String>) {
+            match s {
+                Shape::Text(t) => v.push(t.galley.text().to_string()),
+                Shape::Vec(inner) => inner.iter().for_each(|x| walk(x, v)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        // A few frames: the first one of a fresh context may be a sizing pass that draws nothing.
+        let mut out = None;
+        for i in 0..4 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                time: Some(0.1 * f64::from(i + 1)),
+                ..Default::default()
+            };
+            out = Some(ctx.run(input, |c| {
+                egui::CentralPanel::default()
+                    .show(c, |ui| findings_ui(ui, Lang::En, findings, disks));
+            }));
+        }
+        let out = out.expect("frames ran");
+        let mut v = Vec::new();
+        out.shapes.iter().for_each(|c| walk(&c.shape, &mut v));
+        v
+    }
+
+    fn finding(sev: Severity, disk: Option<u32>, title: &str, detail: &str) -> Finding {
+        Finding {
+            severity: sev,
+            disk,
+            code: "test",
+            title: title.to_string(),
+            detail: detail.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_list_draws_every_finding_and_the_empty_state_says_so() {
+        let disks = [disk(1, "D:")];
+        let none = drawn(&[], &disks);
+        assert!(none.iter().any(|x| x == t(Lang::En, Text::NoFindings)));
+        let list = [
+            finding(Severity::Critical, Some(1), "Title one", "Detail one"),
+            finding(Severity::Info, None, "Title two", "Detail two"),
+        ];
+        let v = drawn(&list, &disks);
+        for want in [
+            "Title one",
+            "Detail one",
+            "Title two",
+            "Detail two",
+            "Critical",
+            "Info",
+            "Disk 1  D:",
+            "Machine",
+        ] {
+            assert!(v.iter().any(|x| x == want), "{want:?} missing in {v:?}");
+        }
+        assert!(!v.iter().any(|x| x == t(Lang::En, Text::NoFindings)));
+    }
+
     #[test]
     fn disk_names() {
         let disks = [disk(1, "D: E:"), disk(2, "")];
