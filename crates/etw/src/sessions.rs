@@ -4,7 +4,9 @@
 //! `diskwatch-kernel-file-<pid>-<n>`, so several diskwatch processes (and several collectors in
 //! one process) can trace at the same time. At start only sessions of dead owners are removed.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
 use windows::Win32::System::Diagnostics::Etw::{
     QueryAllTracesW, EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
@@ -26,6 +28,26 @@ const MAX_SESSIONS: usize = 64;
 const NAME_BYTES: usize = 1024;
 
 static NEXT_INSTANCE: AtomicU32 = AtomicU32::new(1);
+/// Session names handed out by this process and not yet released: the only own-pid sessions
+/// that count as live. Any other session carrying our pid is a leftover of an earlier process
+/// that had the same pid.
+static OWNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn owned_lock() -> MutexGuard<'static, Option<HashSet<String>>> {
+    OWNED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// True when `name` was created by this process and not released yet.
+pub fn is_owned_session(name: &str) -> bool {
+    owned_lock().as_ref().is_some_and(|s| s.contains(name))
+}
+
+/// Forget `name` (its session is stopped).
+pub fn release_session_name(name: &str) {
+    if let Some(s) = owned_lock().as_mut() {
+        s.remove(name);
+    }
+}
 
 /// Build the session name for `pid` and instance counter `n`.
 pub fn session_name(pid: u32, n: u32) -> String {
@@ -34,10 +56,14 @@ pub fn session_name(pid: u32, n: u32) -> String {
 
 /// A fresh session name for this process: current pid plus a per-process counter.
 pub fn next_session_name() -> String {
-    session_name(
+    let name = session_name(
         std::process::id(),
         NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
-    )
+    );
+    owned_lock()
+        .get_or_insert_with(HashSet::new)
+        .insert(name.clone());
+    name
 }
 
 /// What a trace session name says about its owner.
@@ -111,6 +137,20 @@ pub fn stale_session_names_with<S: AsRef<str>>(
             SessionOwner::Instance(pid) => !is_live_diskwatch_pid(pid),
         })
         .map(str::to_string)
+        .collect()
+}
+
+/// Like [`stale_session_names_with`], but a name for which `is_owned` is true (created by this
+/// process and still in use) is never returned, whatever its pid says.
+pub fn stale_session_names_owned<S: AsRef<str>>(
+    names: &[S],
+    is_live_diskwatch_pid: impl Fn(u32) -> bool,
+    diskwatch_running: bool,
+    is_owned: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    stale_session_names_with(names, is_live_diskwatch_pid, diskwatch_running)
+        .into_iter()
+        .filter(|n| !is_owned(n))
         .collect()
 }
 
@@ -277,7 +317,15 @@ pub fn cleanup_stale_sessions(stop: &mut dyn FnMut(&str)) -> Vec<String> {
         .iter()
         .any(|n| parse_session_owner(n) == SessionOwner::Legacy)
         && other_diskwatch_running();
-    let stale = stale_session_names_with(&names, is_live_diskwatch_pid, running);
+    // Our own pid is live only through names this process registered: a session carrying our
+    // pid that we did not create is a leftover of a crashed process whose pid was reused.
+    let me = std::process::id();
+    let stale = stale_session_names_owned(
+        &names,
+        |p| p != me && is_live_diskwatch_pid(p),
+        running,
+        is_owned_session,
+    );
     for n in &stale {
         stop(n);
     }
@@ -400,6 +448,29 @@ mod tests {
         ];
         assert!(stale_session_names(&names, |_| false).is_empty());
         assert!(stale_session_names_with(&names, |_| false, false).is_empty());
+    }
+
+    #[test]
+    fn owned_names_are_never_stale_but_leftovers_with_own_pid_are() {
+        let me = 4242u32;
+        let mine = "diskwatch-kernel-file-4242-2";
+        let leftover = "diskwatch-kernel-file-4242-1";
+        let names = [mine, leftover, "diskwatch-kernel-file-9-1"];
+        // Own pid reported dead (as cleanup does) and only `mine` registered.
+        let got = stale_session_names_owned(&names, |p| p != me && p == 9, false, |n| n == mine);
+        assert_eq!(got, vec![leftover.to_string()]);
+        // Nothing registered: both own-pid sessions are stale.
+        let got = stale_session_names_owned(&names, |p| p == 9, false, |_| false);
+        assert_eq!(got.len(), 2);
+    }
+
+    #[test]
+    fn registry_tracks_handed_out_names() {
+        let n = next_session_name();
+        assert!(is_owned_session(&n));
+        release_session_name(&n);
+        assert!(!is_owned_session(&n));
+        assert!(!is_owned_session("diskwatch-kernel-file-1-1000000"));
     }
 
     #[test]

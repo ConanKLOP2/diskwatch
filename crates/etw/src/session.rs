@@ -9,7 +9,7 @@ use crate::decode::{
     EVENT_WRITE,
 };
 use crate::elevation::is_elevated;
-use crate::sessions::{cleanup_stale_sessions, next_session_name};
+use crate::sessions::{cleanup_stale_sessions, next_session_name, release_session_name};
 use diskwatch_core::{IoEvent, IoKind, VolumeMap};
 use ferrisetw::parser::{Parser, Pointer};
 use ferrisetw::provider::Provider;
@@ -125,7 +125,7 @@ impl Collector {
             .map_err(|e| Error::Trace(format!("{e:?}")))?;
         // Best effort (D10): ask the provider to replay names of files that are already open,
         // so I/O on them can be attributed. A failure only leaves those files unnamed.
-        request_rundown(&name);
+        request_rundown(&name, &query_session);
         Ok(Self {
             trace: Some(trace),
             shared,
@@ -143,7 +143,7 @@ impl Collector {
             decode,
             name_evictions,
             backpressure_drops: self.shared.backpressure.load(Ordering::Relaxed),
-            etw_lost: query_events_lost(&self.name),
+            etw_lost: query_events_lost(&self.name, &query_session),
         }
     }
 
@@ -155,6 +155,7 @@ impl Collector {
         };
         // Our own name only; `Drop` repeats this harmlessly.
         (self.stop_fn)(&self.name);
+        release_session_name(&self.name);
         res
     }
 }
@@ -167,6 +168,7 @@ impl Drop for Collector {
         }
         // Belt and braces: make sure our own session stays dead (never another instance's).
         (self.stop_fn)(&self.name);
+        release_session_name(&self.name);
     }
 }
 
@@ -352,13 +354,13 @@ fn query_session(session: &str) -> Option<(u64, u64)> {
 }
 
 /// Ask ETW how many events the session lost (buffer overflow).
-fn query_events_lost(session: &str) -> Option<u64> {
-    query_session(session).map(|(_, lost)| lost)
+fn query_events_lost(session: &str, query: &dyn Fn(&str) -> Option<(u64, u64)>) -> Option<u64> {
+    query(session).map(|(_, lost)| lost)
 }
 
 /// Ask the provider for a rundown (state capture) of our session. Errors are ignored.
-fn request_rundown(session: &str) {
-    let Some((handle, _)) = query_session(session) else {
+fn request_rundown(session: &str, query: &dyn Fn(&str) -> Option<(u64, u64)>) {
+    let Some((handle, _)) = query(session) else {
         return;
     };
     let guid = windows::core::GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
@@ -428,6 +430,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stats_and_rundown_query_the_instance_name() {
+        let seen = Mutex::new(Vec::new());
+        let q = |n: &str| {
+            seen.lock().unwrap().push(n.to_string());
+            None
+        };
+        assert_eq!(query_events_lost("diskwatch-kernel-file-3-4", &q), None);
+        request_rundown("diskwatch-kernel-file-3-5", &q);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["diskwatch-kernel-file-3-4", "diskwatch-kernel-file-3-5"]
+        );
+        let q2 = |n: &str| Some((1, n.len() as u64));
+        assert_eq!(query_events_lost("abc", &q2), Some(3));
+    }
+
     /// Two collectors in one process coexist; stopping one leaves the other (needs admin).
     #[test]
     fn two_collectors_coexist() {
@@ -446,6 +465,7 @@ mod tests {
             parse_session_owner(&a.name),
             SessionOwner::Instance(_)
         ));
+        assert!(a.stats().etw_lost.is_some() && b.stats().etw_lost.is_some());
         let keep = b.name.clone();
         drop(a);
         assert!(
