@@ -353,6 +353,7 @@ mod tests {
             (2, "E:\\video\\movie.mkv", "player.exe"),
         ] {
             a.record(&IoEvent {
+                latency_us: None,
                 ts_ms: 10_000,
                 disk,
                 pid: 5,
@@ -494,6 +495,7 @@ mod tests {
         let mut a = Aggregator::new(Config::default());
         for (file, bytes) in [("D:/a.bin", 2_097_152u64), ("D:/b.bin", 1_048_576)] {
             a.record(&IoEvent {
+                latency_us: None,
                 ts_ms: 10_000,
                 disk: 4,
                 pid: 1,

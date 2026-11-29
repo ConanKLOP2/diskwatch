@@ -38,6 +38,12 @@ fn per_sec(v: u64, secs: u64) -> f64 {
     }
 }
 
+/// Average response time, or `-` when no operation was measured.
+pub fn latency_text(c: &Counters) -> String {
+    c.avg_latency_ms()
+        .map_or_else(|| "-".to_string(), |ms| format!("{ms:.1} ms"))
+}
+
 fn rates(c: &Counters, secs: u64) -> (String, String, String) {
     (
         format!("{}/s", human_bytes(per_sec(c.read_bytes, secs))),
@@ -48,17 +54,18 @@ fn rates(c: &Counters, secs: u64) -> (String, String, String) {
 
 pub fn process_table(rows: &[ProcessRow], secs: u64) -> String {
     let mut out = format!(
-        "{:>7}  {:<28} {:>12} {:>12} {:>7}\n",
-        "PID", "PROCESS", "READ", "WRITE", "IOPS"
+        "{:>7}  {:<28} {:>12} {:>12} {:>9} {:>7}\n",
+        "PID", "PROCESS", "READ", "WRITE", "RESPONSE", "IOPS"
     );
     for r in rows {
         let (rd, wr, ops) = rates(&r.counters, secs);
         out.push_str(&format!(
-            "{:>7}  {:<28} {:>12} {:>12} {:>7}\n",
+            "{:>7}  {:<28} {:>12} {:>12} {:>9} {:>7}\n",
             r.pid,
             shorten_path(&r.process, 28),
             rd,
             wr,
+            latency_text(&r.counters),
             ops
         ));
     }
@@ -67,22 +74,24 @@ pub fn process_table(rows: &[ProcessRow], secs: u64) -> String {
 
 pub fn file_table(rows: &[FileRow], secs: u64, path_width: usize) -> String {
     let mut out = format!(
-        "{:<w$}  {:<20} {:>12} {:>12} {:>7}\n",
+        "{:<w$}  {:<20} {:>12} {:>12} {:>9} {:>7}\n",
         "PATH",
         "PROCESS",
         "READ",
         "WRITE",
+        "RESPONSE",
         "IOPS",
         w = path_width
     );
     for r in rows {
         let (rd, wr, ops) = rates(&r.counters, secs);
         out.push_str(&format!(
-            "{:<w$}  {:<20} {:>12} {:>12} {:>7}\n",
+            "{:<w$}  {:<20} {:>12} {:>12} {:>9} {:>7}\n",
             shorten_path(&r.path, path_width),
             shorten_path(&r.process, 20),
             rd,
             wr,
+            latency_text(&r.counters),
             ops,
             w = path_width
         ));
@@ -136,12 +145,17 @@ mod tests {
                 write_bytes: 0,
                 read_ops: 2,
                 write_ops: 0,
+                ..Counters::default()
             },
         }];
         let t = file_table(&rows, 2, 20);
         assert!(t.contains("1.0 KiB/s"), "{t}");
         assert!(t.contains("C:\\a.bin"));
         assert!(t.contains("1.0"), "iops: {t}");
+        assert!(
+            t.contains("RESPONSE") && t.contains(" -"),
+            "no latency shows a dash: {t}"
+        );
         let p = process_table(
             &[ProcessRow {
                 pid: 9,
@@ -151,5 +165,46 @@ mod tests {
             0,
         );
         assert!(p.contains("q.exe") && p.contains("0 B/s"));
+    }
+
+    #[test]
+    fn response_time_is_shown_when_measured() {
+        let mut c = Counters::default();
+        c.add_latency(2_500);
+        assert_eq!(latency_text(&c), "2.5 ms");
+        assert_eq!(latency_text(&Counters::default()), "-");
+    }
+
+    #[test]
+    fn tables_print_the_measured_response_after_write() {
+        let mut counters = Counters {
+            read_bytes: 1,
+            write_bytes: 1,
+            read_ops: 1,
+            ..Counters::default()
+        };
+        counters.add_latency(2_500);
+        let f = file_table(
+            &[FileRow {
+                path: Arc::from("C:\\a"),
+                pid: 1,
+                process: Arc::from("p.exe"),
+                counters,
+            }],
+            1,
+            10,
+        );
+        let line = f.lines().nth(1).unwrap();
+        let (w, r) = (line.find("B/s").unwrap(), line.find("2.5 ms").unwrap());
+        assert!(r > w, "response comes after the write column: {line}");
+        let p = process_table(
+            &[ProcessRow {
+                pid: 2,
+                process: Arc::from("q.exe"),
+                counters,
+            }],
+            1,
+        );
+        assert!(p.contains("2.5 ms"), "{p}");
     }
 }

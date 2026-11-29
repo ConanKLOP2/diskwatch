@@ -275,8 +275,15 @@ fn metric(c: &Counters, by: SortBy) -> u64 {
     }
 }
 
+fn count(c: &mut Counters, ev: &IoEvent) {
+    c.add(ev.kind, ev.bytes);
+    if let Some(us) = ev.latency_us {
+        c.add_latency(us);
+    }
+}
+
 fn add_to_bucket(b: &mut Bucket, ev: &IoEvent, cap: usize) {
-    b.disk.add(ev.kind, ev.bytes);
+    count(&mut b.disk, ev);
 
     let pk: ProcKey = (ev.pid, ev.process.clone());
     let pk = if b.procs.contains_key(&pk) || b.procs.len() < cap {
@@ -284,7 +291,7 @@ fn add_to_bucket(b: &mut Bucket, ev: &IoEvent, cap: usize) {
     } else {
         (0, Arc::from(OTHER))
     };
-    b.procs.entry(pk).or_default().add(ev.kind, ev.bytes);
+    count(b.procs.entry(pk).or_default(), ev);
 
     let path: Arc<str> = ev.file.clone().unwrap_or_else(|| Arc::from(UNKNOWN_FILE));
     let fk: FileKey = (path, ev.pid, ev.process.clone());
@@ -293,7 +300,7 @@ fn add_to_bucket(b: &mut Bucket, ev: &IoEvent, cap: usize) {
     } else {
         (Arc::from(OTHER), 0, Arc::from(OTHER))
     };
-    b.files.entry(fk).or_default().add(ev.kind, ev.bytes);
+    count(b.files.entry(fk).or_default(), ev);
 }
 
 #[cfg(test)]
@@ -311,6 +318,7 @@ mod tests {
         bytes: u64,
     ) -> IoEvent {
         IoEvent {
+            latency_us: None,
             ts_ms: ms,
             disk,
             pid,
@@ -553,5 +561,61 @@ mod tests {
         // now = 5s, window 3s covers seconds 3,4,5: second 2 is out
         assert_eq!(a.disk_totals(0, 5000, 3).counters.read_bytes, 1);
         assert_eq!(a.disk_totals(0, 5000, 4).counters.read_bytes, 1001);
+    }
+
+    fn ev_lat(ms: u64, pid: u32, file: &str, us: Option<u64>) -> IoEvent {
+        IoEvent {
+            latency_us: us,
+            ts_ms: ms,
+            disk: 0,
+            pid,
+            process: Arc::from("p"),
+            file: Some(Arc::from(file)),
+            kind: IoKind::Read,
+            bytes: 10,
+        }
+    }
+
+    #[test]
+    fn latency_reaches_disk_process_and_file_counters_across_buckets() {
+        let mut a = Aggregator::new(Config::default());
+        // two seconds; 3 operations, only 2 of them measured
+        a.record(&ev_lat(1_000, 1, "C:/f", Some(1_000)));
+        a.record(&ev_lat(2_000, 1, "C:/f", Some(5_000)));
+        a.record(&ev_lat(2_000, 1, "C:/f", None));
+        let f = Filter::default();
+        let disk = a.disk_totals(0, 2_000, 5).counters;
+        assert_eq!(
+            (disk.latency_us_sum, disk.latency_ops, disk.read_ops),
+            (6_000, 2, 3)
+        );
+        assert_eq!(disk.avg_latency_ms(), Some(3.0)); // over the 2 measured, not the 3 ops
+        let p = &a.top_processes(0, 2_000, 5, SortBy::Bytes, 5, &f)[0];
+        assert_eq!(
+            (p.counters.latency_us_sum, p.counters.latency_ops),
+            (6_000, 2)
+        );
+        let r = &a.top_files(0, 2_000, 5, SortBy::Bytes, 5, &f)[0];
+        assert_eq!(
+            (r.counters.latency_us_sum, r.counters.latency_ops),
+            (6_000, 2)
+        );
+    }
+
+    #[test]
+    fn latency_counters_saturate_and_merge() {
+        let mut c = Counters::default();
+        c.add_latency(u64::MAX);
+        c.add_latency(5);
+        assert_eq!((c.latency_us_sum, c.latency_ops), (u64::MAX, 2));
+        let mut d = Counters::default();
+        d.add_latency(7);
+        let mut m = Counters::default();
+        m.merge(&d);
+        m.merge(&d);
+        assert_eq!((m.latency_us_sum, m.latency_ops), (14, 2));
+        m.merge(&c);
+        assert_eq!(m.latency_us_sum, u64::MAX);
+        assert_eq!(Counters::default().avg_latency_ms(), None);
     }
 }

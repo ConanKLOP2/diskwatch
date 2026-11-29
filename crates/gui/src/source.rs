@@ -428,7 +428,10 @@ impl Demo {
             // 0..=2x the average, in a few chunks per second.
             for _ in 0..3 {
                 let bytes = (self.next() % (avg.max(1) * 2 / 3 + 1)).max(512);
+                // 0.3 ms .. 12 ms, slower on the disks that are busier
+                let latency = 300 + self.next() % (4_000 + u64::from(disk) * 4_000);
                 self.agg.record(&IoEvent {
+                    latency_us: Some(latency),
                     ts_ms: sec * 1000 + 500,
                     disk,
                     pid,

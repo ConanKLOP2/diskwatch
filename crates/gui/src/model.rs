@@ -29,6 +29,7 @@ pub enum ProcCol {
     Read,
     Write,
     Total,
+    Response,
     Iops,
 }
 
@@ -40,7 +41,13 @@ pub enum FileCol {
     Read,
     Write,
     Total,
+    Response,
     Iops,
+}
+
+/// Sort key of the average response time; rows without a measurement sort lowest.
+fn latency_key(c: &diskwatch_core::Counters) -> Option<u64> {
+    c.latency_us_sum.checked_div(c.latency_ops)
 }
 
 pub fn sort_processes(rows: &mut [ProcessRow], s: Sort<ProcCol>) {
@@ -51,6 +58,7 @@ pub fn sort_processes(rows: &mut [ProcessRow], s: Sort<ProcCol>) {
             ProcCol::Read => a.counters.read_bytes.cmp(&b.counters.read_bytes),
             ProcCol::Write => a.counters.write_bytes.cmp(&b.counters.write_bytes),
             ProcCol::Total => a.counters.bytes().cmp(&b.counters.bytes()),
+            ProcCol::Response => latency_key(&a.counters).cmp(&latency_key(&b.counters)),
             ProcCol::Iops => a.counters.ops().cmp(&b.counters.ops()),
         };
         let o = if s.desc { o.reverse() } else { o };
@@ -67,6 +75,7 @@ pub fn sort_files(rows: &mut [FileRow], s: Sort<FileCol>) {
             FileCol::Read => a.counters.read_bytes.cmp(&b.counters.read_bytes),
             FileCol::Write => a.counters.write_bytes.cmp(&b.counters.write_bytes),
             FileCol::Total => a.counters.bytes().cmp(&b.counters.bytes()),
+            FileCol::Response => latency_key(&a.counters).cmp(&latency_key(&b.counters)),
             FileCol::Iops => a.counters.ops().cmp(&b.counters.ops()),
         };
         let o = if s.desc { o.reverse() } else { o };
@@ -149,6 +158,7 @@ mod tests {
                 write_bytes: write,
                 read_ops: 1,
                 write_ops: 1,
+                ..Counters::default()
             },
         }
     }
@@ -313,5 +323,67 @@ mod tests {
         assert_eq!(filter_files(&files, "cache").len(), 1);
         assert_eq!(filter_files(&files, "GAME").len(), 1);
         assert_eq!(filter_files(&files, "").len(), 2);
+    }
+
+    #[test]
+    fn sorts_by_average_response_time_with_unmeasured_last_when_descending() {
+        let with = |pid: u32, us: &[u64]| {
+            let mut r = p(pid, "x", 1, 1);
+            for u in us {
+                r.counters.add_latency(*u);
+            }
+            r
+        };
+        // averages: pid1 = 2000, pid2 = 500, pid3 = none
+        let mut rows = vec![with(1, &[1_000, 3_000]), with(2, &[500]), with(3, &[])];
+        sort_processes(
+            &mut rows,
+            Sort {
+                col: ProcCol::Response,
+                desc: true,
+            },
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.pid).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        sort_processes(
+            &mut rows,
+            Sort {
+                col: ProcCol::Response,
+                desc: false,
+            },
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.pid).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn response_sort_uses_the_average_over_measured_operations() {
+        // pid1: many fast operations (big sum, low average); pid2: one slow operation
+        let mut fast = p(1, "x", 1, 1);
+        for _ in 0..100 {
+            fast.counters.add_latency(100);
+        }
+        let mut slow = p(2, "x", 1, 1);
+        slow.counters.add_latency(5_000);
+        // pid3: measured operations are fewer than its total operations
+        let mut few = p(3, "x", 1, 1);
+        few.counters.read_ops = 1_000;
+        few.counters.add_latency(2_000);
+        let mut rows = vec![fast, slow, few];
+        sort_processes(
+            &mut rows,
+            Sort {
+                col: ProcCol::Response,
+                desc: true,
+            },
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.pid).collect::<Vec<_>>(),
+            vec![2, 3, 1]
+        );
     }
 }
