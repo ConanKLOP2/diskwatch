@@ -7,6 +7,7 @@ use diskwatch_core::report::{
     analyze, redact, DiskReport, PathDetail, Redaction, Report, Severity,
 };
 use serde_json::{json, Map, Value};
+use std::sync::Arc;
 
 const DEFAULT_WINDOW_SECS: u64 = 5;
 const MAX_WINDOW_SECS: u64 = 3600;
@@ -339,14 +340,67 @@ fn process_json(p: &ProcessRow, window: u64) -> Value {
     Value::Object(m)
 }
 
-/// After `redact` an `extension` path has the shape `C:\*.ext` (at most one separator). Anything
-/// longer is replaced, so a faulty redaction can never leak a full path through this tool.
-fn guard_extension_path(path: &str) -> String {
-    let separators = path.chars().filter(|c| matches!(c, '\\' | '/')).count();
-    if separators <= 1 {
+/// The longest extension (without the dot) an `extension`-mode path may show.
+const MAX_EXTENSION_LEN: usize = 16;
+
+/// After `redact` an `extension` path has exactly the shape `C:\*.ext` (a drive, one separator,
+/// `*`, and an optional short extension). Anything else is replaced, so a faulty redaction can
+/// never leak a file or directory name through this tool.
+pub(crate) fn guard_extension_path(path: &str) -> String {
+    if is_extension_shape(path) {
         path.to_string()
     } else {
         "<redacted>".to_string()
+    }
+}
+
+fn is_extension_shape(path: &str) -> bool {
+    let b = path.as_bytes();
+    // `X:` + separator, then `*`.
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || !matches!(b[2], b'\\' | b'/') {
+        return false;
+    }
+    let Some(rest) = path.get(3..) else {
+        return false;
+    };
+    let Some(ext) = rest.strip_prefix('*') else {
+        return false;
+    };
+    if ext.is_empty() {
+        return true;
+    }
+    let Some(ext) = ext.strip_prefix('.') else {
+        return false;
+    };
+    !ext.is_empty()
+        && ext.len() <= MAX_EXTENSION_LEN
+        && ext
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+}
+
+/// Replace every process name in the report by `process-1`, `process-2`... (numbered by first
+/// appearance, the same name always getting the same number). Defence in depth: `redact` is
+/// expected to do this, but the server does not rely on it for the process-name setting.
+pub(crate) fn anonymise_process_names(report: &mut Report) {
+    let mut names: Vec<Arc<str>> = Vec::new();
+    let mut alias = |name: &Arc<str>| -> Arc<str> {
+        let idx = match names.iter().position(|n| n == name) {
+            Some(i) => i,
+            None => {
+                names.push(Arc::clone(name));
+                names.len() - 1
+            }
+        };
+        Arc::from(format!("process-{}", idx.saturating_add(1)))
+    };
+    for d in &mut report.disks {
+        for p in &mut d.top_processes {
+            p.process = alias(&p.process);
+        }
+        for f in &mut d.top_files {
+            f.process = alias(&f.process);
+        }
     }
 }
 
@@ -533,7 +587,11 @@ fn redacted(
         paths,
         process_names: options.process_names,
     };
-    (redact(&src.report(window), r), r)
+    let mut report = redact(&src.report(window), r);
+    if !options.process_names {
+        anonymise_process_names(&mut report);
+    }
+    (report, r)
 }
 
 fn effective_window(report: &Report, requested: u64) -> u64 {

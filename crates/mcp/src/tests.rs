@@ -3,7 +3,7 @@
 use super::*;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
-use diskwatch_core::report::{redact, DiskReport, PathDetail, Redaction};
+use diskwatch_core::report::DiskReport;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -557,34 +557,95 @@ fn extension_mode_never_returns_a_deep_path_even_if_redact_misbehaves() {
 
 #[test]
 fn hidden_process_names_are_not_returned() {
-    // The anonymisation itself lives in `redact`; this checks the server asks for it. While
-    // `redact` is still a stub the check cannot be observed and is skipped.
-    let probe = redact(
-        &report(),
-        Redaction {
-            paths: PathDetail::None,
-            process_names: false,
-        },
-    );
-    let stub = probe
-        .disks
-        .iter()
-        .flat_map(|d| d.top_processes.iter())
-        .any(|p| &*p.process == "big.exe");
-    if stub {
-        eprintln!("redact is not implemented yet: skipping");
-        return;
-    }
+    // Unconditional: the server anonymises process names itself, whatever `redact` does.
     let o = ServerOptions {
         allow_full_paths: false,
         process_names: false,
     };
-    for tool in ["top_processes", "top_files", "find_anomalies"] {
-        let r = call_with(&fake(), &o, tool, json!({"disk": 0}));
+    for (tool, args) in [
+        ("top_processes", json!({"disk": 0})),
+        ("top_files", json!({"disk": 0})),
+        ("find_anomalies", json!({})),
+    ] {
+        let r = call_with(&fake(), &o, tool, args);
         let t = tool_text(&r);
         for name in ["big.exe", "small.exe", "chatty.exe"] {
             assert!(!t.contains(name), "{tool}: {t}");
         }
+    }
+    let r = tool_json(&call_with(&fake(), &o, "top_processes", json!({"disk": 0})));
+    let names: Vec<&str> = r["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["process"].as_str().unwrap())
+        .collect();
+    assert!(!names.is_empty());
+    assert!(names.iter().all(|n| n.starts_with("process-")), "{names:?}");
+}
+
+#[test]
+fn visible_process_names_are_kept_when_allowed() {
+    let o = ServerOptions {
+        allow_full_paths: false,
+        process_names: true,
+    };
+    let t = tool_text(&call_with(&fake(), &o, "top_processes", json!({"disk": 0}))).to_string();
+    assert!(t.contains("big.exe"), "{t}");
+}
+
+#[test]
+fn anonymise_is_stable_per_name_and_covers_files() {
+    let mut rep = report();
+    tools::anonymise_process_names(&mut rep);
+    let d = &rep.disks[0];
+    let procs: Vec<&str> = d.top_processes.iter().map(|p| &*p.process).collect();
+    assert_eq!(procs, ["process-1", "process-2", "process-3"]);
+    // big.exe is the second process and keeps its alias on the file rows.
+    assert_eq!(&*d.top_files[0].process, "process-2");
+    assert_eq!(&*d.top_files[1].process, "process-3");
+}
+
+#[test]
+fn guard_accepts_only_the_extension_shape() {
+    for ok in [r"C:\*.mkv", r"D:\*", "C:/*.txt", "C:\\*.7z"] {
+        assert_eq!(tools::guard_extension_path(ok), ok);
+    }
+    for bad in [
+        r"C:\secret.docx",
+        r"C:\salary-2026.xlsx",
+        r"C:\*secret.docx",
+        r"\\host",
+        r"\\host\share",
+        r"C:\Users\alice\*.txt",
+        r"C:\*.",
+        r"C:\*.a b",
+        r"C:\*.averyveryverylongextension",
+        r"C:*.txt",
+        r"C:\",
+        "C:",
+        "",
+        "secret.docx",
+        "\u{e9}:\\*.txt",
+    ] {
+        assert_eq!(tools::guard_extension_path(bad), "<redacted>", "{bad}");
+    }
+}
+
+#[test]
+fn root_level_file_name_is_not_returned_in_extension_mode() {
+    let mut rep = report();
+    rep.disks[0].top_files = vec![file_row(
+        r"C:\salary-2026.xlsx",
+        2,
+        "big.exe",
+        counters(1, 1, 1, 1),
+    )];
+    let src = Fake { report: rep };
+    for args in [json!({"disk": 0}), json!({"disk": 0, "paths": "extension"})] {
+        let resp = call_with(&src, &ServerOptions::default(), "top_files", args);
+        let t = tool_text(&resp);
+        assert!(!t.contains("salary"), "{t}");
     }
 }
 
