@@ -1586,4 +1586,83 @@ mod tests {
         assert_eq!(out.disks[0].top_files.len(), 1);
         assert_eq!(out.disks[0].top_files[0].counters.read_bytes, u64::MAX);
     }
+    fn spike_detail(earlier: &[f64], recent: f64) -> String {
+        let mut d = disk(0);
+        d.history = earlier
+            .iter()
+            .map(|v| (*v, 0.0))
+            .chain(std::iter::repeat_n((recent, 0.0), SPIKE_RECENT_SECS))
+            .collect();
+        let found: Vec<Finding> = analyze(&report(d))
+            .into_iter()
+            .filter(|f| f.code == "throughput_spike")
+            .collect();
+        assert_eq!(found.len(), 1, "exactly one spike expected");
+        found[0].detail.clone()
+    }
+
+    #[test]
+    fn spike_median_of_an_odd_number_of_samples_is_the_middle_one() {
+        let earlier: Vec<f64> = (1..=21).rev().map(|k| f64::from(k) * M).collect();
+        let detail = spike_detail(&earlier, 100.0 * M);
+        assert!(
+            detail.contains("median of 11.0 MiB/s over the 21 seconds"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn spike_median_of_an_even_number_of_samples_is_the_mean_of_the_middle_two() {
+        let earlier: Vec<f64> = (1..=22).rev().map(|k| f64::from(k) * M).collect();
+        let detail = spike_detail(&earlier, 100.0 * M);
+        assert!(
+            detail.contains("median of 11.5 MiB/s over the 22 seconds"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn spike_negative_zero_samples_count_as_plain_zero() {
+        let earlier = vec![-0.0_f64; 20];
+        let detail = spike_detail(&earlier, 100.0 * M);
+        assert!(detail.contains("median of 0.0 MiB/s"), "{detail}");
+        assert!(!detail.contains("-0.0"), "{detail}");
+    }
+
+    #[test]
+    fn dominant_share_is_the_integer_percentage_of_the_top_process() {
+        let mut d = disk(0);
+        // 17 MiB over a 10 s window = 1.7 MiB/s, top process 15 of 17 MiB = 88%.
+        d.top_processes = vec![
+            prow(1, "big.exe", 15 * M as u64),
+            prow(2, "small.exe", 2 * M as u64),
+        ];
+        let f = analyze(&report(d))
+            .into_iter()
+            .find(|f| f.code == "dominant_process")
+            .expect("dominant finding");
+        assert!(f.detail.contains("caused 88% of the"), "{}", f.detail);
+    }
+
+    #[test]
+    fn low_free_space_reports_the_integer_free_percentage() {
+        let mut d = disk(0);
+        d.free_bytes = Some(40);
+        d.total_bytes = Some(1000);
+        let f = analyze(&report(d))
+            .into_iter()
+            .find(|f| f.code == "low_free_space")
+            .expect("low free finding");
+        assert_eq!(f.severity, Severity::Critical);
+        assert!(f.detail.contains("(4%;"), "{}", f.detail);
+        let mut d = disk(0);
+        d.free_bytes = Some(75);
+        d.total_bytes = Some(1000);
+        let f = analyze(&report(d))
+            .into_iter()
+            .find(|f| f.code == "low_free_space")
+            .expect("low free finding");
+        assert_eq!(f.severity, Severity::Warning);
+        assert!(f.detail.contains("(7%;"), "{}", f.detail);
+    }
 }

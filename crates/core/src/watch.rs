@@ -1601,4 +1601,185 @@ mod tests {
         assert_eq!(wd.observed, 0);
         assert!(wd.alerts().is_empty());
     }
+
+    #[test]
+    fn no_labels_says_nothing() {
+        assert_eq!(NoLabels.label(4, "svchost.exe"), None);
+        assert_eq!(NoLabels.label(0, ""), None);
+    }
+
+    #[test]
+    fn config_returns_the_configuration_it_was_built_with() {
+        let wd = Watchdog::new(WatchConfig {
+            window_secs: 123,
+            sustained_warn_bps: 7.0,
+            sustained_crit_bps: 9.0,
+            min_active_fraction: 0.25,
+            repeat_read_bytes: 77,
+            repeat_read_ratio: 3.5,
+            snooze_secs: 9,
+            max_series: 7,
+        });
+        let c = wd.config();
+        assert_eq!(c.window_secs, 123);
+        assert_eq!(c.sustained_warn_bps, 7.0);
+        assert_eq!(c.sustained_crit_bps, 9.0);
+        assert_eq!(c.min_active_fraction, 0.25);
+        assert_eq!(c.repeat_read_bytes, 77);
+        assert_eq!(c.repeat_read_ratio, 3.5);
+        assert_eq!(c.snooze_secs, 9);
+        assert_eq!(c.max_series, 7);
+    }
+
+    #[test]
+    fn snooze_entry_is_forgotten_exactly_when_it_expires() {
+        let cfg = WatchConfig {
+            snooze_secs: 100,
+            ..WatchConfig::default()
+        };
+        let mut r = Rig::new(cfg);
+        r.run(60, &[wr(10, "a.exe", 5 * MIB)]);
+        let key = r.wd.alerts()[0].key.clone();
+        let until = r.now() + 100_000;
+        r.wd.dismiss(&key, r.now());
+        assert_eq!(r.wd.snoozed.get(&key), Some(&until));
+        r.wd.observe(until - 1, &r.agg, &NoLabels, &|_| None);
+        assert_eq!(r.wd.snoozed.len(), 1, "one ms before the end it is kept");
+        r.wd.observe(until, &r.agg, &NoLabels, &|_| None);
+        assert!(r.wd.snoozed.is_empty(), "at the end it is dropped");
+    }
+
+    #[test]
+    fn heaviest_process_row_names_the_series_and_ties_keep_the_first() {
+        // Same key (image lower-case, no label); equal bytes: the first row in report order
+        // (by name, then pid) stays, a later equal row must not take over.
+        let mut r = Rig::new(WatchConfig::default());
+        r.run(60, &[wr(10, "A.exe", 3 * MIB), wr(11, "a.exe", 3 * MIB)]);
+        let a = r.wd.alerts().remove(0);
+        assert_eq!(a.pid, 10);
+        assert_eq!(a.process, "A.exe");
+        assert!(a.detail.contains("6.0 MiB/s"), "{}", a.detail);
+    }
+
+    #[test]
+    fn heaviest_reader_names_the_file_series() {
+        let f = r"C:\x\f.dat";
+        let find = |r: &Rig| {
+            r.wd.alerts()
+                .into_iter()
+                .find(|a| a.code == "repeated_read")
+                .unwrap()
+        };
+        // The first row has more bytes in total (writes) but fewer reads: the second row
+        // read the most and names the series (pid, image and label).
+        let mut r = Rig::new(small_read_cfg());
+        r.labels = Labels(vec![(10, "x"), (11, "y")]);
+        r.run(
+            60,
+            &[
+                rd(10, "A.exe", f, 1000),
+                ev(0, 10, "A.exe", Some(f), IoKind::Write, 5000),
+                rd(11, "a.exe", f, 3000),
+            ],
+        );
+        let a = find(&r);
+        assert_eq!(a.pid, 11);
+        assert_eq!(a.process, "a.exe");
+        assert_eq!(a.label.as_deref(), Some("y"));
+        assert_eq!(a.key, format!("repeated_read:0:a.exe:y:{f}"));
+        // Equal reads: the first row stays.
+        let mut r = Rig::new(small_read_cfg());
+        r.labels = Labels(vec![(10, "x"), (11, "y")]);
+        r.run(60, &[rd(10, "A.exe", f, 2000), rd(11, "a.exe", f, 2000)]);
+        let a = find(&r);
+        assert_eq!(a.pid, 10);
+        assert_eq!(a.process, "A.exe");
+        assert_eq!(a.label.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn write_only_file_rows_create_no_file_series() {
+        let mut r = Rig::new(small_read_cfg());
+        r.run(
+            5,
+            &[ev(0, 10, "a.exe", Some(r"C:\f.dat"), IoKind::Write, 1000)],
+        );
+        assert!(r.wd.files.is_empty());
+        assert_eq!(r.wd.procs.len(), 1);
+    }
+
+    #[test]
+    fn is_multi_needs_a_comma_or_a_space() {
+        assert!(is_multi(Some("a,b")));
+        assert!(is_multi(Some("a b")));
+        assert!(is_multi(Some("a, b")));
+        assert!(!is_multi(Some("ab")));
+        assert!(!is_multi(Some("")));
+        assert!(!is_multi(None));
+    }
+
+    #[test]
+    fn fmt_bytes_exact_text() {
+        assert_eq!(fmt_bytes(0.0), "0 B");
+        assert_eq!(fmt_bytes(-0.0), "0 B");
+        assert_eq!(fmt_bytes(-5.0), "0 B");
+        assert_eq!(fmt_bytes(f64::NAN), "0 B");
+        assert_eq!(fmt_bytes(f64::INFINITY), "0 B");
+        assert_eq!(fmt_bytes(f64::NEG_INFINITY), "0 B");
+        assert_eq!(fmt_bytes(1.0), "1 B");
+        assert_eq!(fmt_bytes(1023.0), "1023 B");
+        assert_eq!(fmt_bytes(1024.0), "1.0 KiB");
+        assert_eq!(fmt_bytes(1536.0), "1.5 KiB");
+        assert_eq!(fmt_bytes(1024.0 * 1024.0), "1.0 MiB");
+        assert_eq!(fmt_bytes(1024.0 * 1024.0 * 1024.0), "1.0 GiB");
+        assert_eq!(fmt_bytes(1024.0_f64.powi(4)), "1.0 TiB");
+        assert_eq!(fmt_bytes(1024.0_f64.powi(6)), "1048576.0 TiB");
+    }
+
+    #[test]
+    fn last_phrase_exact_text() {
+        assert_eq!(last_phrase(-5.0), "the last 0 seconds");
+        assert_eq!(last_phrase(0.0), "the last 0 seconds");
+        assert_eq!(last_phrase(1.0), "the last 1 seconds");
+        assert_eq!(last_phrase(30.0), "the last 30 seconds");
+        assert_eq!(last_phrase(59.0), "the last 59 seconds");
+        assert_eq!(last_phrase(60.0), "the last minute");
+        assert_eq!(last_phrase(89.0), "the last minute");
+        assert_eq!(last_phrase(90.0), "the last 2 minutes");
+        assert_eq!(last_phrase(300.0), "the last 5 minutes");
+    }
+
+    #[test]
+    fn sustained_below_versus_zone_boundary() {
+        // 70 % of 1000 B/s is 700 B/s; over 60 s that is 42_000 bytes. One busy second out of
+        // 60 is far below the active fraction, so only the clear/zone decision is left.
+        let cfg = WatchConfig {
+            sustained_warn_bps: 1000.0,
+            sustained_crit_bps: 2000.0,
+            min_active_fraction: 1.0,
+            ..WatchConfig::default()
+        };
+        assert_eq!(CLEAR_FRACTION * cfg.sustained_warn_bps, 700.0);
+        let verdict = |total: u64| {
+            let mut s = Series::new(0, "a.exe", None, None, 1);
+            s.push(1, total, 0);
+            sustained_verdict(&cfg, &s, 60.0, 0)
+        };
+        assert!(matches!(verdict(41_999), Verdict::Below));
+        assert!(matches!(verdict(42_000), Verdict::Zone));
+        assert!(matches!(verdict(42_001), Verdict::Zone));
+    }
+
+    #[test]
+    fn repeated_read_zero_size_is_unknown_in_the_detail_too() {
+        let a = repeated(1000, Some(0)).unwrap();
+        assert_eq!(
+            a.detail,
+            r"a.exe (pid 10) read C:\x\f.dat 58.6 KiB in the last minute."
+        );
+        let a = repeated(1000, Some(1000)).unwrap();
+        assert!(a
+            .detail
+            .ends_with(" (about 60 times the file size of 1000 B)."));
+    }
 }
