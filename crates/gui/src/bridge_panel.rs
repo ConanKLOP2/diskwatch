@@ -822,6 +822,182 @@ mod tests {
     }
 
     #[test]
+    fn the_real_server_reports_its_connection_count_through_the_state() {
+        let name = format!(r"\\.\pipe\diskwatch-gui-test-conn-{}", std::process::id());
+        let source: Arc<dyn BridgeSource> = Arc::new(Source::new(true));
+        let mut st = BridgeState::new(source, real_start_named(name.clone()));
+        st.set_enabled(true);
+        assert_eq!(st.status(), BridgeStatus::Running(0));
+        let wait_for = |st: &BridgeState, want: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while st.status() != BridgeStatus::Running(want) {
+                assert!(Instant::now() < deadline, "{:?}", st.status());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let c1 = BridgeClient::connect_named(&name, false).expect("connect");
+        wait_for(&st, 1);
+        let c2 = BridgeClient::connect_named(&name, false).expect("connect");
+        wait_for(&st, 2);
+        drop(c1);
+        drop(c2);
+        wait_for(&st, 0);
+    }
+
+    // --- headless egui: the real pane, real clicks ---
+
+    use eframe::egui::{self, Event, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
+
+    fn frame_texts(out: &egui::FullOutput) -> Vec<(String, Pos2)> {
+        fn walk(s: &Shape, v: &mut Vec<(String, Pos2)>) {
+            match s {
+                Shape::Text(t) => {
+                    v.push((t.galley.text().to_string(), t.pos + t.galley.size() * 0.5))
+                }
+                Shape::Vec(inner) => inner.iter().for_each(|x| walk(x, v)),
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        out.shapes.iter().for_each(|c| walk(&c.shape, &mut v));
+        v
+    }
+
+    fn run_frame<F: FnMut(&egui::Context)>(
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<Event>,
+        draw: &mut F,
+    ) -> egui::FullOutput {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 900.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |c| draw(c))
+    }
+
+    /// Draw once and return every text of the frame.
+    fn draw_texts<F: FnMut(&egui::Context)>(mut draw: F) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let out = run_frame(&ctx, 0.1, vec![], &mut draw);
+        frame_texts(&out).into_iter().map(|(t, _)| t).collect()
+    }
+
+    /// Press and release the pointer on the text `label`.
+    fn click_text<F: FnMut(&egui::Context)>(label: &str, mut draw: F) {
+        let ctx = egui::Context::default();
+        let layout = run_frame(&ctx, 0.1, vec![], &mut draw);
+        let pos = frame_texts(&layout)
+            .into_iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("no text {label:?}"))
+            .1;
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut time = 0.1;
+        for ev in [
+            vec![Event::PointerMoved(pos)],
+            vec![button(true)],
+            vec![button(false)],
+            vec![],
+        ] {
+            time += 0.1;
+            run_frame(&ctx, time, ev, &mut draw);
+        }
+    }
+
+    fn pane<'a>(st: &'a mut BridgeState) -> impl FnMut(&egui::Context) + 'a {
+        move |c| {
+            egui::CentralPanel::default().show(c, |ui| bridge_ui(ui, Lang::En, st));
+        }
+    }
+
+    fn live_limits(p: &Probe) -> BridgeLimits {
+        *p.limits
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("started")
+            .lock()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_checkbox_turns_the_bridge_on_and_off() {
+        let (mut st, p) = fake_state(None);
+        click_text(t(Lang::En, Text::BridgeAllow), pane(&mut st));
+        assert!(st.enabled());
+        assert_eq!(p.starts.load(Ordering::SeqCst), 1);
+        click_text(t(Lang::En, Text::BridgeAllow), pane(&mut st));
+        assert!(!st.enabled());
+        assert!(!p.alive.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn clicking_a_path_choice_raises_the_live_ceiling() {
+        let (mut st, p) = fake_state(None);
+        st.set_enabled(true);
+        assert_eq!(live_limits(&p).paths, PathDetail::None);
+        click_text(t(Lang::En, Text::BridgePathFull), pane(&mut st));
+        assert_eq!(st.settings.paths, PathChoice::Full);
+        assert_eq!(live_limits(&p).paths, PathDetail::Full);
+        click_text(t(Lang::En, Text::BridgePathExt), pane(&mut st));
+        assert_eq!(live_limits(&p).paths, PathDetail::Extension);
+        click_text(t(Lang::En, Text::BridgePathNone), pane(&mut st));
+        assert_eq!(live_limits(&p).paths, PathDetail::None);
+    }
+
+    #[test]
+    fn clicking_process_names_edits_the_live_ceiling() {
+        let (mut st, p) = fake_state(None);
+        st.set_enabled(true);
+        assert!(live_limits(&p).process_names);
+        click_text(t(Lang::En, Text::BridgeProcNames), pane(&mut st));
+        assert!(!st.settings.process_names);
+        assert!(!live_limits(&p).process_names);
+        click_text(t(Lang::En, Text::BridgeProcNames), pane(&mut st));
+        assert!(live_limits(&p).process_names);
+    }
+
+    #[test]
+    fn the_full_path_caution_shows_only_for_full_paths() {
+        let caution = t(Lang::En, Text::BridgeFullCaution);
+        let (mut st, _) = fake_state(None);
+        for (choice, shown) in [
+            (PathChoice::None, false),
+            (PathChoice::Extension, false),
+            (PathChoice::Full, true),
+        ] {
+            st.settings.paths = choice;
+            let texts = draw_texts(pane(&mut st));
+            assert_eq!(texts.iter().any(|x| x == caution), shown, "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn the_pane_shows_the_status_of_the_bridge() {
+        let (mut st, p) = fake_state(None);
+        let off = t(Lang::En, Text::BridgeStatusOff);
+        assert!(draw_texts(pane(&mut st)).iter().any(|x| x == off));
+        st.set_enabled(true);
+        p.clients.store(2, Ordering::SeqCst);
+        let want = format!(
+            "{} - 2 {}",
+            t(Lang::En, Text::BridgeStatusRunning),
+            t(Lang::En, Text::BridgeClients)
+        );
+        let texts = draw_texts(pane(&mut st));
+        assert!(texts.contains(&want), "{texts:?}");
+        assert!(!texts.iter().any(|x| x == off));
+    }
+
+    #[test]
     fn a_second_server_on_the_same_name_is_an_error_not_running() {
         let name = format!(r"\\.\pipe\diskwatch-gui-test-dup-{}", std::process::id());
         let source: Arc<dyn BridgeSource> = Arc::new(Source::new(true));

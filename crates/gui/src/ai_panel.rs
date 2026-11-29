@@ -49,6 +49,16 @@ pub fn can_send(key: &str, consent: bool) -> bool {
     block_reason(key, consent).is_none()
 }
 
+/// Whether the "Analyze now" button is enabled: sending is allowed and no request is running.
+pub fn analyze_enabled(key: &str, consent: bool, busy: bool) -> bool {
+    can_send(key, consent) && !busy
+}
+
+/// Whether the answer box is shown: only once there is an answer.
+pub fn show_answer(answer: &str) -> bool {
+    !answer.is_empty()
+}
+
 /// The first missing condition, `None` when sending is allowed.
 pub fn block_reason(key: &str, consent: bool) -> Option<Block> {
     if key.trim().is_empty() {
@@ -473,7 +483,7 @@ impl AiState {
                     if ui.button(t(lang, Text::AiPreview)).clicked() {
                         self.make_preview(&report(), code);
                     }
-                    let can = can_send(&self.api_key, self.consent) && !self.busy();
+                    let can = analyze_enabled(&self.api_key, self.consent, self.busy());
                     if ui
                         .add_enabled(can, egui::Button::new(t(lang, Text::AiAnalyze)))
                         .clicked()
@@ -513,7 +523,7 @@ impl AiState {
                             );
                         });
                 }
-                if !self.answer.is_empty() {
+                if show_answer(&self.answer) {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(t(lang, Text::AiAnswer)).strong());
@@ -1023,5 +1033,199 @@ mod tests {
     fn ago_text_formats() {
         assert_eq!(ago_text(5), "5 s");
         assert_eq!(ago_text(90), "1 min 30 s");
+    }
+
+    #[test]
+    fn ago_text_switches_to_minutes_at_exactly_sixty_seconds() {
+        assert_eq!(ago_text(0), "0 s");
+        assert_eq!(ago_text(59), "59 s");
+        assert_eq!(ago_text(60), "1 min 0 s");
+        assert_eq!(ago_text(61), "1 min 1 s");
+        assert_eq!(ago_text(3600), "60 min 0 s");
+    }
+
+    #[test]
+    fn analyze_button_needs_key_consent_and_no_running_request() {
+        for key in ["", "  ", "k"] {
+            for consent in [false, true] {
+                for busy in [false, true] {
+                    let want = !key.trim().is_empty() && consent && !busy;
+                    assert_eq!(
+                        analyze_enabled(key, consent, busy),
+                        want,
+                        "key {key:?} consent {consent} busy {busy}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn answer_box_is_shown_only_for_a_non_empty_answer() {
+        assert!(!show_answer(""));
+        assert!(show_answer("x"));
+        assert!(show_answer(" "));
+    }
+
+    #[test]
+    fn set_auto_starts_the_timer_only_when_switching_on() {
+        let fake = Fake::ok("x");
+        let (mut s, t0) = state(&fake);
+        let at = t0 + Duration::from_secs(40);
+        // off -> off: nothing moves
+        s.set_auto(false, at);
+        assert!(!s.auto);
+        assert_eq!(s.last_start, None);
+        // off -> on: timer starts now
+        s.set_auto(true, at);
+        assert!(s.auto);
+        assert_eq!(s.last_start, Some(Duration::from_secs(40)));
+        // on -> on: the timer is not restarted
+        s.set_auto(true, t0 + Duration::from_secs(90));
+        assert_eq!(s.last_start, Some(Duration::from_secs(40)));
+        // on -> off: timer untouched, auto off
+        s.set_auto(false, t0 + Duration::from_secs(95));
+        assert!(!s.auto);
+        assert_eq!(s.last_start, Some(Duration::from_secs(40)));
+    }
+
+    #[test]
+    fn status_line_text_and_colour_per_state() {
+        let fake = Fake::ok("x");
+        let (mut s, t0) = state(&fake);
+        let amber = Color32::from_rgb(230, 160, 40);
+        let l = Lang::En;
+        s.status = Status::Idle;
+        assert_eq!(
+            s.status_text(l, t0),
+            (t(l, Text::AiIdle).to_string(), Color32::GRAY)
+        );
+        s.status = Status::Running;
+        assert_eq!(
+            s.status_text(l, t0),
+            (t(l, Text::AiRunning).to_string(), Color32::YELLOW)
+        );
+        s.status = Status::RateLimited(7);
+        assert_eq!(
+            s.status_text(l, t0),
+            (format!("{} (7 s)", t(l, Text::AiRateLimited)), amber)
+        );
+        s.status = Status::Blocked(Block::NoKey);
+        assert_eq!(
+            s.status_text(l, t0),
+            (t(l, Text::AiNeedKey).to_string(), amber)
+        );
+        s.status = Status::Blocked(Block::NoConsent);
+        assert_eq!(
+            s.status_text(l, t0),
+            (t(l, Text::AiNeedConsent).to_string(), amber)
+        );
+        s.status = Status::Failed("boom".into());
+        assert_eq!(
+            s.status_text(l, t0),
+            ("boom".to_string(), Color32::LIGHT_RED)
+        );
+        let green = Color32::from_rgb(60, 200, 90);
+        s.status = Status::Done;
+        s.last_ok = Some(Duration::from_secs(10));
+        assert_eq!(
+            s.status_text(l, t0 + Duration::from_secs(100)),
+            (format!("{}: 1 min 30 s", t(l, Text::AiLastRun)), green)
+        );
+        // a clock before the finish time never underflows
+        assert_eq!(
+            s.status_text(l, t0).0,
+            format!("{}: 0 s", t(l, Text::AiLastRun))
+        );
+        s.last_ok = None;
+        assert_eq!(
+            s.status_text(l, t0),
+            (format!("{}: ", t(l, Text::AiLastRun)), green)
+        );
+        // the states are told apart
+        let texts: Vec<String> = [
+            Status::Idle,
+            Status::Running,
+            Status::Blocked(Block::NoKey),
+            Status::Blocked(Block::NoConsent),
+        ]
+        .into_iter()
+        .map(|st| {
+            s.status = st;
+            s.status_text(l, t0).0
+        })
+        .collect();
+        for (i, a) in texts.iter().enumerate() {
+            for b in &texts[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    /// `use_env_key` reads the process environment: serialised, and restored afterwards.
+    #[test]
+    fn use_env_key_fills_the_key_from_the_environment() {
+        static ENV: Mutex<()> = Mutex::new(());
+        let _g = ENV.lock().unwrap_or_else(|p| p.into_inner());
+        let old = std::env::var_os("ANTHROPIC_API_KEY");
+        std::env::set_var("ANTHROPIC_API_KEY", "  sk-from-env  ");
+        let mut s = AiState {
+            env_missing: true,
+            ..AiState::default()
+        };
+        s.use_env_key();
+        assert_eq!(s.api_key, "sk-from-env");
+        assert!(!s.env_missing);
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        let mut s = AiState::default();
+        s.use_env_key();
+        assert!(s.api_key.is_empty());
+        assert!(s.env_missing);
+        if let Some(v) = old {
+            std::env::set_var("ANTHROPIC_API_KEY", v);
+        }
+    }
+
+    /// One headless frame of the real pane: the controls are really drawn.
+    #[test]
+    fn the_pane_draws_its_controls_and_status() {
+        use eframe::egui::{RawInput, Rect, Shape};
+        fn walk(s: &Shape, v: &mut Vec<String>) {
+            match s {
+                Shape::Text(t) => v.push(t.galley.text().to_string()),
+                Shape::Vec(inner) => inner.iter().for_each(|x| walk(x, v)),
+                _ => {}
+            }
+        }
+        let fake = Fake::ok("x");
+        let (mut s, _) = state(&fake);
+        s.answer = "the answer".into();
+        let ctx = egui::Context::default();
+        // A few frames: the first one of a fresh context may be a sizing pass that draws nothing.
+        let mut out = None;
+        for i in 0..4 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(900.0, 900.0),
+                )),
+                time: Some(0.1 * f64::from(i + 1)),
+                ..Default::default()
+            };
+            out = Some(ctx.run(input, |c| {
+                egui::CentralPanel::default().show(c, |ui| s.ui(ui, Lang::En, &report));
+            }));
+        }
+        let out = out.expect("frames ran");
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
+        for key in [Text::AiKey, Text::AiAnalyze, Text::AiPreview, Text::AiIdle] {
+            assert!(
+                texts.iter().any(|x| x == t(Lang::En, key)),
+                "{key:?} not drawn: {texts:?}"
+            );
+        }
+        assert!(texts.iter().any(|x| x == "the answer"));
+        assert!(texts.iter().any(|x| x == t(Lang::En, Text::AiAnswer)));
     }
 }

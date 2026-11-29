@@ -478,6 +478,65 @@ mod tests {
     }
 
     #[test]
+    fn banner_shows_the_severity_tag_and_the_more_counter_only_when_there_are_more() {
+        let drawn = |alerts: &[Alert]| {
+            let b = banner_model(alerts).unwrap();
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |c| {
+                    egui::CentralPanel::default().show(c, |ui| banner_ui(ui, Lang::En, &b));
+                },
+            );
+            texts(&out)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect::<Vec<String>>()
+        };
+        let one = drawn(&[alert("c", Severity::Critical, 0, 10)]);
+        assert!(one.iter().any(|t| t == "Critical"), "{one:?}");
+        assert!(!one.iter().any(|t| t.contains("more")), "{one:?}");
+        let two = drawn(&two_alerts());
+        assert!(two.iter().any(|t| t == "Critical"), "{two:?}");
+        assert!(two.iter().any(|t| t == "+1 more"), "{two:?}");
+        let three = drawn(&[
+            alert("a", Severity::Critical, 0, 10),
+            alert("b", Severity::Warning, 0, 10),
+            alert("c", Severity::Warning, 1, 10),
+        ]);
+        assert!(three.iter().any(|t| t == "+2 more"), "{three:?}");
+    }
+
+    #[test]
+    fn section_tags_each_alert_with_its_severity() {
+        let alerts = visible_alerts(true, &two_alerts());
+        let ctx = egui::Context::default();
+        let mut out = None;
+        for i in 0..4 {
+            out = Some(ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                    time: Some(0.1 * f64::from(i + 1)),
+                    ..Default::default()
+                },
+                |c| {
+                    egui::CentralPanel::default().show(c, |ui| {
+                        alerts_section_ui(ui, Lang::En, &alerts, &mut Vec::new());
+                    });
+                },
+            ));
+        }
+        let out = out.expect("frames ran");
+        let all: Vec<String> = texts(&out).into_iter().map(|(t, _)| t).collect();
+        assert!(all.iter().any(|t| t == "Critical"), "{all:?}");
+        assert!(all.iter().any(|t| t == "Warning"), "{all:?}");
+    }
+
+    #[test]
     fn no_click_means_no_action() {
         let b = banner_model(&two_alerts()).unwrap();
         let ctx = egui::Context::default();
