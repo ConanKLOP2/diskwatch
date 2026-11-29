@@ -97,10 +97,23 @@ impl Default for ServiceLabeler {
 
 impl ProcessLabeler for ServiceLabeler {
     fn label(&self, pid: u32, image: &str) -> Option<String> {
+        self.label_at(pid, image, self.now_ms(), enumerate_services)
+    }
+}
+
+impl ServiceLabeler {
+    /// `label` with an injected clock and enumerator (for tests).
+    fn label_at(
+        &self,
+        pid: u32,
+        image: &str,
+        now_ms: u64,
+        fetch: impl FnOnce() -> Option<Vec<(String, u32)>>,
+    ) -> Option<String> {
         if !image.eq_ignore_ascii_case("svchost.exe") {
             return None;
         }
-        format_label(&self.services_of(pid))
+        format_label(&self.services_of_at(pid, now_ms, fetch))
     }
 }
 
@@ -239,21 +252,31 @@ fn parse_entries(buf: &[u64], count: usize) -> Option<Vec<(String, u32)>> {
 
 /// Enumerates the active Win32 services as (name, pid) pairs. `None` on failure.
 fn enumerate_services() -> Option<Vec<(String, u32)>> {
+    enumerate_limited(INITIAL_BUFFER_BYTES, MAX_BUFFER_BYTES, MAX_CALLS).map(|(all, _)| all)
+}
+
+/// The enumeration loop with injectable limits; also returns the number of API calls made.
+/// A small `initial_bytes` forces the `ERROR_MORE_DATA` / resume / grow path (for tests).
+fn enumerate_limited(
+    initial_bytes: usize,
+    max_buffer_bytes: usize,
+    max_calls: usize,
+) -> Option<(Vec<(String, u32)>, usize)> {
     let scm = open_scm()?;
-    let mut buf: Vec<u64> = vec![0; INITIAL_BUFFER_BYTES / 8];
+    let mut buf: Vec<u64> = vec![0; initial_bytes.div_ceil(8)];
     let mut all = Vec::new();
     let mut resume: u32 = 0;
-    for _ in 0..MAX_CALLS {
+    for call in 1..=max_calls {
         let outcome = enum_call(&scm, &mut buf, resume)?;
         all.extend(outcome.entries);
         if !outcome.more_data {
-            return Some(all);
+            return Some((all, call));
         }
         resume = outcome.resume;
         let have = buf.len().checked_mul(8)?;
         if outcome.bytes_needed > have {
             let want = outcome.bytes_needed.checked_add(7)? / 8 * 8;
-            if want > MAX_BUFFER_BYTES {
+            if want > max_buffer_bytes {
                 return None;
             }
             buf = vec![0; want / 8];
@@ -265,6 +288,7 @@ fn enumerate_services() -> Option<Vec<(String, u32)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Services::SERVICE_STATUS_PROCESS;
 
     fn names(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("s{i}")).collect()
@@ -331,24 +355,195 @@ mod tests {
         assert_eq!(again, vec!["a".to_string()]);
     }
 
+    // ---- parse_entries on hand-built buffers ----
+
+    const ESIZE: usize = std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+
+    /// Writes `text` (NUL terminated) as UTF-16 at byte offset `off` of the buffer.
+    fn put_name(buf: &mut [u64], off: usize, text: &str) {
+        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        for (i, u) in units.iter().enumerate() {
+            let o = off + i * 2;
+            let shift = (o % 8) * 8;
+            buf[o / 8] = (buf[o / 8] & !(0xFFFFu64 << shift)) | (u64::from(*u) << shift);
+        }
+    }
+
+    /// Writes entry `idx` with a name pointer `rel` bytes from the buffer start (may be
+    /// negative or past the end: the value is only stored, never dereferenced here).
+    fn put_entry(buf: &mut [u64], idx: usize, rel: isize, pid: u32) {
+        let base = buf.as_ptr() as isize;
+        let e = ENUM_SERVICE_STATUS_PROCESSW {
+            lpServiceName: windows::core::PWSTR((base + rel) as *mut u16),
+            ServiceStatusProcess: SERVICE_STATUS_PROCESS {
+                dwProcessId: pid,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: the entry lies inside `buf` (callers keep (idx + 1) * ESIZE <= buf bytes) and
+        // the buffer is 8-byte aligned, which satisfies the entry alignment.
+        unsafe {
+            buf.as_mut_ptr()
+                .cast::<ENUM_SERVICE_STATUS_PROCESSW>()
+                .add(idx)
+                .write(e);
+        }
+    }
+
+    #[test]
+    fn parse_entries_returns_valid_and_skips_bad_pointers() {
+        let mut buf = vec![0u64; 64]; // 512 bytes
+        let bytes = buf.len() * 8;
+        let alpha = 384;
+        let beta = 408;
+        put_name(&mut buf, alpha, "alpha");
+        put_name(&mut buf, beta, "beta");
+        put_entry(&mut buf, 0, alpha as isize, 10);
+        put_entry(&mut buf, 1, bytes as isize + 16, 11); // beyond the end
+        put_entry(&mut buf, 2, alpha as isize + 1, 12); // odd pointer
+        put_entry(&mut buf, 3, -8, 13); // before the start
+        put_entry(&mut buf, 4, beta as isize, 14);
+        let got = parse_entries(&buf, 5).unwrap();
+        assert_eq!(
+            got,
+            vec![("alpha".to_string(), 10), ("beta".to_string(), 14)]
+        );
+    }
+
+    #[test]
+    fn parse_entries_pointer_bounds_are_exact() {
+        let mut buf = vec![0u64; 64];
+        let bytes = buf.len() * 8;
+        // Pointer at end - 2 holds the terminating NUL: an empty name, accepted.
+        put_entry(&mut buf, 0, bytes as isize - 2, 1);
+        // Pointer exactly at the end is outside the buffer.
+        put_entry(&mut buf, 1, bytes as isize, 2);
+        let got = parse_entries(&buf, 2).unwrap();
+        assert_eq!(got, vec![(String::new(), 1)]);
+    }
+
+    #[test]
+    fn parse_entries_ignores_unterminated_name() {
+        let mut buf = vec![0u64; 64];
+        let bytes = buf.len() * 8;
+        for w in &mut buf[56..] {
+            *w = u64::MAX; // 0xFFFF units up to the end, no NUL
+        }
+        put_name(&mut buf, 384, "ok");
+        put_entry(&mut buf, 0, (bytes - 16) as isize, 1);
+        put_entry(&mut buf, 1, 384, 2);
+        let got = parse_entries(&buf, 2).unwrap();
+        assert_eq!(got, vec![("ok".to_string(), 2)]);
+    }
+
+    #[test]
+    fn parse_entries_rejects_impossible_counts() {
+        let buf = vec![0u64; 16]; // 128 bytes
+        assert_eq!(parse_entries(&buf, 0), Some(Vec::new()));
+        let fit = buf.len() * 8 / ESIZE;
+        assert!(parse_entries(&buf, fit).is_some());
+        assert!(parse_entries(&buf, fit + 1).is_none());
+        assert!(parse_entries(&buf, usize::MAX).is_none());
+    }
+
+    // ---- label via injected data ----
+
+    #[test]
+    fn label_only_for_svchost_and_uses_injected_entries() {
+        let l = ServiceLabeler::new();
+        let entries: Vec<(String, u32)> = (0..7).map(|i| (format!("svc{i}"), 5)).collect();
+        assert_eq!(
+            l.label_at(5, "SvcHost.EXE", 0, || Some(entries)).as_deref(),
+            Some("svc0, svc1, svc2, svc3, svc4 +2 more")
+        );
+        assert_eq!(
+            l.label_at(5, "notepad.exe", 1, || panic!("not svchost")),
+            None
+        );
+        assert_eq!(l.label_at(99, "svchost.exe", 2, || panic!("cached")), None);
+    }
+
+    // ---- live SCM ----
+
+    fn sorted(mut v: Vec<(String, u32)>) -> Vec<(String, u32)> {
+        v.sort();
+        v
+    }
+
     #[test]
     fn live_enumeration_finds_shared_hosts() {
         let Some(entries) = enumerate_services() else {
             eprintln!("SKIP: service control manager enumeration failed on this machine");
             return;
         };
-        let map = build_map(entries);
+        let map = build_map(entries.clone());
         assert!(!map.is_empty(), "no active services found");
         let shared = map
             .iter()
             .find(|(_, v)| v.len() >= 2)
             .map(|(pid, _)| *pid)
             .expect("expected a process hosting 2+ services");
+        // One enumeration only: the same data feeds the labeler, so a service restart between
+        // two live calls cannot make this flaky.
         let l = ServiceLabeler::new();
-        let label = l.services_of_at(shared, 0, || Some(vec![]));
-        assert!(label.is_empty());
-        let live = ServiceLabeler::new();
-        assert!(live.label(shared, "SvcHost.EXE").is_some());
-        assert_eq!(live.label(shared, "notepad.exe"), None);
+        let label = l.label_at(shared, "SvcHost.EXE", 0, || Some(entries));
+        assert_eq!(label, format_label(&map[&shared]));
+        assert!(label.is_some());
+        assert_eq!(l.label_at(shared, "notepad.exe", 1, || None), None);
+    }
+
+    #[test]
+    fn live_tiny_buffer_exercises_more_data_resume_and_grow() {
+        // Services can start or stop between the two enumerations; retry a few times.
+        let mut last = None;
+        for _ in 0..3 {
+            let Some((normal, normal_calls)) =
+                enumerate_limited(INITIAL_BUFFER_BYTES, MAX_BUFFER_BYTES, MAX_CALLS)
+            else {
+                eprintln!("SKIP: service control manager enumeration failed on this machine");
+                return;
+            };
+            assert!(!normal.is_empty());
+            assert!(normal_calls >= 1);
+            // 64 bytes returns no entry on the first call; 512 and 2048 return a partial page
+            // first, so a wrong resume handle would duplicate or lose entries.
+            let mut all_equal = true;
+            for size in [64, 512, 2048] {
+                let (tiny, tiny_calls) = enumerate_limited(size, MAX_BUFFER_BYTES, MAX_CALLS)
+                    .expect("small-buffer enumeration must succeed through growth");
+                assert!(
+                    tiny_calls >= 2,
+                    "{size}-byte buffer did not need a second call"
+                );
+                if sorted(normal.clone()) != sorted(tiny.clone()) {
+                    all_equal = false;
+                    last = Some((size, normal.len(), tiny.len()));
+                }
+            }
+            if all_equal {
+                return;
+            }
+        }
+        panic!("tiny-buffer result differs from normal result: {last:?}");
+    }
+
+    #[test]
+    fn live_enumeration_limits_are_enforced() {
+        if enumerate_services().is_none() {
+            eprintln!("SKIP: service control manager enumeration failed on this machine");
+            return;
+        }
+        // Needs more than 64 bytes but the cap is 64: refuse instead of growing.
+        assert!(enumerate_limited(64, 64, MAX_CALLS).is_none());
+        // Needs a second call but only one is allowed.
+        assert!(enumerate_limited(64, MAX_BUFFER_BYTES, 1).is_none());
+    }
+
+    #[test]
+    fn limits_are_sane() {
+        const { assert!(INITIAL_BUFFER_BYTES <= MAX_BUFFER_BYTES) };
+        assert_eq!(MAX_CALLS, 64);
+        assert_eq!(MAX_BUFFER_BYTES, 4 * 1024 * 1024);
     }
 }
