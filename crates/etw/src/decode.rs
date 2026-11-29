@@ -105,7 +105,7 @@ impl Decoder {
                     disk,
                     pid,
                     process: process(pid),
-                    file: Some(path),
+                    file: Some(Arc::from(self.volumes.friendly_path(&path))),
                     kind,
                     bytes: u64::from(size),
                 })
@@ -159,6 +159,25 @@ mod tests {
         assert_eq!(e.pid, 42);
         assert_eq!(e.file.as_deref(), Some("\\Device\\HarddiskVolume3\\a.txt"));
         assert_eq!(&*e.process, "x.exe");
+    }
+
+    #[test]
+    fn event_path_uses_the_drive_letter() {
+        let mut v = VolumeMap::new();
+        v.insert(r"\Device\HarddiskVolume3", vec![1]);
+        v.insert_letter(r"\Device\HarddiskVolume3", "C:");
+        let mut d = Decoder::new(v, 10);
+        d.feed(
+            0,
+            RawEvent::NameCreate {
+                file_key: 1,
+                name: r"\Device\HarddiskVolume3\dir\g.bin".into(),
+            },
+            who,
+        );
+        let e = d.feed(0, io(IoKind::Read, 0, 1, 8), who).unwrap();
+        assert_eq!(e.file.as_deref(), Some(r"C:\dir\g.bin"));
+        assert_eq!(e.disk, 1);
     }
 
     #[test]

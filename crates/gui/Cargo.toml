@@ -1,0 +1,22 @@
+[package]
+name = "diskwatch-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "diskwatch-gui"
+path = "src/main.rs"
+
+[dependencies]
+diskwatch = { version = "0.1.0", path = "../cli" }
+diskwatch-core = { version = "0.1.0", path = "../core" }
+diskwatch-etw = { version = "0.1.0", path = "../etw" }
+diskwatch-pdh = { version = "0.1.0", path = "../pdh" }
+eframe = "0.31.1"
+egui_extras = "0.31.1"
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

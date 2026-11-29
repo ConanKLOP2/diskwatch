@@ -1,0 +1,48 @@
+//! `diskwatch-gui`: Resource Monitor style window with one panel per disk.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod elevate;
+mod i18n;
+mod model;
+mod source;
+
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    let demo = args.iter().any(|a| a == "--demo");
+    let side_by_side = args.iter().any(|a| a == "--side-by-side");
+    let monitor = args.iter().any(|a| a == "--monitor");
+    // `--open-window N` opens disk N in its own window at start (repeatable).
+    let open: Vec<u32> = args
+        .windows(2)
+        .filter(|w| w[0] == "--open-window")
+        .filter_map(|w| w[1].parse().ok())
+        .collect();
+    // `--lang en|vi|zh|ja` (default English).
+    let lang = args
+        .windows(2)
+        .find(|w| w[0] == "--lang")
+        .and_then(|w| i18n::Lang::parse(&w[1]))
+        .unwrap_or_default();
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("diskwatch")
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([640.0, 400.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "diskwatch",
+        options,
+        Box::new(move |cc| {
+            app::install_fonts(&cc.egui_ctx);
+            Ok(Box::new(app::App::new(
+                demo,
+                side_by_side,
+                monitor,
+                open.clone(),
+                lang,
+            )))
+        }),
+    )
+}
