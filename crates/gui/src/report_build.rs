@@ -1,0 +1,261 @@
+//! Converts the GUI snapshot into the shared `Report` used by the local anomaly rules, the
+//! preview and the AI analysis. Pure: no I/O, no clock.
+
+use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot};
+use diskwatch_core::report::{DiskReport, Report};
+
+/// Rows kept per disk, for processes and for files.
+pub const TOP_ROWS: usize = 20;
+
+/// True when process and file rows are real data.
+pub fn etw_available(state: &EtwState) -> bool {
+    matches!(state, EtwState::Running | EtwState::Demo)
+}
+
+/// The report of a snapshot. Process and file rows stay byte COUNTS over `window_secs` (the
+/// report documents the window), biggest total first, at most `TOP_ROWS` each.
+pub fn build_report(snap: &Snapshot, window_secs: u64) -> Report {
+    let etw = etw_available(&snap.etw);
+    Report {
+        window_secs,
+        disks: snap
+            .disks
+            .iter()
+            .map(|d| disk_report(d, snap.tables.get(&d.disk).filter(|_| etw)))
+            .collect(),
+        etw_available: etw,
+        lost_events: snap.lost_events,
+        unnamed_events: snap.unnamed_events,
+        unmapped_events: snap.unmapped_events,
+    }
+}
+
+fn disk_report(d: &DiskInfo, tables: Option<&DiskTables>) -> DiskReport {
+    let mut procs = tables.map(|t| t.procs.clone()).unwrap_or_default();
+    procs.sort_by(|a, b| {
+        b.counters
+            .bytes()
+            .cmp(&a.counters.bytes())
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    procs.truncate(TOP_ROWS);
+    let mut files = tables.map(|t| t.files.clone()).unwrap_or_default();
+    files.sort_by(|a, b| {
+        b.counters
+            .bytes()
+            .cmp(&a.counters.bytes())
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    files.truncate(TOP_ROWS);
+    DiskReport {
+        disk: d.disk,
+        label: d.label.clone(),
+        read_bps: d.read_bps,
+        write_bps: d.write_bps,
+        queue: d.queue,
+        latency_ms: d.latency_ms,
+        active_percent: d.active_percent,
+        free_bytes: d.space.map(|(free, _)| free),
+        total_bytes: d.space.map(|(_, total)| total),
+        history: d.history.clone(),
+        top_processes: procs,
+        top_files: files,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diskwatch_core::aggregate::{FileRow, ProcessRow};
+    use diskwatch_core::Counters;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn disk(n: u32) -> DiskInfo {
+        DiskInfo {
+            disk: n,
+            label: format!("{}:", (b'C' + n as u8) as char),
+            read_bps: 1.5,
+            write_bps: 2.5,
+            queue: 3.5,
+            latency_ms: 4.5,
+            active_percent: Some(55.5),
+            space: Some((100, 400)),
+            history: vec![(1.0, 2.0), (3.0, 4.0)],
+        }
+    }
+
+    fn proc_row(pid: u32, bytes: u64) -> ProcessRow {
+        ProcessRow {
+            pid,
+            process: Arc::from(format!("p{pid}.exe")),
+            counters: Counters {
+                read_bytes: bytes,
+                ..Counters::default()
+            },
+        }
+    }
+
+    fn file_row(path: &str, pid: u32, bytes: u64) -> FileRow {
+        FileRow {
+            path: Arc::from(path),
+            pid,
+            process: Arc::from("x.exe"),
+            counters: Counters {
+                write_bytes: bytes,
+                ..Counters::default()
+            },
+        }
+    }
+
+    fn snap(etw: EtwState, tables: HashMap<u32, DiskTables>) -> Snapshot {
+        Snapshot {
+            disks: vec![disk(0), disk(1)],
+            tables,
+            etw,
+            stats: String::new(),
+            lost_events: 7,
+            unnamed_events: 8,
+            unmapped_events: 9,
+        }
+    }
+
+    #[test]
+    fn converts_every_field() {
+        let mut tables = HashMap::new();
+        tables.insert(
+            0,
+            DiskTables {
+                procs: vec![proc_row(5, 10)],
+                files: vec![file_row("C:\\a", 5, 10)],
+            },
+        );
+        let r = build_report(&snap(EtwState::Running, tables), 30);
+        assert_eq!(r.window_secs, 30);
+        assert!(r.etw_available);
+        assert_eq!(
+            (r.lost_events, r.unnamed_events, r.unmapped_events),
+            (7, 8, 9)
+        );
+        assert_eq!(r.disks.len(), 2);
+        let d = &r.disks[0];
+        assert_eq!(d.disk, 0);
+        assert_eq!(d.label, "C:");
+        assert_eq!((d.read_bps, d.write_bps), (1.5, 2.5));
+        assert_eq!((d.queue, d.latency_ms), (3.5, 4.5));
+        assert_eq!(d.active_percent, Some(55.5));
+        assert_eq!((d.free_bytes, d.total_bytes), (Some(100), Some(400)));
+        assert_eq!(d.history, vec![(1.0, 2.0), (3.0, 4.0)]);
+        assert_eq!(d.top_processes.len(), 1);
+        assert_eq!(d.top_processes[0].counters.read_bytes, 10);
+        assert_eq!(d.top_files.len(), 1);
+        // a disk without tables has empty rows
+        assert!(r.disks[1].top_processes.is_empty());
+        assert!(r.disks[1].top_files.is_empty());
+    }
+
+    #[test]
+    fn keeps_twenty_biggest_rows_in_order() {
+        let procs: Vec<ProcessRow> = (0..30).map(|i| proc_row(i, u64::from(i) * 10)).collect();
+        let files: Vec<FileRow> = (0..30)
+            .map(|i| file_row(&format!("C:\\f{i:02}"), i, u64::from(i)))
+            .collect();
+        let mut tables = HashMap::new();
+        tables.insert(0, DiskTables { procs, files });
+        let r = build_report(&snap(EtwState::Demo, tables), 5);
+        let d = &r.disks[0];
+        assert_eq!(d.top_processes.len(), TOP_ROWS);
+        assert_eq!(d.top_files.len(), TOP_ROWS);
+        assert_eq!(d.top_processes[0].pid, 29);
+        assert_eq!(d.top_processes[TOP_ROWS - 1].pid, 10);
+        assert_eq!(d.top_files[0].pid, 29);
+        assert!(d
+            .top_files
+            .windows(2)
+            .all(|w| w[0].counters.bytes() >= w[1].counters.bytes()));
+    }
+
+    #[test]
+    fn ties_are_ordered_deterministically() {
+        let mut tables = HashMap::new();
+        tables.insert(
+            0,
+            DiskTables {
+                procs: vec![proc_row(9, 5), proc_row(2, 5)],
+                files: vec![file_row("C:\\b", 1, 5), file_row("C:\\a", 1, 5)],
+            },
+        );
+        let r = build_report(&snap(EtwState::Running, tables), 5);
+        assert_eq!(r.disks[0].top_processes[0].pid, 2);
+        assert_eq!(&*r.disks[0].top_files[0].path, "C:\\a");
+    }
+
+    #[test]
+    fn without_etw_rows_are_empty_even_if_tables_exist() {
+        for state in [EtwState::NeedsAdmin, EtwState::Failed("boom".to_string())] {
+            let mut tables = HashMap::new();
+            tables.insert(
+                0,
+                DiskTables {
+                    procs: vec![proc_row(1, 1)],
+                    files: vec![file_row("C:\\a", 1, 1)],
+                },
+            );
+            let r = build_report(&snap(state, tables), 5);
+            assert!(!r.etw_available);
+            assert!(r.disks[0].top_processes.is_empty());
+            assert!(r.disks[0].top_files.is_empty());
+        }
+    }
+
+    #[test]
+    fn etw_available_for_running_and_demo_only() {
+        assert!(etw_available(&EtwState::Running));
+        assert!(etw_available(&EtwState::Demo));
+        assert!(!etw_available(&EtwState::NeedsAdmin));
+        assert!(!etw_available(&EtwState::Failed(String::new())));
+    }
+
+    #[test]
+    fn odd_values_pass_through_and_empty_snapshot_is_fine() {
+        let mut s = snap(EtwState::Running, HashMap::new());
+        s.disks[0].space = None;
+        s.disks[0].active_percent = None;
+        s.disks[0].history.clear();
+        s.disks[0].read_bps = f64::NAN;
+        s.disks[0].label.clear();
+        let r = build_report(&s, 0);
+        assert_eq!(r.window_secs, 0);
+        let d = &r.disks[0];
+        assert_eq!((d.free_bytes, d.total_bytes), (None, None));
+        assert_eq!(d.active_percent, None);
+        assert!(d.history.is_empty());
+        assert!(d.read_bps.is_nan());
+        let e = build_report(
+            &Snapshot {
+                disks: Vec::new(),
+                ..snap(EtwState::Demo, HashMap::new())
+            },
+            5,
+        );
+        assert!(e.disks.is_empty());
+        assert!(e.etw_available);
+    }
+
+    #[test]
+    fn huge_counters_sort_without_overflow() {
+        let mut a = proc_row(1, u64::MAX);
+        a.counters.write_bytes = u64::MAX;
+        let mut tables = HashMap::new();
+        tables.insert(
+            0,
+            DiskTables {
+                procs: vec![proc_row(2, 5), a],
+                files: Vec::new(),
+            },
+        );
+        let r = build_report(&snap(EtwState::Running, tables), 5);
+        assert_eq!(r.disks[0].top_processes[0].pid, 1);
+    }
+}
