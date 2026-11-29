@@ -2,11 +2,28 @@
 //! (a service re-reading the same executable forever, a process that never stops writing) and
 //! turns it into alerts the user can act on. Pure: it only reads the `Aggregator` it is shown.
 //!
-//! STATUS: interface skeleton. The behaviour documented on each item is the contract the GUI,
-//! the CLI and the MCP server rely on; the watchdog work item fills in the bodies.
+//! Each completed second is read from the aggregator exactly once and folded into bounded
+//! per-series windows (sparse: only seconds with traffic are stored). Two rules run on them:
+//! `sustained_io` (a process keeps the disk busy) and `repeated_read` (a process re-reads the
+//! same file again and again). Alerts clear with hysteresis and can be snoozed or ignored.
 
-use crate::aggregate::Aggregator;
+use crate::aggregate::{Aggregator, Filter, SortBy, OTHER, UNKNOWN_FILE};
 use crate::report::Severity;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+/// Seconds that must be observed before anything is raised (also scaled by `window_secs / 5`).
+pub const MIN_WARMUP_SECS: u64 = 60;
+/// An alert clears after its metric stayed below `CLEAR_FRACTION` of the warning threshold for
+/// this many consecutive seconds.
+pub const CLEAR_SECS: u32 = 60;
+/// See `CLEAR_SECS`.
+pub const CLEAR_FRACTION: f64 = 0.7;
+/// `repeated_read` becomes Critical at this multiple of `repeat_read_bytes`.
+pub const CRITICAL_READ_MULTIPLE: u64 = 4;
+/// `observe` catches up at most this many missed seconds.
+pub const MAX_CATCHUP_SECS: u64 = 60;
+/// Rows read from the aggregator per disk and second.
+pub const TOP_ROWS: usize = 50;
 
 /// Gives a human label to a process, e.g. `svchost.exe` -> `camsvc` (the services it hosts).
 /// Implemented by the Windows layer; `NoLabels` is the neutral implementation.
@@ -94,19 +111,106 @@ pub struct Alert {
     pub last_seen_ms: u64,
 }
 
+/// (disk, image lower-case, label or file path)
+type SeriesKey = (u32, String, String);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum AlertId {
+    Sustained(SeriesKey),
+    Repeated(SeriesKey),
+}
+
+struct Series {
+    disk: u32,
+    image: String,
+    label: Option<String>,
+    path: Option<String>,
+    pid: u32,
+    /// (second, bytes, read bytes) for seconds with traffic only, oldest first.
+    entries: VecDeque<(u64, u64, u64)>,
+    total: u128,
+    read: u128,
+}
+
+impl Series {
+    fn new(disk: u32, image: &str, label: Option<String>, path: Option<String>, pid: u32) -> Self {
+        Self {
+            disk,
+            image: image.to_string(),
+            label,
+            path,
+            pid,
+            entries: VecDeque::new(),
+            total: 0,
+            read: 0,
+        }
+    }
+
+    fn push(&mut self, sec: u64, bytes: u64, read: u64) {
+        self.entries.push_back((sec, bytes, read));
+        self.total = self.total.saturating_add(u128::from(bytes));
+        self.read = self.read.saturating_add(u128::from(read));
+    }
+
+    fn evict(&mut self, cur: u64, window: u64) {
+        while let Some(&(sec, bytes, read)) = self.entries.front() {
+            if sec.saturating_add(window) > cur {
+                break;
+            }
+            self.entries.pop_front();
+            self.total = self.total.saturating_sub(u128::from(bytes));
+            self.read = self.read.saturating_sub(u128::from(read));
+        }
+    }
+}
+
+struct AlertState {
+    alert: Alert,
+    below: u32,
+}
+
+enum Verdict {
+    Hold(Box<Alert>),
+    Zone,
+    Below,
+}
+
 /// Watches the aggregator over time. Call `observe` about once per second.
 pub struct Watchdog {
     cfg: WatchConfig,
-    // internal state is added by the work item
+    last_sec: Option<u64>,
+    observed: u64,
+    now_ms: u64,
+    procs: HashMap<SeriesKey, Series>,
+    files: HashMap<SeriesKey, Series>,
+    alerts: HashMap<AlertId, AlertState>,
+    pending: BTreeSet<String>,
+    snoozed: HashMap<String, u64>,
+    ignored: HashSet<String>,
 }
 
 impl Watchdog {
     pub fn new(cfg: WatchConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            last_sec: None,
+            observed: 0,
+            now_ms: 0,
+            procs: HashMap::new(),
+            files: HashMap::new(),
+            alerts: HashMap::new(),
+            pending: BTreeSet::new(),
+            snoozed: HashMap::new(),
+            ignored: HashSet::new(),
+        }
     }
 
     pub fn config(&self) -> &WatchConfig {
         &self.cfg
+    }
+
+    fn window(&self) -> u64 {
+        self.cfg.window_secs.max(1)
     }
 
     /// Feed one tick. Reads the last second from `agg`, updates the long window and raises,
@@ -115,34 +219,1103 @@ impl Watchdog {
     /// a second is processed once, repeated calls within the same second do nothing.
     pub fn observe(
         &mut self,
-        _now_ms: u64,
-        _agg: &Aggregator,
-        _labeler: &dyn ProcessLabeler,
-        _file_size: &dyn Fn(&str) -> Option<u64>,
+        now_ms: u64,
+        agg: &Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_size: &dyn Fn(&str) -> Option<u64>,
     ) {
-        // TODO(watchdog work item)
+        self.now_ms = self.now_ms.max(now_ms);
+        self.snoozed.retain(|_, until| *until > self.now_ms);
+        let Some(target) = (now_ms / 1000).checked_sub(1) else {
+            return;
+        };
+        let start = match self.last_sec {
+            None => target,
+            Some(last) if target <= last => return,
+            Some(last) => last
+                .saturating_add(1)
+                .max(target.saturating_sub(MAX_CATCHUP_SECS - 1)),
+        };
+        for sec in start..=target {
+            self.last_sec = Some(sec);
+            self.observed = self.observed.saturating_add(1);
+            self.ingest(sec, agg, labeler);
+            self.evict_and_cap(sec);
+            self.evaluate(file_size);
+        }
+    }
+
+    fn ingest(&mut self, sec: u64, agg: &Aggregator, labeler: &dyn ProcessLabeler) {
+        let f = Filter::default();
+        let at_ms = sec.saturating_mul(1000);
+        for disk in agg.disks() {
+            // (bytes, read, pid of the heaviest row, its bytes, image, label)
+            type Acc = (u64, u64, u32, u64, String, Option<String>);
+            let mut procs: HashMap<SeriesKey, Acc> = HashMap::new();
+            for row in agg.top_processes(disk, at_ms, 1, SortBy::Bytes, TOP_ROWS, &f) {
+                let image: &str = &row.process;
+                let bytes = row.counters.bytes();
+                if image == OTHER || bytes == 0 {
+                    continue;
+                }
+                let lc = image.to_lowercase();
+                if self.ignored.contains(&lc) {
+                    continue;
+                }
+                let label = clean_label(labeler.label(row.pid, image));
+                let key = (disk, lc, label.clone().unwrap_or_default());
+                let e = procs
+                    .entry(key)
+                    .or_insert((0, 0, row.pid, 0, image.to_string(), label));
+                e.0 = e.0.saturating_add(bytes);
+                e.1 = e.1.saturating_add(row.counters.read_bytes);
+                if bytes > e.3 {
+                    e.2 = row.pid;
+                    e.3 = bytes;
+                    e.4 = image.to_string();
+                }
+            }
+            for (key, (bytes, read, pid, _, image, label)) in procs {
+                let s = self
+                    .procs
+                    .entry(key)
+                    .or_insert_with(|| Series::new(disk, &image, label.clone(), None, pid));
+                s.pid = pid;
+                s.image = image;
+                s.label = label;
+                s.push(sec, bytes, read);
+            }
+
+            let mut files: HashMap<SeriesKey, Acc> = HashMap::new();
+            for row in agg.top_files(disk, at_ms, 1, SortBy::Bytes, TOP_ROWS, &f) {
+                let image: &str = &row.process;
+                let read = row.counters.read_bytes;
+                if image == OTHER || &*row.path == UNKNOWN_FILE || &*row.path == OTHER || read == 0
+                {
+                    continue;
+                }
+                let lc = image.to_lowercase();
+                if self.ignored.contains(&lc) {
+                    continue;
+                }
+                let label = clean_label(labeler.label(row.pid, image));
+                let e = files.entry((disk, lc, row.path.to_string())).or_insert((
+                    0,
+                    0,
+                    row.pid,
+                    0,
+                    image.to_string(),
+                    label.clone(),
+                ));
+                e.1 = e.1.saturating_add(read);
+                if read > e.3 {
+                    e.2 = row.pid;
+                    e.3 = read;
+                    e.4 = image.to_string();
+                    e.5 = label;
+                }
+            }
+            for (key, (_, read, pid, _, image, label)) in files {
+                let path = key.2.clone();
+                let s = self
+                    .files
+                    .entry(key)
+                    .or_insert_with(|| Series::new(disk, &image, label.clone(), Some(path), pid));
+                s.pid = pid;
+                s.image = image;
+                s.label = label;
+                s.push(sec, read, read);
+            }
+        }
+    }
+
+    fn evict_and_cap(&mut self, sec: u64) {
+        let window = self.window();
+        let cap = self.cfg.max_series;
+        for map in [&mut self.procs, &mut self.files] {
+            for s in map.values_mut() {
+                s.evict(sec, window);
+            }
+            map.retain(|_, s| !s.entries.is_empty());
+            if map.len() > cap {
+                let mut order: Vec<(u128, SeriesKey)> =
+                    map.iter().map(|(k, s)| (s.total, k.clone())).collect();
+                order.sort();
+                let excess = map.len() - cap;
+                for (_, k) in order.into_iter().take(excess) {
+                    map.remove(&k);
+                }
+            }
+        }
+    }
+
+    fn evaluate(&mut self, file_size: &dyn Fn(&str) -> Option<u64>) {
+        let warm = MIN_WARMUP_SECS.max(self.window() / 5);
+        if self.observed < warm {
+            return;
+        }
+        let denom = self.observed.min(self.window()) as f64;
+        let now = self.now_ms;
+        let mut verdicts: Vec<(AlertId, Verdict)> = Vec::new();
+        for (key, s) in &self.procs {
+            verdicts.push((
+                AlertId::Sustained(key.clone()),
+                sustained_verdict(&self.cfg, s, denom, now),
+            ));
+        }
+        for (key, s) in &self.files {
+            verdicts.push((
+                AlertId::Repeated(key.clone()),
+                repeated_verdict(&self.cfg, s, denom, now, file_size),
+            ));
+        }
+        let seen: HashSet<AlertId> = verdicts.iter().map(|(id, _)| id.clone()).collect();
+        for id in self.alerts.keys() {
+            if !seen.contains(id) {
+                verdicts.push((id.clone(), Verdict::Below));
+            }
+        }
+        for (id, verdict) in verdicts {
+            self.apply(id, verdict, now);
+        }
+    }
+
+    fn apply(&mut self, id: AlertId, verdict: Verdict, now: u64) {
+        match verdict {
+            Verdict::Hold(new) => match self.alerts.get_mut(&id) {
+                Some(st) => {
+                    st.below = 0;
+                    let escalated = new.severity > st.alert.severity;
+                    let (key, first) = (st.alert.key.clone(), st.alert.first_seen_ms);
+                    st.alert = *new;
+                    st.alert.key = key;
+                    st.alert.first_seen_ms = first;
+                    st.alert.last_seen_ms = now;
+                    if escalated {
+                        self.pending.insert(st.alert.key.clone());
+                    }
+                }
+                None => {
+                    let mut alert = *new;
+                    alert.first_seen_ms = now;
+                    alert.last_seen_ms = now;
+                    self.pending.insert(alert.key.clone());
+                    self.alerts.insert(id, AlertState { alert, below: 0 });
+                }
+            },
+            Verdict::Zone => {
+                if let Some(st) = self.alerts.get_mut(&id) {
+                    st.below = 0;
+                }
+            }
+            Verdict::Below => {
+                if let Some(st) = self.alerts.get_mut(&id) {
+                    st.below = st.below.saturating_add(1);
+                    if st.below >= CLEAR_SECS {
+                        self.alerts.remove(&id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn visible(&self, key: &str) -> bool {
+        self.snoozed
+            .get(key)
+            .is_none_or(|until| *until <= self.now_ms)
+    }
+
+    fn sorted(mut v: Vec<Alert>) -> Vec<Alert> {
+        v.sort_by(|a, b| {
+            b.severity
+                .cmp(&a.severity)
+                .then(a.first_seen_ms.cmp(&b.first_seen_ms))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        v
     }
 
     /// Currently active alerts: critical first, then by how long they have lasted (longest
     /// first), then by key. Dismissed (snoozed) alerts are not returned.
     pub fn alerts(&self) -> Vec<Alert> {
-        Vec::new() // TODO(watchdog work item)
+        Self::sorted(
+            self.alerts
+                .values()
+                .filter(|st| self.visible(&st.alert.key))
+                .map(|st| st.alert.clone())
+                .collect(),
+        )
     }
 
     /// Alerts raised since the previous call (new keys only, or an alert that escalated to a
     /// higher severity). Used to notify the user exactly once per event.
     pub fn take_new(&mut self) -> Vec<Alert> {
-        Vec::new() // TODO(watchdog work item)
+        let pending = std::mem::take(&mut self.pending);
+        Self::sorted(
+            self.alerts
+                .values()
+                .filter(|st| pending.contains(&st.alert.key) && self.visible(&st.alert.key))
+                .map(|st| st.alert.clone())
+                .collect(),
+        )
     }
 
     /// The user dismissed this alert: hide it for `snooze_secs`. Unknown keys are ignored.
-    pub fn dismiss(&mut self, _key: &str, _now_ms: u64) {
-        // TODO(watchdog work item)
+    pub fn dismiss(&mut self, key: &str, now_ms: u64) {
+        if !self.alerts.values().any(|st| st.alert.key == key) {
+            return;
+        }
+        self.now_ms = self.now_ms.max(now_ms);
+        let until = now_ms.saturating_add(self.cfg.snooze_secs.saturating_mul(1000));
+        self.snoozed.insert(key.to_string(), until);
+        self.pending.remove(key);
     }
 
     /// Never alert about this process image name again (case-insensitive), e.g. a backup tool
     /// the user knows is heavy. Kept in memory only.
-    pub fn ignore_process(&mut self, _image: &str) {
-        // TODO(watchdog work item)
+    pub fn ignore_process(&mut self, image: &str) {
+        let lc = image.to_lowercase();
+        self.procs.retain(|k, _| k.1 != lc);
+        self.files.retain(|k, _| k.1 != lc);
+        let gone: Vec<AlertId> = self
+            .alerts
+            .keys()
+            .filter(|id| match id {
+                AlertId::Sustained(k) | AlertId::Repeated(k) => k.1 == lc,
+            })
+            .cloned()
+            .collect();
+        for id in gone {
+            if let Some(st) = self.alerts.remove(&id) {
+                self.pending.remove(&st.alert.key);
+            }
+        }
+        self.ignored.insert(lc);
+    }
+}
+
+/// Labels come from the OS: drop control characters and empty strings before showing them.
+fn clean_label(label: Option<String>) -> Option<String> {
+    let l: String = label?
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let l = l.trim().to_string();
+    if l.is_empty() {
+        None
+    } else {
+        Some(l)
+    }
+}
+
+/// A single service name that is safe to put in a `Restart-Service` command.
+fn is_safe_service_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn suggestion(code: &str, image: &str, label: Option<&str>) -> String {
+    if image.eq_ignore_ascii_case("svchost.exe") {
+        if let Some(name) = label.filter(|l| is_safe_service_name(l)) {
+            return format!(
+                "Restart the service from an elevated PowerShell: Restart-Service {name}"
+            );
+        }
+    }
+    if code == "repeated_read" {
+        format!(
+            "{image} keeps reading the same file; if this continues, restart or update {image}."
+        )
+    } else {
+        format!(
+            "Check what {image} is doing (Task Manager / Resource Monitor) and close or update it if it is not needed."
+        )
+    }
+}
+
+fn who(image: &str, label: Option<&str>) -> String {
+    match label {
+        Some(l) => format!("{image} ({l})"),
+        None => image.to_string(),
+    }
+}
+
+fn is_multi(label: Option<&str>) -> bool {
+    label.is_some_and(|l| l.contains(',') || l.contains(' '))
+}
+
+fn fmt_bytes(b: f64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = if b.is_finite() && b > 0.0 { b } else { 0.0 };
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{v:.0} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+fn rate_text(bps: f64) -> String {
+    format!("{}/s", fmt_bytes(bps))
+}
+
+fn last_phrase(secs: f64) -> String {
+    // The value is a small non-negative number of seconds; the cast saturates.
+    let s = secs.max(0.0).round() as u64;
+    if s < 60 {
+        format!("the last {s} seconds")
+    } else {
+        let m = s.saturating_add(30) / 60;
+        if m == 1 {
+            "the last minute".to_string()
+        } else {
+            format!("the last {m} minutes")
+        }
+    }
+}
+
+fn tier(value: f64, warn: f64, crit: f64) -> Option<Severity> {
+    // NaN fails every comparison and yields `None`.
+    if value >= crit {
+        Some(Severity::Critical)
+    } else if value >= warn {
+        Some(Severity::Warning)
+    } else {
+        None
+    }
+}
+
+fn sustained_verdict(cfg: &WatchConfig, s: &Series, denom: f64, now: u64) -> Verdict {
+    let avg = s.total as f64 / denom;
+    let frac = (s.entries.len() as f64 / denom).min(1.0);
+    let active_ok = frac >= cfg.min_active_fraction - 1e-9;
+    let sev = if active_ok && !s.entries.is_empty() {
+        tier(avg, cfg.sustained_warn_bps, cfg.sustained_crit_bps)
+    } else {
+        None
+    };
+    let Some(severity) = sev else {
+        return if avg < CLEAR_FRACTION * cfg.sustained_warn_bps {
+            Verdict::Below
+        } else {
+            Verdict::Zone
+        };
+    };
+    let label = s.label.as_deref();
+    let lc = s.image.to_lowercase();
+    let mut key = format!("sustained_io:{}:{lc}", s.disk);
+    if let Some(l) = label {
+        key.push(':');
+        key.push_str(l);
+    }
+    let read = s.read as f64 / denom;
+    let write = s.total.saturating_sub(s.read) as f64 / denom;
+    let mut detail = format!(
+        "{} on average over {} ({} read, {} write), active {:.0}% of the time.",
+        rate_text(avg),
+        last_phrase(denom),
+        rate_text(read),
+        rate_text(write),
+        frac * 100.0
+    );
+    if is_multi(label) {
+        detail = format!("Hosted services: {}. {detail}", label.unwrap_or_default());
+    }
+    Verdict::Hold(Box::new(Alert {
+        key,
+        severity,
+        code: "sustained_io",
+        disk: s.disk,
+        process: s.image.clone(),
+        pid: s.pid,
+        label: s.label.clone(),
+        file: None,
+        title: format!("{} keeps using Disk {}", who(&s.image, label), s.disk),
+        detail,
+        suggestion: Some(suggestion("sustained_io", &s.image, label)),
+        first_seen_ms: now,
+        last_seen_ms: now,
+    }))
+}
+
+fn repeated_verdict(
+    cfg: &WatchConfig,
+    s: &Series,
+    denom: f64,
+    now: u64,
+    file_size: &dyn Fn(&str) -> Option<u64>,
+) -> Verdict {
+    let read = u64::try_from(s.read).unwrap_or(u64::MAX);
+    let below = (s.read as f64) < CLEAR_FRACTION * cfg.repeat_read_bytes as f64;
+    let (Some(path), true) = (s.path.as_deref(), read >= cfg.repeat_read_bytes) else {
+        return if below { Verdict::Below } else { Verdict::Zone };
+    };
+    let size = file_size(path).filter(|sz| *sz > 0);
+    let ratio_ok = size.is_none_or(|sz| read as f64 >= cfg.repeat_read_ratio * sz as f64);
+    if !ratio_ok {
+        return Verdict::Zone;
+    }
+    let severity = if read >= cfg.repeat_read_bytes.saturating_mul(CRITICAL_READ_MULTIPLE) {
+        Severity::Critical
+    } else {
+        Severity::Warning
+    };
+    let label = s.label.as_deref();
+    let lc = s.image.to_lowercase();
+    let mut key = format!("repeated_read:{}:{lc}", s.disk);
+    if let Some(l) = label {
+        key.push(':');
+        key.push_str(l);
+    }
+    key.push(':');
+    key.push_str(path);
+    let mut who_text = match label {
+        Some(l) => format!("{} ({l}, pid {})", s.image, s.pid),
+        None => format!("{} (pid {})", s.image, s.pid),
+    };
+    if is_multi(label) {
+        who_text.push_str(", hosting several services");
+    }
+    let mut detail = format!(
+        "{who_text} read {path} {} in {}",
+        fmt_bytes(read as f64),
+        last_phrase(denom)
+    );
+    if let Some(sz) = size {
+        detail.push_str(&format!(
+            " (about {:.0} times the file size of {})",
+            read as f64 / sz as f64,
+            fmt_bytes(sz as f64)
+        ));
+    }
+    detail.push('.');
+    let base = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    Verdict::Hold(Box::new(Alert {
+        key,
+        severity,
+        code: "repeated_read",
+        disk: s.disk,
+        process: s.image.clone(),
+        pid: s.pid,
+        label: s.label.clone(),
+        file: Some(path.to_string()),
+        title: format!("{} keeps re-reading {base}", who(&s.image, label)),
+        detail,
+        suggestion: Some(suggestion("repeated_read", &s.image, label)),
+        first_seen_ms: now,
+        last_seen_ms: now,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aggregate::Config;
+    use crate::model::{IoEvent, IoKind};
+    use std::sync::Arc;
+
+    const MIB: u64 = 1024 * 1024;
+    const START_SEC: u64 = 1000;
+
+    struct Labels(Vec<(u32, &'static str)>);
+    impl ProcessLabeler for Labels {
+        fn label(&self, pid: u32, _image: &str) -> Option<String> {
+            self.0
+                .iter()
+                .find(|(p, _)| *p == pid)
+                .map(|(_, l)| l.to_string())
+        }
+    }
+
+    fn ev(
+        disk: u32,
+        pid: u32,
+        proc_: &str,
+        file: Option<&str>,
+        kind: IoKind,
+        bytes: u64,
+    ) -> IoEvent {
+        IoEvent {
+            ts_ms: 0,
+            disk,
+            pid,
+            process: Arc::from(proc_),
+            file: file.map(Arc::from),
+            kind,
+            bytes,
+            latency_us: None,
+        }
+    }
+
+    fn wr(pid: u32, proc_: &str, bytes: u64) -> IoEvent {
+        ev(0, pid, proc_, None, IoKind::Write, bytes)
+    }
+
+    fn rd(pid: u32, proc_: &str, file: &str, bytes: u64) -> IoEvent {
+        ev(0, pid, proc_, Some(file), IoKind::Read, bytes)
+    }
+
+    struct Rig {
+        agg: Aggregator,
+        wd: Watchdog,
+        sec: u64,
+        labels: Labels,
+        size: Option<u64>,
+    }
+
+    impl Rig {
+        fn new(cfg: WatchConfig) -> Self {
+            Self {
+                agg: Aggregator::new(Config::default()),
+                wd: Watchdog::new(cfg),
+                sec: START_SEC,
+                labels: Labels(Vec::new()),
+                size: None,
+            }
+        }
+
+        fn now(&self) -> u64 {
+            self.sec * 1000 + 5
+        }
+
+        fn record(&mut self, evs: &[IoEvent]) {
+            for e in evs {
+                let mut e = e.clone();
+                e.ts_ms = self.sec * 1000 + 10;
+                self.agg.record(&e);
+            }
+        }
+
+        fn observe_now(&mut self) {
+            let size = self.size;
+            let now = self.now();
+            self.wd
+                .observe(now, &self.agg, &self.labels, &move |_| size);
+        }
+
+        /// Record one second of events, then let the clock pass into the next second.
+        fn tick(&mut self, evs: &[IoEvent]) {
+            self.record(evs);
+            self.sec += 1;
+            self.observe_now();
+        }
+
+        fn run(&mut self, n: u64, evs: &[IoEvent]) {
+            for _ in 0..n {
+                self.tick(evs);
+            }
+        }
+    }
+
+    fn cfg60() -> WatchConfig {
+        WatchConfig {
+            window_secs: 60,
+            ..WatchConfig::default()
+        }
+    }
+
+    #[test]
+    fn warmup_boundary() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.run(59, &[wr(10, "a.exe", 3 * MIB)]);
+        assert!(r.wd.alerts().is_empty());
+        r.tick(&[wr(10, "a.exe", 3 * MIB)]);
+        let a = r.wd.alerts();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].severity, Severity::Warning);
+        assert_eq!(a[0].code, "sustained_io");
+    }
+
+    #[test]
+    fn warmup_scales_with_window() {
+        let mut r = Rig::new(WatchConfig {
+            window_secs: 600,
+            ..WatchConfig::default()
+        });
+        r.run(119, &[wr(10, "a.exe", 3 * MIB)]);
+        assert!(r.wd.alerts().is_empty());
+        r.tick(&[wr(10, "a.exe", 3 * MIB)]);
+        assert_eq!(r.wd.alerts().len(), 1);
+    }
+
+    #[test]
+    fn sustained_thresholds() {
+        let sev = |bytes: u64| {
+            let mut r = Rig::new(WatchConfig::default());
+            r.run(60, &[wr(10, "a.exe", bytes)]);
+            r.wd.alerts().first().map(|a| a.severity)
+        };
+        assert_eq!(sev(2 * MIB - 1), None);
+        assert_eq!(sev(2 * MIB), Some(Severity::Warning));
+        assert_eq!(sev(20 * MIB - 1), Some(Severity::Warning));
+        assert_eq!(sev(20 * MIB), Some(Severity::Critical));
+    }
+
+    #[test]
+    fn burst_is_not_sustained() {
+        // 40 busy seconds of 60 is 67 % active: huge average, still no alert.
+        let mut r = Rig::new(WatchConfig::default());
+        r.run(40, &[wr(10, "a.exe", 60 * MIB)]);
+        r.run(20, &[]);
+        assert!(r.wd.alerts().is_empty());
+    }
+
+    #[test]
+    fn active_fraction_boundary() {
+        let run = |busy: u64| {
+            let mut r = Rig::new(WatchConfig::default());
+            r.run(60 - busy, &[]);
+            r.run(busy, &[wr(10, "a.exe", 10 * MIB)]);
+            r.wd.alerts().len()
+        };
+        assert_eq!(run(47), 0);
+        assert_eq!(run(48), 1);
+    }
+
+    fn small_read_cfg() -> WatchConfig {
+        WatchConfig {
+            repeat_read_bytes: 60_000,
+            ..WatchConfig::default()
+        }
+    }
+
+    fn repeated(per_sec: u64, size: Option<u64>) -> Option<Alert> {
+        let mut r = Rig::new(small_read_cfg());
+        r.size = size;
+        r.run(60, &[rd(10, "a.exe", "C:\\x\\f.dat", per_sec)]);
+        r.wd.alerts()
+            .into_iter()
+            .find(|a| a.code == "repeated_read")
+    }
+
+    #[test]
+    fn repeated_read_threshold_and_severity() {
+        assert!(repeated(999, None).is_none());
+        assert_eq!(repeated(1000, None).unwrap().severity, Severity::Warning);
+        assert_eq!(repeated(3999, None).unwrap().severity, Severity::Warning);
+        assert_eq!(repeated(4000, None).unwrap().severity, Severity::Critical);
+    }
+
+    #[test]
+    fn repeated_read_ratio_boundary() {
+        // 60_000 bytes read; ratio 10 => alert only when the file is at most 6_000 bytes.
+        assert!(repeated(1000, Some(6001)).is_none());
+        assert!(repeated(1000, Some(6000)).is_some());
+        // A zero size counts as unknown.
+        assert!(repeated(1000, Some(0)).is_some());
+    }
+
+    #[test]
+    fn repeated_read_detail_and_label() {
+        let mut r = Rig::new(small_read_cfg());
+        r.labels = Labels(vec![(4360, "camsvc")]);
+        r.size = Some(1000);
+        r.run(
+            60,
+            &[rd(
+                4360,
+                "svchost.exe",
+                "C:\\Program Files\\W\\warp-svc.exe",
+                1000,
+            )],
+        );
+        let a =
+            r.wd.alerts()
+                .into_iter()
+                .find(|a| a.code == "repeated_read")
+                .unwrap();
+        assert_eq!(
+            a.key,
+            "repeated_read:0:svchost.exe:camsvc:C:\\Program Files\\W\\warp-svc.exe"
+        );
+        assert_eq!(
+            a.title,
+            "svchost.exe (camsvc) keeps re-reading warp-svc.exe"
+        );
+        assert!(a
+            .detail
+            .starts_with("svchost.exe (camsvc, pid 4360) read C:\\Program Files\\W\\warp-svc.exe 58.6 KiB in the last minute"));
+        assert!(a
+            .detail
+            .contains("(about 60 times the file size of 1000 B)"));
+        assert_eq!(
+            a.file.as_deref(),
+            Some("C:\\Program Files\\W\\warp-svc.exe")
+        );
+        assert_eq!(
+            a.suggestion.as_deref(),
+            Some("Restart the service from an elevated PowerShell: Restart-Service camsvc")
+        );
+    }
+
+    #[test]
+    fn sustained_label_in_key_and_title() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.labels = Labels(vec![(4360, "camsvc")]);
+        r.run(60, &[wr(4360, "svchost.exe", 5 * MIB)]);
+        let a = r.wd.alerts().remove(0);
+        assert_eq!(a.key, "sustained_io:0:svchost.exe:camsvc");
+        assert_eq!(a.title, "svchost.exe (camsvc) keeps using Disk 0");
+        assert_eq!(a.label.as_deref(), Some("camsvc"));
+        assert!(a.detail.contains("5.0 MiB/s"));
+        assert!(a.detail.contains("100%"));
+        assert!(a.detail.contains("the last minute"));
+        assert!(a.detail.contains("write"));
+    }
+
+    #[test]
+    fn multi_service_label_names_services_without_command() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.labels = Labels(vec![(4, "camsvc, Dhcp")]);
+        r.run(60, &[wr(4, "svchost.exe", 5 * MIB)]);
+        let a = r.wd.alerts().remove(0);
+        assert!(a.detail.contains("camsvc, Dhcp"));
+        assert!(!a.suggestion.unwrap().contains("Restart-Service"));
+    }
+
+    #[test]
+    fn pid_change_keeps_alert() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.run(30, &[wr(10, "a.exe", 5 * MIB)]);
+        r.run(30, &[wr(11, "a.exe", 5 * MIB)]);
+        let a = r.wd.alerts();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].pid, 11);
+        assert_eq!(r.wd.take_new().len(), 1);
+    }
+
+    #[test]
+    fn image_name_is_case_insensitive() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.run(30, &[wr(10, "A.EXE", 5 * MIB)]);
+        r.run(30, &[wr(10, "a.exe", 5 * MIB)]);
+        assert_eq!(r.wd.alerts().len(), 1);
+    }
+
+    #[test]
+    fn clear_needs_sixty_seconds_below() {
+        let mut r = Rig::new(cfg60());
+        r.run(60, &[wr(10, "a.exe", 5 * MIB)]);
+        assert_eq!(r.wd.alerts().len(), 1);
+        // The average (5 MiB/s * (60 - k) / 60) first drops below 70 % of the warning rate
+        // (1.4 MiB/s) after k = 44 quiet seconds, so 59 s below is k = 102.
+        r.run(102, &[]);
+        assert_eq!(r.wd.alerts().len(), 1, "59 s below 70 % must not clear");
+        r.tick(&[]);
+        assert!(r.wd.alerts().is_empty(), "60 s below 70 % clears");
+        // And it can be raised again as a new alert.
+        r.run(60, &[wr(10, "a.exe", 5 * MIB)]);
+        assert_eq!(r.wd.alerts().len(), 1);
+        assert!(!r.wd.take_new().is_empty());
+    }
+
+    #[test]
+    fn hysteresis_zone_resets_the_clear_counter() {
+        let mut r = Rig::new(cfg60());
+        r.run(60, &[wr(10, "a.exe", 5 * MIB)]);
+        // 30 s below 70 %, then 20 busy seconds bring the average back to 70..100 %.
+        r.run(43 + 30, &[]);
+        r.run(20, &[wr(10, "a.exe", 5 * MIB)]);
+        // Without the reset the alert would clear well before this; with it, 59 s below
+        // are needed again, counted from the moment the average fell below 70 % a second time.
+        r.run(102, &[]);
+        assert_eq!(r.wd.alerts().len(), 1);
+        r.tick(&[]);
+        assert!(r.wd.alerts().is_empty());
+    }
+
+    #[test]
+    fn last_seen_updates_while_condition_holds() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.run(60, &[wr(10, "a.exe", 5 * MIB)]);
+        let first = r.wd.alerts().remove(0);
+        r.run(10, &[wr(10, "a.exe", 5 * MIB)]);
+        let later = r.wd.alerts().remove(0);
+        assert_eq!(later.first_seen_ms, first.first_seen_ms);
+        assert_eq!(later.last_seen_ms, first.last_seen_ms + 10_000);
+    }
+
+    #[test]
+    fn escalation_reported_once_and_ordering() {
+        let mut r = Rig::new(cfg60());
+        r.run(60, &[wr(10, "a.exe", 3 * MIB)]);
+        let n = r.wd.take_new();
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].severity, Severity::Warning);
+        assert!(r.wd.take_new().is_empty());
+        let first_seen = r.wd.alerts()[0].first_seen_ms;
+        r.run(40, &[wr(10, "a.exe", 30 * MIB)]);
+        let n = r.wd.take_new();
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].severity, Severity::Critical);
+        assert_eq!(n[0].first_seen_ms, first_seen);
+        assert!(r.wd.take_new().is_empty());
+        assert_eq!(r.wd.alerts().len(), 1);
+    }
+
+    #[test]
+    fn de_escalation_lowers_severity_without_new_notification() {
+        let mut r = Rig::new(cfg60());
+        r.run(60, &[wr(10, "a.exe", 30 * MIB)]);
+        assert_eq!(r.wd.take_new()[0].severity, Severity::Critical);
+        r.run(40, &[wr(10, "a.exe", 3 * MIB)]);
+        let a = r.wd.alerts();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].severity, Severity::Warning);
+        assert!(r.wd.take_new().is_empty());
+    }
+
+    #[test]
+    fn critical_sorts_first_then_oldest() {
+        let mut r = Rig::new(cfg60());
+        r.run(
+            60,
+            &[
+                wr(10, "a.exe", 3 * MIB),
+                wr(11, "b.exe", 30 * MIB),
+                wr(12, "c.exe", 3 * MIB),
+            ],
+        );
+        let keys: Vec<String> = r.wd.alerts().into_iter().map(|a| a.key).collect();
+        assert_eq!(
+            keys,
+            [
+                "sustained_io:0:b.exe",
+                "sustained_io:0:a.exe",
+                "sustained_io:0:c.exe"
+            ]
+        );
+    }
+
+    #[test]
+    fn dedupe_one_alert_not_one_per_second() {
+        let mut r = Rig::new(WatchConfig::default());
+        let mut total_new = 0;
+        for _ in 0..180 {
+            r.tick(&[wr(10, "a.exe", 5 * MIB)]);
+            total_new += r.wd.take_new().len();
+        }
+        assert_eq!(total_new, 1);
+        assert_eq!(r.wd.alerts().len(), 1);
+    }
+
+    #[test]
+    fn dismiss_snooze_and_expiry() {
+        let cfg = WatchConfig {
+            snooze_secs: 100,
+            ..WatchConfig::default()
+        };
+        let mut r = Rig::new(cfg);
+        r.run(60, &[wr(10, "a.exe", 5 * MIB)]);
+        let key = r.wd.alerts()[0].key.clone();
+        r.wd.dismiss("nope", r.now());
+        assert_eq!(r.wd.alerts().len(), 1, "unknown key is ignored");
+        r.wd.dismiss(&key, r.now());
+        assert!(r.wd.alerts().is_empty());
+        assert!(r.wd.take_new().is_empty());
+        r.run(98, &[wr(10, "a.exe", 5 * MIB)]);
+        assert!(r.wd.alerts().is_empty(), "still snoozed");
+        r.run(3, &[wr(10, "a.exe", 5 * MIB)]);
+        assert_eq!(r.wd.alerts().len(), 1, "snooze expired");
+    }
+
+    #[test]
+    fn dismissed_alert_stays_hidden_when_it_reraises_inside_the_snooze() {
+        let mut r = Rig::new(cfg60());
+        r.run(60, &[wr(10, "a.exe", 3 * MIB)]);
+        let key = r.wd.alerts()[0].key.clone();
+        r.wd.dismiss(&key, r.now());
+        r.run(32 + 60, &[]);
+        r.run(60, &[wr(10, "a.exe", 3 * MIB)]);
+        assert!(r.wd.alerts().is_empty());
+        assert!(r.wd.take_new().is_empty());
+    }
+
+    #[test]
+    fn ignore_process_removes_and_prevents() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.run(
+            60,
+            &[wr(10, "Backup.exe", 5 * MIB), wr(11, "other.exe", 5 * MIB)],
+        );
+        assert_eq!(r.wd.alerts().len(), 2);
+        r.wd.ignore_process("bACKUP.EXE");
+        let a = r.wd.alerts();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].process, "other.exe");
+        r.run(
+            120,
+            &[wr(10, "Backup.exe", 50 * MIB), wr(11, "other.exe", 5 * MIB)],
+        );
+        assert_eq!(r.wd.alerts().len(), 1);
+        assert!(r.wd.take_new().iter().all(|a| a.process == "other.exe"));
+    }
+
+    #[test]
+    fn same_second_is_processed_once_and_older_clock_ignored() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.record(&[wr(10, "a.exe", MIB)]);
+        r.sec += 1;
+        r.observe_now();
+        r.observe_now();
+        r.wd.observe(r.now() + 400, &r.agg, &NoLabels, &|_| None);
+        assert_eq!(r.wd.observed, 1);
+        r.wd.observe(r.now() - 5000, &r.agg, &NoLabels, &|_| None);
+        assert_eq!(r.wd.observed, 1);
+        // The window holds the second exactly once.
+        assert_eq!(r.wd.procs.values().next().unwrap().total, u128::from(MIB));
+        r.wd.observe(0, &r.agg, &NoLabels, &|_| None);
+        assert_eq!(r.wd.observed, 1);
+    }
+
+    #[test]
+    fn catches_up_second_by_second_at_most_sixty() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.tick(&[]);
+        // 100 seconds pass without a call.
+        for _ in 0..100 {
+            r.record(&[wr(10, "a.exe", 5 * MIB)]);
+            r.sec += 1;
+        }
+        r.observe_now();
+        assert_eq!(r.wd.observed, 1 + 60);
+        assert_eq!(r.wd.procs.values().next().unwrap().entries.len(), 60);
+        assert_eq!(r.wd.alerts().len(), 1);
+    }
+
+    #[test]
+    fn series_are_bounded_and_the_heaviest_survive() {
+        let cfg = WatchConfig {
+            max_series: 20,
+            ..WatchConfig::default()
+        };
+        let mut r = Rig::new(cfg);
+        for t in 0..100u64 {
+            let mut evs = vec![rd(1, "heavy.exe", "C:\\heavy.dat", 10_000)];
+            for i in 0..40u64 {
+                let n = t * 40 + i;
+                evs.push(rd(
+                    u32::try_from(n).unwrap(),
+                    &format!("p{n}.exe"),
+                    &format!("C:\\f{n}.dat"),
+                    1,
+                ));
+            }
+            r.tick(&evs);
+            assert!(r.wd.procs.len() <= 20);
+            assert!(r.wd.files.len() <= 20);
+        }
+        assert!(r.wd.procs.keys().any(|k| k.1 == "heavy.exe"));
+        assert!(r.wd.files.keys().any(|k| k.1 == "heavy.exe"));
+    }
+
+    #[test]
+    fn idle_series_are_dropped_after_a_window() {
+        let mut r = Rig::new(cfg60());
+        r.run(5, &[wr(10, "a.exe", MIB)]);
+        r.run(60, &[]);
+        assert!(r.wd.procs.is_empty());
+        assert!(r.wd.files.is_empty());
+    }
+
+    #[test]
+    fn suggestion_is_validated() {
+        for bad in [
+            "bad name", "a;b", "a&b", "a\"b", "a'b", "séc", "a,b", "", "a|b", "$(x)", "a`b",
+        ] {
+            let s = suggestion("sustained_io", "svchost.exe", Some(bad));
+            assert!(!s.contains("Restart-Service"), "{bad:?} -> {s}");
+        }
+        assert_eq!(
+            suggestion("sustained_io", "svchost.exe", Some("Cap-Acc_Mgr.1")),
+            "Restart the service from an elevated PowerShell: Restart-Service Cap-Acc_Mgr.1"
+        );
+        assert!(
+            !suggestion("sustained_io", "chrome.exe", Some("camsvc")).contains("Restart-Service")
+        );
+        assert!(suggestion("sustained_io", "chrome.exe", None)
+            .starts_with("Check what chrome.exe is doing"));
+        assert!(
+            suggestion("repeated_read", "chrome.exe", None).contains("keeps reading the same file")
+        );
+    }
+
+    #[test]
+    fn hostile_label_never_yields_a_command() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.labels = Labels(vec![(4, "x; calc.exe\n& y")]);
+        r.run(60, &[wr(4, "svchost.exe", 5 * MIB)]);
+        let a = r.wd.alerts().remove(0);
+        assert!(!a.suggestion.unwrap().contains("Restart-Service"));
+        assert!(!a.title.contains('\n'));
+    }
+
+    #[test]
+    fn extreme_numbers_do_not_panic() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.run(
+            70,
+            &[
+                wr(10, "a.exe", u64::MAX),
+                wr(10, "a.exe", u64::MAX),
+                rd(10, "a.exe", "C:\\f", u64::MAX),
+                rd(11, "b.exe", "C:\\g", u64::MAX),
+            ],
+        );
+        assert!(r
+            .wd
+            .alerts()
+            .iter()
+            .any(|a| a.severity == Severity::Critical));
+        assert!(!r.wd.alerts()[0].detail.is_empty());
+    }
+
+    #[test]
+    fn nan_and_degenerate_config_never_panics() {
+        let cfg = WatchConfig {
+            window_secs: 0,
+            sustained_warn_bps: f64::NAN,
+            sustained_crit_bps: f64::NAN,
+            min_active_fraction: f64::NAN,
+            repeat_read_bytes: 0,
+            repeat_read_ratio: f64::NAN,
+            snooze_secs: u64::MAX,
+            max_series: 0,
+        };
+        let mut r = Rig::new(cfg);
+        r.size = Some(5);
+        r.run(80, &[wr(10, "a.exe", MIB), rd(10, "a.exe", "C:\\f", MIB)]);
+        let _ = r.wd.alerts();
+        let _ = r.wd.take_new();
+        r.wd.dismiss("x", u64::MAX);
+        let infinite = WatchConfig {
+            sustained_warn_bps: f64::INFINITY,
+            sustained_crit_bps: f64::NEG_INFINITY,
+            repeat_read_ratio: f64::INFINITY,
+            ..WatchConfig::default()
+        };
+        let mut r = Rig::new(infinite);
+        r.size = Some(1);
+        r.run(
+            70,
+            &[wr(10, "a.exe", MIB), rd(10, "a.exe", "C:\\f", 300 * MIB)],
+        );
+        let _ = r.wd.alerts();
+    }
+
+    #[test]
+    fn clock_before_one_second_is_harmless() {
+        let agg = Aggregator::new(Config::default());
+        let mut wd = Watchdog::new(WatchConfig::default());
+        wd.observe(0, &agg, &NoLabels, &|_| None);
+        wd.observe(999, &agg, &NoLabels, &|_| None);
+        assert_eq!(wd.observed, 0);
+        assert!(wd.alerts().is_empty());
     }
 }
