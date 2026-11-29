@@ -75,6 +75,8 @@ pub trait AlertEngine {
     );
     fn alerts(&self) -> Vec<Alert>;
     fn take_new(&mut self) -> Vec<Alert>;
+    fn dismiss(&mut self, key: &str, now_ms: u64);
+    fn ignore_process(&mut self, image: &str);
 }
 
 impl AlertEngine for Watchdog {
@@ -93,10 +95,16 @@ impl AlertEngine for Watchdog {
     fn take_new(&mut self) -> Vec<Alert> {
         Watchdog::take_new(self)
     }
+    fn dismiss(&mut self, key: &str, now_ms: u64) {
+        Watchdog::dismiss(self, key, now_ms);
+    }
+    fn ignore_process(&mut self, image: &str) {
+        Watchdog::ignore_process(self, image);
+    }
 }
 
 /// One watchdog tick with an injected clock: feed the aggregator, return `(active, new)`.
-pub fn tick_watchdog<E: AlertEngine>(
+pub fn tick_watchdog<E: AlertEngine + ?Sized>(
     engine: &mut E,
     now_ms: u64,
     agg: &Aggregator,
@@ -132,23 +140,15 @@ impl FileSizeCache {
         self.map.len()
     }
 
-    /// Size of `path`: from the cache while fresh, else from `lookup` (called only for local
-    /// drive paths). Non-local paths answer `None` and are neither looked up nor cached.
-    pub fn get(
-        &mut self,
-        path: &str,
-        now_ms: u64,
-        lookup: impl FnOnce(&str) -> Option<u64>,
-    ) -> Option<u64> {
-        if !is_local_drive_path(path) {
-            return None;
-        }
-        if let Some((at, size)) = self.map.get(path) {
-            if now_ms.saturating_sub(*at) < SIZE_CACHE_TTL_MS {
-                return *size;
-            }
-        }
-        let size = lookup(path);
+    /// Cached answer for `path` while fresh: `Some(size)` is a known answer (the inner `None`
+    /// means "unknown", cached too). `None` means not cached or expired. Never touches the disk.
+    pub fn peek(&self, path: &str, now_ms: u64) -> Option<Option<u64>> {
+        let (at, size) = self.map.get(path)?;
+        (now_ms.saturating_sub(*at) < SIZE_CACHE_TTL_MS).then_some(*size)
+    }
+
+    /// Remember `size` for `path` (bounded: expired entries go first, then the oldest).
+    pub fn insert(&mut self, path: &str, now_ms: u64, size: Option<u64>) {
         if self.map.len() >= SIZE_CACHE_MAX && !self.map.contains_key(path) {
             self.map
                 .retain(|_, (at, _)| now_ms.saturating_sub(*at) < SIZE_CACHE_TTL_MS);
@@ -165,7 +165,81 @@ impl FileSizeCache {
             }
         }
         self.map.insert(path.to_string(), (now_ms, size));
-        size
+    }
+}
+
+/// Most paths waiting for the size worker.
+pub const SIZE_PENDING_MAX: usize = 256;
+
+/// What the watchdog's `file_size` closure reads on the UI thread: a cache and a queue of
+/// misses. It never touches the disk; a worker thread (`resolve_pending`) answers the queue.
+#[derive(Default)]
+pub struct SizeBook {
+    cache: FileSizeCache,
+    pending: VecDeque<String>,
+}
+
+impl SizeBook {
+    /// Non-blocking lookup. Non-local paths answer `None` and are ignored; a miss answers
+    /// `None` now and queues the path (bounded, no duplicates) for the worker.
+    pub fn lookup(&mut self, path: &str, now_ms: u64) -> Option<u64> {
+        if !is_local_drive_path(path) {
+            return None;
+        }
+        if let Some(known) = self.cache.peek(path, now_ms) {
+            return known;
+        }
+        if self.pending.len() < SIZE_PENDING_MAX && !self.pending.iter().any(|p| p == path) {
+            self.pending.push_back(path.to_string());
+        }
+        None
+    }
+
+    /// Take the whole queue.
+    fn take_pending(&mut self) -> Vec<String> {
+        self.pending.drain(..).collect()
+    }
+}
+
+/// Answer the queued paths. The blocking calls (`fixed`, `len`) run with NO lock held; only the
+/// short cache insert takes the lock. Paths on drives that are not fixed local disks (network,
+/// removable, optical, RAM) are never asked about and are cached as unknown.
+pub fn resolve_pending(
+    book: &Mutex<SizeBook>,
+    now_ms: u64,
+    fixed: &dyn Fn(&str) -> bool,
+    len: &dyn Fn(&str) -> Option<u64>,
+) {
+    let paths = match book.lock() {
+        Ok(mut b) => b.take_pending(),
+        Err(_) => return,
+    };
+    for p in paths {
+        let size = if fixed(&p) { len(&p) } else { None };
+        if let Ok(mut b) = book.lock() {
+            b.cache.insert(&p, now_ms, size);
+        }
+    }
+}
+
+/// True when the drive letter of `path` is a fixed local disk (`DRIVE_FIXED`).
+fn is_fixed_drive(path: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+    let Some(letter) = path.chars().next().filter(char::is_ascii_alphabetic) else {
+        return false;
+    };
+    let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
+    // SAFETY: `root` is a NUL-terminated UTF-16 string that outlives the call.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
+}
+
+/// Worker: resolve queued sizes every 200 ms, off the UI thread and outside every lock.
+fn size_loop(book: Arc<Mutex<SizeBook>>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        resolve_pending(&book, now_ms(), &is_fixed_drive, &fs_len);
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -215,27 +289,18 @@ pub struct Source {
     thread: Option<JoinHandle<()>>,
     labels: HashMap<u32, String>,
     mode: Mode,
-    watch: Mutex<Watchdog>,
-    sizes: Mutex<FileSizeCache>,
-    labeler: Box<dyn ProcessLabeler>,
+    watch: Mutex<Box<dyn AlertEngine + Send>>,
+    sizes: Arc<Mutex<SizeBook>>,
+    labeler: Box<dyn ProcessLabeler + Send + Sync>,
 }
 
 impl Source {
     pub fn new(demo: bool) -> Self {
+        if demo {
+            return Self::demo(|c| Box::new(Watchdog::new(c)));
+        }
         let pdh = Arc::new(Mutex::new(PdhShared::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        if demo {
-            return Self {
-                pdh,
-                stop,
-                thread: None,
-                labels: HashMap::new(),
-                mode: Mode::Demo(Mutex::new(Demo::new())),
-                watch: Mutex::new(Watchdog::new(demo_watch_config())),
-                sizes: Mutex::new(FileSizeCache::default()),
-                labeler: Box::new(DemoLabeler),
-            };
-        }
         let mode = Mode::Real(Box::new(
             match Live::start(Config {
                 history_secs: HISTORY_SECS as u64,
@@ -252,21 +317,44 @@ impl Source {
         // Detached on purpose: `GetDiskFreeSpaceExW` can block for a long time on a sleeping or
         // failing drive, and neither the UI nor `Drop` may wait for it.
         std::thread::spawn(move || space_loop(p2, s2));
+        let sizes = Arc::new(Mutex::new(SizeBook::default()));
+        let (b, s3) = (Arc::clone(&sizes), Arc::clone(&stop));
+        // Detached too: `fs::metadata` may block on a failing drive; only this thread waits.
+        std::thread::spawn(move || size_loop(b, s3));
         Self {
             pdh,
             stop,
             thread: Some(thread),
             labels: disk_labels(),
             mode,
-            watch: Mutex::new(Watchdog::new(WatchConfig::default())),
-            sizes: Mutex::new(FileSizeCache::default()),
+            watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
+            sizes,
             labeler: Box::new(ServiceLabeler::new()),
+        }
+    }
+
+    /// The demo source: synthetic data, the demo's short watchdog thresholds and the demo
+    /// labeler. `make` builds the engine from those thresholds.
+    fn demo(make: impl FnOnce(WatchConfig) -> Box<dyn AlertEngine + Send>) -> Self {
+        Self {
+            pdh: Arc::new(Mutex::new(PdhShared::default())),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            labels: HashMap::new(),
+            mode: Mode::Demo(Mutex::new(Demo::new())),
+            watch: Mutex::new(make(demo_watch_config())),
+            sizes: Arc::new(Mutex::new(SizeBook::default())),
+            labeler: Box::new(DemoLabeler),
         }
     }
 
     /// Everything the UI needs for one frame: all disks and the tables of every disk.
     pub fn snapshot(&self, window: u64) -> Snapshot {
-        let now = now_ms();
+        self.snapshot_at(window, now_ms())
+    }
+
+    /// `snapshot` with an injected clock (the demo and the watchdog follow it).
+    fn snapshot_at(&self, window: u64, now: u64) -> Snapshot {
         let window = window.max(1);
         match &self.mode {
             Mode::Demo(d) => {
@@ -352,9 +440,10 @@ impl Source {
         let Ok(mut wd) = self.watch.lock() else {
             return (Vec::new(), Vec::new());
         };
+        // Cache-only: never touches the disk here (the aggregator lock is held by the caller).
         let sizes = &self.sizes;
-        let size = |p: &str| sizes.lock().ok().and_then(|mut c| c.get(p, now, fs_len));
-        tick_watchdog(&mut *wd, now, agg, self.labeler.as_ref(), &size)
+        let size = |p: &str| sizes.lock().ok().and_then(|mut b| b.lookup(p, now));
+        tick_watchdog(&mut **wd, now, agg, self.labeler.as_ref(), &size)
     }
 
     /// The user dismissed the alert with this key (hidden for the watchdog's snooze time).
@@ -696,7 +785,6 @@ impl Default for Demo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     #[test]
     fn only_local_drive_paths_are_local() {
@@ -713,72 +801,107 @@ mod tests {
     }
 
     #[test]
-    fn size_cache_refuses_unc_and_never_calls_lookup_for_it() {
-        let mut c = FileSizeCache::default();
-        let calls = Cell::new(0);
-        let r = c.get(r"\\nas\share\f.bin", 0, |_| {
-            calls.set(calls.get() + 1);
-            Some(5)
+    fn size_book_refuses_non_local_paths_and_never_queues_them() {
+        let mut b = SizeBook::default();
+        assert_eq!(b.lookup(r"\\nas\share\f.bin", 0), None);
+        assert_eq!(b.lookup(r"\\?\UNC\nas\share\f.bin", 0), None);
+        assert!(b.pending.is_empty());
+        assert_eq!(b.cache.len(), 0);
+    }
+
+    #[test]
+    fn size_book_miss_queues_once_and_never_blocks() {
+        let mut b = SizeBook::default();
+        assert_eq!(b.lookup(r"C:\a", 0), None);
+        assert_eq!(b.lookup(r"C:\a", 1), None);
+        assert_eq!(b.lookup(r"C:\b", 1), None);
+        assert_eq!(b.take_pending(), [r"C:\a", r"C:\b"]);
+        assert!(b.take_pending().is_empty());
+    }
+
+    #[test]
+    fn size_book_pending_queue_is_bounded() {
+        let mut b = SizeBook::default();
+        for i in 0..(SIZE_PENDING_MAX + 50) {
+            b.lookup(&format!(r"C:\f{i}"), 0);
+        }
+        assert_eq!(b.pending.len(), SIZE_PENDING_MAX);
+    }
+
+    #[test]
+    fn resolve_pending_fills_the_cache_and_skips_non_fixed_drives() {
+        let book = Mutex::new(SizeBook::default());
+        for p in [r"C:\a", r"Z:\net", r"C:\gone"] {
+            book.lock().unwrap().lookup(p, 100);
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        resolve_pending(&book, 100, &|p| p.starts_with("C:"), &|p| {
+            asked.borrow_mut().push(p.to_string());
+            (p == r"C:\a").then_some(64)
         });
-        assert_eq!(r, None);
-        assert_eq!(calls.get(), 0);
-        assert_eq!(c.len(), 0);
+        // the network drive was never asked about
+        assert_eq!(*asked.borrow(), [r"C:\a", r"C:\gone"]);
+        let mut b = book.lock().unwrap();
+        assert_eq!(b.lookup(r"C:\a", 101), Some(64));
+        assert_eq!(b.lookup(r"Z:\net", 101), None);
+        assert_eq!(b.lookup(r"C:\gone", 101), None);
+        // all three are now answered from the cache: nothing is queued again
+        assert!(b.pending.is_empty());
+    }
+
+    #[test]
+    fn resolve_pending_runs_the_blocking_calls_without_the_book_lock() {
+        let book = Mutex::new(SizeBook::default());
+        book.lock().unwrap().lookup(r"C:\a", 0);
+        resolve_pending(&book, 0, &|_| true, &|_| {
+            assert!(book.try_lock().is_ok(), "lock held during a blocking call");
+            Some(1)
+        });
+        assert_eq!(book.lock().unwrap().lookup(r"C:\a", 1), Some(1));
     }
 
     #[test]
     fn size_cache_hits_expire_with_the_injected_clock_and_cache_none() {
         let mut c = FileSizeCache::default();
-        let calls = Cell::new(0);
-        let look = |size: Option<u64>| {
-            let calls = &calls;
-            move |_: &str| {
-                calls.set(calls.get() + 1);
-                size
-            }
-        };
-        assert_eq!(c.get(r"C:\a", 1_000, look(Some(7))), Some(7));
+        assert_eq!(c.peek(r"C:\a", 0), None);
+        c.insert(r"C:\a", 1_000, Some(7));
         assert_eq!(
-            c.get(r"C:\a", 1_000 + SIZE_CACHE_TTL_MS - 1, look(Some(9))),
-            Some(7)
+            c.peek(r"C:\a", 1_000 + SIZE_CACHE_TTL_MS - 1),
+            Some(Some(7))
         );
-        assert_eq!(calls.get(), 1, "fresh entry is served from the cache");
-        // expired: asked again and the new answer replaces the old one
-        assert_eq!(
-            c.get(r"C:\a", 1_000 + SIZE_CACHE_TTL_MS, look(Some(9))),
-            Some(9)
-        );
-        assert_eq!(calls.get(), 2);
-        // a missing file is cached as unknown
-        assert_eq!(c.get(r"C:\gone", 0, look(None)), None);
-        assert_eq!(c.get(r"C:\gone", 10, look(Some(1))), None);
-        assert_eq!(calls.get(), 3);
+        assert_eq!(c.peek(r"C:\a", 1_000 + SIZE_CACHE_TTL_MS), None);
+        // unknown is cached too
+        c.insert(r"C:\gone", 0, None);
+        assert_eq!(c.peek(r"C:\gone", 10), Some(None));
     }
 
     #[test]
     fn size_cache_is_bounded_and_prefers_dropping_expired_then_oldest() {
         let mut c = FileSizeCache::default();
         for i in 0..SIZE_CACHE_MAX {
-            c.get(&format!(r"C:\f{i}"), i as u64, |_| Some(1));
+            c.insert(&format!(r"C:\f{i}"), i as u64, Some(1));
         }
         assert_eq!(c.len(), SIZE_CACHE_MAX);
         // all fresh: the oldest (f0) goes, size stays at the bound
-        c.get(r"C:\new", 5_000, |_| Some(2));
+        c.insert(r"C:\new", 5_000, Some(2));
         assert_eq!(c.len(), SIZE_CACHE_MAX);
-        let again = Cell::new(false);
-        c.get(r"C:\f0", 5_001, |_| {
-            again.set(true);
-            Some(1)
-        });
-        assert!(again.get(), "oldest entry was evicted");
-        assert_eq!(c.len(), SIZE_CACHE_MAX);
+        assert_eq!(c.peek(r"C:\f0", 5_001), None, "oldest entry was evicted");
+        assert_eq!(c.peek(r"C:\f1", 5_001), Some(Some(1)));
         // far in the future everything is expired: they are purged in one go
-        c.get(r"C:\late", 10 * SIZE_CACHE_TTL_MS, |_| Some(3));
+        c.insert(r"C:\late", 10 * SIZE_CACHE_TTL_MS, Some(3));
         assert_eq!(c.len(), 1);
         // many more inserts than the bound never grow it
         for i in 0..(3 * SIZE_CACHE_MAX) {
-            c.get(&format!(r"C:\g{i}"), 11 * SIZE_CACHE_TTL_MS, |_| None);
+            c.insert(&format!(r"C:\g{i}"), 11 * SIZE_CACHE_TTL_MS, None);
             assert!(c.len() <= SIZE_CACHE_MAX);
         }
+    }
+
+    #[test]
+    fn garbage_is_not_a_fixed_drive() {
+        assert!(!is_fixed_drive(""));
+        assert!(!is_fixed_drive(r"\\nas\share"));
+        assert!(!is_fixed_drive(r"1:\x"));
     }
 
     #[derive(Default)]
@@ -810,6 +933,8 @@ mod tests {
         fn take_new(&mut self) -> Vec<Alert> {
             std::mem::take(&mut self.new)
         }
+        fn dismiss(&mut self, _key: &str, _now_ms: u64) {}
+        fn ignore_process(&mut self, _image: &str) {}
     }
 
     fn an_alert() -> Alert {
@@ -891,13 +1016,118 @@ mod tests {
             .any(|p| p.pid == 4360 && &*p.process == "svchost.exe"));
     }
 
+    /// Everything a `Rec` engine saw, shared with the test.
+    #[derive(Default)]
+    struct Seen {
+        observed: Vec<u64>,
+        config: Option<WatchConfig>,
+        camsvc_label: Option<Option<String>>,
+        unc_size: Option<Option<u64>>,
+        local_size: Option<Option<u64>>,
+        dismissed: Vec<(String, u64)>,
+        ignored: Vec<String>,
+        alerts: Vec<Alert>,
+    }
+
+    struct Rec {
+        seen: Arc<Mutex<Seen>>,
+        probe: String,
+    }
+
+    impl AlertEngine for Rec {
+        fn observe(
+            &mut self,
+            now_ms: u64,
+            _agg: &Aggregator,
+            labeler: &dyn ProcessLabeler,
+            file_size: &dyn Fn(&str) -> Option<u64>,
+        ) {
+            let mut s = self.seen.lock().unwrap();
+            s.observed.push(now_ms);
+            s.camsvc_label = Some(labeler.label(DEMO_SVCHOST_PID, "svchost.exe"));
+            s.unc_size = Some(file_size(r"\\nas\share\x"));
+            s.local_size = Some(file_size(&self.probe));
+        }
+        fn alerts(&self) -> Vec<Alert> {
+            self.seen.lock().unwrap().alerts.clone()
+        }
+        fn take_new(&mut self) -> Vec<Alert> {
+            self.seen.lock().unwrap().alerts.clone()
+        }
+        fn dismiss(&mut self, key: &str, now_ms: u64) {
+            self.seen
+                .lock()
+                .unwrap()
+                .dismissed
+                .push((key.to_string(), now_ms));
+        }
+        fn ignore_process(&mut self, image: &str) {
+            self.seen.lock().unwrap().ignored.push(image.to_string());
+        }
+    }
+
+    fn rec_source(probe: &str) -> (Source, Arc<Mutex<Seen>>) {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (s2, probe) = (Arc::clone(&seen), probe.to_string());
+        let src = Source::demo(move |c| {
+            s2.lock().unwrap().config = Some(c);
+            Box::new(Rec { seen: s2, probe })
+        });
+        (src, seen)
+    }
+
     #[test]
-    fn dismiss_and_ignore_reach_the_watchdog_without_panicking() {
-        let s = Source::new(true);
-        s.dismiss_alert("nope");
-        s.ignore_process("backup.exe");
-        let snap = s.snapshot(5);
+    fn demo_source_uses_the_demo_config_and_labeler_and_passes_the_clock() {
+        let (src, seen) = rec_source(r"C:\nope");
+        let snap = src.snapshot_at(5, 10_000_000);
         assert_eq!(snap.disks.len(), 3);
+        let s = seen.lock().unwrap();
+        assert_eq!(s.observed, [10_000_000]);
+        let c = s.config.as_ref().expect("config");
+        let d = demo_watch_config();
+        assert_eq!(c.window_secs, d.window_secs);
+        assert_eq!(c.sustained_warn_bps, d.sustained_warn_bps);
+        assert_eq!(c.repeat_read_bytes, d.repeat_read_bytes);
+        assert_eq!(s.camsvc_label, Some(Some("camsvc".to_string())));
+    }
+
+    #[test]
+    fn tick_returns_the_engine_lists_in_the_snapshot() {
+        let (src, seen) = rec_source(r"C:\nope");
+        seen.lock().unwrap().alerts = vec![an_alert()];
+        let snap = src.snapshot_at(5, 10_000_000);
+        assert_eq!(snap.alerts.len(), 1);
+        assert_eq!(snap.new_alerts.len(), 1);
+    }
+
+    #[test]
+    fn size_closure_is_cache_only_and_refuses_unc() {
+        // A real file: the closure must NOT read it on the calling thread.
+        let path = std::env::temp_dir().join(format!("dw-gui-size-{}.bin", std::process::id()));
+        std::fs::write(&path, [0u8; 123]).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let (src, seen) = rec_source(&p);
+        src.snapshot_at(5, 10_000_000);
+        let _ = std::fs::remove_file(&path);
+        let s = seen.lock().unwrap();
+        assert_eq!(s.unc_size, Some(None));
+        assert_eq!(s.local_size, Some(None), "metadata was read on the tick");
+        let b = src.sizes.lock().unwrap();
+        assert_eq!(b.pending, [p], "the miss is queued for the worker");
+    }
+
+    #[test]
+    fn dismiss_and_ignore_reach_the_engine_with_their_arguments() {
+        let (src, seen) = rec_source(r"C:\nope");
+        let before = now_ms();
+        src.dismiss_alert("sustained:4360");
+        src.ignore_process("backup.exe");
+        let after = now_ms();
+        let s = seen.lock().unwrap();
+        assert_eq!(s.dismissed.len(), 1);
+        assert_eq!(s.dismissed[0].0, "sustained:4360");
+        assert!((before..=after).contains(&s.dismissed[0].1));
+        assert_eq!(s.ignored, ["backup.exe"]);
     }
 
     #[test]

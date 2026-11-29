@@ -3,7 +3,7 @@
 
 use crate::ai_panel::AiState;
 use crate::alerts::{
-    alerts_section_ui, banner_model, banner_ui, flash_wanted, visible_alerts, AlertAction,
+    alert_view, alerts_section_ui, apply_alert_actions, banner_model, banner_ui, AlertAction,
 };
 use crate::elevate::relaunch_as_admin;
 use crate::findings::findings_ui;
@@ -379,8 +379,14 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.snap = self.source.snapshot(self.window);
         ctx.request_repaint_after(Duration::from_millis(500));
-        let alerts = visible_alerts(self.alerts_on, &self.snap.alerts);
-        if flash_wanted(self.alerts_on, self.flash, &self.snap.new_alerts) {
+        let view = alert_view(
+            self.alerts_on,
+            self.flash,
+            &self.snap.alerts,
+            &self.snap.new_alerts,
+        );
+        let alerts = view.visible;
+        if view.flash {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                 egui::UserAttentionType::Informational,
             ));
@@ -448,12 +454,14 @@ impl eframe::App for App {
         if restart && relaunch_as_admin() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        for action in alert_actions {
-            match action {
-                AlertAction::ShowDetails => focus_or_add(&mut self.dock, Pane::Findings),
-                AlertAction::Dismiss(key) => self.source.dismiss_alert(&key),
-                AlertAction::Ignore(image) => self.source.ignore_process(&image),
-            }
+        let source = &self.source;
+        let show_details = apply_alert_actions(
+            alert_actions,
+            &mut |key| source.dismiss_alert(key),
+            &mut |image| source.ignore_process(image),
+        );
+        if show_details {
+            focus_or_add(&mut self.dock, Pane::Findings);
         }
         for (surface, node, pane) in added {
             // These two panes keep state under a fixed id: open each only once.

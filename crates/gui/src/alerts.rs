@@ -45,6 +45,41 @@ pub fn flash_wanted(enabled: bool, flash: bool, new_alerts: &[Alert]) -> bool {
     enabled && flash && !new_alerts.is_empty()
 }
 
+/// What one frame shows and does about alerts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlertView {
+    /// The alerts the user may see, most severe first (empty when the switch is off).
+    pub visible: Vec<Alert>,
+    /// Ask the operating system to flash the taskbar this frame.
+    pub flash: bool,
+}
+
+/// The single place `App::update` decides what alert state to draw and whether to flash.
+pub fn alert_view(enabled: bool, flash: bool, alerts: &[Alert], new_alerts: &[Alert]) -> AlertView {
+    AlertView {
+        visible: visible_alerts(enabled, alerts),
+        flash: flash_wanted(enabled, flash, new_alerts),
+    }
+}
+
+/// Carry out what the user pressed: `Dismiss` calls `dismiss(key)`, `Ignore` calls
+/// `ignore(image)`. Returns true when the Findings pane should be shown.
+pub fn apply_alert_actions(
+    actions: Vec<AlertAction>,
+    dismiss: &mut dyn FnMut(&str),
+    ignore: &mut dyn FnMut(&str),
+) -> bool {
+    let mut details = false;
+    for a in actions {
+        match a {
+            AlertAction::ShowDetails => details = true,
+            AlertAction::Dismiss(key) => dismiss(&key),
+            AlertAction::Ignore(image) => ignore(&image),
+        }
+    }
+    details
+}
+
 /// `svchost.exe (camsvc)` when the labeler knew the hosted services, else the image name.
 pub fn who(a: &Alert) -> String {
     match a.label.as_deref().filter(|l| !l.is_empty()) {
@@ -313,5 +348,180 @@ mod tests {
             assert!(t(lang, Text::AlertMore).contains("{}"));
             assert!(t(lang, Text::AlertDuration).contains("{}"));
         }
+    }
+
+    // ---- headless egui: real clicks on the real buttons ----
+
+    use eframe::egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
+
+    /// Text of every text shape with its centre, from one frame.
+    fn texts(out: &egui::FullOutput) -> Vec<(String, Pos2)> {
+        fn walk(s: &Shape, v: &mut Vec<(String, Pos2)>) {
+            match s {
+                Shape::Text(t) => {
+                    v.push((t.galley.text().to_string(), t.pos + t.galley.size() * 0.5))
+                }
+                Shape::Vec(inner) => inner.iter().for_each(|x| walk(x, v)),
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        out.shapes.iter().for_each(|c| walk(&c.shape, &mut v));
+        v
+    }
+
+    /// Run `draw` for a layout frame, then move the pointer onto the `nth` text equal to
+    /// `label`, press and release; return every action the frames reported.
+    fn click_nth<F: FnMut(&egui::Context) -> Vec<AlertAction>>(
+        label: &str,
+        nth: usize,
+        mut draw: F,
+    ) -> Vec<AlertAction> {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>, draw: &mut F| {
+            time += 0.1;
+            let input = RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut acts = Vec::new();
+            let out = ctx.run(input, |c| acts = draw(c));
+            (out, acts)
+        };
+        let (layout, _) = frame(vec![], &mut draw);
+        let pos = texts(&layout)
+            .into_iter()
+            .filter(|(t, _)| t == label)
+            .nth(nth)
+            .unwrap_or_else(|| panic!("no text {label:?} #{nth}"))
+            .1;
+        let mut all = Vec::new();
+        for ev in [
+            vec![Event::PointerMoved(pos)],
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+            vec![],
+        ] {
+            all.extend(frame(ev, &mut draw).1);
+        }
+        all
+    }
+
+    fn two_alerts() -> Vec<Alert> {
+        let mut a = alert("key-a", Severity::Critical, 0, 10);
+        a.process = "proc-a.exe".to_string();
+        let mut b = alert("key-b", Severity::Warning, 0, 10);
+        b.process = "proc-b.exe".to_string();
+        vec![a, b]
+    }
+
+    #[test]
+    fn banner_buttons_return_the_right_actions_for_the_top_alert() {
+        let b = banner_model(&two_alerts()).unwrap();
+        let draw = |c: &egui::Context| {
+            let mut out = Vec::new();
+            egui::CentralPanel::default().show(c, |ui| out = banner_ui(ui, Lang::En, &b));
+            out
+        };
+        assert_eq!(
+            click_nth("Dismiss", 0, draw),
+            [AlertAction::Dismiss("key-a".to_string())]
+        );
+        assert_eq!(
+            click_nth("Ignore process", 0, draw),
+            [AlertAction::Ignore("proc-a.exe".to_string())]
+        );
+        assert_eq!(click_nth("Details", 0, draw), [AlertAction::ShowDetails]);
+    }
+
+    #[test]
+    fn section_buttons_belong_to_their_own_alert() {
+        // sorted: key-a (critical) first, key-b second
+        let alerts = visible_alerts(true, &two_alerts());
+        let draw = |c: &egui::Context| {
+            let mut out = Vec::new();
+            egui::CentralPanel::default().show(c, |ui| {
+                alerts_section_ui(ui, Lang::En, &alerts, &mut out);
+            });
+            out
+        };
+        assert_eq!(
+            click_nth("Dismiss", 1, draw),
+            [AlertAction::Dismiss("key-b".to_string())]
+        );
+        assert_eq!(
+            click_nth("Ignore process", 1, draw),
+            [AlertAction::Ignore("proc-b.exe".to_string())]
+        );
+        assert_eq!(
+            click_nth("Dismiss", 0, draw),
+            [AlertAction::Dismiss("key-a".to_string())]
+        );
+        assert_eq!(
+            click_nth("Ignore process", 0, draw),
+            [AlertAction::Ignore("proc-a.exe".to_string())]
+        );
+    }
+
+    #[test]
+    fn no_click_means_no_action() {
+        let b = banner_model(&two_alerts()).unwrap();
+        let ctx = egui::Context::default();
+        let mut acts = Vec::new();
+        let _ = ctx.run(RawInput::default(), |c| {
+            egui::CentralPanel::default().show(c, |ui| acts = banner_ui(ui, Lang::En, &b));
+        });
+        assert!(acts.is_empty());
+    }
+
+    #[test]
+    fn apply_routes_each_action_to_its_own_callback() {
+        let (mut dis, mut ign) = (Vec::new(), Vec::new());
+        let details = apply_alert_actions(
+            vec![
+                AlertAction::Dismiss("k1".into()),
+                AlertAction::Ignore("p.exe".into()),
+                AlertAction::Dismiss("k2".into()),
+            ],
+            &mut |k| dis.push(k.to_string()),
+            &mut |i| ign.push(i.to_string()),
+        );
+        assert!(!details);
+        assert_eq!(dis, ["k1", "k2"]);
+        assert_eq!(ign, ["p.exe"]);
+        let details = apply_alert_actions(vec![AlertAction::ShowDetails], &mut |_| {}, &mut |_| {});
+        assert!(details);
+        assert!(!apply_alert_actions(vec![], &mut |_| {}, &mut |_| {}));
+    }
+
+    #[test]
+    fn alert_view_uses_the_active_list_for_the_view_and_the_new_list_for_the_flash() {
+        let active = two_alerts();
+        let new = vec![alert("fresh", Severity::Warning, 0, 1)];
+        let v = alert_view(true, true, &active, &[]);
+        assert_eq!(v.visible.len(), 2);
+        assert_eq!(v.visible[0].key, "key-a", "sorted");
+        assert!(!v.flash, "no new alert, no flash");
+        assert!(alert_view(true, true, &[], &new).visible.is_empty());
+        assert!(alert_view(true, true, &[], &new).flash);
+        // switch off: nothing visible and no flash even with new alerts
+        let off = alert_view(false, true, &active, &new);
+        assert!(off.visible.is_empty() && !off.flash);
+        // flash option off
+        assert!(!alert_view(true, false, &active, &new).flash);
     }
 }
