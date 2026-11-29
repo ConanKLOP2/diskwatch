@@ -2,6 +2,9 @@
 //! rearrange freely (drag tabs to split, move, group or float them; `+` adds panels).
 
 use crate::ai_panel::AiState;
+use crate::alerts::{
+    alerts_section_ui, banner_model, banner_ui, flash_wanted, visible_alerts, AlertAction,
+};
 use crate::elevate::relaunch_as_admin;
 use crate::findings::findings_ui;
 use crate::i18n::{t, Lang, Text};
@@ -13,6 +16,7 @@ use crate::report_build::build_report;
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source, HISTORY_SECS};
 use diskwatch::render::human_bytes;
 use diskwatch_core::report::analyze;
+use diskwatch_core::watch::Alert;
 use eframe::egui::{
     self, Color32, RichText, Sense, Shape, Stroke, Ui, ViewportBuilder, ViewportId,
 };
@@ -172,6 +176,10 @@ pub struct App {
     detached: Vec<u32>,
     lang: Lang,
     ai: AiState,
+    /// Global switch: when off, no banner, no alert list, no taskbar flash.
+    alerts_on: bool,
+    /// Ask the operating system to flash the taskbar on a new alert.
+    flash: bool,
 }
 
 impl App {
@@ -189,6 +197,8 @@ impl App {
             detached,
             lang,
             ai: AiState::default(),
+            alerts_on: true,
+            flash: true,
         }
     }
 
@@ -200,6 +210,9 @@ impl App {
 /// What the dock needs to draw its tabs, plus what a tab may ask the app to do.
 struct Viewer<'a> {
     snap: &'a Snapshot,
+    /// Alerts the user may see (empty when the switch is off), most severe first.
+    alerts: &'a [Alert],
+    alert_actions: &'a mut Vec<AlertAction>,
     ai: &'a mut AiState,
     panels: &'a mut HashMap<u32, PanelState>,
     lang: Lang,
@@ -248,6 +261,7 @@ impl TabViewer for Viewer<'_> {
         let w = window.max(1) as f64;
         let Some(d) = (match *tab {
             Pane::Findings => {
+                alerts_section_ui(ui, lang, self.alerts, self.alert_actions);
                 let report = build_report(self.snap, window);
                 findings_ui(ui, lang, &analyze(&report), &self.snap.disks);
                 return;
@@ -365,6 +379,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.snap = self.source.snapshot(self.window);
         ctx.request_repaint_after(Duration::from_millis(500));
+        let alerts = visible_alerts(self.alerts_on, &self.snap.alerts);
+        if flash_wanted(self.alerts_on, self.flash, &self.snap.new_alerts) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+        let mut alert_actions = Vec::new();
 
         // Fill the dock with the starting preset as soon as the disks are known.
         if self.preset.is_some() && !self.snap.disks.is_empty() {
@@ -385,6 +406,11 @@ impl eframe::App for App {
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ui, ctx));
+        if let Some(b) = banner_model(&alerts) {
+            egui::TopBottomPanel::top("alert_banner").show(ctx, |ui| {
+                alert_actions.extend(banner_ui(ui, self.lang, &b));
+            });
+        }
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.snap.stats);
@@ -403,6 +429,8 @@ impl eframe::App for App {
         {
             let mut viewer = Viewer {
                 snap: &self.snap,
+                alerts: &alerts,
+                alert_actions: &mut alert_actions,
                 ai: &mut self.ai,
                 panels: &mut self.panels,
                 lang: self.lang,
@@ -419,6 +447,13 @@ impl eframe::App for App {
         }
         if restart && relaunch_as_admin() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        for action in alert_actions {
+            match action {
+                AlertAction::ShowDetails => focus_or_add(&mut self.dock, Pane::Findings),
+                AlertAction::Dismiss(key) => self.source.dismiss_alert(&key),
+                AlertAction::Ignore(image) => self.source.ignore_process(&image),
+            }
         }
         for (surface, node, pane) in added {
             // These two panes keep state under a fixed id: open each only once.
@@ -497,6 +532,12 @@ impl App {
             if ui.button(t(self.lang, Text::PaneAi)).clicked() {
                 focus_or_add(&mut self.dock, Pane::Ai);
             }
+            ui.separator();
+            ui.checkbox(&mut self.alerts_on, t(self.lang, Text::AlertsSwitch));
+            ui.add_enabled(
+                self.alerts_on,
+                egui::Checkbox::new(&mut self.flash, t(self.lang, Text::FlashTaskbar)),
+            );
             ui.separator();
             ui.label(t(self.lang, Text::AvgWindow));
             for w in WINDOWS {
