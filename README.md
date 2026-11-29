@@ -37,9 +37,21 @@ Không có quyền Administrator thì cửa sổ vẫn hiện số liệu theo �
 
 Lọc: `--process <chữ>` và `--path <chữ>` (không phân biệt hoa thường).
 
+## Cảnh báo khi có chuyện bất thường kéo dài
+
+Có những chuyện chỉ thấy khi nhìn theo phút: một dịch vụ cứ đọc đi đọc lại một file, một process ghi liên tục. diskwatch theo dõi 5 phút gần nhất và cảnh báo:
+
+- **Dùng ổ đĩa liên tục** (`sustained_io`): trung bình từ 2 MiB/s (Warning) hoặc 20 MiB/s (Critical), hoạt động ít nhất 80% thời gian.
+- **Đọc lặp lại một file** (`repeated_read`): từ 256 MiB, và khi biết kích thước file thì từ 10 lần kích thước đó.
+- `svchost.exe` được gắn tên dịch vụ nó đang chạy, ví dụ `svchost.exe (camsvc)`, nên biết ngay thủ phạm.
+- Không báo trong 1 phút đầu; tự hết khi tình trạng chấm dứt; không báo lặp từng giây; "Dismiss" ẩn 1 giờ; "Ignore process" bỏ qua process đó (chỉ trong phiên chạy).
+- Mỗi cảnh báo có **gợi ý bằng chữ** (ví dụ `Restart-Service camsvc` chạy trong PowerShell Administrator) kèm nút Copy. **diskwatch không bao giờ tự chạy lệnh nào.**
+
+Hiện ở: dải cảnh báo trong giao diện (có thể nhấp nháy thanh taskbar, tắt được), mục Alerts của panel Findings, lệnh `diskwatch watch` (in từng cảnh báo mới ra màn hình, `--duration`, `--min-severity`), và công cụ MCP `get_alerts`. Cần quyền Administrator vì dùng dữ liệu process và file.
+
 ## Cho AI agent dùng (MCP)
 
-`diskwatch mcp` là một MCP server chạy qua stdin/stdout (không mở cổng mạng, không gửi gì ra ngoài). Agent của bạn (Claude Code, Claude Desktop...) hỏi được ổ nào đang bận, process và file nào đang dùng ổ đó, và các bất thường. Công cụ: `get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`.
+`diskwatch mcp` là một MCP server chạy qua stdin/stdout (không mở cổng mạng, không gửi gì ra ngoài). Agent của bạn (Claude Code, Claude Desktop...) hỏi được ổ nào đang bận, process và file nào đang dùng ổ đó, và các bất thường. Công cụ: `get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`.
 
 ```
 claude mcp add diskwatch -- C:\đường\dẫn\diskwatch.exe mcp
