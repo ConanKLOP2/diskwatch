@@ -68,15 +68,19 @@ pub enum Text {
     NeedsAdminPanel,
     Seconds,
     Language,
-    LayoutColumns,
-    LayoutRows,
-    LayoutGrid,
-    ShowDisks,
+    PaneStorage,
+    PaneDisk,
+    PaneGraph,
+    PaneProcesses,
+    PaneFiles,
+    AddPanel,
+    Layout,
+    DragHint,
 }
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 33] = [
+    pub const ALL: [Text; 37] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -106,10 +110,14 @@ impl Text {
         Text::NeedsAdminPanel,
         Text::Seconds,
         Text::Language,
-        Text::LayoutColumns,
-        Text::LayoutRows,
-        Text::LayoutGrid,
-        Text::ShowDisks,
+        Text::PaneStorage,
+        Text::PaneDisk,
+        Text::PaneGraph,
+        Text::PaneProcesses,
+        Text::PaneFiles,
+        Text::AddPanel,
+        Text::Layout,
+        Text::DragHint,
     ];
 }
 
@@ -156,10 +164,14 @@ fn en(k: Text) -> &'static str {
         }
         Seconds => "s",
         Language => "Language",
-        LayoutColumns => "Columns",
-        LayoutRows => "Rows",
-        LayoutGrid => "Grid",
-        ShowDisks => "Show:",
+        PaneStorage => "Storage",
+        PaneDisk => "Whole disk",
+        PaneGraph => "Graph",
+        PaneProcesses => "Processes",
+        PaneFiles => "Files",
+        AddPanel => "Add panel",
+        Layout => "Layout:",
+        DragHint => "Drag tabs to split, move or float panels; use + to add more",
     }
 }
 
@@ -195,10 +207,14 @@ fn vi(k: Text) -> &'static str {
         NeedsAdminPanel => "Cần quyền Administrator để biết process và file nào đang dùng ổ này.",
         Seconds => "giây",
         Language => "Ngôn ngữ",
-        LayoutColumns => "Cột",
-        LayoutRows => "Hàng",
-        LayoutGrid => "Lưới",
-        ShowDisks => "Hiện:",
+        PaneStorage => "Lưu trữ",
+        PaneDisk => "Cả ổ đĩa",
+        PaneGraph => "Đồ thị",
+        PaneProcesses => "Process",
+        PaneFiles => "File",
+        AddPanel => "Thêm panel",
+        Layout => "Bố cục:",
+        DragHint => "Kéo tab để chia, di chuyển hoặc tách panel; dùng + để thêm",
     }
 }
 
@@ -234,10 +250,14 @@ fn zh(k: Text) -> &'static str {
         NeedsAdminPanel => "需要管理员权限才能查看哪些进程和文件在使用此磁盘。",
         Seconds => "秒",
         Language => "语言",
-        LayoutColumns => "列",
-        LayoutRows => "行",
-        LayoutGrid => "网格",
-        ShowDisks => "显示：",
+        PaneStorage => "存储",
+        PaneDisk => "整个磁盘",
+        PaneGraph => "图表",
+        PaneProcesses => "进程",
+        PaneFiles => "文件",
+        AddPanel => "添加面板",
+        Layout => "布局：",
+        DragHint => "拖动标签页可拆分、移动或浮动面板；点击 + 添加更多",
     }
 }
 
@@ -275,10 +295,14 @@ fn ja(k: Text) -> &'static str {
         }
         Seconds => "秒",
         Language => "言語",
-        LayoutColumns => "列",
-        LayoutRows => "行",
-        LayoutGrid => "グリッド",
-        ShowDisks => "表示:",
+        PaneStorage => "ストレージ",
+        PaneDisk => "ディスク全体",
+        PaneGraph => "グラフ",
+        PaneProcesses => "プロセス",
+        PaneFiles => "ファイル",
+        AddPanel => "パネルを追加",
+        Layout => "レイアウト:",
+        DragHint => "タブをドラッグして分割・移動・分離できます。+ で追加",
     }
 }
 

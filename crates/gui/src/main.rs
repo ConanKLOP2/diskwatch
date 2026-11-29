@@ -10,8 +10,14 @@ mod source;
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let demo = args.iter().any(|a| a == "--demo");
-    let side_by_side = args.iter().any(|a| a == "--side-by-side");
-    let monitor = args.iter().any(|a| a == "--monitor");
+    // Starting arrangement (the user can rearrange everything afterwards).
+    let preset = if args.iter().any(|a| a == "--monitor") {
+        app::Preset::Monitor
+    } else if args.iter().any(|a| a == "--tabs") {
+        app::Preset::Tabs
+    } else {
+        app::Preset::SideBySide
+    };
     // `--open-window N` opens disk N in its own window at start (repeatable).
     let open: Vec<u32> = args
         .windows(2)
@@ -36,13 +42,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             app::install_fonts(&cc.egui_ctx);
-            Ok(Box::new(app::App::new(
-                demo,
-                side_by_side,
-                monitor,
-                open.clone(),
-                lang,
-            )))
+            Ok(Box::new(app::App::new(demo, preset, open.clone(), lang)))
         }),
     )
 }
