@@ -32,6 +32,10 @@ pub struct DiskInfo {
     pub write_bps: f64,
     pub queue: f64,
     pub latency_ms: f64,
+    /// Busy time in percent (Resource Monitor's "Active Time").
+    pub active_percent: Option<f64>,
+    /// Free and total bytes of the disk's volumes; `None` when not readable.
+    pub space: Option<(u64, u64)>,
     /// `(read, write)` bytes per second, oldest first.
     pub history: Vec<(f64, f64)>,
 }
@@ -54,6 +58,9 @@ pub struct Snapshot {
 struct PdhShared {
     latest: Vec<diskwatch_pdh::DiskSample>,
     hist: BTreeMap<u32, VecDeque<(f64, f64)>>,
+    space: BTreeMap<u32, Option<(u64, u64)>>,
+    /// Drive letters per disk, for the space thread.
+    volumes: BTreeMap<u32, Vec<String>>,
     error: Option<String>,
 }
 
@@ -95,6 +102,10 @@ impl Source {
         ));
         let (p, s) = (Arc::clone(&pdh), Arc::clone(&stop));
         let thread = std::thread::spawn(move || pdh_loop(p, s));
+        let (p2, s2) = (Arc::clone(&pdh), Arc::clone(&stop));
+        // Detached on purpose: `GetDiskFreeSpaceExW` can block for a long time on a sleeping or
+        // failing drive, and neither the UI nor `Drop` may wait for it.
+        std::thread::spawn(move || space_loop(p2, s2));
         Self {
             pdh,
             stop,
@@ -177,6 +188,8 @@ impl Source {
                 write_bps: s.write_bytes_per_sec,
                 queue: s.queue_length,
                 latency_ms: s.sec_per_transfer * 1000.0,
+                active_percent: s.active_percent,
+                space: g.space.get(&s.disk).copied().flatten(),
                 history: g
                     .hist
                     .get(&s.disk)
@@ -252,6 +265,9 @@ fn pdh_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
                             h.pop_front();
                         }
                     }
+                    for r in &rows {
+                        g.volumes.insert(r.disk, r.volumes.clone());
+                    }
                     g.latest = rows;
                     g.error = None;
                 }
@@ -269,6 +285,33 @@ fn pdh_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Refresh free/total space every few seconds, OUTSIDE the shared lock: the syscall may block.
+fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
+    const EVERY: Duration = Duration::from_secs(5);
+    while !stop.load(Ordering::Relaxed) {
+        let volumes: Vec<(u32, Vec<String>)> = match shared.lock() {
+            Ok(g) => g.volumes.iter().map(|(d, v)| (*d, v.clone())).collect(),
+            Err(_) => return,
+        };
+        for (disk, vols) in volumes {
+            let each: Vec<Option<(u64, u64)>> = vols
+                .iter()
+                .map(|v| diskwatch_pdh::volume_space(v))
+                .collect();
+            let sum = diskwatch_pdh::sum_space(&each);
+            if let Ok(mut g) = shared.lock() {
+                g.space.insert(disk, sum);
+            }
+        }
+        // Sleep in small steps so the thread notices `stop` promptly.
+        let mut waited = Duration::ZERO;
+        while waited < EVERY && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(200));
+            waited += Duration::from_millis(200);
         }
     }
 }
@@ -416,6 +459,11 @@ impl Demo {
                     write_bps: last.1,
                     queue: (last.0 + last.1) / 40_000_000.0,
                     latency_ms: 2.0 + (last.0 + last.1) / 20_000_000.0,
+                    active_percent: Some(((last.0 + last.1) / 1_000_000.0).clamp(0.0, 100.0)),
+                    space: Some((
+                        120_000_000_000 + u64::from(*d) * 50_000_000_000,
+                        500_000_000_000 + u64::from(*d) * 500_000_000_000,
+                    )),
                     history: hist,
                 }
             })

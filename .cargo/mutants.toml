@@ -6,4 +6,7 @@ exclude_re = [
   'aggregate\.rs:115',
   # `v > 0.0` vs `v >= 0.0` in human_bytes: zero formats as "0 B" either way.
   'render\.rs:9:39',
+  # `||` vs `&&` between the drive-letter checks in volume_space: GetDiskFreeSpaceExW itself
+  # rejects "1:\" so the result is None either way.
+  'space\.rs:10:51',
 ]

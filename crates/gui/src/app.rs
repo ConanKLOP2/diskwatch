@@ -489,6 +489,9 @@ fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Optio
             .column(Column::auto().at_least(100.0))
             .column(Column::auto().at_least(80.0))
             .column(Column::auto().at_least(90.0))
+            .column(Column::auto().at_least(110.0))
+            .column(Column::auto().at_least(90.0))
+            .column(Column::auto().at_least(90.0))
             .column(Column::remainder())
             .header(20.0, |mut h| {
                 for text in [
@@ -498,6 +501,9 @@ fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Optio
                     t(lang, Text::ColWrite),
                     t(lang, Text::ColQueue),
                     t(lang, Text::ColResponse),
+                    t(lang, Text::ColActive),
+                    t(lang, Text::ColFree),
+                    t(lang, Text::ColTotal),
                     "",
                 ] {
                     h.col(|ui| {
@@ -527,6 +533,15 @@ fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Optio
                             ui.label(format!("{:.1} ms", d.latency_ms));
                         });
                         row.col(|ui| {
+                            ui.label(percent(d.active_percent));
+                        });
+                        row.col(|ui| {
+                            ui.label(space_text(d.space.map(|s| s.0)));
+                        });
+                        row.col(|ui| {
+                            ui.label(space_text(d.space.map(|s| s.1)));
+                        });
+                        row.col(|ui| {
                             if ui.small_button(t(lang, Text::OpenWindow)).clicked() {
                                 *detach = Some(d.disk);
                             }
@@ -535,6 +550,25 @@ fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Optio
                 }
             });
     });
+}
+
+/// `62.4` -> `62 %` (halves round to even, as Rust formats them). Out-of-range values are
+/// clamped, non-finite ones count as 0, and `None` (no data yet) shows `-`.
+fn percent(v: Option<f64>) -> String {
+    let Some(v) = v else {
+        return "-".to_string();
+    };
+    let v = if v.is_finite() {
+        v.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    format!("{v:.0} %")
+}
+
+/// Bytes as `1.5 GiB`, or `-` when unknown.
+fn space_text(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "-".to_string(), |b| human_bytes(b as f64))
 }
 
 fn rate(v: f64) -> String {
@@ -571,6 +605,11 @@ fn disk_panel(
                 WRITE_COLOR,
                 format!("{} {}", t(lang, Text::ColWrite), rate(disk.write_bps)),
             );
+            ui.label(format!(
+                "{} {}",
+                t(lang, Text::ColActive),
+                percent(disk.active_percent)
+            ));
             ui.label(format!("{} {:.2}", t(lang, Text::ColQueue), disk.queue));
             ui.label(format!(
                 "{} {:.1} ms",
@@ -902,5 +941,19 @@ mod tests {
                 assert!(has_disk_view, "{kind:?}: disk {d} has no panel");
             }
         }
+    }
+
+    #[test]
+    fn percent_and_space_text_are_safe_for_odd_values() {
+        assert_eq!(percent(Some(62.4)), "62 %");
+        assert_eq!(percent(Some(62.6)), "63 %");
+        assert_eq!(percent(Some(-5.0)), "0 %");
+        assert_eq!(percent(Some(250.0)), "100 %");
+        assert_eq!(percent(Some(f64::NAN)), "0 %");
+        assert_eq!(percent(None), "-");
+        assert_eq!(percent(Some(62.5)), "62 %"); // tie rounds to even
+        assert_eq!(space_text(None), "-");
+        assert_eq!(space_text(Some(0)), "0 B");
+        assert_eq!(space_text(Some(1536)), "1.5 KiB");
     }
 }

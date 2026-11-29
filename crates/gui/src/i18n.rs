@@ -55,6 +55,8 @@ pub enum Text {
     ColWrite,
     ColQueue,
     ColResponse,
+    ColActive,
+    ColFree,
     ColName,
     ColTotal,
     ColFile,
@@ -80,7 +82,7 @@ pub enum Text {
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 37] = [
+    pub const ALL: [Text; 39] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -97,6 +99,8 @@ impl Text {
         Text::ColWrite,
         Text::ColQueue,
         Text::ColResponse,
+        Text::ColActive,
+        Text::ColFree,
         Text::ColName,
         Text::ColTotal,
         Text::ColFile,
@@ -149,6 +153,8 @@ fn en(k: Text) -> &'static str {
         ColWrite => "Write",
         ColQueue => "Queue",
         ColResponse => "Response",
+        ColActive => "Active time",
+        ColFree => "Free",
         ColName => "Name",
         ColTotal => "Total",
         ColFile => "File",
@@ -194,6 +200,8 @@ fn vi(k: Text) -> &'static str {
         ColWrite => "Ghi",
         ColQueue => "Hàng đợi",
         ColResponse => "Phản hồi",
+        ColActive => "Thời gian hoạt động",
+        ColFree => "Còn trống",
         ColName => "Tên",
         ColTotal => "Tổng",
         ColFile => "File",
@@ -237,6 +245,8 @@ fn zh(k: Text) -> &'static str {
         ColWrite => "写入",
         ColQueue => "队列",
         ColResponse => "响应",
+        ColActive => "活动时间",
+        ColFree => "可用",
         ColName => "名称",
         ColTotal => "总计",
         ColFile => "文件",
@@ -280,6 +290,8 @@ fn ja(k: Text) -> &'static str {
         ColWrite => "書き込み",
         ColQueue => "キュー",
         ColResponse => "応答",
+        ColActive => "アクティブ時間",
+        ColFree => "空き",
         ColName => "名前",
         ColTotal => "合計",
         ColFile => "ファイル",
