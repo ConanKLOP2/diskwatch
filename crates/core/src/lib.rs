@@ -1,6 +1,7 @@
 //! Pure aggregation of disk I/O events. No Windows dependency.
 
 pub mod aggregate;
+pub mod alert_log;
 pub mod model;
 pub mod report;
 pub mod volume;

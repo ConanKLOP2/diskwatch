@@ -114,6 +114,16 @@ enum Cmd {
         /// Only print alerts of at least this severity
         #[arg(long, value_enum, default_value = "info")]
         min_severity: MinSeverity,
+        /// Append every new alert to this JSON Lines file (default:
+        /// %LOCALAPPDATA%\diskwatch\alerts.jsonl; on unless --no-log)
+        #[arg(long, value_name = "FILE", conflicts_with = "no_log")]
+        log: Option<std::path::PathBuf>,
+        /// Do not write the alert log
+        #[arg(long)]
+        no_log: bool,
+        /// Also record file paths in the alert log (default: no file names)
+        #[arg(long, conflicts_with = "no_log")]
+        log_paths: bool,
     },
     /// Interactive terminal UI with one tab per disk (needs an elevated terminal)
     Tui,
@@ -171,7 +181,14 @@ fn run(cmd: Cmd) -> i32 {
         Cmd::Watch {
             duration,
             min_severity,
-        } => watch(duration, min_severity.level()),
+            log,
+            no_log,
+            log_paths,
+        } => watch(
+            duration,
+            min_severity.level(),
+            alert_log(log, no_log, log_paths),
+        ),
         Cmd::Mcp {
             allow_full_paths,
             hide_process_names,
@@ -409,8 +426,26 @@ fn export(
 #[cfg(windows)]
 const WATCH_STATUS_SECS: u64 = 60;
 
+/// The alert log the user asked for: on by default at the standard path, off with `--no-log`.
 #[cfg(windows)]
-fn watch(duration: u64, min_severity: diskwatch_core::report::Severity) -> i32 {
+fn alert_log(
+    path: Option<std::path::PathBuf>,
+    no_log: bool,
+    log_paths: bool,
+) -> Option<diskwatch_core::alert_log::AlertLog> {
+    if no_log {
+        return None;
+    }
+    let path = path.or_else(diskwatch_core::alert_log::default_path)?;
+    Some(diskwatch_core::alert_log::AlertLog::new(path, log_paths))
+}
+
+#[cfg(windows)]
+fn watch(
+    duration: u64,
+    min_severity: diskwatch_core::report::Severity,
+    log: Option<diskwatch_core::alert_log::AlertLog>,
+) -> i32 {
     use diskwatch::live::{now_ms, Live};
     use diskwatch::monitor::{watch_tick, SizeCache};
     use diskwatch::render::{alert_text, clock_utc};
@@ -432,10 +467,27 @@ fn watch(duration: u64, min_severity: diskwatch_core::report::Severity) -> i32 {
     let sizes = SizeCache::new();
     let start = Instant::now();
     let mut next_status = Duration::from_secs(WATCH_STATUS_SECS);
-    eprintln!("watching... (Ctrl+C to stop)");
+    match &log {
+        Some(l) => eprintln!(
+            "watching... (Ctrl+C to stop; alerts are logged to {})",
+            l.path().display()
+        ),
+        None => eprintln!("watching... (Ctrl+C to stop)"),
+    }
+    let mut log_failed = false;
     while !stop.load(Ordering::SeqCst) {
         watch_tick(&live, &mut watchdog, &labeler, &sizes);
-        for a in watchdog.take_new() {
+        let new = watchdog.take_new();
+        if let Some(l) = &log {
+            // The log keeps every new alert, whatever `--min-severity` shows on screen.
+            if let Err(e) = l.record(&new) {
+                if !log_failed {
+                    eprintln!("cannot write the alert log {}: {e}", l.path().display());
+                    log_failed = true;
+                }
+            }
+        }
+        for a in new {
             if a.severity >= min_severity {
                 let mut out = std::io::stdout().lock();
                 let _ = write!(out, "{}", alert_text(&a, &clock_utc(now_ms())));

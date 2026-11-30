@@ -139,6 +139,7 @@ pub enum Text {
     AiPreviewTitle,
     AlertsSwitch,
     FlashTaskbar,
+    LogAlerts,
     AlertsSection,
     AlertDetails,
     AlertDismiss,
@@ -151,7 +152,7 @@ pub enum Text {
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 98] = [
+    pub const ALL: [Text; 99] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -242,6 +243,7 @@ impl Text {
         Text::AiPreviewTitle,
         Text::AlertsSwitch,
         Text::FlashTaskbar,
+        Text::LogAlerts,
         Text::AlertsSection,
         Text::AlertDetails,
         Text::AlertDismiss,
@@ -357,6 +359,7 @@ fn en(k: Text) -> &'static str {
         AiPreviewTitle => "Exactly what will be sent",
         AlertsSwitch => "Alerts",
         FlashTaskbar => "Flash the taskbar",
+        LogAlerts => "Log alerts to a file",
         AlertsSection => "Alerts",
         AlertDetails => "Details",
         AlertDismiss => "Dismiss",
@@ -461,6 +464,7 @@ fn vi(k: Text) -> &'static str {
         AiPreviewTitle => "Chính xác dữ liệu sẽ gửi",
         AlertsSwitch => "Cảnh báo",
         FlashTaskbar => "Nháy thanh tác vụ",
+        LogAlerts => "Ghi cảnh báo ra file",
         AlertsSection => "Cảnh báo",
         AlertDetails => "Chi tiết",
         AlertDismiss => "Bỏ qua lần này",
@@ -565,6 +569,7 @@ fn zh(k: Text) -> &'static str {
         AiPreviewTitle => "将要发送的完整内容",
         AlertsSwitch => "警报",
         FlashTaskbar => "闪烁任务栏",
+        LogAlerts => "将警报写入文件",
         AlertsSection => "警报",
         AlertDetails => "详情",
         AlertDismiss => "忽略此次",
@@ -671,6 +676,7 @@ fn ja(k: Text) -> &'static str {
         AiPreviewTitle => "送信される内容そのもの",
         AlertsSwitch => "アラート",
         FlashTaskbar => "タスクバーを点滅",
+        LogAlerts => "アラートをファイルに記録",
         AlertsSection => "アラート",
         AlertDetails => "詳細",
         AlertDismiss => "今回は無視",
