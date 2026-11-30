@@ -129,6 +129,76 @@ pub const SLOW_RESPONSE_MS: f64 = 100.0;
 /// `slow_file_response`: minimum number of measured operations.
 pub const SLOW_MIN_OPS: u64 = 5;
 
+/// The numbers the local rules compare against. `Thresholds::default()` is exactly the named
+/// constants above (tuned for rotating disks and SATA SSDs); `Profile::thresholds` gives other
+/// presets. Values that make no sense (NaN, negative, warning above critical) are repaired by
+/// `sanitized`, which every entry point applies, so a bad setting can never hide or flip a rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thresholds {
+    pub active_warn_percent: f64,
+    pub active_crit_percent: f64,
+    pub queue_warn: f64,
+    pub queue_crit: f64,
+    pub latency_warn_ms: f64,
+    pub latency_crit_ms: f64,
+    pub free_warn_percent: u64,
+    pub free_crit_percent: u64,
+    pub spike_factor: f64,
+    pub spike_min_bps: f64,
+    pub slow_response_ms: f64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            active_warn_percent: ACTIVE_WARN_PERCENT,
+            active_crit_percent: ACTIVE_CRIT_PERCENT,
+            queue_warn: QUEUE_WARN,
+            queue_crit: QUEUE_CRIT,
+            latency_warn_ms: LATENCY_WARN_MS,
+            latency_crit_ms: LATENCY_CRIT_MS,
+            free_warn_percent: FREE_WARN_PERCENT,
+            free_crit_percent: FREE_CRIT_PERCENT,
+            spike_factor: SPIKE_FACTOR,
+            spike_min_bps: SPIKE_MIN_BPS,
+            slow_response_ms: SLOW_RESPONSE_MS,
+        }
+    }
+}
+
+impl Thresholds {
+    /// A usable copy: a non-finite or non-positive value falls back to the default, a critical
+    /// level below its warning level is raised to it, percentages stay in `1..=100`.
+    pub fn sanitized(&self) -> Thresholds {
+        let d = Thresholds::default();
+        let pos = |v: f64, fallback: f64| {
+            if v.is_finite() && v > 0.0 {
+                v
+            } else {
+                fallback
+            }
+        };
+        let pct = |v: f64, fallback: f64| pos(v, fallback).min(100.0);
+        let warn_a = pct(self.active_warn_percent, d.active_warn_percent);
+        let warn_q = pos(self.queue_warn, d.queue_warn);
+        let warn_l = pos(self.latency_warn_ms, d.latency_warn_ms);
+        let free_w = self.free_warn_percent.clamp(1, 100);
+        Thresholds {
+            active_warn_percent: warn_a,
+            active_crit_percent: pct(self.active_crit_percent, d.active_crit_percent).max(warn_a),
+            queue_warn: warn_q,
+            queue_crit: pos(self.queue_crit, d.queue_crit).max(warn_q),
+            latency_warn_ms: warn_l,
+            latency_crit_ms: pos(self.latency_crit_ms, d.latency_crit_ms).max(warn_l),
+            free_warn_percent: free_w,
+            free_crit_percent: self.free_crit_percent.clamp(1, 100).min(free_w),
+            spike_factor: pos(self.spike_factor, d.spike_factor).max(1.0),
+            spike_min_bps: pos(self.spike_min_bps, d.spike_min_bps),
+            slow_response_ms: pos(self.slow_response_ms, d.slow_response_ms),
+        }
+    }
+}
+
 fn tier(value: f64, warn: f64, crit: f64) -> Option<Severity> {
     // NaN fails both comparisons and yields `None`.
     if value >= crit {
@@ -186,7 +256,13 @@ fn median(sorted: &[f64]) -> f64 {
     }
 }
 
-fn spike(d: &DiskReport, what: &str, pick: impl Fn(&(f64, f64)) -> f64, out: &mut Vec<Finding>) {
+fn spike(
+    d: &DiskReport,
+    t: &Thresholds,
+    what: &str,
+    pick: impl Fn(&(f64, f64)) -> f64,
+    out: &mut Vec<Finding>,
+) {
     let Some(split) = d.history.len().checked_sub(SPIKE_RECENT_SECS) else {
         return;
     };
@@ -198,7 +274,7 @@ fn spike(d: &DiskReport, what: &str, pick: impl Fn(&(f64, f64)) -> f64, out: &mu
     base.sort_by(f64::total_cmp);
     let med = median(&base);
     let mean = recent.iter().map(|s| clean(pick(s))).sum::<f64>() / SPIKE_RECENT_SECS as f64;
-    if mean >= SPIKE_MIN_BPS && mean >= SPIKE_FACTOR * med {
+    if mean >= t.spike_min_bps && mean >= t.spike_factor * med {
         out.push(finding(
             Severity::Warning,
             Some(d.disk),
@@ -207,10 +283,11 @@ fn spike(d: &DiskReport, what: &str, pick: impl Fn(&(f64, f64)) -> f64, out: &mu
             format!(
                 "The {what} rate averaged {:.1} MiB/s over the last {SPIKE_RECENT_SECS} seconds, \
                  versus a median of {:.1} MiB/s over the {} seconds before (spike factor \
-                 {SPIKE_FACTOR}).",
+                 {}).",
                 mean / MIB,
                 med / MIB,
                 earlier.len(),
+                t.spike_factor,
             ),
         ));
     }
@@ -256,13 +333,13 @@ fn dominant(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
     }
 }
 
-fn slow(d: &DiskReport, out: &mut Vec<Finding>) {
+fn slow(d: &DiskReport, t: &Thresholds, out: &mut Vec<Finding>) {
     let mut check = |kind: &str, name: &str, pid: u32, c: &crate::model::Counters| {
         if c.latency_ops < SLOW_MIN_OPS {
             return;
         }
         if let Some(ms) = c.avg_latency_ms() {
-            if ms >= SLOW_RESPONSE_MS {
+            if ms >= t.slow_response_ms {
                 out.push(finding(
                     Severity::Warning,
                     Some(d.disk),
@@ -270,8 +347,8 @@ fn slow(d: &DiskReport, out: &mut Vec<Finding>) {
                     format!("{}: slow response for {name}", disk_name(d)),
                     format!(
                         "The {kind} {name} (pid {pid}) averaged {ms:.1} ms per operation over {} \
-                         measured operations (threshold {SLOW_RESPONSE_MS} ms).",
-                        c.latency_ops
+                         measured operations (threshold {} ms).",
+                        c.latency_ops, t.slow_response_ms
                     ),
                 ));
             }
@@ -285,54 +362,52 @@ fn slow(d: &DiskReport, out: &mut Vec<Finding>) {
     }
 }
 
-fn analyze_disk(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
+fn analyze_disk(d: &DiskReport, window: u64, t: &Thresholds, out: &mut Vec<Finding>) {
     let name = disk_name(d);
     if let Some(p) = d.active_percent {
-        if let Some(sev) = tier(p, ACTIVE_WARN_PERCENT, ACTIVE_CRIT_PERCENT) {
+        if let Some(sev) = tier(p, t.active_warn_percent, t.active_crit_percent) {
             out.push(finding(
                 sev,
                 Some(d.disk),
                 "high_active_time",
                 format!("{name}: high active time"),
                 format!(
-                    "The disk was busy {p:.1}% of the time (warning at {ACTIVE_WARN_PERCENT}%, \
-                     critical at {ACTIVE_CRIT_PERCENT}%)."
+                    "The disk was busy {p:.1}% of the time (warning at {}%, critical at {}%).",
+                    t.active_warn_percent, t.active_crit_percent
                 ),
             ));
         }
     }
-    if let Some(sev) = tier(d.queue, QUEUE_WARN, QUEUE_CRIT) {
+    if let Some(sev) = tier(d.queue, t.queue_warn, t.queue_crit) {
         out.push(finding(
             sev,
             Some(d.disk),
             "high_queue",
             format!("{name}: long disk queue"),
             format!(
-                "The average queue length is {:.1} (warning at {QUEUE_WARN}, critical at \
-                 {QUEUE_CRIT}).",
-                d.queue
+                "The average queue length is {:.1} (warning at {}, critical at {}).",
+                d.queue, t.queue_warn, t.queue_crit
             ),
         ));
     }
-    if let Some(sev) = tier(d.latency_ms, LATENCY_WARN_MS, LATENCY_CRIT_MS) {
+    if let Some(sev) = tier(d.latency_ms, t.latency_warn_ms, t.latency_crit_ms) {
         out.push(finding(
             sev,
             Some(d.disk),
             "high_latency",
             format!("{name}: high response time"),
             format!(
-                "The average response time is {:.1} ms (warning at {LATENCY_WARN_MS} ms, \
-                 critical at {LATENCY_CRIT_MS} ms).",
-                d.latency_ms
+                "The average response time is {:.1} ms (warning at {} ms, critical at {} ms).",
+                d.latency_ms, t.latency_warn_ms, t.latency_crit_ms
             ),
         ));
     }
     if let (Some(free), Some(total)) = (d.free_bytes, d.total_bytes) {
         if total > 0 {
             let f = u128::from(free) * 100;
-            let sev = if f < u128::from(total) * u128::from(FREE_CRIT_PERCENT) {
+            let sev = if f < u128::from(total) * u128::from(t.free_crit_percent) {
                 Some(Severity::Critical)
-            } else if f < u128::from(total) * u128::from(FREE_WARN_PERCENT) {
+            } else if f < u128::from(total) * u128::from(t.free_warn_percent) {
                 Some(Severity::Warning)
             } else {
                 None
@@ -345,17 +420,18 @@ fn analyze_disk(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
                     "low_free_space",
                     format!("{name}: low free space"),
                     format!(
-                        "Only {free} of {total} bytes are free ({pct}%; warning below \
-                         {FREE_WARN_PERCENT}%, critical below {FREE_CRIT_PERCENT}%)."
+                        "Only {free} of {total} bytes are free ({pct}%; warning below {}%, \
+                         critical below {}%).",
+                        t.free_warn_percent, t.free_crit_percent
                     ),
                 ));
             }
         }
     }
-    spike(d, "read", |s| s.0, out);
-    spike(d, "write", |s| s.1, out);
+    spike(d, t, "read", |s| s.0, out);
+    spike(d, t, "write", |s| s.1, out);
     dominant(d, window, out);
-    slow(d, out);
+    slow(d, t, out);
 }
 
 /// Run the local anomaly rules over a report. Pure and deterministic; findings are sorted by
@@ -366,9 +442,15 @@ fn analyze_disk(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
 /// machine must come from `analyze_redacted` (or from `analyze` run on an already redacted
 /// report), never from `analyze` on the raw report.
 pub fn analyze(report: &Report) -> Vec<Finding> {
+    analyze_with(report, &Thresholds::default())
+}
+
+/// `analyze` with the given thresholds (repaired by `Thresholds::sanitized` first).
+pub fn analyze_with(report: &Report, thresholds: &Thresholds) -> Vec<Finding> {
+    let t = thresholds.sanitized();
     let mut out = Vec::new();
     for d in &report.disks {
-        analyze_disk(d, report.window_secs, &mut out);
+        analyze_disk(d, report.window_secs, &t, &mut out);
     }
     let lost = report.lost_events;
     let unknown = report.unnamed_events.saturating_add(report.unmapped_events);
@@ -412,6 +494,11 @@ pub fn analyze(report: &Report) -> Vec<Finding> {
 /// do not fire.
 pub fn analyze_redacted(report: &Report, r: Redaction) -> Vec<Finding> {
     analyze(&redact(report, r))
+}
+
+/// `analyze_redacted` with the given thresholds.
+pub fn analyze_redacted_with(report: &Report, r: Redaction, t: &Thresholds) -> Vec<Finding> {
+    analyze_with(&redact(report, r), t)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -551,6 +638,7 @@ pub fn redact(report: &Report, r: Redaction) -> Report {
 mod tests {
     use super::*;
     use crate::model::Counters;
+    use crate::profile::Profile;
 
     const M: f64 = MIB;
 
@@ -680,6 +768,140 @@ mod tests {
             200.0,
             500.0,
         );
+    }
+
+    fn finding_codes(t: &Thresholds, d: DiskReport) -> Vec<(&'static str, Severity)> {
+        analyze_with(&report(d), t)
+            .iter()
+            .map(|f| (f.code, f.severity))
+            .collect()
+    }
+
+    #[test]
+    fn default_thresholds_give_the_same_findings_as_analyze() {
+        let mut d = disk(0);
+        d.queue = 20.0;
+        d.latency_ms = 60.0;
+        assert_eq!(
+            analyze_with(&report(d.clone()), &Thresholds::default()),
+            analyze(&report(d))
+        );
+    }
+
+    #[test]
+    fn custom_thresholds_move_the_boundaries_and_the_text() {
+        let t = Thresholds {
+            queue_warn: 8.0,
+            queue_crit: 32.0,
+            latency_warn_ms: 30.0,
+            latency_crit_ms: 100.0,
+            ..Thresholds::default()
+        };
+        let mut d = disk(0);
+        d.queue = 21.8; // the real reading from the user's NVMe: Critical by default
+        d.latency_ms = 71.3; // Warning by default, still Warning here
+        assert_eq!(
+            codes(&report(d.clone())),
+            [
+                ("high_queue", Severity::Critical),
+                ("high_latency", Severity::Warning)
+            ]
+        );
+        assert_eq!(
+            finding_codes(&t, d.clone()),
+            [
+                ("high_latency", Severity::Warning),
+                ("high_queue", Severity::Warning)
+            ]
+        );
+        // just under / at each custom level
+        d.queue = 7.9;
+        d.latency_ms = 29.9;
+        assert!(finding_codes(&t, d.clone()).is_empty());
+        d.queue = 32.0;
+        d.latency_ms = 100.0;
+        assert_eq!(
+            finding_codes(&t, d.clone()),
+            [
+                ("high_latency", Severity::Critical),
+                ("high_queue", Severity::Critical)
+            ]
+        );
+        // the detail quotes the thresholds in force, not the defaults
+        let f = analyze_with(&report(d), &t);
+        let q = f.iter().find(|f| f.code == "high_queue").unwrap();
+        assert!(
+            q.detail.contains("warning at 8, critical at 32"),
+            "{}",
+            q.detail
+        );
+        let l = f.iter().find(|f| f.code == "high_latency").unwrap();
+        assert!(
+            l.detail.contains("warning at 30 ms, critical at 100 ms"),
+            "{}",
+            l.detail
+        );
+    }
+
+    #[test]
+    fn spike_minimum_rate_and_factor_follow_the_thresholds() {
+        let mut d = disk(0);
+        let mut h = vec![(2.0 * MIB, 0.0); 30];
+        h.extend(vec![(20.0 * MIB, 0.0); SPIKE_RECENT_SECS]);
+        d.history = h;
+        // 20 MiB/s vs a 2 MiB/s median: a spike by default (>= 10 MiB/s, factor 4) ...
+        assert_eq!(
+            codes(&report(d.clone())),
+            [("throughput_spike", Severity::Warning)]
+        );
+        // ... not when the minimum is 50 MiB/s (the NVMe profile) ...
+        assert!(finding_codes(&Profile::Nvme.thresholds(), d.clone()).is_empty());
+        // ... and a higher factor also silences it
+        let strict = Thresholds {
+            spike_factor: 20.0,
+            ..Thresholds::default()
+        };
+        assert!(finding_codes(&strict, d).is_empty());
+    }
+
+    #[test]
+    fn nonsense_thresholds_are_repaired_never_trusted() {
+        let bad = Thresholds {
+            active_warn_percent: f64::NAN,
+            active_crit_percent: -5.0,
+            queue_warn: 50.0,
+            queue_crit: 10.0, // below its warning level
+            latency_warn_ms: f64::INFINITY,
+            latency_crit_ms: 0.0,
+            free_warn_percent: 0,
+            free_crit_percent: 90, // above its warning level
+            spike_factor: 0.1,
+            spike_min_bps: f64::NAN,
+            slow_response_ms: -1.0,
+        };
+        let s = bad.sanitized();
+        let d = Thresholds::default();
+        assert_eq!(s.active_warn_percent, d.active_warn_percent);
+        assert_eq!(s.active_crit_percent, d.active_crit_percent);
+        assert_eq!(
+            (s.queue_warn, s.queue_crit),
+            (50.0, 50.0),
+            "critical raised to warning"
+        );
+        assert_eq!(s.latency_warn_ms, d.latency_warn_ms);
+        assert!(s.latency_crit_ms >= s.latency_warn_ms);
+        assert_eq!((s.free_warn_percent, s.free_crit_percent), (1, 1));
+        assert_eq!(s.spike_factor, 1.0);
+        assert_eq!(s.spike_min_bps, d.spike_min_bps);
+        assert_eq!(s.slow_response_ms, d.slow_response_ms);
+        // sanitizing is idempotent, and analyze_with never panics or inverts on bad input
+        assert_eq!(s.sanitized(), s);
+        let mut dr = disk(0);
+        dr.queue = 60.0;
+        let f = analyze_with(&report(dr), &bad);
+        assert!(f
+            .iter()
+            .any(|f| f.code == "high_queue" && f.severity == Severity::Critical));
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod clock;
 pub mod error_log;
 pub mod fmt;
 pub mod model;
+pub mod profile;
 pub mod report;
 pub mod volume;
 pub mod watch;
