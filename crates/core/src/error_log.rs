@@ -43,12 +43,14 @@ pub fn format_line(ts_ms: u64, level: &str, component: &str, message: &str) -> S
     s
 }
 
+type DedupKey = (String, String, String);
+
 /// Writer with the de-duplication state. Cheap: nothing is opened until something is logged.
 #[derive(Debug)]
 pub struct ErrorLog {
     path: PathBuf,
     max_bytes: u64,
-    last: Mutex<Option<(String, u64)>>,
+    last: Mutex<Option<(DedupKey, u64)>>,
 }
 
 impl ErrorLog {
@@ -72,7 +74,11 @@ impl ErrorLog {
 
     /// Write one record with an injected clock. Returns whether a line was written.
     pub fn record_at(&self, now_ms: u64, level: &str, component: &str, message: &str) -> bool {
-        let id = format!("{level}\u{0}{component}\u{0}{message}");
+        let id: DedupKey = (
+            level.to_string(),
+            component.to_string(),
+            message.to_string(),
+        );
         // A poisoned lock (a panic while logging) is recovered: losing de-duplication is fine.
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((prev, at)) = last.as_ref() {
@@ -183,6 +189,21 @@ mod tests {
         assert!(log.record_at(4_000 + DEDUP_MS, "error", "pdh", "counter gone"));
         let text = fs::read_to_string(log.path()).unwrap();
         assert_eq!(text.lines().count(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level_and_component_are_part_of_the_dedup_key() {
+        let dir = temp_dir("dedupkey");
+        let log = ErrorLog::new(dir.join("errors.jsonl"));
+        assert!(log.record_at(1_000, "error", "pdh", "m"));
+        assert!(log.record_at(1_001, "panic", "pdh", "m"), "other level");
+        assert!(log.record_at(1_002, "panic", "gui", "m"), "other component");
+        assert!(!log.record_at(1_003, "panic", "gui", "m"));
+        // Separator characters inside a field must not make two keys collide.
+        assert!(log.record_at(1_004, "a", "b\u{0}c", "m"));
+        assert!(log.record_at(1_005, "a\u{0}b", "c", "m"));
+        assert_eq!(fs::read_to_string(log.path()).unwrap().lines().count(), 5);
         let _ = fs::remove_dir_all(&dir);
     }
 

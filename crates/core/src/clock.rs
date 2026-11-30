@@ -69,7 +69,19 @@ mod tests {
     #[test]
     fn shared_clock_is_non_decreasing() {
         let a = now_ms();
-        let b = now_ms();
-        assert!(b >= a && a > 0);
+        assert!(a > 0);
+        // A frozen clock never gets past `a`: wait (bounded, no fixed sleep) until it advances.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut prev = a;
+        loop {
+            let b = now_ms();
+            assert!(b >= prev, "clock went backwards");
+            prev = b;
+            if b > a {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shared clock is frozen");
+            std::thread::yield_now();
+        }
     }
 }

@@ -91,6 +91,9 @@ pub struct Aggregator {
     disks: HashMap<u32, VecDeque<Bucket>>,
     lost: u64,
     late: u64,
+    /// Newest second seen on any disk, and the second the rings were last pruned at.
+    latest_sec: u64,
+    pruned_sec: u64,
 }
 
 impl Aggregator {
@@ -100,6 +103,8 @@ impl Aggregator {
             disks: HashMap::new(),
             lost: 0,
             late: 0,
+            latest_sec: 0,
+            pruned_sec: 0,
         }
     }
 
@@ -108,10 +113,24 @@ impl Aggregator {
         let sec = ev.ts_ms / 1000;
         let cap = self.cfg.max_keys_per_bucket;
         let history = self.cfg.history_secs.max(1);
+        // Idle disks get no events of their own, so trim every ring once per new second.
+        if sec > self.latest_sec {
+            self.latest_sec = sec;
+        }
+        if self.latest_sec > self.pruned_sec {
+            self.pruned_sec = self.latest_sec;
+            self.prune_secs(self.latest_sec);
+        }
+        let latest = self.latest_sec;
         let ring = self.disks.entry(ev.disk).or_default();
 
         let newest = ring.back().map(|b| b.sec);
         match newest {
+            None if sec.saturating_add(history) <= latest => {
+                // Older than the whole kept history: same as a late event.
+                self.late = self.late.saturating_add(1);
+                return;
+            }
             Some(n) if sec < n => {
                 // Late event: find its bucket, or drop it.
                 match ring.iter_mut().rev().find(|b| b.sec == sec) {
@@ -134,6 +153,24 @@ impl Aggregator {
             .is_some_and(|b| b.sec.saturating_add(history) <= sec)
         {
             ring.pop_front();
+        }
+    }
+
+    /// Drop buckets that are fully older than the history at `now_ms` on every disk (idle disks
+    /// included). The disk numbers stay listed. `record` does this itself once per new second.
+    pub fn prune(&mut self, now_ms: u64) {
+        self.prune_secs(now_ms / 1000);
+    }
+
+    fn prune_secs(&mut self, now: u64) {
+        let history = self.cfg.history_secs.max(1);
+        for ring in self.disks.values_mut() {
+            while ring
+                .front()
+                .is_some_and(|b| b.sec.saturating_add(history) <= now)
+            {
+                ring.pop_front();
+            }
         }
     }
 
@@ -387,6 +424,45 @@ mod tests {
         }
         // only seconds 7,8,9 remain even for a huge window
         assert_eq!(a.disk_totals(0, 9000, 100).counters.read_ops, 3);
+    }
+
+    fn buckets(a: &Aggregator, disk: u32) -> usize {
+        a.disks.get(&disk).map_or(0, VecDeque::len)
+    }
+
+    #[test]
+    fn idle_disk_rings_are_pruned_by_events_on_other_disks() {
+        let mut a = Aggregator::new(Config {
+            history_secs: 3,
+            max_keys_per_bucket: 10,
+        });
+        a.record(&ev(1000, 1, 1, "a", None, IoKind::Read, 1));
+        a.record(&ev(2000, 1, 1, "a", None, IoKind::Read, 1));
+        assert_eq!(buckets(&a, 1), 2);
+        a.record(&ev(10_000, 0, 1, "a", None, IoKind::Read, 1));
+        assert_eq!(buckets(&a, 1), 0, "idle disk ring must be trimmed");
+        assert_eq!(buckets(&a, 0), 1);
+        assert_eq!(a.disks(), vec![0, 1]);
+        // A straggler older than the whole history for the emptied ring is late, not stored.
+        a.record(&ev(1000, 1, 1, "a", None, IoKind::Read, 5));
+        assert_eq!(buckets(&a, 1), 0);
+        assert_eq!(a.late_dropped(), 1);
+    }
+
+    #[test]
+    fn explicit_prune_keeps_the_window_and_drops_the_rest() {
+        let mut a = Aggregator::new(Config {
+            history_secs: 3,
+            max_keys_per_bucket: 10,
+        });
+        for s in 1..=3u64 {
+            a.record(&ev(s * 1000, 0, 1, "a", None, IoKind::Read, 1));
+        }
+        assert_eq!(buckets(&a, 0), 3);
+        a.prune(4000); // keeps seconds 2,3 (sec + 3 > 4)
+        assert_eq!(buckets(&a, 0), 2);
+        a.prune(6000);
+        assert_eq!(buckets(&a, 0), 0);
     }
 
     #[test]

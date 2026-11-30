@@ -63,6 +63,29 @@ impl AlertLog {
 /// (replacing the previous generation) when the line would push it over `max_bytes`.
 /// Shared by the alert log and the error log.
 pub fn append_rotating(path: &Path, max_bytes: u64, line: &str) -> io::Result<()> {
+    append_rotating_with(path, max_bytes, line, &rotate_files)
+}
+
+/// Move the live file to `<path>.1`, replacing the previous generation.
+fn rotate_files(path: &Path, old: &Path) -> io::Result<()> {
+    match fs::remove_file(old) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fs::rename(path, old)
+}
+
+/// A live file that cannot be rotated (for example a sharing violation on Windows) may grow to
+/// this many times `max_bytes` before it is truncated, so an alert is never dropped for it.
+const HARD_CAP_FACTOR: u64 = 4;
+
+fn append_rotating_with(
+    path: &Path,
+    max_bytes: u64,
+    line: &str,
+    rotate: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             fs::create_dir_all(dir)?;
@@ -74,18 +97,26 @@ pub fn append_rotating(path: &Path, max_bytes: u64, line: &str) -> io::Result<()
         Err(e) => return Err(e),
     };
     let incoming = u64::try_from(line.len()).unwrap_or(u64::MAX);
+    let mut truncate = false;
     if size > 0 && size.saturating_add(incoming) > max_bytes {
         let mut old = path.to_path_buf().into_os_string();
         old.push(".1");
         let old = PathBuf::from(old);
-        match fs::remove_file(&old) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if rotate(path, &old).is_err() {
+            // Rotation failed: keep appending to the live file up to a hard cap, then start
+            // it over, rather than failing every later write and losing alerts.
+            let hard = max_bytes.saturating_mul(HARD_CAP_FACTOR);
+            truncate = size.saturating_add(incoming) > hard;
         }
-        fs::rename(path, &old)?;
     }
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true);
+    if truncate {
+        opts.write(true).truncate(true);
+    } else {
+        opts.append(true);
+    }
+    let mut f = opts.open(path)?;
     f.write_all(line.as_bytes())
 }
 
@@ -267,6 +298,102 @@ mod tests {
         assert!(live <= 1024 && old <= 1024, "{live} {old}");
         assert!(live > 0 && old > 0);
         assert!(!dir.join("alerts.jsonl.2").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn full_alert() -> Alert {
+        let mut a = alert("repeated_read", Some("C:\\f.txt"));
+        a.title = "T".into();
+        a.detail = "D".into();
+        a
+    }
+
+    #[test]
+    fn format_line_exact_output_without_files() {
+        // repeated_read names a file: title/detail/file are all left out.
+        let line = format_line(&full_alert(), false);
+        assert_eq!(
+            line,
+            "{\"ts_ms\":1700000000000,\"severity\":\"warning\",\"code\":\"repeated_read\",\"disk\":0,\"process\":\"a.exe\",\"pid\":42,\"label\":\"camsvc\"}\n"
+        );
+    }
+
+    #[test]
+    fn format_line_exact_output_with_files() {
+        let line = format_line(&full_alert(), true);
+        assert_eq!(
+            line,
+            "{\"ts_ms\":1700000000000,\"severity\":\"warning\",\"code\":\"repeated_read\",\"disk\":0,\"process\":\"a.exe\",\"pid\":42,\"label\":\"camsvc\",\"title\":\"T\",\"detail\":\"D\",\"file\":\"C:\\\\f.txt\"}\n"
+        );
+    }
+
+    #[test]
+    fn format_line_exact_output_without_file_or_label_and_other_fields() {
+        let mut a = alert("sustained_io", None);
+        a.label = None;
+        a.severity = Severity::Critical;
+        a.disk = 3;
+        a.pid = 7;
+        a.first_seen_ms = 5;
+        a.title = "T".into();
+        a.detail = "D".into();
+        assert_eq!(
+            format_line(&a, false),
+            "{\"ts_ms\":5,\"severity\":\"critical\",\"code\":\"sustained_io\",\"disk\":3,\"process\":\"a.exe\",\"pid\":7,\"title\":\"T\",\"detail\":\"D\"}\n"
+        );
+    }
+
+    #[test]
+    fn push_json_str_escapes_each_character_class() {
+        let cases: [(&str, &str); 9] = [
+            ("\"", "\"\\\"\""),
+            ("\\", "\"\\\\\""),
+            ("\n", "\"\\n\""),
+            ("\r", "\"\\r\""),
+            ("\t", "\"\\t\""),
+            ("\u{1}", "\"\\u0001\""),
+            ("\u{1f}", "\"\\u001f\""),
+            ("\u{7f}", "\"\\u007f\""),
+            ("é ", "\"é \""),
+        ];
+        for (input, want) in cases {
+            let mut out = String::new();
+            push_json_str(&mut out, input);
+            assert_eq!(out, want, "input {input:?}");
+        }
+    }
+
+    fn failing_rotate(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+    }
+
+    #[test]
+    fn failed_rotation_keeps_appending_up_to_the_hard_cap_then_truncates() {
+        let dir = temp_dir("rotfail");
+        let path = dir.join("alerts.jsonl");
+        let line = "x".repeat(99) + "\n"; // 100 bytes
+        for _ in 0..60 {
+            append_rotating_with(&path, 1024, &line, &failing_rotate).unwrap();
+        }
+        // Past max_bytes (1024) the alerts are still written, never dropped...
+        let len = fs::metadata(&path).unwrap().len();
+        assert!(len > 1024, "{len}");
+        // ...but the file never passes the hard cap.
+        assert!(len <= 1024 * HARD_CAP_FACTOR, "{len}");
+        // The newest line is always on record.
+        assert!(fs::read_to_string(&path).unwrap().ends_with(&line));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_rotation_below_the_cap_loses_nothing() {
+        let dir = temp_dir("rotfail2");
+        let path = dir.join("alerts.jsonl");
+        for i in 0..15 {
+            let line = format!("{i:0>99}\n");
+            append_rotating_with(&path, 1024, &line, &failing_rotate).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 15);
         let _ = fs::remove_dir_all(&dir);
     }
 }
