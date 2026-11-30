@@ -164,7 +164,12 @@ impl Aggregator {
     /// Drop buckets that are fully older than the history at `now_ms` on every disk (idle disks
     /// included). The disk numbers stay listed. `record` does this itself once per new second.
     pub fn prune(&mut self, now_ms: u64) {
-        self.prune_secs(now_ms / 1000);
+        let now = now_ms / 1000;
+        // Raise the watermark too: an event older than the pruned time is then counted as
+        // late instead of being stored again in a bucket that was just dropped.
+        self.latest_sec = self.latest_sec.max(now);
+        self.pruned_sec = self.pruned_sec.max(now);
+        self.prune_secs(now);
     }
 
     fn prune_secs(&mut self, now: u64) {
@@ -724,5 +729,18 @@ mod tests {
         m.merge(&c);
         assert_eq!(m.latency_us_sum, u64::MAX);
         assert_eq!(Counters::default().avg_latency_ms(), None);
+    }
+
+    #[test]
+    fn prune_raises_the_watermark_so_a_late_event_is_not_restored() {
+        let mut a = Aggregator::new(Config::default());
+        let h = a.cfg.history_secs.max(1);
+        let ev = ev(100_000, 0, 1, "a", None, IoKind::Read, 1);
+        a.record(&ev);
+        // Time passes with no events; the pruner drops the old bucket.
+        a.prune((100 + h + 50) * 1000);
+        assert_eq!(a.late_dropped(), 0);
+        a.record(&ev);
+        assert_eq!(a.late_dropped(), 1, "older than the pruned time");
     }
 }

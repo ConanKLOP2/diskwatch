@@ -80,6 +80,17 @@ fn rotate_files(path: &Path, old: &Path) -> io::Result<()> {
 /// this many times `max_bytes` before it is truncated, so an alert is never dropped for it.
 const HARD_CAP_FACTOR: u64 = 4;
 
+/// Size of the live file (0 when missing). A symlink, reparse point, directory or other
+/// non-regular file is an error: the log must never be written through it.
+fn live_size(path: &Path) -> io::Result<u64> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => Ok(m.len()),
+        Ok(_) => Err(io::Error::other("log path is not a regular file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
 fn append_rotating_with(
     path: &Path,
     max_bytes: u64,
@@ -91,12 +102,10 @@ fn append_rotating_with(
             fs::create_dir_all(dir)?;
         }
     }
-    let size = match fs::metadata(path) {
-        Ok(m) => m.len(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(e),
-    };
+    // Never follow a symlink / reparse point and never write through a non-regular file.
+    let size = live_size(path)?;
     let incoming = u64::try_from(line.len()).unwrap_or(u64::MAX);
+    let hard = max_bytes.saturating_mul(HARD_CAP_FACTOR);
     let mut truncate = false;
     if size > 0 && size.saturating_add(incoming) > max_bytes {
         let mut old = path.to_path_buf().into_os_string();
@@ -104,9 +113,10 @@ fn append_rotating_with(
         let old = PathBuf::from(old);
         if rotate(path, &old).is_err() {
             // Rotation failed: keep appending to the live file up to a hard cap, then start
-            // it over, rather than failing every later write and losing alerts.
-            let hard = max_bytes.saturating_mul(HARD_CAP_FACTOR);
-            truncate = size.saturating_add(incoming) > hard;
+            // it over, rather than failing every later write and losing alerts. Look at the
+            // file again first: another process may have rotated or truncated it just now.
+            let now_size = live_size(path)?;
+            truncate = now_size.saturating_add(incoming) > hard;
         }
     }
     let mut opts = OpenOptions::new();
@@ -117,6 +127,12 @@ fn append_rotating_with(
         opts.append(true);
     }
     let mut f = opts.open(path)?;
+    // The path could have been swapped for a link after the check: the opened handle must be
+    // a regular file too (truncate has already happened for that rare race, but nothing is
+    // written through it).
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other("log path is not a regular file"));
+    }
     f.write_all(line.as_bytes())
 }
 
@@ -394,6 +410,62 @@ mod tests {
             append_rotating_with(&path, 1024, &line, &failing_rotate).unwrap();
         }
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 15);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncation_uses_the_size_seen_right_before_it() {
+        let dir = temp_dir("restat");
+        let path = dir.join("alerts.jsonl");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "y".repeat(5000)).unwrap(); // above the hard cap of 4096
+                                                     // Another process truncates the file while our rotation fails.
+        let p2 = path.clone();
+        let shrink = move |_: &Path, _: &Path| -> io::Result<()> {
+            fs::write(
+                &p2, "keep
+",
+            )?;
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+        };
+        let line = "z".repeat(99)
+            + "
+";
+        append_rotating_with(&path, 1024, &line, &shrink).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "keep
+{line}"
+            ),
+            "must not truncate on a stale size"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_symlinked_log_is_refused_and_its_target_untouched() {
+        let dir = temp_dir("symlink");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        fs::write(&target, "x".repeat(5000)).unwrap();
+        let link = dir.join("alerts.jsonl");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &link).is_ok();
+        if !made {
+            // Creating symlinks needs a privilege on Windows: nothing to check here.
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let line = "z".repeat(99)
+            + "
+";
+        assert!(append_rotating_with(&link, 1024, &line, &failing_rotate).is_err());
+        assert!(append_rotating(&link, 1024, &line).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "x".repeat(5000));
         let _ = fs::remove_dir_all(&dir);
     }
 }
