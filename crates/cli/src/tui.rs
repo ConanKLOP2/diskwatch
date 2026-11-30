@@ -28,6 +28,8 @@ pub struct App {
     pub filter: String,
     pub editing: bool,
     pub quit: bool,
+    /// Snapshot refresh is frozen (Space); keys still work and redraw the frozen data.
+    pub paused: bool,
 }
 
 impl Default for App {
@@ -40,6 +42,7 @@ impl Default for App {
             filter: String::new(),
             editing: false,
             quit: false,
+            paused: false,
         }
     }
 }
@@ -69,6 +72,7 @@ impl App {
                     SortBy::Iops => SortBy::Bytes,
                 }
             }
+            KeyCode::Char(' ') => self.paused = !self.paused,
             KeyCode::Char('/') => self.editing = true,
             KeyCode::Char('c') => self.filter.clear(),
             KeyCode::Char('+') => self.window = (self.window.saturating_add(5)).min(300),
@@ -162,6 +166,17 @@ pub fn build_snapshot(
         })
         .collect();
     Snapshot { disks, status }
+}
+
+/// The time the snapshot is built for: the live clock, or the instant the pause began (so the
+/// numbers stay put while paused, yet disk/view/sort/filter keys still apply to them).
+pub fn effective_now(paused: bool, frozen: &mut Option<u64>, now_ms: u64) -> u64 {
+    if paused {
+        *frozen.get_or_insert(now_ms)
+    } else {
+        *frozen = None;
+        now_ms
+    }
 }
 
 fn rate(v: u64, w: u64) -> String {
@@ -280,12 +295,13 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
         format!("filter: {}_   (Enter/Esc to finish)", app.filter)
     } else {
         format!(
-            "←/→ disk  f files  p processes  s sort  / filter{}  +/- window  q quit",
+            "←/→ disk  f files  p processes  s sort  / filter{}  +/- window  space pause  q quit{}",
             if app.filter.is_empty() {
                 String::new()
             } else {
                 format!(" [{}]", app.filter)
-            }
+            },
+            if app.paused { "  [PAUSED]" } else { "" }
         )
     };
     f.render_widget(
@@ -302,6 +318,7 @@ pub fn run(live: &crate::live::Live, labels: &HashMap<u32, String>) -> std::io::
 
     let mut terminal = ratatui::init();
     let mut app = App::default();
+    let mut frozen: Option<u64> = None;
     let result = (|| {
         while !app.quit {
             let status = live
@@ -317,7 +334,10 @@ pub fn run(live: &crate::live::Live, labels: &HashMap<u32, String>) -> std::io::
                 })
                 .unwrap_or_default();
             let snap = live
-                .with(|agg, now| build_snapshot(agg, now, &app, labels, 50, status))
+                .with(|agg, now| {
+                    let at = effective_now(app.paused, &mut frozen, now);
+                    build_snapshot(agg, at, &app, labels, 50, status)
+                })
                 .unwrap_or(Snapshot {
                     disks: Vec::new(),
                     status: String::new(),
@@ -442,6 +462,51 @@ mod tests {
         let a = Aggregator::new(Config::default());
         let s = render(&App::default(), &a);
         assert!(s.contains("Waiting for disk activity"));
+    }
+
+    #[test]
+    fn space_toggles_pause_and_the_help_line_says_so() {
+        let a = agg();
+        let mut app = App::default();
+        assert!(!render(&app, &a).contains("[PAUSED]"));
+        app.on_key(KeyCode::Char(' '), &[0, 2]);
+        assert!(app.paused);
+        assert!(render(&app, &a).contains("[PAUSED]"));
+        app.on_key(KeyCode::Char(' '), &[0, 2]);
+        assert!(!app.paused);
+        assert!(!render(&app, &a).contains("[PAUSED]"));
+    }
+
+    #[test]
+    fn space_while_editing_the_filter_is_text_not_a_pause() {
+        let mut app = App::default();
+        app.on_key(KeyCode::Char('/'), &[]);
+        app.on_key(KeyCode::Char('a'), &[]);
+        app.on_key(KeyCode::Char(' '), &[]);
+        app.on_key(KeyCode::Char('b'), &[]);
+        assert!(!app.paused);
+        assert_eq!(app.filter, "a b");
+        app.on_key(KeyCode::Enter, &[]);
+        app.on_key(KeyCode::Char(' '), &[]);
+        assert!(app.paused, "after editing, Space pauses again");
+    }
+
+    #[test]
+    fn paused_clock_is_frozen_until_resumed() {
+        let mut frozen = None;
+        assert_eq!(effective_now(false, &mut frozen, 100), 100);
+        assert_eq!(effective_now(true, &mut frozen, 200), 200);
+        assert_eq!(
+            effective_now(true, &mut frozen, 900),
+            200,
+            "stays at the pause instant"
+        );
+        assert_eq!(effective_now(false, &mut frozen, 1000), 1000);
+        assert_eq!(
+            effective_now(true, &mut frozen, 1100),
+            1100,
+            "a new pause starts afresh"
+        );
     }
 
     #[test]

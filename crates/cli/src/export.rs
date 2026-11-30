@@ -203,6 +203,13 @@ mod tests {
         assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(csv_field("=1+1"), "'=1+1");
         assert_eq!(csv_field("@x"), "'@x");
+        assert_eq!(csv_field("-1"), "'-1");
+        assert_eq!(csv_field("+1"), "'+1");
+        // only a leading character is dangerous
+        assert_eq!(csv_field("a-b+c=d@e"), "a-b+c=d@e");
+        assert_eq!(csv_field(""), "");
+        // guard and quoting combine: the quote goes inside the CSV quotes
+        assert_eq!(csv_field("-a,b"), "\"'-a,b\"");
     }
 
     #[test]
@@ -225,6 +232,28 @@ mod tests {
         assert_eq!(v["disks"][0]["files"][0]["path"], "C:\\dir\\a,b.txt");
         assert_eq!(v["disks"][0]["history"].as_array().unwrap().len(), 3);
         assert_eq!(v["lost_events"], 0);
+    }
+
+    #[test]
+    fn lost_events_and_late_dropped_are_exported_under_their_own_names() {
+        let mut a = agg(); // newest second on disk 1 is 2
+        a.note_lost(5);
+        let late = |ts_ms| IoEvent {
+            latency_us: None,
+            ts_ms,
+            disk: 1,
+            pid: 7,
+            process: Arc::from("p.exe"),
+            file: None,
+            kind: IoKind::Read,
+            bytes: 1,
+        };
+        a.record(&late(500)); // no bucket for second 0: counted as late
+        a.record(&late(400));
+        assert_eq!((a.lost(), a.late_dropped()), (5, 2));
+        let v: Value = serde_json::from_str(&to_json(&a, &opts())).unwrap();
+        assert_eq!(v["lost_events"], 5);
+        assert_eq!(v["late_dropped"], 2);
     }
 
     #[test]
