@@ -544,6 +544,26 @@ fn key_is_scrubbed_from_every_error_path() {
 }
 
 #[test]
+fn key_cut_by_the_message_limit_is_not_leaked() {
+    // The key starts inside the 300 character window and ends outside it.
+    let body = format!(
+        r#"{{"error":{{"type":"x","message":"{}{KEY}"}}}}"#,
+        "a".repeat(280)
+    );
+    let e = analyze(
+        &cfg(),
+        &Fake::status(500, &body),
+        &report(vec![]),
+        &[],
+        "en",
+    )
+    .unwrap_err();
+    let shown = format!("{e} {e:?}");
+    assert!(!shown.contains("FAKE"), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
+}
+
+#[test]
 fn padded_key_is_scrubbed_in_both_forms() {
     let c = ApiConfig::new(format!(" {KEY} "));
     let t = Fake::new(Err(format!("bad header x-api-key: {KEY}")));

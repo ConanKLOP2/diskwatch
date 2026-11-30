@@ -25,6 +25,7 @@ somewhere, and the user decides how much.**
   can read what the ceiling allows. That is the point of the feature and the reason it is off by
   default and starts at "no file names". If UAC elevates through a different administrator
   account the SIDs differ and the unprivileged client cannot connect.
+- Start-up cleanup treats a session whose owner pid is alive but whose image is not `diskwatch.exe` / `diskwatch-gui.exe` as dead (it guards against pid reuse). A renamed copy of diskwatch can therefore have its session stopped by another instance; keep the original file names (found by an independent Codex review, kept on purpose, D32).
 - ETW data is file-level: it includes cache hits and cannot see everything the disk does.
 - Process names are taken by pid when first seen; a reused pid can show a stale name.
 - Alert titles and details are produced in English only.
