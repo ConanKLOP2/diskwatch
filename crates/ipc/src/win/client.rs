@@ -3,7 +3,7 @@
 use super::io::{raw, write_all, LineReader};
 use super::server::wide;
 use crate::proto::PROTOCOL;
-use crate::MAX_LINE_BYTES;
+use crate::{BridgeError, MAX_LINE_BYTES};
 use serde_json::Value;
 use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
@@ -113,16 +113,20 @@ impl ClientInner {
     /// One request line out, one response line in. Returns the whole response object when
     /// `ok` is true; the server's error text when it is false. Any I/O or framing problem
     /// poisons the client.
-    pub(crate) fn call(&mut self, request: &str) -> Result<Value, String> {
+    pub(crate) fn call(&mut self, request: &str) -> Result<Value, BridgeError> {
         if self.poisoned {
-            return Err("the connection to the diskwatch app is closed".to_string());
+            return Err(BridgeError::Io(
+                "the connection to the diskwatch app is closed".to_string(),
+            ));
         }
         let deadline = Instant::now() + IO_DEADLINE;
         let mut line = request.as_bytes().to_vec();
         line.push(b'\n');
         if let Err(e) = write_all(&self.pipe, &line, None, deadline) {
             self.poisoned = true;
-            return Err(format!("cannot talk to the diskwatch app: {e}"));
+            return Err(BridgeError::Io(format!(
+                "cannot talk to the diskwatch app: {e}"
+            )));
         }
         let bytes = match self
             .reader
@@ -131,7 +135,7 @@ impl ClientInner {
             Ok(b) => b,
             Err(e) => {
                 self.poisoned = true;
-                return Err(match e {
+                return Err(BridgeError::Io(match e {
                     super::io::ReadErr::Eof => "the diskwatch app closed the connection".into(),
                     super::io::ReadErr::Timeout => {
                         "the diskwatch app did not answer in time".into()
@@ -139,25 +143,30 @@ impl ClientInner {
                     super::io::ReadErr::TooLong => "the diskwatch app sent too much data".into(),
                     super::io::ReadErr::Stopped => "stopped".into(),
                     super::io::ReadErr::Io(e) => format!("cannot read from the diskwatch app: {e}"),
-                });
+                }));
             }
         };
         let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
             self.poisoned = true;
-            return Err("the diskwatch app sent invalid data".to_string());
+            return Err(BridgeError::Io(
+                "the diskwatch app sent invalid data".to_string(),
+            ));
         };
         match v.get("ok").and_then(Value::as_bool) {
             Some(true) => Ok(v),
-            Some(false) => Err(v
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error")
-                .chars()
-                .take(512)
-                .collect()),
+            Some(false) => Err(BridgeError::Server(
+                v.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+                    .chars()
+                    .take(512)
+                    .collect(),
+            )),
             None => {
                 self.poisoned = true;
-                Err("the diskwatch app sent an invalid response".to_string())
+                Err(BridgeError::Io(
+                    "the diskwatch app sent an invalid response".to_string(),
+                ))
             }
         }
     }

@@ -1263,28 +1263,36 @@ mod pipe {
         // Sends nothing: the server hangs up.
         assert!(raw.closed());
         wait_until("slot released", || r.server.connections() == 0);
+        // The bound only has to separate the 400 ms test timeout from the 30 s product one, so it
+        // is generous for loaded runners.
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(10),
             "{:?}",
             started.elapsed()
         );
         // A slow-drip client cannot extend the deadline one byte at a time.
         let mut slow = Raw::open(&r.name);
+        // Drip a byte every 50 ms for up to 5 s: the 400 ms deadline must hang up on us (a write
+        // fails) long before the cap, however slow the runner. A deadline that restarts on every
+        // byte would let the loop run to the cap.
         let t = Instant::now();
-        for _ in 0..40 {
-            if t.elapsed() > Duration::from_millis(900) {
-                break;
-            }
-            let _ = write_all(
+        let mut hung_up = false;
+        while t.elapsed() < Duration::from_secs(5) {
+            if write_all(
                 &slow.pipe,
                 b" ",
                 None,
                 Instant::now() + Duration::from_secs(1),
-            );
+            )
+            .is_err()
+            {
+                hung_up = true;
+                break;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
+        assert!(hung_up, "the server must drop a slow-drip client");
         assert!(slow.closed());
-        assert!(t.elapsed() < Duration::from_secs(3));
         // A well-behaved client is unaffected.
         assert_eq!(client(&r).status().unwrap(), "ETW running");
     }
@@ -1338,11 +1346,18 @@ mod pipe {
         let second = c.report(5).unwrap_err();
         assert!(c.alerts().is_err());
         assert!(c.status().is_err());
+        // Poisoned calls fail without I/O; the bound is far below the 10 s exchange deadline.
         assert!(
-            t.elapsed() < Duration::from_millis(500),
+            t.elapsed() < Duration::from_secs(5),
             "poisoned calls are quick"
         );
-        assert!(!first.is_empty() && !second.is_empty());
+        assert!(!first.to_string().is_empty() && !second.to_string().is_empty());
+        // A broken connection is an Io error, never a Server one.
+        assert!(
+            !first.is_server() && !second.is_server(),
+            "{first:?} {second:?}"
+        );
+        assert!(matches!(c.status(), Err(BridgeError::Io(_))));
     }
 
     #[test]
@@ -1364,7 +1379,10 @@ mod pipe {
         let _s = BridgeServer::start_named(&n, Arc::new(Quirky), shared(BridgeLimits::default()))
             .unwrap();
         let mut c = BridgeClient::connect_named(&n, false).unwrap();
-        assert!(c.report(5).is_err());
+        let e = c.report(5).unwrap_err();
+        assert!(e.is_server(), "{e:?}");
+        assert!(matches!(&e, BridgeError::Server(m) if !m.is_empty()));
+        assert_eq!(e.to_string(), e.message());
         assert_eq!(c.status().unwrap(), "fine");
     }
 
