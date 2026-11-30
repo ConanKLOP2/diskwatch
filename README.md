@@ -91,4 +91,4 @@ Tên file cho biết bạn đang làm gì, nên dữ liệu chỉ nằm trong b�
 Chi tiết thiết kế: `docs/DESIGN.md`; quyết định: `docs/DECISIONS.md`.
 
 ## Giấy phép
-GPL-3.0-or-later (xem file `LICENSE`). Bản sửa đổi được phân phối phải mở mã nguồn theo cùng giấy phép.
+Bản quyền thuộc về chủ sở hữu, bảo lưu mọi quyền (All Rights Reserved), xem file `LICENSE`. Không được sao chép, sửa đổi hay phân phối nếu chưa có sự cho phép bằng văn bản.
