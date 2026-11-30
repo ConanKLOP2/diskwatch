@@ -15,6 +15,11 @@ mod source;
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let demo = args.iter().any(|a| a == "--demo");
+    // Panics and collector failures go to errors.jsonl (D35): a release build has no console.
+    // Never in demo mode; `--no-error-log` turns it off.
+    if !demo && !args.iter().any(|a| a == "--no-error-log") {
+        diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "gui");
+    }
     // Starting arrangement (the user can rearrange everything afterwards).
     let preset = if args.iter().any(|a| a == "--monitor") {
         app::Preset::Monitor
