@@ -122,6 +122,11 @@ impl Aggregator {
             self.prune_secs(self.latest_sec);
         }
         let latest = self.latest_sec;
+        // A first event that is already older than the whole history must not create a disk.
+        if !self.disks.contains_key(&ev.disk) && sec.saturating_add(history) <= latest {
+            self.late = self.late.saturating_add(1);
+            return;
+        }
         let ring = self.disks.entry(ev.disk).or_default();
 
         let newest = ring.back().map(|b| b.sec);
@@ -446,6 +451,18 @@ mod tests {
         // A straggler older than the whole history for the emptied ring is late, not stored.
         a.record(&ev(1000, 1, 1, "a", None, IoKind::Read, 5));
         assert_eq!(buckets(&a, 1), 0);
+        assert_eq!(a.late_dropped(), 1);
+    }
+
+    #[test]
+    fn stale_first_event_does_not_create_a_disk() {
+        let mut a = Aggregator::new(Config {
+            history_secs: 3,
+            max_keys_per_bucket: 10,
+        });
+        a.record(&ev(10_000, 0, 1, "a", None, IoKind::Read, 1));
+        a.record(&ev(1000, 9, 1, "a", None, IoKind::Read, 1));
+        assert_eq!(a.disks(), vec![0], "no phantom disk 9");
         assert_eq!(a.late_dropped(), 1);
     }
 

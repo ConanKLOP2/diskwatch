@@ -156,7 +156,7 @@ pub fn next_snapshot<T>(paused: bool, current: Option<T>, fresh: T) -> T {
 pub const MAX_COPY_ROWS: usize = 500;
 
 /// One TSV cell: tabs and line breaks become spaces (they would split cells or rows) and a
-/// leading `=`, `+`, `-` or `@` gets a `'` so a spreadsheet does not run it as a formula.
+/// leading `=`, `+`, `-`, `@` or `"` gets a `'` so a spreadsheet does not run it as a formula.
 pub fn tsv_field(s: &str) -> String {
     let flat: String = s
         .chars()
@@ -168,7 +168,8 @@ pub fn tsv_field(s: &str) -> String {
             }
         })
         .collect();
-    if flat.starts_with(['=', '+', '-', '@']) {
+    // A leading `"` would start a quoted field and swallow the following tabs and newlines.
+    if flat.starts_with(['=', '+', '-', '@', '"']) {
         format!("'{flat}")
     } else {
         flat
@@ -506,6 +507,8 @@ mod tests {
         for lead in ["=1+1", "+1", "-1", "@SUM(A1)"] {
             assert_eq!(tsv_field(lead), format!("'{lead}"));
         }
+        // a leading quote would open a quoted field in a spreadsheet
+        assert_eq!(tsv_field("\"x	y"), "'\"x y");
         assert_eq!(tsv_field("plain.exe"), "plain.exe");
         assert_eq!(tsv_field(""), "");
         // a formula hidden behind a leading line break is not run either (it starts with a space)
