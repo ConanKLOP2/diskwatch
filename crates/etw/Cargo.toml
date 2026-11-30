@@ -9,7 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-diskwatch-core = { version = "0.1.0", path = "../core" }
+diskwatch-core = { version = "0.2.0", path = "../core" }
 
 [target."cfg(windows)".dependencies]
 ferrisetw = "1.2.0"
