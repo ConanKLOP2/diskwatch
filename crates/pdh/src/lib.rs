@@ -85,12 +85,14 @@ pub fn sum_space(volumes: &[Option<(u64, u64)>]) -> Option<(u64, u64)> {
 }
 
 #[cfg(windows)]
+mod bus;
 mod sampler;
 #[cfg(windows)]
 mod space;
 #[cfg(windows)]
-pub use sampler::{PdhError, Sampler};
+pub use bus::{detect_nvme, disk_is_nvme};
 #[cfg(windows)]
+pub use sampler::{PdhError, Sampler};
 pub use space::volume_space;
 
 #[cfg(test)]
