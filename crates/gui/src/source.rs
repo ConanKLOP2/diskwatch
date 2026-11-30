@@ -593,6 +593,9 @@ enum PdhAction {
 #[derive(Default, Debug)]
 struct PdhRecovery {
     fails: u32,
+    /// A non-empty sample arrived since the sampler was (re)created. Rate counters
+    /// legitimately return nothing at first, so empties only count as failures after this.
+    seen_data: bool,
 }
 
 impl PdhRecovery {
@@ -604,7 +607,21 @@ impl PdhRecovery {
         self.fails = self.fails.saturating_add(1);
         if self.fails >= PDH_RECREATE_AFTER {
             self.fails = 0;
+            self.seen_data = false;
             PdhAction::Recreate
+        } else {
+            PdhAction::Keep
+        }
+    }
+
+    /// An `Ok` sample: `has_rows` is false when PDH turned INVALID_DATA/NO_DATA into `Ok([])`.
+    fn on_sample(&mut self, has_rows: bool) -> PdhAction {
+        if has_rows {
+            self.seen_data = true;
+            return self.on_result(true);
+        }
+        if self.seen_data {
+            self.on_result(false)
         } else {
             PdhAction::Keep
         }
@@ -639,8 +656,12 @@ fn pdh_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
         if let Some(sm) = sampler.as_mut() {
             match sm.sample() {
                 Ok(rows) => {
-                    recovery.on_result(true);
-                    if !rows.is_empty() {
+                    if recovery.on_sample(!rows.is_empty()) == PdhAction::Recreate {
+                        sampler = None;
+                        if let Ok(mut g) = shared.lock() {
+                            g.clear_stale();
+                        }
+                    } else if !rows.is_empty() {
                         if let Ok(mut g) = shared.lock() {
                             for r in &rows {
                                 let h = g.hist.entry(r.disk).or_default();
@@ -907,6 +928,57 @@ mod tests {
             assert_eq!(r.on_result(false), PdhAction::Keep);
         }
         assert_eq!(r.on_result(false), PdhAction::Recreate);
+    }
+
+    #[test]
+    fn pdh_recovery_first_empty_samples_are_ignored() {
+        let mut r = PdhRecovery::default();
+        for _ in 0..PDH_RECREATE_AFTER * 3 {
+            assert_eq!(r.on_sample(false), PdhAction::Keep);
+        }
+    }
+
+    #[test]
+    fn pdh_recovery_empty_after_data_counts() {
+        let mut r = PdhRecovery::default();
+        r.on_sample(true);
+        for _ in 0..PDH_RECREATE_AFTER - 1 {
+            assert_eq!(r.on_sample(false), PdhAction::Keep);
+        }
+        assert_eq!(r.on_sample(false), PdhAction::Recreate);
+        // After a recreate the new sampler's first empties are ignored again.
+        for _ in 0..PDH_RECREATE_AFTER * 2 {
+            assert_eq!(r.on_sample(false), PdhAction::Keep);
+        }
+    }
+
+    #[test]
+    fn pdh_recovery_interleaved_err_and_empty_reaches_threshold() {
+        let mut r = PdhRecovery::default();
+        r.on_sample(true);
+        for i in 0..PDH_RECREATE_AFTER - 1 {
+            let a = if i % 2 == 0 {
+                r.on_result(false)
+            } else {
+                r.on_sample(false)
+            };
+            assert_eq!(a, PdhAction::Keep);
+        }
+        assert_eq!(r.on_sample(false), PdhAction::Recreate);
+    }
+
+    #[test]
+    fn pdh_recovery_non_empty_sample_resets_empty_streak() {
+        let mut r = PdhRecovery::default();
+        r.on_sample(true);
+        for _ in 0..PDH_RECREATE_AFTER - 1 {
+            r.on_sample(false);
+        }
+        assert_eq!(r.on_sample(true), PdhAction::Keep);
+        for _ in 0..PDH_RECREATE_AFTER - 1 {
+            assert_eq!(r.on_sample(false), PdhAction::Keep);
+        }
+        assert_eq!(r.on_sample(false), PdhAction::Recreate);
     }
 
     #[test]
