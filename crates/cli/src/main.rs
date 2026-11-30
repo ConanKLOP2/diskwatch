@@ -14,6 +14,10 @@ use std::time::Duration;
     about = "Per-disk Resource Monitor: which processes and files use which disk"
 )]
 struct Cli {
+    /// Do not write panics and collector failures to the error log
+    /// (%LOCALAPPDATA%\diskwatch\errors.jsonl; on by default)
+    #[arg(long, global = true)]
+    no_error_log: bool,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -163,8 +167,28 @@ fn filter(f: Filters) -> Filter {
 
 fn main() {
     let cli = Cli::parse();
+    if !cli.no_error_log {
+        // Panics and collector failures go to errors.jsonl (see D35); `--no-error-log` skips it.
+        diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "cli");
+    }
     let code = run(cli.command);
     std::process::exit(code);
+}
+
+/// Print a failure for the user and keep a record of it.
+#[cfg(windows)]
+fn report_error(e: &dyn std::fmt::Display) {
+    eprintln!("{e}");
+    diskwatch_core::error_log::log_error("cli", &e.to_string());
+}
+
+/// Like `report_error`, but "not elevated" is guidance for the user, not an application error.
+#[cfg(windows)]
+fn report_live_error(e: &diskwatch_etw::session::Error) {
+    eprintln!("{e}");
+    if !matches!(e, diskwatch_etw::session::Error::NotElevated) {
+        diskwatch_core::error_log::log_error("cli", &e.to_string());
+    }
 }
 
 #[cfg(not(windows))]
@@ -236,7 +260,7 @@ fn disks() -> i32 {
     let mut s = match diskwatch_pdh::Sampler::new() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("{e}");
+            report_error(&e);
             return 1;
         }
     };
@@ -245,7 +269,7 @@ fn disks() -> i32 {
     let rows = match s.sample() {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("{e}");
+            report_error(&e);
             return 1;
         }
     };
@@ -296,7 +320,7 @@ fn top(
     let live = match Live::start(Config::default()) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("{e}");
+            report_live_error(&e);
             return 1;
         }
     };
@@ -377,7 +401,7 @@ fn export(
     }) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("{e}");
+            report_live_error(&e);
             return 1;
         }
     };
@@ -458,7 +482,7 @@ fn watch(
     let live = match Live::start(Config::default()) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("{e}");
+            report_live_error(&e);
             return 1;
         }
     };
@@ -483,6 +507,10 @@ fn watch(
             if let Err(e) = l.record(&new) {
                 if !log_failed {
                     eprintln!("cannot write the alert log {}: {e}", l.path().display());
+                    diskwatch_core::error_log::log_error(
+                        "cli",
+                        &format!("cannot write the alert log: {e}"),
+                    );
                     log_failed = true;
                 }
             }
@@ -520,7 +548,7 @@ fn tui() -> i32 {
     let live = match Live::start(Config::default()) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("{e}");
+            report_live_error(&e);
             return 1;
         }
     };

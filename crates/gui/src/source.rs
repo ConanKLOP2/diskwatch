@@ -308,7 +308,10 @@ impl Source {
             }) {
                 Ok(l) => Ok(l),
                 Err(EtwError::NotElevated) => Err(EtwState::NeedsAdmin),
-                Err(e) => Err(EtwState::Failed(e.to_string())),
+                Err(e) => {
+                    diskwatch_core::error_log::log_error("gui-etw", &e.to_string());
+                    Err(EtwState::Failed(e.to_string()))
+                }
             },
         ));
         let (p, s) = (Arc::clone(&pdh), Arc::clone(&stop));
@@ -579,6 +582,7 @@ fn pdh_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
     let mut sampler = match Sampler::new() {
         Ok(s) => s,
         Err(e) => {
+            diskwatch_core::error_log::log_error("gui-pdh", &e.to_string());
             if let Ok(mut g) = shared.lock() {
                 g.error = Some(e.to_string());
             }
@@ -605,6 +609,8 @@ fn pdh_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
             }
             Ok(_) => {}
             Err(e) => {
+                // Repeats every second while it lasts; the error log de-duplicates.
+                diskwatch_core::error_log::log_error("gui-pdh", &e.to_string());
                 if let Ok(mut g) = shared.lock() {
                     g.error = Some(e.to_string());
                 }

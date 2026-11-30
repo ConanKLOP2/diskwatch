@@ -51,51 +51,58 @@ impl AlertLog {
         if alerts.is_empty() {
             return Ok(());
         }
-        if let Some(dir) = self.path.parent() {
-            if !dir.as_os_str().is_empty() {
-                fs::create_dir_all(dir)?;
-            }
-        }
         for a in alerts {
             let line = format_line(a, self.include_files);
-            self.rotate_if_needed(line.len())?;
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            f.write_all(line.as_bytes())?;
-        }
-        Ok(())
-    }
-
-    fn rotate_if_needed(&self, incoming: usize) -> io::Result<()> {
-        let size = match fs::metadata(&self.path) {
-            Ok(m) => m.len(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let incoming = u64::try_from(incoming).unwrap_or(u64::MAX);
-        if size > 0 && size.saturating_add(incoming) > self.max_bytes {
-            let old = self.rotated_path();
-            match fs::remove_file(&old) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-            fs::rename(&self.path, &old)?;
+            append_rotating(&self.path, self.max_bytes, &line)?;
         }
         Ok(())
     }
 }
 
-/// `%LOCALAPPDATA%\diskwatch\alerts.jsonl` (the per-user, non-roaming folder). `None` when the
-/// variable is not set: then nothing is logged rather than guessing a location.
-pub fn default_path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    if base.is_empty() {
-        return None;
+/// Append `line` to `path`, creating the folder, and first rotate the file to `<path>.1`
+/// (replacing the previous generation) when the line would push it over `max_bytes`.
+/// Shared by the alert log and the error log.
+pub fn append_rotating(path: &Path, max_bytes: u64, line: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
     }
-    Some(PathBuf::from(base).join("diskwatch").join("alerts.jsonl"))
+    let size = match fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    let incoming = u64::try_from(line.len()).unwrap_or(u64::MAX);
+    if size > 0 && size.saturating_add(incoming) > max_bytes {
+        let mut old = path.to_path_buf().into_os_string();
+        old.push(".1");
+        let old = PathBuf::from(old);
+        match fs::remove_file(&old) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        fs::rename(path, &old)?;
+    }
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    f.write_all(line.as_bytes())
+}
+
+/// Folder of the logs: `%LOCALAPPDATA%\diskwatch` (per user, not roaming), or the folder in
+/// `DISKWATCH_LOG_DIR` when set (tests use it so they never touch the real machine). `None`
+/// when neither is available: then nothing is logged rather than guessing a location.
+pub fn log_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("DISKWATCH_LOG_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    let base = std::env::var_os("LOCALAPPDATA").filter(|b| !b.is_empty())?;
+    Some(PathBuf::from(base).join("diskwatch"))
+}
+
+/// `<log_dir>\alerts.jsonl`.
+pub fn default_path() -> Option<PathBuf> {
+    Some(log_dir()?.join("alerts.jsonl"))
 }
 
 /// One JSON line (with the trailing newline) for an alert.
@@ -104,37 +111,37 @@ pub fn format_line(a: &Alert, include_files: bool) -> String {
     s.push_str("{\"ts_ms\":");
     s.push_str(&a.first_seen_ms.to_string());
     s.push_str(",\"severity\":");
-    push_str(&mut s, &format!("{:?}", a.severity).to_lowercase());
+    push_json_str(&mut s, &format!("{:?}", a.severity).to_lowercase());
     s.push_str(",\"code\":");
-    push_str(&mut s, a.code);
+    push_json_str(&mut s, a.code);
     s.push_str(",\"disk\":");
     s.push_str(&a.disk.to_string());
     s.push_str(",\"process\":");
-    push_str(&mut s, &a.process);
+    push_json_str(&mut s, &a.process);
     s.push_str(",\"pid\":");
     s.push_str(&a.pid.to_string());
     if let Some(l) = &a.label {
         s.push_str(",\"label\":");
-        push_str(&mut s, l);
+        push_json_str(&mut s, l);
     }
     // Only a `repeated_read` text names a file; `sustained_io` texts are safe to keep.
     if include_files || a.file.is_none() {
         s.push_str(",\"title\":");
-        push_str(&mut s, &a.title);
+        push_json_str(&mut s, &a.title);
         s.push_str(",\"detail\":");
-        push_str(&mut s, &a.detail);
+        push_json_str(&mut s, &a.detail);
     }
     if include_files {
         if let Some(f) = &a.file {
             s.push_str(",\"file\":");
-            push_str(&mut s, f);
+            push_json_str(&mut s, f);
         }
     }
     s.push_str("}\n");
     s
 }
 
-fn push_str(out: &mut String, text: &str) {
+pub fn push_json_str(out: &mut String, text: &str) {
     out.push('"');
     for c in text.chars() {
         match c {

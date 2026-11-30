@@ -15,8 +15,14 @@ fn elevated() -> bool {
     diskwatch_etw::elevation::is_elevated()
 }
 
+/// Where the spawned binaries write their logs: never the real `%LOCALAPPDATA%`.
+fn log_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("diskwatch-e2e-logs-{}", std::process::id()))
+}
+
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(EXE)
+        .env("DISKWATCH_LOG_DIR", log_dir())
         .args(args)
         .output()
         .expect("run diskwatch")
@@ -38,6 +44,7 @@ impl Mcp {
         let mut child = Command::new(EXE)
             .arg("mcp")
             .args(extra)
+            .env("DISKWATCH_LOG_DIR", log_dir())
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -459,4 +466,15 @@ fn watch_log_flags_conflict_and_never_log_without_an_alert() {
     let file = dir.join("alerts.jsonl");
     let _ = run(&["watch", "--duration", "1", "--log", file.to_str().unwrap()]);
     assert!(!dir.exists(), "no alert, so no log");
+}
+
+#[test]
+fn expected_conditions_are_not_written_to_the_error_log() {
+    // Not elevated is guidance for the user, not an application error; a normal `disks` run
+    // and the argument errors must leave no errors.jsonl behind.
+    let _ = run(&["disks"]);
+    let _ = run(&["top", "--iterations", "1"]);
+    let _ = run(&["--no-error-log", "disks"]);
+    let file = log_dir().join("errors.jsonl");
+    assert!(!file.exists(), "unexpected error log: {file:?}");
 }
