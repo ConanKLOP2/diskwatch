@@ -158,11 +158,24 @@ pub enum Text {
     Resume,
     CopyRow,
     CopyTable,
+    CopyAll,
+    CopyAllHint,
+    AlertTryShort,
+    AlertsEarlier,
+    AlertStarted,
+    AlertEnded,
+    ClearHistory,
+    IgnoredSection,
+    Unignore,
+    IgnoredHint,
+    AlertIgnoreHint,
+    ExpandPane,
+    RestorePane,
 }
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 109] = [
+    pub const ALL: [Text; 122] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -272,6 +285,19 @@ impl Text {
         Text::Resume,
         Text::CopyRow,
         Text::CopyTable,
+        Text::CopyAll,
+        Text::CopyAllHint,
+        Text::AlertTryShort,
+        Text::AlertsEarlier,
+        Text::AlertStarted,
+        Text::AlertEnded,
+        Text::ClearHistory,
+        Text::IgnoredSection,
+        Text::Unignore,
+        Text::IgnoredHint,
+        Text::AlertIgnoreHint,
+        Text::ExpandPane,
+        Text::RestorePane,
     ];
 }
 
@@ -423,6 +449,19 @@ fn en(k: Text) -> &'static str {
         Resume => "Resume",
         CopyRow => "Copy row",
         CopyTable => "Copy table",
+        CopyAll => "Copy all",
+        CopyAllHint => "Copy every alert and finding as text, ready to paste into a message",
+        AlertTryShort => "Try",
+        AlertsEarlier => "Earlier alerts",
+        AlertStarted => "Started",
+        AlertEnded => "Ended",
+        ClearHistory => "Clear history",
+        IgnoredSection => "Ignored processes",
+        Unignore => "Watch again",
+        IgnoredHint => "No alerts for these until you press Watch again or restart diskwatch.",
+        AlertIgnoreHint => "No more alerts for this process until diskwatch restarts. Undo it under Findings > Ignored processes.",
+        ExpandPane => "Expand",
+        RestorePane => "Restore size",
     }
 }
 
@@ -538,6 +577,19 @@ fn vi(k: Text) -> &'static str {
         Resume => "Tiếp tục",
         CopyRow => "Sao chép dòng",
         CopyTable => "Sao chép bảng",
+        CopyAll => "Sao chép tất cả",
+        CopyAllHint => "Sao chép mọi cảnh báo và phát hiện dưới dạng văn bản, dán thẳng vào tin nhắn",
+        AlertTryShort => "Có thể thử",
+        AlertsEarlier => "Cảnh báo trước đó",
+        AlertStarted => "Bắt đầu",
+        AlertEnded => "Kết thúc",
+        ClearHistory => "Xóa lịch sử",
+        IgnoredSection => "Tiến trình đã bỏ qua",
+        Unignore => "Theo dõi lại",
+        IgnoredHint => "Không cảnh báo các tiến trình này cho đến khi bấm Theo dõi lại hoặc mở lại diskwatch.",
+        AlertIgnoreHint => "Không cảnh báo tiến trình này nữa cho đến khi mở lại diskwatch. Hoàn tác trong Findings > Tiến trình đã bỏ qua.",
+        ExpandPane => "Mở rộng",
+        RestorePane => "Thu nhỏ lại",
     }
 }
 
@@ -653,6 +705,19 @@ fn zh(k: Text) -> &'static str {
         Resume => "继续",
         CopyRow => "复制行",
         CopyTable => "复制表格",
+        CopyAll => "全部复制",
+        CopyAllHint => "将所有警报和发现复制为文本，可直接粘贴到消息中",
+        AlertTryShort => "可以尝试",
+        AlertsEarlier => "之前的警报",
+        AlertStarted => "开始",
+        AlertEnded => "结束",
+        ClearHistory => "清除历史",
+        IgnoredSection => "已忽略的进程",
+        Unignore => "重新监视",
+        IgnoredHint => "在按下重新监视或重启 diskwatch 之前，不会对这些进程发出警报。",
+        AlertIgnoreHint => "在重启 diskwatch 之前不再对此进程发出警报。可在 Findings > 已忽略的进程 中撤销。",
+        ExpandPane => "展开",
+        RestorePane => "恢复大小",
     }
 }
 
@@ -770,6 +835,19 @@ fn ja(k: Text) -> &'static str {
         Resume => "再開",
         CopyRow => "行をコピー",
         CopyTable => "表をコピー",
+        CopyAll => "すべてコピー",
+        CopyAllHint => "すべてのアラートと検出結果をテキストとしてコピーし、メッセージにそのまま貼り付けられます",
+        AlertTryShort => "試せること",
+        AlertsEarlier => "過去のアラート",
+        AlertStarted => "開始",
+        AlertEnded => "終了",
+        ClearHistory => "履歴を消去",
+        IgnoredSection => "無視中のプロセス",
+        Unignore => "再び監視",
+        IgnoredHint => "再び監視を押すか diskwatch を再起動するまで、これらのアラートは出ません。",
+        AlertIgnoreHint => "diskwatch を再起動するまでこのプロセスのアラートを出しません。Findings > 無視中のプロセス で元に戻せます。",
+        ExpandPane => "拡大",
+        RestorePane => "元のサイズ",
     }
 }
 

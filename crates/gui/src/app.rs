@@ -2,8 +2,10 @@
 //! rearrange freely (drag tabs to split, move, group or float them; `+` adds panels).
 
 use crate::ai_panel::AiState;
+use crate::alert_history::{AlertHistory, HistoryEntry};
 use crate::alerts::{
-    alert_view, alerts_section_ui, apply_alert_actions, banner_model, banner_ui, AlertAction,
+    alert_view, alerts_section_ui, apply_alert_actions, banner_model, banner_ui, copy_all_text,
+    history_section_ui, ignored_section_ui, AlertAction,
 };
 use crate::bridge_panel::{bridge_ui, real_start, BridgeState, BridgeStatus};
 use crate::elevate::relaunch_as_admin;
@@ -18,12 +20,13 @@ use crate::report_build::build_report;
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source, HISTORY_SECS};
 use diskwatch::render::human_bytes;
 use diskwatch_core::alert_log::{self, AlertLog};
+use diskwatch_core::clock::now_ms;
 use diskwatch_core::report::analyze;
 use diskwatch_core::watch::Alert;
 use eframe::egui::{
     self, Color32, RichText, Sense, Shape, Stroke, Ui, ViewportBuilder, ViewportId,
 };
-use egui_dock::{DockArea, DockState, NodeIndex, Style, SurfaceIndex, TabViewer};
+use egui_dock::{DockArea, DockState, Node, NodeIndex, Style, SurfaceIndex, TabViewer};
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -130,6 +133,29 @@ pub fn focus_or_add(dock: &mut DockState<Pane>, pane: Pane) {
         dock.push_to_focused_leaf(pane);
     }
 }
+
+/// Give the group holding `tab` this share of its parent split; returns the share it had.
+/// `None` when the tab is missing or its group fills its surface alone.
+pub fn set_tab_share(dock: &mut DockState<Pane>, tab: &Pane, share: f32) -> Option<f32> {
+    let (surface, node, _) = dock.find_tab(tab)?;
+    let parent = node.parent()?;
+    let share = share.clamp(0.05, 0.95);
+    match &mut dock[surface][parent] {
+        Node::Vertical { fraction, .. } | Node::Horizontal { fraction, .. } => {
+            let old = if node.is_left() {
+                *fraction
+            } else {
+                1.0 - *fraction
+            };
+            *fraction = if node.is_left() { share } else { 1.0 - share };
+            Some(old)
+        }
+        _ => None,
+    }
+}
+
+/// Share the Findings group gets when the user presses "Expand".
+const FINDINGS_EXPANDED_SHARE: f32 = 0.75;
 
 /// Share of the height of the whole window taken by the Storage / Findings group.
 const TOP_GROUP_FRAC: f32 = 0.22;
@@ -253,6 +279,10 @@ pub struct App {
     /// Append new alerts to the alert log (on by default; never in demo mode).
     log_on: bool,
     alert_log: Option<AlertLog>,
+    /// Warning/Critical alerts that went away, kept in memory (bounded) so they stay visible.
+    history: AlertHistory,
+    /// The share the Findings group had before "Expand" (`Some` while expanded).
+    findings_expanded: Option<f32>,
 }
 
 impl App {
@@ -282,6 +312,8 @@ impl App {
             } else {
                 alert_log::default_path().map(|p| AlertLog::new(p, false))
             },
+            history: AlertHistory::default(),
+            findings_expanded: None,
         }
     }
 
@@ -296,6 +328,16 @@ struct Viewer<'a> {
     /// Alerts the user may see (empty when the switch is off), most severe first.
     alerts: &'a [Alert],
     alert_actions: &'a mut Vec<AlertAction>,
+    /// Finished alerts, most recent first (empty when the switch is off).
+    history: &'a [&'a HistoryEntry],
+    /// "Clear history" was pressed.
+    clear_history: &'a mut bool,
+    /// Process images the user ignored (sorted), each with "Watch again".
+    ignored: &'a [String],
+    /// The Findings group is expanded; the button then offers "Restore size".
+    findings_expanded: bool,
+    /// The Expand / Restore button was pressed.
+    toggle_findings: &'a mut bool,
     ai: &'a mut AiState,
     bridge: &'a mut BridgeState,
     panels: &'a mut HashMap<u32, PanelState>,
@@ -346,11 +388,48 @@ impl TabViewer for Viewer<'_> {
         let w = window.max(1) as f64;
         let Some(d) = (match *tab {
             Pane::Findings => {
-                scrolled(ui, "findings", |ui| {
-                    alerts_section_ui(ui, lang, self.alerts, self.alert_actions);
-                    let report = build_report(self.snap, window);
-                    findings_ui(ui, lang, &analyze(&report), &self.snap.disks);
+                let findings = analyze(&build_report(self.snap, window));
+                let disks = &self.snap.disks;
+                // The buttons stay above the scrolled list, so they are always reachable.
+                ui.horizontal(|ui| {
+                    let size = if self.findings_expanded {
+                        Text::RestorePane
+                    } else {
+                        Text::ExpandPane
+                    };
+                    if ui.button(t(lang, size)).clicked() {
+                        *self.toggle_findings = true;
+                    }
+                    if ui
+                        .button(t(lang, Text::CopyAll))
+                        .on_hover_text(t(lang, Text::CopyAllHint))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(copy_all_text(
+                            lang,
+                            self.alerts,
+                            self.history,
+                            &findings,
+                            disks,
+                        ));
+                    }
                 });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("pane-scroll", "findings"))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        alerts_section_ui(ui, lang, self.alerts, disks, self.alert_actions);
+                        if history_section_ui(ui, lang, self.history, disks) {
+                            *self.clear_history = true;
+                        }
+                        ignored_section_ui(ui, lang, self.ignored, self.alert_actions);
+                        if !self.alerts.is_empty() || !self.history.is_empty() {
+                            ui.heading(t(lang, Text::PaneFindings));
+                            ui.add_space(4.0);
+                        }
+                        findings_ui(ui, lang, &findings, disks);
+                    });
                 return;
             }
             Pane::Ai => {
@@ -472,6 +551,10 @@ impl eframe::App for App {
         // are consumed once; while paused only the tables and graphs stay frozen.
         let fresh = self.source.snapshot(self.window);
         let new_alerts = fresh.new_alerts.clone();
+        // From the fresh data, not the shown one: a pause must not end or hide an alert.
+        if self.alerts_on {
+            self.history.update(&fresh.alerts, now_ms());
+        }
         let shown = std::mem::replace(&mut self.snap, placeholder_snapshot());
         self.snap = next_snapshot(self.paused, Some(shown), fresh);
         ctx.request_repaint_after(Duration::from_millis(500));
@@ -539,11 +622,24 @@ impl eframe::App for App {
         let mut detach = None;
         let mut restart = false;
         let mut added = Vec::new();
+        let mut clear_history = false;
+        let ignored = self.source.ignored_processes();
+        let mut toggle_findings = false;
         {
+            let ended = if self.alerts_on {
+                self.history.ended()
+            } else {
+                Vec::new()
+            };
             let mut viewer = Viewer {
                 snap: &self.snap,
                 alerts: &alerts,
                 alert_actions: &mut alert_actions,
+                history: &ended,
+                clear_history: &mut clear_history,
+                ignored: &ignored,
+                findings_expanded: self.findings_expanded.is_some(),
+                toggle_findings: &mut toggle_findings,
                 ai: &mut self.ai,
                 bridge: &mut self.bridge,
                 panels: &mut self.panels,
@@ -559,6 +655,20 @@ impl eframe::App for App {
                 .show_add_popup(true)
                 .show(ctx, &mut viewer);
         }
+        if clear_history {
+            self.history.clear_ended();
+        }
+        if toggle_findings {
+            match self.findings_expanded.take() {
+                Some(old) => {
+                    set_tab_share(&mut self.dock, &Pane::Findings, old);
+                }
+                None => {
+                    self.findings_expanded =
+                        set_tab_share(&mut self.dock, &Pane::Findings, FINDINGS_EXPANDED_SHARE);
+                }
+            }
+        }
         if restart && relaunch_as_admin() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -567,6 +677,7 @@ impl eframe::App for App {
             alert_actions,
             &mut |key| source.dismiss_alert(key),
             &mut |image| source.ignore_process(image),
+            &mut |image| source.unignore_process(image),
         );
         if show_details {
             focus_or_add(&mut self.dock, Pane::Findings);
@@ -1608,6 +1719,23 @@ mod tests {
     fn bridge_button_shows_a_dot_only_while_running() {
         assert_eq!(bridge_button_label(false, "AI bridge"), "AI bridge");
         assert_eq!(bridge_button_label(true, "AI bridge"), "\u{25cf} AI bridge");
+    }
+
+    #[test]
+    fn set_tab_share_grows_the_findings_group_and_gives_the_old_share_back() {
+        for kind in [Preset::SideBySide, Preset::Tabs, Preset::Monitor] {
+            let mut dock = preset(kind, &[0, 1]);
+            let old = set_tab_share(&mut dock, &Pane::Findings, 0.75).expect("split");
+            assert!(old < 0.5, "{kind:?}: starts small ({old})");
+            let now = set_tab_share(&mut dock, &Pane::Findings, old).expect("split");
+            assert!((now - 0.75).abs() < 1e-6, "{kind:?}: {now}");
+            let back = set_tab_share(&mut dock, &Pane::Findings, 0.5).expect("split");
+            assert!((back - old).abs() < 1e-6, "{kind:?}: restored");
+        }
+        // a pane that is not there, or a lone group, has no share to change
+        let mut lone = DockState::new(vec![Pane::Storage, Pane::Findings]);
+        assert_eq!(set_tab_share(&mut lone, &Pane::Findings, 0.75), None);
+        assert_eq!(set_tab_share(&mut lone, &Pane::Ai, 0.75), None);
     }
 
     #[test]

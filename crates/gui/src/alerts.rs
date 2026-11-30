@@ -2,9 +2,11 @@
 //! Findings pane. Alert titles and details come from `diskwatch_core::watch` in English only;
 //! the surrounding UI text is translated. Suggestions are shown as text and never executed.
 
-use crate::findings::{severity_color, severity_text};
+use crate::alert_history::{local_time, HistoryEntry};
+use crate::findings::{disk_name, severity_color, severity_text};
 use crate::i18n::{t, Lang, Text};
-use diskwatch_core::report::Severity;
+use crate::source::DiskInfo;
+use diskwatch_core::report::{Finding, Severity};
 use diskwatch_core::watch::Alert;
 use eframe::egui::{self, Color32, RichText, Ui};
 
@@ -17,6 +19,8 @@ pub enum AlertAction {
     Dismiss(String),
     /// Never alert about this process image again (`Watchdog::ignore_process`).
     Ignore(String),
+    /// Watch this process image again (`Watchdog::unignore_process`).
+    Unignore(String),
 }
 
 /// Most severe first, then the one that has lasted longest, then by key (stable order).
@@ -63,11 +67,13 @@ pub fn alert_view(enabled: bool, flash: bool, alerts: &[Alert], new_alerts: &[Al
 }
 
 /// Carry out what the user pressed: `Dismiss` calls `dismiss(key)`, `Ignore` calls
-/// `ignore(image)`. Returns true when the Findings pane should be shown.
+/// `ignore(image)`, `Unignore` calls `unignore(image)`. Returns true when the Findings pane
+/// should be shown.
 pub fn apply_alert_actions(
     actions: Vec<AlertAction>,
     dismiss: &mut dyn FnMut(&str),
     ignore: &mut dyn FnMut(&str),
+    unignore: &mut dyn FnMut(&str),
 ) -> bool {
     let mut details = false;
     for a in actions {
@@ -75,6 +81,7 @@ pub fn apply_alert_actions(
             AlertAction::ShowDetails => details = true,
             AlertAction::Dismiss(key) => dismiss(&key),
             AlertAction::Ignore(image) => ignore(&image),
+            AlertAction::Unignore(image) => unignore(&image),
         }
     }
     details
@@ -157,7 +164,11 @@ pub fn banner_ui(ui: &mut Ui, lang: Lang, b: &Banner) -> Vec<AlertAction> {
                 if ui.button(t(lang, Text::AlertDismiss)).clicked() {
                     out.push(AlertAction::Dismiss(b.key.clone()));
                 }
-                if ui.button(t(lang, Text::AlertIgnore)).clicked() {
+                if ui
+                    .button(t(lang, Text::AlertIgnore))
+                    .on_hover_text(t(lang, Text::AlertIgnoreHint))
+                    .clicked()
+                {
                     out.push(AlertAction::Ignore(b.process.clone()));
                 }
             });
@@ -165,50 +176,298 @@ pub fn banner_ui(ui: &mut Ui, lang: Lang, b: &Banner) -> Vec<AlertAction> {
     out
 }
 
-/// The "Alerts" section of the Findings pane. Draws nothing when `alerts` is empty.
-pub fn alerts_section_ui(ui: &mut Ui, lang: Lang, alerts: &[Alert], out: &mut Vec<AlertAction>) {
+/// One alert as plain text for the clipboard: everything the card shows, in reading order.
+pub fn alert_text(lang: Lang, a: &Alert, disks: &[DiskInfo]) -> String {
+    let mut s = format!(
+        "[{}] {} ({})\n",
+        t(lang, severity_text(a.severity)),
+        a.title,
+        duration_text(lang, a)
+    );
+    s.push_str(&format!(
+        "  {}: {} (PID {})\n",
+        t(lang, Text::ColProcess),
+        who(a),
+        a.pid
+    ));
+    s.push_str(&format!(
+        "  {}: {}\n",
+        t(lang, Text::ColDisk),
+        disk_name(lang, Some(a.disk), disks)
+    ));
+    for line in a.detail.lines().filter(|l| !l.trim().is_empty()) {
+        s.push_str(&format!("  {}\n", line.trim()));
+    }
+    if let Some(sug) = &a.suggestion {
+        s.push_str(&format!(
+            "  {}: {}\n",
+            t(lang, Text::AlertTryShort),
+            sug.trim()
+        ));
+    }
+    s
+}
+
+/// Everything in the Findings pane as one text: the alerts, then the local findings. This is
+/// what "Copy all" puts on the clipboard (nothing is written to disk or sent anywhere).
+pub fn copy_all_text(
+    lang: Lang,
+    alerts: &[Alert],
+    ended: &[&HistoryEntry],
+    findings: &[Finding],
+    disks: &[DiskInfo],
+) -> String {
+    let mut s = String::new();
+    if !alerts.is_empty() {
+        s.push_str(&format!(
+            "== {} ({}) ==\n",
+            t(lang, Text::AlertsSection),
+            alerts.len()
+        ));
+        for a in alerts {
+            s.push_str(&alert_text(lang, a, disks));
+            s.push('\n');
+        }
+    }
+    if !ended.is_empty() {
+        s.push_str(&format!(
+            "== {} ({}) ==\n",
+            t(lang, Text::AlertsEarlier),
+            ended.len()
+        ));
+        for e in ended {
+            s.push_str(&history_text(lang, e, disks));
+            s.push('\n');
+        }
+    }
+    s.push_str(&format!(
+        "== {} ({}) ==\n",
+        t(lang, Text::PaneFindings),
+        findings.len()
+    ));
+    if findings.is_empty() {
+        s.push_str(t(lang, Text::NoFindings));
+        s.push('\n');
+    }
+    for f in findings {
+        s.push_str(&format!(
+            "[{}] {} — {}\n",
+            t(lang, severity_text(f.severity)),
+            disk_name(lang, f.disk, disks),
+            f.title
+        ));
+        for line in f.detail.lines().filter(|l| !l.trim().is_empty()) {
+            s.push_str(&format!("  {}\n", line.trim()));
+        }
+        s.push('\n');
+    }
+    s.trim_end().to_string() + "\n"
+}
+
+/// A finished alert as text: the alert itself plus when it started and ended.
+pub fn history_text(lang: Lang, e: &HistoryEntry, disks: &[DiskInfo]) -> String {
+    let mut a = e.alert.clone();
+    a.severity = e.peak;
+    let mut s = alert_text(lang, &a, disks);
+    s.push_str(&format!(
+        "  {}: {}\n  {}: {}\n",
+        t(lang, Text::AlertStarted),
+        local_time(e.started_ms),
+        t(lang, Text::AlertEnded),
+        e.ended_ms.map(local_time).unwrap_or_default()
+    ));
+    s
+}
+
+/// "Earlier alerts": the finished ones, most recent first, folded by default to their header.
+/// Returns true when "Clear history" was pressed.
+pub fn history_section_ui(
+    ui: &mut Ui,
+    lang: Lang,
+    ended: &[&HistoryEntry],
+    disks: &[DiskInfo],
+) -> bool {
+    if ended.is_empty() {
+        return false;
+    }
+    let mut clear = false;
+    ui.horizontal(|ui| {
+        ui.heading(t(lang, Text::AlertsEarlier));
+        ui.label(RichText::new(ended.len().to_string()).weak().heading());
+        if ui.small_button(t(lang, Text::ClearHistory)).clicked() {
+            clear = true;
+        }
+    });
+    ui.add_space(4.0);
+    for (i, e) in ended.iter().enumerate() {
+        ui.push_id(("earlier", i, &e.alert.key, e.started_ms), |ui| {
+            card(ui, e.peak, |ui| {
+                let id = ui.make_persistent_id("open");
+                egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    id,
+                    false,
+                )
+                .show_header(ui, |ui| {
+                    tag(ui, lang, e.peak);
+                    ui.label(RichText::new(&e.alert.title).strong());
+                    ui.weak(format!(
+                        "{} → {}",
+                        local_time(e.started_ms),
+                        e.ended_ms.map(local_time).unwrap_or_default()
+                    ));
+                })
+                .body(|ui| {
+                    let a = &e.alert;
+                    field(
+                        ui,
+                        t(lang, Text::ColProcess),
+                        RichText::new(format!("{}  ·  PID {}", who(a), a.pid)).strong(),
+                    );
+                    field(
+                        ui,
+                        t(lang, Text::ColDisk),
+                        disk_name(lang, Some(a.disk), disks),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(&a.detail).size(14.0)).wrap());
+                    ui.add_space(6.0);
+                    if ui.button(t(lang, Text::AlertCopy)).clicked() {
+                        ui.ctx().copy_text(history_text(lang, e, disks));
+                    }
+                });
+            });
+        });
+    }
+    ui.add_space(8.0);
+    clear
+}
+
+/// "Ignored processes": each ignored image with a button that watches it again. Draws nothing
+/// when the list is empty.
+pub fn ignored_section_ui(ui: &mut Ui, lang: Lang, ignored: &[String], out: &mut Vec<AlertAction>) {
+    if ignored.is_empty() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.heading(t(lang, Text::IgnoredSection));
+        ui.label(RichText::new(ignored.len().to_string()).weak().heading());
+    });
+    ui.label(RichText::new(t(lang, Text::IgnoredHint)).weak());
+    ui.add_space(4.0);
+    for image in ignored {
+        ui.push_id(("ignored", image), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(image).strong());
+                if ui.small_button(t(lang, Text::Unignore)).clicked() {
+                    out.push(AlertAction::Unignore(image.clone()));
+                }
+            });
+        });
+    }
+    ui.add_space(8.0);
+}
+
+/// The frame every alert and finding is drawn in: a card with a severity-coloured edge.
+pub fn card(ui: &mut Ui, sev: Severity, add: impl FnOnce(&mut Ui)) {
+    let accent = severity_color(sev);
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.7)))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+    ui.add_space(6.0);
+}
+
+/// A `label: value` row in a card body.
+fn field(ui: &mut Ui, label: &str, value: impl Into<egui::WidgetText>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("{label}:")).weak());
+        ui.label(value);
+    });
+}
+
+/// The "Alerts" section of the Findings pane: one collapsible card per alert, no height limit
+/// (the pane scrolls). Draws nothing when `alerts` is empty.
+pub fn alerts_section_ui(
+    ui: &mut Ui,
+    lang: Lang,
+    alerts: &[Alert],
+    disks: &[DiskInfo],
+    out: &mut Vec<AlertAction>,
+) {
     if alerts.is_empty() {
         return;
     }
-    ui.heading(t(lang, Text::AlertsSection));
-    egui::ScrollArea::vertical()
-        .id_salt("alerts_scroll")
-        .max_height(280.0)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for (i, a) in alerts.iter().enumerate() {
-                ui.push_id(("alert", i), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        tag(ui, lang, a.severity);
-                        ui.label(RichText::new(&a.title).strong());
-                        ui.weak(duration_text(lang, a));
-                    });
-                    ui.add(egui::Label::new(&a.detail).wrap());
+    ui.horizontal(|ui| {
+        ui.heading(t(lang, Text::AlertsSection));
+        ui.label(RichText::new(alerts.len().to_string()).weak().heading());
+    });
+    ui.add_space(4.0);
+    for a in alerts {
+        ui.push_id(("alert", &a.key), |ui| {
+            card(ui, a.severity, |ui| {
+                let id = ui.make_persistent_id("open");
+                egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    id,
+                    true,
+                )
+                .show_header(ui, |ui| {
+                    tag(ui, lang, a.severity);
+                    ui.label(RichText::new(&a.title).strong().size(15.0));
+                    ui.weak(duration_text(lang, a));
+                })
+                .body(|ui| {
+                    field(
+                        ui,
+                        t(lang, Text::ColProcess),
+                        RichText::new(format!("{}  ·  PID {}", who(a), a.pid)).strong(),
+                    );
+                    field(
+                        ui,
+                        t(lang, Text::ColDisk),
+                        disk_name(lang, Some(a.disk), disks),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(&a.detail).size(14.0)).wrap());
                     if let Some(s) = &a.suggestion {
-                        ui.label(RichText::new(t(lang, Text::AlertTry)).weak());
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(t(lang, Text::AlertTry)).weak().small());
                         egui::Frame::new()
                             .fill(ui.visuals().extreme_bg_color)
-                            .inner_margin(egui::Margin::same(4))
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::same(6))
                             .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
                                 ui.add(egui::Label::new(RichText::new(s).monospace()).wrap());
                             });
-                        if ui.small_button(t(lang, Text::AlertCopy)).clicked() {
-                            ui.ctx().copy_text(s.clone());
-                        }
                     }
-                    ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(t(lang, Text::AlertCopy)).clicked() {
+                            ui.ctx().copy_text(alert_text(lang, a, disks));
+                        }
                         if ui.button(t(lang, Text::AlertDismiss)).clicked() {
                             out.push(AlertAction::Dismiss(a.key.clone()));
                         }
-                        if ui.button(t(lang, Text::AlertIgnore)).clicked() {
+                        if ui
+                            .button(t(lang, Text::AlertIgnore))
+                            .on_hover_text(t(lang, Text::AlertIgnoreHint))
+                            .clicked()
+                        {
                             out.push(AlertAction::Ignore(a.process.clone()));
                         }
                     });
                 });
-                ui.separator();
-            }
+            });
         });
-    ui.add_space(4.0);
+    }
+    ui.add_space(8.0);
 }
 
 #[cfg(test)]
@@ -350,6 +609,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn alert_text_has_every_field_in_reading_order() {
+        let a = alert("k", Severity::Warning, 0, 3 * 60_000);
+        let s = alert_text(Lang::En, &a, &[]);
+        let want = [
+            "[Warning] title k (for 3 min)",
+            "  Process: svchost.exe (camsvc) (PID 4360)",
+            "  Disk: Disk 0",
+            "  reads 5 MiB/s",
+            "  second line",
+            "  Try: sc stop camsvc",
+        ];
+        assert_eq!(s.lines().collect::<Vec<_>>(), want, "{s}");
+        // no suggestion, no "Try" line
+        let mut b = a.clone();
+        b.suggestion = None;
+        assert!(!alert_text(Lang::En, &b, &[]).contains("Try:"));
+        // translated labels
+        assert!(alert_text(Lang::Vi, &a, &[]).contains("Có thể thử: sc stop camsvc"));
+    }
+
+    #[test]
+    fn copy_all_lists_alerts_then_findings_with_counts() {
+        let alerts = visible_alerts(true, &two_alerts());
+        let f = Finding {
+            severity: Severity::Info,
+            disk: None,
+            code: "lost_events",
+            title: "Some events could not be used".into(),
+            detail: "73287 events were lost".into(),
+        };
+        let s = copy_all_text(Lang::En, &alerts, &[], std::slice::from_ref(&f), &[]);
+        let a = s.find("== Alerts (2) ==").expect("alerts header");
+        let pa = s.find("proc-a.exe").expect("first alert");
+        let pb = s.find("proc-b.exe").expect("second alert");
+        let fh = s.find("== Findings (1) ==").expect("findings header");
+        let fi = s
+            .find("[Info] Machine — Some events could not be used")
+            .expect("finding");
+        assert!(a < pa && pa < pb && pb < fh && fh < fi, "{s}");
+        assert!(s.contains("  73287 events were lost"));
+        assert!(s.ends_with('\n') && !s.ends_with("\n\n"));
+        // no alerts: no alert header; no findings: says so
+        let only = copy_all_text(Lang::En, &[], &[], &[], &[]);
+        assert!(!only.contains("Alerts"));
+        assert!(only.contains("== Findings (0) ==") && only.contains("No anomalies detected"));
+    }
+
+    #[test]
+    fn new_copy_texts_exist_in_every_language() {
+        for lang in Lang::ALL {
+            for k in [Text::CopyAll, Text::CopyAllHint, Text::AlertTryShort] {
+                assert!(!t(lang, k).is_empty());
+            }
+        }
+    }
+
     // ---- headless egui: real clicks on the real buttons ----
 
     use eframe::egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
@@ -455,7 +771,7 @@ mod tests {
         let draw = |c: &egui::Context| {
             let mut out = Vec::new();
             egui::CentralPanel::default().show(c, |ui| {
-                alerts_section_ui(ui, Lang::En, &alerts, &mut out);
+                alerts_section_ui(ui, Lang::En, &alerts, &[], &mut out);
             });
             out
         };
@@ -525,7 +841,7 @@ mod tests {
                 },
                 |c| {
                     egui::CentralPanel::default().show(c, |ui| {
-                        alerts_section_ui(ui, Lang::En, &alerts, &mut Vec::new());
+                        alerts_section_ui(ui, Lang::En, &alerts, &[], &mut Vec::new());
                     });
                 },
             ));
@@ -558,13 +874,32 @@ mod tests {
             ],
             &mut |k| dis.push(k.to_string()),
             &mut |i| ign.push(i.to_string()),
+            &mut |_| {},
         );
         assert!(!details);
         assert_eq!(dis, ["k1", "k2"]);
         assert_eq!(ign, ["p.exe"]);
-        let details = apply_alert_actions(vec![AlertAction::ShowDetails], &mut |_| {}, &mut |_| {});
+        let details = apply_alert_actions(
+            vec![AlertAction::ShowDetails],
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_| {},
+        );
         assert!(details);
-        assert!(!apply_alert_actions(vec![], &mut |_| {}, &mut |_| {}));
+        assert!(!apply_alert_actions(
+            vec![],
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_| {}
+        ));
+        let mut un = Vec::new();
+        apply_alert_actions(
+            vec![AlertAction::Unignore("b.exe".into())],
+            &mut |_| {},
+            &mut |_| {},
+            &mut |i| un.push(i.to_string()),
+        );
+        assert_eq!(un, ["b.exe"]);
     }
 
     #[test]
