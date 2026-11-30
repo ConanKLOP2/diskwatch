@@ -146,6 +146,9 @@ enum Cmd {
         /// Write to this file instead of stdout (nothing is written to disk otherwise)
         #[arg(long)]
         output: Option<std::path::PathBuf>,
+        /// Only this disk number (default: every disk)
+        #[arg(long)]
+        disk: Option<u32>,
         #[command(flatten)]
         filters: Filters,
     },
@@ -243,6 +246,7 @@ fn run(cmd: Cmd) -> i32 {
             top,
             sort,
             output,
+            disk,
             filters,
         } => export(
             format,
@@ -250,6 +254,7 @@ fn run(cmd: Cmd) -> i32 {
             top,
             sort_by(sort),
             output,
+            disk,
             filter(filters),
         ),
     }
@@ -302,6 +307,26 @@ fn install_ctrlc() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     flag
 }
 
+/// Sleep for `total` in short steps; returns `false` as soon as `stop` is set.
+#[cfg(windows)]
+fn sleep_unless_stopped(total: Duration, stop: &std::sync::atomic::AtomicBool) -> bool {
+    use std::sync::atomic::Ordering;
+    let end = std::time::Instant::now().checked_add(total);
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let left = match end {
+            Some(e) => e.saturating_duration_since(std::time::Instant::now()),
+            None => Duration::from_millis(100),
+        };
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn top(
@@ -327,7 +352,9 @@ fn top(
     let labels = disk_labels();
     let mut n = 0u64;
     while !stop.load(Ordering::SeqCst) {
-        std::thread::sleep(interval);
+        if !sleep_unless_stopped(interval, &stop) {
+            break;
+        }
         let text = live
             .with(|agg, now| {
                 let mut out = String::new();
@@ -390,6 +417,7 @@ fn export(
     top: usize,
     sort: SortBy,
     output: Option<std::path::PathBuf>,
+    disk: Option<u32>,
     filter: Filter,
 ) -> i32 {
     use diskwatch::live::Live;
@@ -417,6 +445,7 @@ fn export(
                 top,
                 by: sort,
                 filter,
+                disk,
             };
             match format {
                 Format::Csv => to_csv(agg, &o),

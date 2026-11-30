@@ -10,6 +10,15 @@ pub struct ExportOptions {
     pub top: usize,
     pub by: SortBy,
     pub filter: Filter,
+    /// Only this disk number (`None`: every disk).
+    pub disk: Option<u32>,
+}
+
+fn selected_disks(agg: &Aggregator, o: &ExportOptions) -> Vec<u32> {
+    agg.disks()
+        .into_iter()
+        .filter(|d| o.disk.is_none_or(|x| x == *d))
+        .collect()
 }
 
 fn counters_json(c: &Counters) -> Value {
@@ -21,8 +30,7 @@ fn counters_json(c: &Counters) -> Value {
 }
 
 pub fn to_json(agg: &Aggregator, o: &ExportOptions) -> String {
-    let disks: Vec<Value> = agg
-        .disks()
+    let disks: Vec<Value> = selected_disks(agg, o)
         .into_iter()
         .map(|d| {
             let totals = agg.disk_totals(d, o.now_ms, o.secs);
@@ -98,7 +106,7 @@ pub fn to_csv(agg: &Aggregator, o: &ExportOptions) -> String {
     let mut out = String::from(
         "disk,kind,name,pid,process,read_bytes,write_bytes,read_ops,write_ops,avg_latency_ms\n",
     );
-    for d in agg.disks() {
+    for d in selected_disks(agg, o) {
         let t = agg.disk_totals(d, o.now_ms, o.secs);
         csv_row(&mut out, d, "disk", "total", 0, "", &t.counters);
         for r in agg.top_processes(d, o.now_ms, o.secs, o.by, o.top, &o.filter) {
@@ -150,7 +158,42 @@ mod tests {
             top: 5,
             by: SortBy::Bytes,
             filter: Filter::default(),
+            disk: None,
         }
+    }
+
+    fn two_disks() -> Aggregator {
+        let mut a = agg();
+        a.record(&IoEvent {
+            latency_us: None,
+            ts_ms: 2000,
+            disk: 2,
+            pid: 8,
+            process: Arc::from("other.exe"),
+            file: Some(Arc::from("D:\\o.bin")),
+            kind: IoKind::Read,
+            bytes: 50,
+        });
+        a
+    }
+
+    #[test]
+    fn disk_filter_limits_csv_and_json() {
+        let a = two_disks();
+        let all = to_csv(&a, &opts());
+        assert!(all.contains("\n1,disk,") && all.contains("\n2,disk,"));
+        let mut o = opts();
+        o.disk = Some(2);
+        let csv = to_csv(&a, &o);
+        assert!(csv.contains("\n2,disk,") && !csv.contains("\n1,"), "{csv}");
+        let v: Value = serde_json::from_str(&to_json(&a, &o)).unwrap();
+        assert_eq!(v["disks"].as_array().unwrap().len(), 1);
+        assert_eq!(v["disks"][0]["disk"], 2);
+        o.disk = Some(9);
+        let v: Value = serde_json::from_str(&to_json(&a, &o)).unwrap();
+        assert!(v["disks"].as_array().unwrap().is_empty());
+        let v: Value = serde_json::from_str(&to_json(&a, &opts())).unwrap();
+        assert_eq!(v["disks"].as_array().unwrap().len(), 2);
     }
 
     #[test]
