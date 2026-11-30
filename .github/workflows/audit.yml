@@ -1,0 +1,22 @@
+name: audit
+
+# Weekly dependency advisory scan. Deliberately NOT triggered by pull_request
+# or push (see docs/DECISIONS.md D36); a failure here only turns this workflow red.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit dependencies
+        run: cargo audit
