@@ -10,7 +10,7 @@ somewhere, and the user decides how much.**
   memory-only session: no `.etl` file is written. Each collector has its own session name
   (`diskwatch-kernel-file-<pid>-<n>`); a session is stopped on exit, and at start only sessions of
   **dead** owners are cleaned (D32).
-- Everything is kept in memory. Nothing is written to disk unless the user asks (`--output`).
+- Everything is kept in memory. Nothing is written to disk unless the user asks (`--output`), with ONE default-on exception (D34): the alert log `%LOCALAPPDATA%\diskwatch\alerts.jsonl` (new watchdog alerts only, no file names unless `--log-paths`, capped at about 2 MiB). Turn it off with `diskwatch watch --no-log` or the GUI checkbox; delete the file any time.
 
 ## What can leave the process
 | Channel | Default | Who decides | What is enforced |

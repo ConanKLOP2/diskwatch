@@ -446,3 +446,17 @@ mod bridge {
         assert!(m.finish().success());
     }
 }
+
+#[test]
+fn watch_log_flags_conflict_and_never_log_without_an_alert() {
+    let out = run(&["watch", "--no-log", "--log", "x.jsonl"]);
+    assert!(!out.status.success());
+    let out = run(&["watch", "--no-log", "--log-paths"]);
+    assert!(!out.status.success());
+    // A short run raises no alert, so it must not create the log folder or file.
+    let dir = std::env::temp_dir().join(format!("diskwatch-e2e-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = dir.join("alerts.jsonl");
+    let _ = run(&["watch", "--duration", "1", "--log", file.to_str().unwrap()]);
+    assert!(!dir.exists(), "no alert, so no log");
+}

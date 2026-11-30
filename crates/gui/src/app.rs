@@ -16,6 +16,7 @@ use crate::model::{
 use crate::report_build::build_report;
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source, HISTORY_SECS};
 use diskwatch::render::human_bytes;
+use diskwatch_core::alert_log::{self, AlertLog};
 use diskwatch_core::report::analyze;
 use diskwatch_core::watch::Alert;
 use eframe::egui::{
@@ -205,6 +206,9 @@ pub struct App {
     alerts_on: bool,
     /// Ask the operating system to flash the taskbar on a new alert.
     flash: bool,
+    /// Append new alerts to the alert log (on by default; never in demo mode).
+    log_on: bool,
+    alert_log: Option<AlertLog>,
 }
 
 impl App {
@@ -226,6 +230,13 @@ impl App {
             bridge,
             alerts_on: true,
             flash: true,
+            log_on: !demo,
+            // Demo data is fake: it must never leave a log on the machine.
+            alert_log: if demo {
+                None
+            } else {
+                alert_log::default_path().map(|p| AlertLog::new(p, false))
+            },
         }
     }
 
@@ -415,6 +426,12 @@ impl eframe::App for App {
             &self.snap.new_alerts,
         );
         let alerts = view.visible;
+        if self.log_on {
+            if let Some(log) = &self.alert_log {
+                // Best effort: a full disk or a locked file must not disturb the window.
+                let _ = log.record(&self.snap.new_alerts);
+            }
+        }
         if view.flash {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                 egui::UserAttentionType::Informational,
@@ -582,6 +599,10 @@ impl App {
             ui.add_enabled(
                 self.alerts_on,
                 egui::Checkbox::new(&mut self.flash, t(self.lang, Text::FlashTaskbar)),
+            );
+            ui.add_enabled(
+                self.alert_log.is_some(),
+                egui::Checkbox::new(&mut self.log_on, t(self.lang, Text::LogAlerts)),
             );
             ui.separator();
             ui.label(t(self.lang, Text::AvgWindow));

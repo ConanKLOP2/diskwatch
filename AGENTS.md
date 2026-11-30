@@ -20,7 +20,7 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 - Untrusted numbers (event sizes, lengths, counters) use `checked_*` / `saturating_*` / `try_from`, never a bare `+ - *` or `as`.
 - Every `unsafe` block has a `// SAFETY:` comment; keep `unsafe` small and inside `etw` / `pdh`.
 - Every new behaviour is an option the user chooses; defaults keep the safe behaviour.
-- File names reveal what the user does: keep data in memory, write nothing to disk unless asked, never use the network. Local IPC only (named pipe), never a TCP port.
+- File names reveal what the user does: keep data in memory, write nothing to disk unless asked (sole exception: the default-on alert log, D34, which records no file names unless `--log-paths`), never use the network. Local IPC only (named pipe), never a TCP port.
 - Never leave an ETW trace session alive: stop and delete it on exit, clean stale sessions at start.
 - Record decisions in `docs/DECISIONS.md` (D1, D2, ...).
 - Tests must fail when the guarded code is broken; no fixed-sleep asserts. Tests never touch real machine state.
