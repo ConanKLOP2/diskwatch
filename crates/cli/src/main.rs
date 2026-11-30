@@ -128,6 +128,15 @@ enum Cmd {
         /// Also record file paths in the alert log (default: no file names)
         #[arg(long, conflicts_with = "no_log")]
         log_paths: bool,
+        /// Warning when a process averages at least this many MiB/s over 5 minutes (default 2)
+        #[arg(long, value_name = "MIB_S", allow_negative_numbers = true)]
+        warn_mib_s: Option<f64>,
+        /// Critical at this many MiB/s (default 20; not below --warn-mib-s)
+        #[arg(long, value_name = "MIB_S", allow_negative_numbers = true)]
+        crit_mib_s: Option<f64>,
+        /// Flag a repeated read once one process read this many MiB of one file (default 256)
+        #[arg(long, value_name = "MIB")]
+        repeat_read_mib: Option<u64>,
     },
     /// Interactive terminal UI with one tab per disk (needs an elevated terminal)
     Tui,
@@ -211,11 +220,29 @@ fn run(cmd: Cmd) -> i32 {
             log,
             no_log,
             log_paths,
-        } => watch(
-            duration,
-            min_severity.level(),
-            alert_log(log, no_log, log_paths),
-        ),
+            warn_mib_s,
+            crit_mib_s,
+            repeat_read_mib,
+        } => {
+            // Validate before anything starts tracing.
+            let cfg = match diskwatch::watch_config::watch_config(
+                warn_mib_s,
+                crit_mib_s,
+                repeat_read_mib,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            };
+            watch(
+                duration,
+                min_severity.level(),
+                alert_log(log, no_log, log_paths),
+                cfg,
+            )
+        }
         Cmd::Mcp {
             allow_full_paths,
             hide_process_names,
@@ -498,11 +525,12 @@ fn watch(
     duration: u64,
     min_severity: diskwatch_core::report::Severity,
     log: Option<diskwatch_core::alert_log::AlertLog>,
+    cfg: diskwatch_core::watch::WatchConfig,
 ) -> i32 {
     use diskwatch::live::{now_ms, Live};
     use diskwatch::monitor::{watch_tick, SizeCache};
     use diskwatch::render::{alert_text, clock_utc};
-    use diskwatch_core::watch::{WatchConfig, Watchdog};
+    use diskwatch_core::watch::Watchdog;
     use diskwatch_etw::services::ServiceLabeler;
     use std::io::Write;
     use std::sync::atomic::Ordering;
@@ -515,7 +543,7 @@ fn watch(
             return 1;
         }
     };
-    let mut watchdog = Watchdog::new(WatchConfig::default());
+    let mut watchdog = Watchdog::new(cfg);
     let labeler = ServiceLabeler::new();
     let sizes = SizeCache::new();
     let start = Instant::now();

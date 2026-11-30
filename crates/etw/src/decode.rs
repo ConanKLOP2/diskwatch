@@ -98,6 +98,12 @@ impl Decoder {
         &self.stats
     }
 
+    /// Replace the volume map (a drive plugged in or re-lettered after start). Names, pending
+    /// operations and stats are kept; only later events use the new map.
+    pub fn set_volumes(&mut self, volumes: VolumeMap) {
+        self.volumes = volumes;
+    }
+
     pub fn name_evictions(&self) -> u64 {
         self.names.evictions()
     }
@@ -617,5 +623,29 @@ mod tests {
         name(&mut d, 1, "C:\\f");
         feed(&mut d, 0, io(IoKind::Read, 0, 1, 8, 1));
         assert_eq!(feed(&mut d, 5, end(1))[0].latency_us, Some(1)); // 5/3 us
+    }
+
+    #[test]
+    fn set_volumes_maps_new_device_and_keeps_old_stats() {
+        let mut d = dec();
+        let mut out = Vec::new();
+        let new_dev = r"\Device\HarddiskVolume9\usb.bin";
+        name(&mut d, 9, new_dev);
+        d.feed(1, 1, io(IoKind::Read, 0, 9, 4096, 0), who, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(d.stats().unmapped, 1);
+        let before = d.stats().clone();
+
+        let mut v = VolumeMap::new();
+        v.insert(r"\Device\HarddiskVolume9", vec![7]);
+        v.insert_letter(r"\Device\HarddiskVolume9", "E:");
+        d.set_volumes(v);
+        assert_eq!(*d.stats(), before, "swap must not touch earlier stats");
+
+        d.feed(2, 2, io(IoKind::Read, 0, 9, 4096, 0), who, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].disk, 7);
+        assert_eq!(out[0].file.as_deref(), Some(r"E:\usb.bin"));
+        assert_eq!(d.stats().unmapped, 1, "no new unmapped after the swap");
     }
 }

@@ -15,6 +15,14 @@ pub fn now_ms() -> u64 {
     diskwatch_core::clock::now_ms()
 }
 
+/// How often the volume map is rebuilt (USB drive plugged in, drive letter changed).
+const VOLUME_REFRESH_MS: u64 = 30_000;
+
+/// True when at least `interval_ms` passed since `last_ms` (a clock step back never fires).
+fn refresh_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
+    now_ms.saturating_sub(last_ms) >= interval_ms
+}
+
 /// ETW collector plus the thread that drains it into an aggregator (memory only).
 pub struct Live {
     agg: Arc<Mutex<Aggregator>>,
@@ -31,8 +39,16 @@ impl Live {
         let agg = Arc::new(Mutex::new(Aggregator::new(cfg)));
         let stop = Arc::new(AtomicBool::new(false));
         let (a, s) = (Arc::clone(&agg), Arc::clone(&stop));
+        let volumes = collector.volume_handle();
         let worker = std::thread::spawn(move || {
+            let mut last_refresh = now_ms();
             while !s.load(Ordering::Relaxed) {
+                // Outside the ETW callback: enumerating volumes can take a while.
+                let t = now_ms();
+                if refresh_due(last_refresh, t, VOLUME_REFRESH_MS) {
+                    last_refresh = t;
+                    volumes.set_volumes(build_volume_map());
+                }
                 if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
                     if let Ok(mut g) = a.lock() {
                         g.record(&ev);
@@ -85,4 +101,27 @@ pub fn disk_labels() -> HashMap<u32, String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_due_fires_only_after_the_interval() {
+        assert!(!refresh_due(
+            1_000,
+            1_000 + VOLUME_REFRESH_MS - 1,
+            VOLUME_REFRESH_MS
+        ));
+        assert!(refresh_due(
+            1_000,
+            1_000 + VOLUME_REFRESH_MS,
+            VOLUME_REFRESH_MS
+        ));
+        assert!(
+            !refresh_due(5_000, 1_000, VOLUME_REFRESH_MS),
+            "clock step back"
+        );
+    }
 }

@@ -92,6 +92,23 @@ pub struct Collector {
     stop_fn: StopFn,
 }
 
+/// Lets another thread replace the collector's volume map while it runs.
+#[derive(Clone)]
+pub struct VolumeHandle(Arc<Shared>);
+
+impl VolumeHandle {
+    /// Swap the map; returns false if the decoder lock is poisoned. Earlier stats stay intact.
+    pub fn set_volumes(&self, volumes: VolumeMap) -> bool {
+        match self.0.decoder.lock() {
+            Ok(mut d) => {
+                d.set_volumes(volumes);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
 type StopFn = Box<dyn Fn(&str) + Send + Sync>;
 
 fn real_stop(name: &str) {
@@ -148,6 +165,11 @@ impl Collector {
             backpressure_drops: self.shared.backpressure.load(Ordering::Relaxed),
             etw_lost: query_events_lost(&self.name, &query_session),
         }
+    }
+
+    /// Handle to swap the volume map later (drive plugged in or re-lettered).
+    pub fn volume_handle(&self) -> VolumeHandle {
+        VolumeHandle(Arc::clone(&self.shared))
     }
 
     /// Stop the session now (also done on drop). Returns an error if ETW refuses.

@@ -17,13 +17,51 @@ const RECONNECT_EVERY: Duration = Duration::from_secs(5);
 
 pub struct ChainSource {
     use_bridge: bool,
-    bridge: Mutex<BridgeState>,
+    bridge: Mutex<BridgeState<BridgeClient>>,
     local: OnceLock<LiveSource>,
 }
 
-struct BridgeState {
-    client: Option<BridgeClient>,
+struct BridgeState<C> {
+    client: Option<C>,
     last_try: Option<Instant>,
+}
+
+impl<C> BridgeState<C> {
+    fn new() -> Self {
+        Self {
+            client: None,
+            last_try: None,
+        }
+    }
+}
+
+/// One bridge call with the connection logic, generic over the client and with the clock and
+/// the connector injected so it is unit-testable. A connection attempt is made at most once per
+/// `RECONNECT_EVERY`, whether or not it succeeded.
+fn step<C, R>(
+    st: &mut BridgeState<C>,
+    now: Instant,
+    connect: impl FnOnce() -> Option<C>,
+    f: impl FnOnce(&mut C) -> Result<R, BridgeError>,
+) -> Outcome<R> {
+    if st.client.is_none() {
+        let due = st
+            .last_try
+            .is_none_or(|t| now.saturating_duration_since(t) >= RECONNECT_EVERY);
+        if !due {
+            return Outcome::Local;
+        }
+        st.last_try = Some(now);
+        st.client = connect();
+    }
+    let Some(client) = st.client.as_mut() else {
+        return Outcome::Local;
+    };
+    let (outcome, keep) = classify(f(client));
+    if !keep {
+        st.client = None;
+    }
+    outcome
 }
 
 impl ChainSource {
@@ -31,10 +69,7 @@ impl ChainSource {
     pub fn new(use_bridge: bool) -> Self {
         Self {
             use_bridge,
-            bridge: Mutex::new(BridgeState {
-                client: None,
-                last_try: None,
-            }),
+            bridge: Mutex::new(BridgeState::new()),
             local: OnceLock::new(),
         }
     }
@@ -58,22 +93,7 @@ impl ChainSource {
         let Ok(mut st) = self.bridge.lock() else {
             return Outcome::Local;
         };
-        if st.client.is_none() {
-            let due = st.last_try.is_none_or(|t| t.elapsed() >= RECONNECT_EVERY);
-            if !due {
-                return Outcome::Local;
-            }
-            st.last_try = Some(Instant::now());
-            st.client = connect_client();
-        }
-        let Some(client) = st.client.as_mut() else {
-            return Outcome::Local;
-        };
-        let (outcome, keep) = classify(f(client));
-        if !keep {
-            st.client = None;
-        }
-        outcome
+        step(&mut st, Instant::now(), connect_client, f)
     }
 }
 
@@ -158,6 +178,116 @@ mod tests {
         let (o, keep) = classify(Ok(7u8));
         assert_eq!(o, Outcome::Ok(7));
         assert!(keep);
+    }
+
+    /// Fake client: counts the calls it served.
+    struct Fake {
+        calls: u32,
+    }
+
+    fn call_ok(c: &mut Fake) -> Result<u32, BridgeError> {
+        c.calls += 1;
+        Ok(c.calls)
+    }
+
+    #[test]
+    fn failed_connect_is_throttled_to_one_try_per_interval() {
+        let t0 = Instant::now();
+        let mut st = BridgeState::<Fake>::new();
+        let tries = std::cell::Cell::new(0);
+        let go = |st: &mut BridgeState<Fake>, at: Instant| {
+            step(
+                st,
+                at,
+                || {
+                    tries.set(tries.get() + 1);
+                    None
+                },
+                call_ok,
+            )
+        };
+        assert_eq!(go(&mut st, t0), Outcome::Local);
+        assert_eq!(go(&mut st, t0 + Duration::from_secs(1)), Outcome::Local);
+        let just_before = t0 + RECONNECT_EVERY - Duration::from_millis(1);
+        assert_eq!(go(&mut st, just_before), Outcome::Local);
+        assert_eq!(
+            tries.get(),
+            1,
+            "no new attempt before the interval has passed"
+        );
+        assert_eq!(go(&mut st, t0 + RECONNECT_EVERY), Outcome::Local);
+        assert_eq!(tries.get(), 2, "due again exactly at the interval");
+        // the throttle restarts from the last attempt, not from the first
+        assert_eq!(
+            go(&mut st, t0 + RECONNECT_EVERY + Duration::from_secs(1)),
+            Outcome::Local
+        );
+        assert_eq!(tries.get(), 2);
+    }
+
+    #[test]
+    fn connects_when_due_and_keeps_the_client_between_calls() {
+        let t0 = Instant::now();
+        let mut st = BridgeState::<Fake>::new();
+        assert_eq!(
+            step(&mut st, t0, || Some(Fake { calls: 0 }), call_ok),
+            Outcome::Ok(1)
+        );
+        // connected: the connector is not used again, even long after
+        let later = t0 + RECONNECT_EVERY * 10;
+        assert_eq!(
+            step(&mut st, later, || panic!("must not reconnect"), call_ok),
+            Outcome::Ok(2)
+        );
+    }
+
+    #[test]
+    fn server_answer_keeps_the_client_and_is_not_local() {
+        let t0 = Instant::now();
+        let mut st = BridgeState::<Fake>::new();
+        let o = step(
+            &mut st,
+            t0,
+            || Some(Fake { calls: 0 }),
+            |_| Err::<u32, _>(BridgeError::Server("busy".into())),
+        );
+        assert_eq!(o, Outcome::Server("busy".into()));
+        assert!(st.client.is_some(), "the app is there, keep the connection");
+        // next call needs no reconnect
+        assert_eq!(
+            step(&mut st, t0, || panic!("must not reconnect"), call_ok),
+            Outcome::Ok(1)
+        );
+    }
+
+    #[test]
+    fn io_error_drops_the_client_and_retries_only_after_the_interval() {
+        let t0 = Instant::now();
+        let mut st = BridgeState::<Fake>::new();
+        let o = step(
+            &mut st,
+            t0,
+            || Some(Fake { calls: 0 }),
+            |_| Err::<u32, _>(BridgeError::Io("closed".into())),
+        );
+        assert_eq!(o, Outcome::Local);
+        assert!(st.client.is_none());
+        // too early: no connect attempt
+        let o = step(
+            &mut st,
+            t0 + Duration::from_secs(1),
+            || panic!("throttled"),
+            call_ok,
+        );
+        assert_eq!(o, Outcome::Local);
+        // due: reconnects and serves
+        let o = step(
+            &mut st,
+            t0 + RECONNECT_EVERY,
+            || Some(Fake { calls: 10 }),
+            call_ok,
+        );
+        assert_eq!(o, Outcome::Ok(11));
     }
 
     #[test]

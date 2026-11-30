@@ -10,8 +10,9 @@ use crate::elevate::relaunch_as_admin;
 use crate::findings::findings_ui;
 use crate::i18n::{disk_title, t, Lang, Text};
 use crate::model::{
-    filter_files, filter_processes, graph_points, nice_max, sort_files, sort_processes, FileCol,
-    ProcCol, Sort,
+    file_row_tsv, file_table_tsv, filter_files, filter_processes, graph_points, next_snapshot,
+    nice_max, process_row_tsv, process_table_tsv, sort_files, sort_processes, FileCol, ProcCol,
+    Sort,
 };
 use crate::report_build::build_report;
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source, HISTORY_SECS};
@@ -197,6 +198,8 @@ pub struct App {
     /// Shared with the bridge's pipe threads (read-only accessors only).
     source: Arc<Source>,
     snap: Snapshot,
+    /// Freeze the live view (in memory only, off at every start).
+    paused: bool,
     dock: DockState<Pane>,
     /// The dock is filled with the starting preset once the disks are known.
     preset: Option<Preset>,
@@ -226,6 +229,7 @@ impl App {
         Self {
             source,
             snap,
+            paused: false,
             dock: DockState::new(vec![Pane::Storage]),
             preset: Some(preset),
             window,
@@ -423,19 +427,19 @@ impl TabViewer for Viewer<'_> {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.snap = self.source.snapshot(self.window);
+        // A fresh snapshot is always taken so the watchdog keeps ticking and its "new alerts"
+        // are consumed once; while paused only the tables and graphs stay frozen.
+        let fresh = self.source.snapshot(self.window);
+        let new_alerts = fresh.new_alerts.clone();
+        let shown = std::mem::replace(&mut self.snap, placeholder_snapshot());
+        self.snap = next_snapshot(self.paused, Some(shown), fresh);
         ctx.request_repaint_after(Duration::from_millis(500));
-        let view = alert_view(
-            self.alerts_on,
-            self.flash,
-            &self.snap.alerts,
-            &self.snap.new_alerts,
-        );
+        let view = alert_view(self.alerts_on, self.flash, &self.snap.alerts, &new_alerts);
         let alerts = view.visible;
         if self.log_on {
             if let Some(log) = &self.alert_log {
                 // Best effort: a full disk or a locked file must not disturb the window.
-                let _ = log.record(&self.snap.new_alerts);
+                let _ = log.record(&new_alerts);
             }
         }
         if view.flash {
@@ -595,6 +599,18 @@ impl App {
                 }
             }
             ui.separator();
+            let pause_text = if self.paused {
+                Text::Resume
+            } else {
+                Text::Pause
+            };
+            if ui
+                .selectable_label(self.paused, t(self.lang, pause_text))
+                .clicked()
+            {
+                self.paused = !self.paused;
+            }
+            ui.separator();
             if ui.button(t(self.lang, Text::PaneAi)).clicked() {
                 focus_or_add(&mut self.dock, Pane::Ai);
             }
@@ -661,6 +677,35 @@ impl App {
             }
         });
     }
+}
+
+/// An empty snapshot, only used to move the real one out of `App` for a moment.
+fn placeholder_snapshot() -> Snapshot {
+    Snapshot {
+        disks: Vec::new(),
+        tables: HashMap::new(),
+        etw: EtwState::Demo,
+        stats: String::new(),
+        lost_events: 0,
+        unnamed_events: 0,
+        unmapped_events: 0,
+        alerts: Vec::new(),
+        new_alerts: Vec::new(),
+    }
+}
+
+/// Right-click menu of a table row: copy that row or the whole (filtered, sorted) table.
+fn copy_menu(response: &egui::Response, lang: Lang, row: &str, table: &dyn Fn() -> String) {
+    response.context_menu(|ui| {
+        if ui.button(t(lang, Text::CopyRow)).clicked() {
+            ui.ctx().copy_text(row.to_string());
+            ui.close_menu();
+        }
+        if ui.button(t(lang, Text::CopyTable)).clicked() {
+            ui.ctx().copy_text(table());
+            ui.close_menu();
+        }
+    });
 }
 
 /// Top-bar label of the bridge button: a dot shows that the bridge is serving data.
@@ -1017,6 +1062,7 @@ fn process_table(
         let mut tb = TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
+            .sense(egui::Sense::click())
             .max_scroll_height(height)
             .column(Column::exact(name_w).clip(true))
             .column(Column::exact(if compact { 42.0 } else { 46.0 }))
@@ -1073,6 +1119,9 @@ fn process_table(
                         ui.label(format!("{:.1}", r.counters.ops() as f64 / w));
                     });
                 }
+                copy_menu(&row.response(), lang, &process_row_tsv(r), &|| {
+                    process_table_tsv(rows)
+                });
             });
         });
         if rows.is_empty() {
@@ -1100,6 +1149,7 @@ fn file_table(
         let mut tb = TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
+            .sense(egui::Sense::click())
             .max_scroll_height(height)
             .column(Column::exact(path_w).clip(true))
             .column(Column::exact(proc_w).clip(true))
@@ -1161,6 +1211,9 @@ fn file_table(
                         ui.label(format!("{:.1}", r.counters.ops() as f64 / w));
                     });
                 }
+                copy_menu(&row.response(), lang, &file_row_tsv(r), &|| {
+                    file_table_tsv(rows)
+                });
             });
         });
         if rows.is_empty() {
