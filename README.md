@@ -59,6 +59,8 @@ Có những chuyện chỉ thấy khi nhìn theo phút: một dịch vụ cứ �
 - **Đọc lặp lại một file** (`repeated_read`): từ 256 MiB, và khi biết kích thước file thì từ 10 lần kích thước đó.
 - `svchost.exe` được gắn tên dịch vụ nó đang chạy, ví dụ `svchost.exe (camsvc)`, nên biết ngay thủ phạm.
 - Không báo trong 1 phút đầu; tự hết khi tình trạng chấm dứt; không báo lặp từng giây; "Dismiss" ẩn 1 giờ; "Ignore process" bỏ qua process đó (chỉ trong phiên chạy).
+- Panel Findings: mỗi cảnh báo là một thẻ gập/mở được (tiến trình, PID, ổ đĩa, chi tiết, gợi ý); nút **Expand** cho panel chiếm 75% chiều cao, **Copy all** chép mọi cảnh báo và phát hiện dưới dạng văn bản để dán vào tin nhắn.
+- Cảnh báo Warning/Critical đã hết (hoặc đã Dismiss) vẫn nằm trong mục **Earlier alerts** kèm giờ bắt đầu và kết thúc (tối đa 200, chỉ trong bộ nhớ; bản lưu trên đĩa là `alerts.jsonl`). Process đã "Ignore" nằm trong mục **Ignored processes**, bấm **Watch again** để theo dõi lại.
 - Mỗi cảnh báo có **gợi ý bằng chữ** (ví dụ `Restart-Service camsvc` chạy trong PowerShell Administrator) kèm nút Copy. **diskwatch không bao giờ tự chạy lệnh nào.**
 
 Hiện ở: dải cảnh báo trong giao diện (có thể nhấp nháy thanh taskbar, tắt được), mục Alerts của panel Findings, lệnh `diskwatch watch` (in từng cảnh báo mới ra màn hình, `--duration`, `--min-severity`), và công cụ MCP `get_alerts`. Cần quyền Administrator vì dùng dữ liệu process và file.

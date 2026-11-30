@@ -78,6 +78,12 @@ pub trait AlertEngine {
     fn take_new(&mut self) -> Vec<Alert>;
     fn dismiss(&mut self, key: &str, now_ms: u64);
     fn ignore_process(&mut self, image: &str);
+    /// Undo `ignore_process` (fakes may leave it a no-op).
+    fn unignore_process(&mut self, _image: &str) {}
+    /// The ignored image names, sorted.
+    fn ignored_processes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 impl AlertEngine for Watchdog {
@@ -101,6 +107,12 @@ impl AlertEngine for Watchdog {
     }
     fn ignore_process(&mut self, image: &str) {
         Watchdog::ignore_process(self, image);
+    }
+    fn unignore_process(&mut self, image: &str) {
+        Watchdog::unignore_process(self, image);
+    }
+    fn ignored_processes(&self) -> Vec<String> {
+        Watchdog::ignored_processes(self)
     }
 }
 
@@ -496,6 +508,21 @@ impl Source {
         if let Ok(mut wd) = self.watch.lock() {
             wd.ignore_process(image);
         }
+    }
+
+    /// Watch this process image again.
+    pub fn unignore_process(&self, image: &str) {
+        if let Ok(mut wd) = self.watch.lock() {
+            wd.unignore_process(image);
+        }
+    }
+
+    /// The process images the user chose to ignore, sorted.
+    pub fn ignored_processes(&self) -> Vec<String> {
+        self.watch
+            .lock()
+            .map(|wd| wd.ignored_processes())
+            .unwrap_or_default()
     }
 
     fn pdh_disks(&self) -> Vec<DiskInfo> {

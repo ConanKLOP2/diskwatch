@@ -46,26 +46,25 @@ pub fn findings_ui(ui: &mut Ui, lang: Lang, findings: &[Finding], disks: &[DiskI
         ui.colored_label(Color32::from_rgb(60, 200, 90), t(lang, Text::NoFindings));
         return;
     }
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (i, f) in findings.iter().enumerate() {
-                ui.push_id(i, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(t(lang, severity_text(f.severity)))
-                                .color(Color32::BLACK)
-                                .background_color(severity_color(f.severity))
-                                .strong(),
-                        );
-                        ui.label(RichText::new(disk_name(lang, f.disk, disks)).weak());
-                        ui.label(RichText::new(&f.title).strong());
-                    });
-                    ui.add(egui::Label::new(&f.detail).wrap());
+    // No scroll area of its own: the pane scrolls, so the list is never cut to a fixed height.
+    for (i, f) in findings.iter().enumerate() {
+        ui.push_id(i, |ui| {
+            crate::alerts::card(ui, f.severity, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(t(lang, severity_text(f.severity)))
+                            .color(Color32::BLACK)
+                            .background_color(severity_color(f.severity))
+                            .strong(),
+                    );
+                    ui.label(RichText::new(&f.title).strong().size(15.0));
+                    ui.label(RichText::new(disk_name(lang, f.disk, disks)).weak());
                 });
-                ui.separator();
-            }
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new(&f.detail).size(14.0)).wrap());
+            });
         });
+    }
 }
 
 #[cfg(test)]

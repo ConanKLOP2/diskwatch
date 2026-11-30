@@ -531,6 +531,20 @@ impl Watchdog {
         }
         self.ignored.insert(lc);
     }
+
+    /// Undo `ignore_process`: the image is watched again from the next observation (its series
+    /// start empty, so an alert needs the usual time to build up again).
+    pub fn unignore_process(&mut self, image: &str) {
+        let lc = clean_text(image).to_lowercase();
+        self.ignored.remove(&lc);
+    }
+
+    /// The ignored image names (lower case), sorted.
+    pub fn ignored_processes(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.ignored.iter().cloned().collect();
+        v.sort();
+        v
+    }
 }
 
 /// Image names and paths come from the event stream and any process can choose them: replace
@@ -561,7 +575,26 @@ fn is_safe_service_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-fn suggestion(code: &str, image: &str, label: Option<&str>) -> String {
+/// The file name of a program file (`.exe`, `.dll`, `.sys`) that is not the reader itself.
+fn other_program(image: &str, file: Option<&str>) -> Option<String> {
+    let base = file?.rsplit(['\\', '/']).next()?.trim();
+    let lc = base.to_ascii_lowercase();
+    let program = [".exe", ".dll", ".sys"].iter().any(|e| lc.ends_with(e));
+    (program && !lc.eq_ignore_ascii_case(image)).then(|| base.to_string())
+}
+
+fn suggestion(code: &str, image: &str, label: Option<&str>, file: Option<&str>) -> String {
+    // A service re-reading another program's file is almost always driven by that program
+    // calling the service again and again (seen live: camsvc re-reading warp-svc.exe stopped
+    // when the WARP service stopped). Restarting the service would not help.
+    if code == "repeated_read" {
+        if let Some(base) = other_program(image, file) {
+            return format!(
+                "{base} belongs to another program, which most likely keeps asking {image} for \
+                 something. Stop that program for a minute to confirm, then update or reinstall it."
+            );
+        }
+    }
     if image.eq_ignore_ascii_case("svchost.exe") {
         if let Some(name) = label.filter(|l| is_safe_service_name(l)) {
             return format!(
@@ -668,7 +701,7 @@ fn sustained_verdict(cfg: &WatchConfig, s: &Series, denom: f64, now: u64) -> Ver
         file: None,
         title: format!("{} keeps using Disk {}", who(&s.image, label), s.disk),
         detail,
-        suggestion: Some(suggestion("sustained_io", &s.image, label)),
+        suggestion: Some(suggestion("sustained_io", &s.image, label, None)),
         first_seen_ms: now,
         last_seen_ms: now,
     }))
@@ -737,7 +770,7 @@ fn repeated_verdict(
         file: Some(path.to_string()),
         title: format!("{} keeps re-reading {base}", who(&s.image, label)),
         detail,
-        suggestion: Some(suggestion("repeated_read", &s.image, label)),
+        suggestion: Some(suggestion("repeated_read", &s.image, label, Some(path))),
         first_seen_ms: now,
         last_seen_ms: now,
     }))
@@ -978,9 +1011,11 @@ mod tests {
             a.file.as_deref(),
             Some("C:\\Program Files\\W\\warp-svc.exe")
         );
-        assert_eq!(
-            a.suggestion.as_deref(),
-            Some("Restart the service from an elevated PowerShell: Restart-Service camsvc")
+        // The service only reads WARP's program file because WARP keeps calling it.
+        let s = a.suggestion.as_deref().unwrap_or("");
+        assert!(
+            s.starts_with("warp-svc.exe belongs to another program"),
+            "{s}"
         );
     }
 
@@ -1168,6 +1203,19 @@ mod tests {
     }
 
     #[test]
+    fn unignore_process_watches_the_image_again() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.wd.ignore_process("Backup.exe");
+        r.wd.ignore_process("a.exe");
+        assert_eq!(r.wd.ignored_processes(), ["a.exe", "backup.exe"]);
+        r.wd.unignore_process("BACKUP.EXE");
+        assert_eq!(r.wd.ignored_processes(), ["a.exe"]);
+        // unknown names are a no-op
+        r.wd.unignore_process("nope.exe");
+        assert_eq!(r.wd.ignored_processes(), ["a.exe"]);
+    }
+
+    #[test]
     fn ignore_process_removes_and_prevents() {
         let mut r = Rig::new(WatchConfig::default());
         r.run(
@@ -1255,25 +1303,56 @@ mod tests {
     }
 
     #[test]
+    fn a_service_re_reading_another_program_points_at_that_program() {
+        let warp = r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe";
+        let s = suggestion("repeated_read", "svchost.exe", Some("camsvc"), Some(warp));
+        assert!(
+            s.starts_with("warp-svc.exe belongs to another program"),
+            "{s}"
+        );
+        assert!(!s.contains("Restart-Service"), "{s}");
+        // a data file, or the reader's own image, keeps the old advice
+        let data = suggestion(
+            "repeated_read",
+            "svchost.exe",
+            Some("camsvc"),
+            Some(r"C:\x\a.db"),
+        );
+        assert!(data.contains("Restart-Service camsvc"), "{data}");
+        let own = suggestion("repeated_read", "app.exe", None, Some(r"C:\x\APP.EXE"));
+        assert!(own.contains("keeps reading the same file"), "{own}");
+        // sustained I/O is unchanged
+        assert!(
+            suggestion("sustained_io", "svchost.exe", Some("camsvc"), Some(warp))
+                .contains("Restart-Service camsvc")
+        );
+        assert_eq!(
+            other_program("x.exe", Some("C:/a/B.DLL")).as_deref(),
+            Some("B.DLL")
+        );
+        assert_eq!(other_program("x.exe", None), None);
+    }
+
+    #[test]
     fn suggestion_is_validated() {
         for bad in [
             "bad name", "a;b", "a&b", "a\"b", "a'b", "séc", "a,b", "", "a|b", "$(x)", "a`b",
         ] {
-            let s = suggestion("sustained_io", "svchost.exe", Some(bad));
+            let s = suggestion("sustained_io", "svchost.exe", Some(bad), None);
             assert!(!s.contains("Restart-Service"), "{bad:?} -> {s}");
         }
         assert_eq!(
-            suggestion("sustained_io", "svchost.exe", Some("Cap-Acc_Mgr.1")),
+            suggestion("sustained_io", "svchost.exe", Some("Cap-Acc_Mgr.1"), None),
             "Restart the service from an elevated PowerShell: Restart-Service Cap-Acc_Mgr.1"
         );
         assert!(
-            !suggestion("sustained_io", "chrome.exe", Some("camsvc")).contains("Restart-Service")
+            !suggestion("sustained_io", "chrome.exe", Some("camsvc"), None)
+                .contains("Restart-Service")
         );
-        assert!(suggestion("sustained_io", "chrome.exe", None)
+        assert!(suggestion("sustained_io", "chrome.exe", None, None)
             .starts_with("Check what chrome.exe is doing"));
-        assert!(
-            suggestion("repeated_read", "chrome.exe", None).contains("keeps reading the same file")
-        );
+        assert!(suggestion("repeated_read", "chrome.exe", None, None)
+            .contains("keeps reading the same file"));
     }
 
     #[test]
