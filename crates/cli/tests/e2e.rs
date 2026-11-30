@@ -469,6 +469,25 @@ fn watch_log_flags_conflict_and_never_log_without_an_alert() {
 }
 
 #[test]
+fn watch_threshold_flags_are_validated_before_tracing_starts() {
+    // Exit code 2 with our message (not 1 with the "administrator" message) proves the check
+    // runs before any ETW start, elevated or not.
+    for args in [
+        &["watch", "--warn-mib-s", "0"][..],
+        &["watch", "--warn-mib-s", "-3"][..],
+        &["watch", "--warn-mib-s", "30", "--crit-mib-s", "5"][..],
+        &["watch", "--repeat-read-mib", "0"][..],
+        &["watch", "--repeat-read-mib", "18446744073709551615"][..],
+    ] {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("--"), "{args:?}: {err}");
+        assert!(!err.contains("administrator"), "{args:?}: {err}");
+    }
+}
+
+#[test]
 fn expected_conditions_are_not_written_to_the_error_log() {
     // Not elevated is guidance for the user, not an application error; a normal `disks` run
     // and the argument errors must leave no errors.jsonl behind.

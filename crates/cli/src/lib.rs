@@ -3,6 +3,7 @@
 pub mod duration;
 pub mod export;
 pub mod render;
+pub mod watch_config;
 
 #[cfg(windows)]
 pub mod bridge_source;
