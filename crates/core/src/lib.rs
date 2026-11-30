@@ -4,6 +4,7 @@ pub mod aggregate;
 pub mod alert_log;
 pub mod clock;
 pub mod error_log;
+pub mod fmt;
 pub mod model;
 pub mod report;
 pub mod volume;
