@@ -7,7 +7,9 @@
 
 use crate::i18n::{t, Lang, Text};
 use diskwatch_ai::{ApiConfig, RateLimiter, Transport, UreqTransport, MAX_OUTPUT_TOKENS};
-use diskwatch_core::report::{analyze, analyze_redacted, redact, PathDetail, Redaction, Report};
+use diskwatch_core::report::{
+    analyze_redacted_with, analyze_with, redact, PathDetail, Redaction, Report, Thresholds,
+};
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -127,13 +129,15 @@ struct Job {
     cfg: ApiConfig,
     report: Report,
     lang: String,
+    /// The thresholds in force when the request was started (the chosen profile).
+    thresholds: Thresholds,
 }
 
 impl Job {
     /// The whole request path: findings on the redacted report, request, send, parse.
     fn run(&self, transport: &dyn Transport) -> Result<String, String> {
         // The report is already redacted, so the findings quote nothing that was removed.
-        let findings = analyze(&self.report);
+        let findings = analyze_with(&self.report, &self.thresholds);
         diskwatch_ai::analyze(&self.cfg, transport, &self.report, &findings, &self.lang)
             .map_err(|e| e.to_string())
     }
@@ -142,13 +146,15 @@ impl Job {
 type Outcome = Result<String, String>;
 
 /// The settings a preview was built under. A preview is only shown while these still match.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PreviewKey {
     paths: PathDetail,
     process_names: bool,
     model: String,
     max_tokens: u32,
     lang: String,
+    /// The findings in the preview depend on the thresholds.
+    thresholds: Thresholds,
 }
 
 pub struct AiState {
@@ -159,6 +165,9 @@ pub struct AiState {
     pub paths: PathDetail,
     pub process_names: bool,
     pub consent: bool,
+    /// Thresholds of the local rules whose findings go with the report (set by the app from the
+    /// chosen profile; the product defaults until then).
+    pub thresholds: Thresholds,
     pub auto: bool,
     pub auto_minutes: u64,
     pub status: Status,
@@ -212,6 +221,7 @@ impl AiState {
             paths: redaction.paths,
             process_names: redaction.process_names,
             consent: false,
+            thresholds: Thresholds::default(),
             auto: false,
             auto_minutes: AUTO_MINUTES[1],
             status: Status::Idle,
@@ -268,6 +278,7 @@ impl AiState {
             model: self.model.trim().to_string(),
             max_tokens: self.max_tokens,
             lang: lang.to_string(),
+            thresholds: self.thresholds.clone(),
         }
     }
 
@@ -307,7 +318,7 @@ impl AiState {
     pub fn preview_for(&self, report: &Report, lang: &str) -> String {
         let cfg = self.config();
         let red = redact(report, self.redaction());
-        let findings = analyze_redacted(report, self.redaction());
+        let findings = analyze_redacted_with(report, self.redaction(), &self.thresholds);
         let req = diskwatch_ai::build_request(&cfg, &red, &findings, lang);
         diskwatch_ai::preview_for(&cfg, &req)
     }
@@ -335,6 +346,7 @@ impl AiState {
             cfg: self.config(),
             report: redact(report, self.redaction()),
             lang: lang.to_string(),
+            thresholds: self.thresholds.clone(),
         };
         let transport = Arc::clone(&self.transport);
         let (tx, rx) = channel();
@@ -831,6 +843,46 @@ mod tests {
         assert!(!p.contains(KEY));
         // preview sends nothing
         assert_eq!(fake.calls(), 0);
+    }
+
+    fn queued_report() -> Report {
+        let mut r = report();
+        r.disks[0].queue = 7.0; // a Warning under Standard (4), nothing under NVMe (8)
+        r
+    }
+
+    #[test]
+    fn preview_and_request_use_the_chosen_thresholds() {
+        use diskwatch_core::profile::Profile;
+        let fake = Fake::ok("x");
+        let (mut s, t0) = state(&fake);
+        let standard = s.preview_for(&queued_report(), "en");
+        assert!(standard.contains("long disk queue"), "{standard}");
+        s.thresholds = Profile::Nvme.thresholds();
+        let nvme = s.preview_for(&queued_report(), "en");
+        assert!(!nvme.contains("long disk queue"), "{nvme}");
+        // the request that is really sent carries the same findings as the preview
+        assert!(s.start(&queued_report(), "en", t0));
+        wait(&mut s, t0);
+        let body = fake.seen.lock().unwrap()[0].2.clone();
+        assert!(!body.contains("long disk queue"), "{body}");
+        s.thresholds = Profile::Standard.thresholds();
+        let later = t0 + Duration::from_secs(600);
+        assert!(s.start(&queued_report(), "en", later));
+        wait(&mut s, later);
+        let body = fake.seen.lock().unwrap()[1].2.clone();
+        assert!(body.contains("long disk queue"), "{body}");
+    }
+
+    #[test]
+    fn a_stored_preview_is_dropped_when_the_thresholds_change() {
+        use diskwatch_core::profile::Profile;
+        let fake = Fake::ok("x");
+        let (mut s, _) = state(&fake);
+        s.make_preview(&queued_report(), "en");
+        assert!(s.current_preview("en").is_some());
+        s.thresholds = Profile::Nvme.thresholds();
+        assert!(s.current_preview("en").is_none());
     }
 
     #[test]

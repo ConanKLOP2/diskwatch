@@ -171,11 +171,18 @@ pub enum Text {
     AlertIgnoreHint,
     ExpandPane,
     RestorePane,
+    ProfileLabel,
+    ProfileAuto,
+    ProfileStandard,
+    ProfileNvme,
+    ProfileTipAuto,
+    ProfileTipNumbers,
+    FindingsProfile,
 }
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 122] = [
+    pub const ALL: [Text; 129] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -298,6 +305,13 @@ impl Text {
         Text::AlertIgnoreHint,
         Text::ExpandPane,
         Text::RestorePane,
+        Text::ProfileLabel,
+        Text::ProfileAuto,
+        Text::ProfileStandard,
+        Text::ProfileNvme,
+        Text::ProfileTipAuto,
+        Text::ProfileTipNumbers,
+        Text::FindingsProfile,
     ];
 }
 
@@ -462,6 +476,13 @@ fn en(k: Text) -> &'static str {
         AlertIgnoreHint => "No more alerts for this process until diskwatch restarts. Undo it under Findings > Ignored processes.",
         ExpandPane => "Expand",
         RestorePane => "Restore size",
+        ProfileLabel => "Profile",
+        ProfileAuto => "Auto",
+        ProfileStandard => "Standard",
+        ProfileNvme => "NVMe",
+        ProfileTipAuto => "Threshold profile. Auto picks NVMe only when every detected disk is an NVMe drive, otherwise Standard.",
+        ProfileTipNumbers => "{}: queue {}, latency {} ms, sustained {} MiB/s (warning/critical)",
+        FindingsProfile => "Threshold profile: {}",
     }
 }
 
@@ -590,6 +611,13 @@ fn vi(k: Text) -> &'static str {
         AlertIgnoreHint => "Không cảnh báo tiến trình này nữa cho đến khi mở lại diskwatch. Hoàn tác trong Findings > Tiến trình đã bỏ qua.",
         ExpandPane => "Mở rộng",
         RestorePane => "Thu nhỏ lại",
+        ProfileLabel => "Ngưỡng",
+        ProfileAuto => "Tự động",
+        ProfileStandard => "Chuẩn",
+        ProfileNvme => "NVMe",
+        ProfileTipAuto => "Bộ ngưỡng cảnh báo. Tự động chỉ chọn NVMe khi mọi ổ đĩa phát hiện được đều là NVMe, còn lại dùng Chuẩn.",
+        ProfileTipNumbers => "{}: hàng đợi {}, độ trễ {} ms, tốc độ kéo dài {} MiB/s (cảnh báo/nghiêm trọng)",
+        FindingsProfile => "Bộ ngưỡng: {}",
     }
 }
 
@@ -718,6 +746,13 @@ fn zh(k: Text) -> &'static str {
         AlertIgnoreHint => "在重启 diskwatch 之前不再对此进程发出警报。可在 Findings > 已忽略的进程 中撤销。",
         ExpandPane => "展开",
         RestorePane => "恢复大小",
+        ProfileLabel => "阈值",
+        ProfileAuto => "自动",
+        ProfileStandard => "标准",
+        ProfileNvme => "NVMe",
+        ProfileTipAuto => "阈值配置。自动：仅当检测到的所有磁盘都是 NVMe 时选用 NVMe，否则使用标准。",
+        ProfileTipNumbers => "{}：队列 {}，延迟 {} ms，持续速率 {} MiB/s（警告/严重）",
+        FindingsProfile => "阈值配置：{}",
     }
 }
 
@@ -848,6 +883,13 @@ fn ja(k: Text) -> &'static str {
         AlertIgnoreHint => "diskwatch を再起動するまでこのプロセスのアラートを出しません。Findings > 無視中のプロセス で元に戻せます。",
         ExpandPane => "拡大",
         RestorePane => "元のサイズ",
+        ProfileLabel => "しきい値",
+        ProfileAuto => "自動",
+        ProfileStandard => "標準",
+        ProfileNvme => "NVMe",
+        ProfileTipAuto => "しきい値プロファイル。自動は、検出されたすべてのディスクが NVMe のときだけ NVMe、それ以外は標準を選びます。",
+        ProfileTipNumbers => "{}：キュー {}、遅延 {} ms、継続レート {} MiB/s（警告/重大）",
+        FindingsProfile => "しきい値プロファイル：{}",
     }
 }
 
