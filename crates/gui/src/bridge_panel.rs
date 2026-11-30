@@ -433,7 +433,7 @@ mod tests {
             }],
             tables,
             etw,
-            stats: String::new(),
+            stats: None,
             lost_events: 0,
             unnamed_events: 0,
             unmapped_events: 0,

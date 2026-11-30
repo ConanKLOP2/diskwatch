@@ -53,7 +53,8 @@ pub struct Snapshot {
     pub disks: Vec<DiskInfo>,
     pub tables: HashMap<u32, DiskTables>,
     pub etw: EtwState,
-    pub stats: String,
+    /// ETW counters for the status line: (lost by ETW or unknown, dropped, unnamed, unmapped).
+    pub stats: Option<(Option<u64>, u64, u64, u64)>,
     /// Collector quality counters (0 in demo or without ETW).
     pub lost_events: u64,
     pub unnamed_events: u64,
@@ -400,7 +401,7 @@ impl Source {
                     disks,
                     tables,
                     etw: EtwState::Demo,
-                    stats: "demo data (synthetic)".into(),
+                    stats: None,
                     lost_events: 0,
                     unnamed_events: 0,
                     unmapped_events: 0,
@@ -427,17 +428,14 @@ impl Source {
                                     s.decode.unmapped,
                                 )
                             });
-                        let stats = cs
-                            .map(|s| {
-                                format!(
-                                    "lost by ETW: {}   dropped: {}   unnamed: {}   unmapped: {}",
-                                    s.etw_lost.map_or("?".to_string(), |v| v.to_string()),
-                                    s.backpressure_drops,
-                                    s.decode.unnamed,
-                                    s.decode.unmapped
-                                )
-                            })
-                            .unwrap_or_default();
+                        let stats = cs.map(|s| {
+                            (
+                                s.etw_lost,
+                                s.backpressure_drops,
+                                s.decode.unnamed,
+                                s.decode.unmapped,
+                            )
+                        });
                         Snapshot {
                             disks,
                             tables,
@@ -454,7 +452,7 @@ impl Source {
                         disks,
                         tables: HashMap::new(),
                         etw: state.clone(),
-                        stats: String::new(),
+                        stats: None,
                         lost_events: 0,
                         unnamed_events: 0,
                         unmapped_events: 0,
@@ -548,7 +546,7 @@ fn empty(etw: EtwState) -> Snapshot {
         disks: Vec::new(),
         tables: HashMap::new(),
         etw,
-        stats: String::new(),
+        stats: None,
         lost_events: 0,
         unnamed_events: 0,
         unmapped_events: 0,

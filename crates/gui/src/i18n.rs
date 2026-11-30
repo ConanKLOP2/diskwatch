@@ -282,6 +282,24 @@ pub fn disk_title(lang: Lang, disk: u32, label: &str) -> String {
         .to_string()
 }
 
+/// The live status line: events lost by ETW (`None` = unknown), dropped by backpressure,
+/// and rows with no name or no volume.
+pub fn etw_stats(
+    lang: Lang,
+    lost: Option<u64>,
+    dropped: u64,
+    unnamed: u64,
+    unmapped: u64,
+) -> String {
+    let lost = lost.map_or("?".to_string(), |v| v.to_string());
+    match lang {
+        Lang::En => format!("lost by ETW: {lost}   dropped: {dropped}   unnamed: {unnamed}   unmapped: {unmapped}"),
+        Lang::Vi => format!("ETW làm mất: {lost}   bỏ qua: {dropped}   chưa có tên: {unnamed}   chưa gán ổ: {unmapped}"),
+        Lang::Zh => format!("ETW 丢失：{lost}   丢弃：{dropped}   无名称：{unnamed}   未映射：{unmapped}"),
+        Lang::Ja => format!("ETW 損失：{lost}   破棄：{dropped}   名前なし：{unnamed}   未割り当て：{unmapped}"),
+    }
+}
+
 pub fn t(lang: Lang, key: Text) -> &'static str {
     match lang {
         Lang::En => en(key),
@@ -819,5 +837,25 @@ mod tests {
         v.sort();
         v.dedup();
         assert_eq!(v.len(), Text::ALL.len());
+    }
+
+    #[test]
+    fn etw_stats_line_is_translated() {
+        assert_eq!(
+            etw_stats(Lang::En, None, 2, 3, 4),
+            "lost by ETW: ?   dropped: 2   unnamed: 3   unmapped: 4"
+        );
+        assert_eq!(
+            etw_stats(Lang::Vi, Some(1), 2, 3, 4),
+            "ETW làm mất: 1   bỏ qua: 2   chưa có tên: 3   chưa gán ổ: 4"
+        );
+        assert_eq!(
+            etw_stats(Lang::Zh, Some(1), 2, 3, 4),
+            "ETW 丢失：1   丢弃：2   无名称：3   未映射：4"
+        );
+        assert_eq!(
+            etw_stats(Lang::Ja, Some(1), 2, 3, 4),
+            "ETW 損失：1   破棄：2   名前なし：3   未割り当て：4"
+        );
     }
 }

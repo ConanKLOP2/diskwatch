@@ -114,7 +114,7 @@ mod tests {
             disks: vec![disk(0), disk(1)],
             tables,
             etw,
-            stats: String::new(),
+            stats: None,
             lost_events: 7,
             unnamed_events: 8,
             unmapped_events: 9,
