@@ -4,6 +4,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use diskwatch::duration::parse_interval;
 use diskwatch::export::{to_csv, to_json, ExportOptions};
 use diskwatch::render::{file_table, human_bytes, process_table};
+use diskwatch::watch_config::parse_profile_choice;
+use diskwatch_core::profile::ProfileChoice;
 use diskwatch_core::{Config, Filter, SortBy};
 use std::time::Duration;
 
@@ -108,6 +110,10 @@ enum Cmd {
         /// Do not look for a running diskwatch app; collect locally only
         #[arg(long)]
         no_bridge: bool,
+        /// Threshold profile: auto (NVMe numbers only when every detected disk is NVMe),
+        /// standard (rotating disks, SATA SSDs) or nvme
+        #[arg(long, value_name = "PROFILE", default_value = "auto", value_parser = parse_profile_choice)]
+        profile: ProfileChoice,
     },
     /// Long-term watchdog: print an alert when a process or service keeps reading or writing
     /// for minutes, or re-reads the same file (needs an elevated terminal; Ctrl+C to stop)
@@ -137,6 +143,10 @@ enum Cmd {
         /// Flag a repeated read once one process read this many MiB of one file (default 256)
         #[arg(long, value_name = "MIB")]
         repeat_read_mib: Option<u64>,
+        /// Threshold profile: auto (NVMe numbers only when every detected disk is NVMe),
+        /// standard (rotating disks, SATA SSDs) or nvme
+        #[arg(long, value_name = "PROFILE", default_value = "auto", value_parser = parse_profile_choice)]
+        profile: ProfileChoice,
     },
     /// Interactive terminal UI with one tab per disk (needs an elevated terminal)
     Tui,
@@ -223,9 +233,14 @@ fn run(cmd: Cmd) -> i32 {
             warn_mib_s,
             crit_mib_s,
             repeat_read_mib,
+            profile: profile_choice,
         } => {
+            // Detecting the disk type needs no administrator rights and starts no tracing.
+            let profile = resolve_profile_live(profile_choice);
+            eprintln!("profile: {} ({})", profile.name(), profile_choice.name());
             // Validate before anything starts tracing.
             let cfg = match diskwatch::watch_config::watch_config(
+                profile,
                 warn_mib_s,
                 crit_mib_s,
                 repeat_read_mib,
@@ -247,7 +262,8 @@ fn run(cmd: Cmd) -> i32 {
             allow_full_paths,
             hide_process_names,
             no_bridge,
-        } => mcp(allow_full_paths, hide_process_names, no_bridge),
+            profile,
+        } => mcp(allow_full_paths, hide_process_names, no_bridge, profile),
         Cmd::Top {
             disk,
             by,
@@ -285,6 +301,25 @@ fn run(cmd: Cmd) -> i32 {
             filter(filters),
         ),
     }
+}
+
+/// Resolve `--profile` once at start-up: `auto` looks at the physical disks the tool is about
+/// to monitor (the PDH instances), a fixed choice skips detection.
+#[cfg(windows)]
+fn resolve_profile_live(choice: ProfileChoice) -> diskwatch_core::profile::Profile {
+    diskwatch::watch_config::resolve_profile(choice, &monitored_disks(choice), |disks| {
+        diskwatch_pdh::detect_nvme(disks)
+    })
+}
+
+#[cfg(windows)]
+fn monitored_disks(choice: ProfileChoice) -> Vec<u32> {
+    if matches!(choice, ProfileChoice::Fixed(_)) {
+        return Vec::new();
+    }
+    let mut disks: Vec<u32> = diskwatch::live::disk_labels().into_keys().collect();
+    disks.sort_unstable();
+    disks
 }
 
 #[cfg(windows)]
@@ -623,11 +658,22 @@ fn tui() -> i32 {
 }
 
 #[cfg(windows)]
-fn mcp(allow_full_paths: bool, hide_process_names: bool, no_bridge: bool) -> i32 {
+fn mcp(
+    allow_full_paths: bool,
+    hide_process_names: bool,
+    no_bridge: bool,
+    choice: ProfileChoice,
+) -> i32 {
     use diskwatch::bridge_source::ChainSource;
     use diskwatch_mcp::{serve, ServerOptions};
     // stdout carries only protocol messages; anything human goes to stderr.
-    let source = ChainSource::new(!no_bridge);
+    let profile = resolve_profile_live(choice);
+    eprintln!(
+        "diskwatch mcp: profile: {} ({})",
+        profile.name(),
+        choice.name()
+    );
+    let source = ChainSource::new(!no_bridge, profile);
     eprintln!(
         "diskwatch mcp: {}",
         diskwatch_mcp::ReportSource::status(&source)
@@ -635,6 +681,7 @@ fn mcp(allow_full_paths: bool, hide_process_names: bool, no_bridge: bool) -> i32
     let options = ServerOptions {
         allow_full_paths,
         process_names: !hide_process_names,
+        profile,
     };
     let stdin = std::io::stdin();
     let result = serve(&source, stdin.lock(), std::io::stdout().lock(), &options);
@@ -645,5 +692,57 @@ fn mcp(allow_full_paths: bool, hide_process_names: bool, no_bridge: bool) -> i32
             eprintln!("diskwatch mcp: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diskwatch_core::profile::Profile;
+
+    fn profile_of(args: &[&str]) -> Result<ProfileChoice, clap::Error> {
+        let cli = Cli::try_parse_from(args)?;
+        match cli.command {
+            Cmd::Watch { profile, .. } | Cmd::Mcp { profile, .. } => Ok(profile),
+            _ => panic!("not a profile command"),
+        }
+    }
+
+    #[test]
+    fn profile_defaults_to_auto() {
+        assert_eq!(
+            profile_of(&["diskwatch", "watch"]).unwrap(),
+            ProfileChoice::Auto
+        );
+        assert_eq!(
+            profile_of(&["diskwatch", "mcp"]).unwrap(),
+            ProfileChoice::Auto
+        );
+    }
+
+    #[test]
+    fn profile_flag_parses_every_name() {
+        for cmd in ["watch", "mcp"] {
+            assert_eq!(
+                profile_of(&["diskwatch", cmd, "--profile", "nvme"]).unwrap(),
+                ProfileChoice::Fixed(Profile::Nvme)
+            );
+            assert_eq!(
+                profile_of(&["diskwatch", cmd, "--profile", "standard"]).unwrap(),
+                ProfileChoice::Fixed(Profile::Standard)
+            );
+            assert_eq!(
+                profile_of(&["diskwatch", cmd, "--profile=auto"]).unwrap(),
+                ProfileChoice::Auto
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_profile_is_a_clap_error_with_exit_code_2() {
+        let e = profile_of(&["diskwatch", "watch", "--profile", "bogus"]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let e = profile_of(&["diskwatch", "mcp", "--profile"]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
     }
 }

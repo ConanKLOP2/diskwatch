@@ -5,6 +5,7 @@
 //! compete with the app's own.
 
 use crate::monitor::LiveSource;
+use diskwatch_core::profile::Profile;
 use diskwatch_core::report::Report;
 use diskwatch_core::watch::Alert;
 use diskwatch_ipc::{BridgeClient, BridgeError};
@@ -19,6 +20,7 @@ pub struct ChainSource {
     use_bridge: bool,
     bridge: Mutex<BridgeState<BridgeClient>>,
     local: OnceLock<LiveSource>,
+    profile: Profile,
 }
 
 struct BridgeState<C> {
@@ -66,16 +68,17 @@ fn step<C, R>(
 
 impl ChainSource {
     /// `use_bridge == false` never looks for the app (`--no-bridge`).
-    pub fn new(use_bridge: bool) -> Self {
+    pub fn new(use_bridge: bool, profile: Profile) -> Self {
         Self {
             use_bridge,
             bridge: Mutex::new(BridgeState::new()),
             local: OnceLock::new(),
+            profile,
         }
     }
 
     fn local(&self) -> &LiveSource {
-        self.local.get_or_init(LiveSource::start)
+        self.local.get_or_init(|| LiveSource::start(self.profile))
     }
 
     /// Run `f` on the bridge client when there is one (connecting when due). `Local` means "use
@@ -292,7 +295,7 @@ mod tests {
 
     #[test]
     fn disabled_bridge_is_local() {
-        let s = ChainSource::new(false);
+        let s = ChainSource::new(false, Profile::Standard);
         assert_eq!(s.with_bridge(|_| Ok(1u8)), Outcome::Local);
     }
 }

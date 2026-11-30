@@ -3,8 +3,9 @@
 
 use crate::live::Live;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::profile::Profile;
 use diskwatch_core::report::{DiskReport, Report};
-use diskwatch_core::watch::{Alert, ProcessLabeler, WatchConfig, Watchdog};
+use diskwatch_core::watch::{Alert, ProcessLabeler, Watchdog};
 use diskwatch_core::{Config, Filter, SortBy};
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
@@ -100,7 +101,7 @@ pub struct LiveSource {
 }
 
 impl LiveSource {
-    pub fn start() -> Self {
+    pub fn start(profile: Profile) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let live = Live::start(Config {
@@ -121,7 +122,7 @@ impl LiveSource {
         let (s2, st2) = (Arc::clone(&state), Arc::clone(&stop));
         // Detached: GetDiskFreeSpaceExW may block on a sleeping drive and nothing may wait on it.
         std::thread::spawn(move || space_loop(s2, st2));
-        let watchdog = Arc::new(Mutex::new(Watchdog::new(WatchConfig::default())));
+        let watchdog = Arc::new(Mutex::new(Watchdog::new(profile.watch_config())));
         let watch_thread = live.as_ref().ok().map(|l| {
             let (l, w, st) = (Arc::clone(l), Arc::clone(&watchdog), Arc::clone(&stop));
             std::thread::spawn(move || watch_loop(&l, &w, &st))

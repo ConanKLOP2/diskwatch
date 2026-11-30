@@ -6,8 +6,8 @@
 //! Final public signatures (the caller wires them):
 //!
 //! ```ignore
-//! pub struct ServerOptions { pub allow_full_paths: bool, pub process_names: bool }
-//! // Default: allow_full_paths = false, process_names = true.
+//! pub struct ServerOptions { pub allow_full_paths: bool, pub process_names: bool, pub profile: Profile }
+//! // Default: allow_full_paths = false, process_names = true, profile = Standard.
 //! pub fn handle_message(src: &dyn ReportSource, line: &str, options: &ServerOptions)
 //!     -> Option<String>;
 //! pub fn serve<R: BufRead, W: Write>(src: &dyn ReportSource, input: R, output: W,
@@ -22,6 +22,7 @@ mod tools;
 #[cfg(test)]
 mod tests;
 
+use diskwatch_core::profile::Profile;
 use diskwatch_core::report::Report;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
@@ -64,6 +65,8 @@ pub struct ServerOptions {
     pub allow_full_paths: bool,
     /// Keep real process names (otherwise `process-1`, `process-2`...).
     pub process_names: bool,
+    /// Threshold profile behind `find_anomalies` (the watchdog is configured by the caller).
+    pub profile: Profile,
 }
 
 impl Default for ServerOptions {
@@ -71,6 +74,7 @@ impl Default for ServerOptions {
         Self {
             allow_full_paths: false,
             process_names: true,
+            profile: Profile::Standard,
         }
     }
 }

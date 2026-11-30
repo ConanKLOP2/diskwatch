@@ -3,6 +3,7 @@
 use super::*;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
+use diskwatch_core::profile::Profile;
 use diskwatch_core::report::{DiskReport, Severity};
 use std::io::Cursor;
 use std::sync::Arc;
@@ -530,6 +531,7 @@ fn opts(full: bool, names: bool) -> ServerOptions {
     ServerOptions {
         allow_full_paths: full,
         process_names: names,
+        ..ServerOptions::default()
     }
 }
 
@@ -752,6 +754,7 @@ fn full_paths_honoured_with_permission() {
     let o = ServerOptions {
         allow_full_paths: true,
         process_names: true,
+        ..ServerOptions::default()
     };
     let r = tool_json(&call_with(
         &fake(),
@@ -787,6 +790,7 @@ fn hidden_process_names_are_not_returned() {
     let o = ServerOptions {
         allow_full_paths: false,
         process_names: false,
+        ..ServerOptions::default()
     };
     for (tool, args) in [
         ("top_processes", json!({"disk": 0})),
@@ -815,6 +819,7 @@ fn visible_process_names_are_kept_when_allowed() {
     let o = ServerOptions {
         allow_full_paths: false,
         process_names: true,
+        ..ServerOptions::default()
     };
     let t = tool_text(&call_with(&fake(), &o, "top_processes", json!({"disk": 0}))).to_string();
     assert!(t.contains("big.exe"), "{t}");
@@ -915,6 +920,7 @@ fn tool_output_is_capped_without_breaking_json() {
     let o = ServerOptions {
         allow_full_paths: true,
         process_names: true,
+        ..ServerOptions::default()
     };
     for (tool, key, args) in [
         ("list_disks", "disks", json!({})),
@@ -1161,6 +1167,7 @@ fn garbage_lines_never_panic() {
     let o = ServerOptions {
         allow_full_paths: true,
         process_names: false,
+        ..ServerOptions::default()
     };
     let mut rng = Lcg(0x5eed);
     // Random bytes.
@@ -1721,4 +1728,82 @@ fn repeated_read_without_a_file_is_described_generically() {
         r["alerts"][0]["title"],
         "process-1 (process-2) has kept disk 0 busy for a long time"
     );
+}
+
+// ---- threshold profiles ----
+
+/// One disk with a queue of 6: above the standard warning (4), below the NVMe one (8).
+fn busy_queue_source() -> Fake {
+    let mut r = report();
+    r.disks.truncate(1);
+    r.disks[0].queue = 6.0;
+    Fake { report: r }
+}
+
+fn options_with(profile: Profile) -> ServerOptions {
+    ServerOptions {
+        profile,
+        ..ServerOptions::default()
+    }
+}
+
+fn codes(findings: &Value) -> Vec<String> {
+    findings["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn find_anomalies_uses_the_profile_thresholds() {
+    let src = busy_queue_source();
+    let std = tool_json(&call_with(
+        &src,
+        &options_with(Profile::Standard),
+        "find_anomalies",
+        json!({}),
+    ));
+    assert!(codes(&std).contains(&"high_queue".to_string()), "{std}");
+    let nvme = tool_json(&call_with(
+        &src,
+        &options_with(Profile::Nvme),
+        "find_anomalies",
+        json!({}),
+    ));
+    assert!(!codes(&nvme).contains(&"high_queue".to_string()), "{nvme}");
+    assert_eq!(std["profile"], "standard");
+    assert_eq!(nvme["profile"], "nvme");
+}
+
+#[test]
+fn default_options_keep_the_standard_findings() {
+    let src = busy_queue_source();
+    let a = tool_json(&call_with(
+        &src,
+        &ServerOptions::default(),
+        "find_anomalies",
+        json!({}),
+    ));
+    let b = tool_json(&call_with(
+        &src,
+        &options_with(Profile::Standard),
+        "find_anomalies",
+        json!({}),
+    ));
+    assert_eq!(a, b);
+}
+
+#[test]
+fn get_status_reports_the_active_profile() {
+    for p in [Profile::Standard, Profile::Nvme] {
+        let s = tool_json(&call_with(
+            &fake(),
+            &options_with(p),
+            "get_status",
+            json!({}),
+        ));
+        assert_eq!(s["profile"], p.name(), "{s}");
+    }
 }

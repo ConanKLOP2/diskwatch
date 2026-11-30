@@ -47,7 +47,13 @@ Lọc: `--process <chữ>` và `--path <chữ>` (không phân biệt hoa thườ
 
 Tuỳ chọn của `diskwatch top`: `--disk <số>` (chỉ một ổ), `--by file|process`, `--sort bytes|iops`, `--interval <thời gian>` (ví dụ `500ms`, `1s`, `2m`; mặc định `1s`), `--window <giây>` (cửa sổ lấy trung bình, mặc định 5), `--count <số>` (số dòng mỗi ổ, mặc định 10), `--iterations <N>` (dừng sau N lần làm mới, 0 = chạy đến khi Ctrl+C).
 
-Tuỳ chọn của `diskwatch watch`: `--duration <giây>` (0 = chạy đến khi Ctrl+C), `--min-severity info|warning|critical`, `--log <file>` (ghi thêm mỗi cảnh báo mới vào file JSON Lines; mặc định `%LOCALAPPDATA%\diskwatch\alerts.jsonl`), `--no-log` (không ghi log cảnh báo), `--log-paths` (ghi cả đường dẫn file vào log; mặc định không ghi tên file).
+Tuỳ chọn của `diskwatch watch`: `--duration <giây>` (0 = chạy đến khi Ctrl+C), `--min-severity info|warning|critical`, `--log <file>` (ghi thêm mỗi cảnh báo mới vào file JSON Lines; mặc định `%LOCALAPPDATA%\diskwatch\alerts.jsonl`), `--no-log` (không ghi log cảnh báo), `--log-paths` (ghi cả đường dẫn file vào log; mặc định không ghi tên file). `--profile auto|standard|nvme` (mặc định `auto`, xem bên dưới); `--warn-mib-s`, `--crit-mib-s`, `--repeat-read-mib` vẫn ghi đè giá trị của profile (và vẫn được kiểm tra với mức còn lại của profile, ví dụ `--warn-mib-s` không được cao hơn mức critical của profile).
+
+**Profile ngưỡng (`--profile`, có ở `diskwatch watch` và `diskwatch mcp`).** Ngưỡng mặc định hợp với ổ quay và SSD SATA; trên ổ NVMe chúng báo nhầm các việc bình thường (build, cài đặt). Profile được chọn **một lần lúc khởi động**, không nhớ lại giữa các lần chạy và không ghi gì ra đĩa; `diskwatch watch` in một dòng `profile: nvme (auto)` ra stderr để bạn thấy đã chọn gì.
+- `auto` (mặc định): dùng `nvme` chỉ khi **mọi** ổ đang theo dõi đều được nhận diện là NVMe (không cần quyền Administrator); ổ nào không rõ thì dùng `standard`.
+- `standard`: đúng như trước đây (hàng đợi 4/16, độ trễ 50/200 ms, ghi liên tục 2/20 MiB/s, đột biến tối thiểu 10 MiB/s).
+- `nvme`: hàng đợi 8/32, độ trễ 30/100 ms, ghi liên tục 20/100 MiB/s, đột biến tối thiểu 50 MiB/s.
+Profile áp cho các phát hiện (Findings) và cho watchdog. Với `diskwatch mcp`, `get_status` và `find_anomalies` trả thêm trường `profile`; khi nối vào app đang chạy bằng quyền Administrator qua cầu nối, watchdog vẫn là của app.
 
 Log lỗi của ứng dụng (panic, collector lỗi) mặc định ghi vào `%LOCALAPPDATA%\diskwatch\errors.jsonl`; `--no-error-log` (có ở `top`, `watch`, `mcp`) tắt việc này.
 
@@ -78,7 +84,7 @@ Hoặc trong file cấu hình MCP của agent: `{"mcpServers":{"diskwatch":{"com
 - Muốn có process và file thì tiến trình phải chạy bằng quyền Administrator (chạy agent hoặc terminal elevated). Không có quyền thì vẫn có số liệu theo ổ và `get_status` nói rõ lý do.
 - Mặc định agent chỉ thấy ổ đĩa và đuôi file (`C:\*.mkv`), không thấy tên file. `--allow-full-paths` cho phép đường dẫn đầy đủ; `--hide-process-names` đổi tên process thành `process-1`, `process-2`...
 - **Dùng dữ liệu của app đang chạy bằng quyền Administrator (cầu nối).** Agent thường khởi động `diskwatch mcp` không có quyền admin nên không thấy process/file. Trong giao diện (đang elevated), mở panel **MCP bridge** (nút trên thanh trên cùng) và tick "Allow AI agents to read disk data". Khi đó `diskwatch mcp` tự nối vào app qua một named pipe cục bộ và có đủ dữ liệu. **Tắt mặc định** ở mỗi lần mở app, không nhớ lại, không ghi ra đĩa. Bạn đặt **mức tối đa** (mặc định: không có tên file; có thể chọn đuôi file hoặc đường dẫn đầy đủ; bật/tắt tên process); app áp mức đó lên mọi câu trả lời nên agent không thể vượt. Lưu ý thật: khi bật, mọi tiến trình của cùng tài khoản Windows của bạn (kể cả agent) đọc được những gì mức đó cho phép. `--no-bridge` bỏ qua cầu nối.
-- Tuỳ chọn của `diskwatch mcp`: `--allow-full-paths`, `--hide-process-names`, `--no-bridge` (không tìm app đang chạy, chỉ thu cục bộ), `--no-error-log`.
+- Tuỳ chọn của `diskwatch mcp`: `--allow-full-paths`, `--hide-process-names`, `--no-bridge` (không tìm app đang chạy, chỉ thu cục bộ), `--profile auto|standard|nvme` (ngưỡng cho `find_anomalies` và watchdog cục bộ, mặc định `auto`), `--no-error-log`.
 - Tên file và tên process có thể được agent gửi tiếp cho dịch vụ AI của nó: chỉ bật những tùy chọn đó khi bạn chấp nhận điều này.
 
 ## Phân tích bằng AI ngay trong ứng dụng
