@@ -578,41 +578,97 @@ fn all_tables(
         .collect()
 }
 
-fn pdh_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
-    let mut sampler = match Sampler::new() {
-        Ok(s) => s,
-        Err(e) => {
-            diskwatch_core::error_log::log_error("gui-pdh", &e.to_string());
-            if let Ok(mut g) = shared.lock() {
-                g.error = Some(e.to_string());
-            }
-            return;
+/// Consecutive PDH errors before the sampler is dropped and re-created.
+const PDH_RECREATE_AFTER: u32 = 5;
+
+/// What the PDH loop does after a sample attempt.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum PdhAction {
+    Keep,
+    /// Drop the sampler, clear stale per-disk data and build a new sampler.
+    Recreate,
+}
+
+/// Pure state machine counting consecutive PDH failures (sleep/wake, counter set changes).
+#[derive(Default, Debug)]
+struct PdhRecovery {
+    fails: u32,
+}
+
+impl PdhRecovery {
+    fn on_result(&mut self, ok: bool) -> PdhAction {
+        if ok {
+            self.fails = 0;
+            return PdhAction::Keep;
         }
-    };
+        self.fails = self.fails.saturating_add(1);
+        if self.fails >= PDH_RECREATE_AFTER {
+            self.fails = 0;
+            PdhAction::Recreate
+        } else {
+            PdhAction::Keep
+        }
+    }
+}
+
+impl PdhShared {
+    /// Forget per-disk numbers so the UI does not show frozen values as live.
+    fn clear_stale(&mut self) {
+        self.latest.clear();
+        self.hist.clear();
+        self.space.clear();
+        self.volumes.clear();
+    }
+}
+
+fn pdh_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
+    let mut sampler: Option<Sampler> = None;
+    let mut recovery = PdhRecovery::default();
     while !stop.load(Ordering::Relaxed) {
-        match sampler.sample() {
-            Ok(rows) if !rows.is_empty() => {
-                if let Ok(mut g) = shared.lock() {
-                    for r in &rows {
-                        let h = g.hist.entry(r.disk).or_default();
-                        h.push_back((r.read_bytes_per_sec, r.write_bytes_per_sec));
-                        while h.len() > HISTORY_SECS {
-                            h.pop_front();
-                        }
+        if sampler.is_none() {
+            match Sampler::new() {
+                Ok(s) => sampler = Some(s),
+                Err(e) => {
+                    diskwatch_core::error_log::log_error("gui-pdh", &e.to_string());
+                    if let Ok(mut g) = shared.lock() {
+                        g.error = Some(e.to_string());
                     }
-                    for r in &rows {
-                        g.volumes.insert(r.disk, r.volumes.clone());
-                    }
-                    g.latest = rows;
-                    g.error = None;
                 }
             }
-            Ok(_) => {}
-            Err(e) => {
-                // Repeats every second while it lasts; the error log de-duplicates.
-                diskwatch_core::error_log::log_error("gui-pdh", &e.to_string());
-                if let Ok(mut g) = shared.lock() {
-                    g.error = Some(e.to_string());
+        }
+        if let Some(sm) = sampler.as_mut() {
+            match sm.sample() {
+                Ok(rows) => {
+                    recovery.on_result(true);
+                    if !rows.is_empty() {
+                        if let Ok(mut g) = shared.lock() {
+                            for r in &rows {
+                                let h = g.hist.entry(r.disk).or_default();
+                                h.push_back((r.read_bytes_per_sec, r.write_bytes_per_sec));
+                                while h.len() > HISTORY_SECS {
+                                    h.pop_front();
+                                }
+                            }
+                            for r in &rows {
+                                g.volumes.insert(r.disk, r.volumes.clone());
+                            }
+                            g.latest = rows;
+                            g.error = None;
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Repeats every second while it lasts; the error log de-duplicates.
+                    diskwatch_core::error_log::log_error("gui-pdh", &e.to_string());
+                    if let Ok(mut g) = shared.lock() {
+                        g.error = Some(e.to_string());
+                    }
+                    if recovery.on_result(false) == PdhAction::Recreate {
+                        sampler = None;
+                        if let Ok(mut g) = shared.lock() {
+                            g.clear_stale();
+                        }
+                    }
                 }
             }
         }
@@ -828,6 +884,45 @@ impl Default for Demo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdh_recovery_recreates_after_n_consecutive_errors_only() {
+        let mut r = PdhRecovery::default();
+        for _ in 0..PDH_RECREATE_AFTER - 1 {
+            assert_eq!(r.on_result(false), PdhAction::Keep);
+        }
+        assert_eq!(r.on_result(false), PdhAction::Recreate);
+        // Counter restarts after a recreate.
+        assert_eq!(r.on_result(false), PdhAction::Keep);
+    }
+
+    #[test]
+    fn pdh_recovery_success_resets_the_streak() {
+        let mut r = PdhRecovery::default();
+        for _ in 0..PDH_RECREATE_AFTER - 1 {
+            r.on_result(false);
+        }
+        assert_eq!(r.on_result(true), PdhAction::Keep);
+        for _ in 0..PDH_RECREATE_AFTER - 1 {
+            assert_eq!(r.on_result(false), PdhAction::Keep);
+        }
+        assert_eq!(r.on_result(false), PdhAction::Recreate);
+    }
+
+    #[test]
+    fn pdh_clear_stale_empties_per_disk_data_but_keeps_error() {
+        let mut g = PdhShared::default();
+        g.latest
+            .push(diskwatch_pdh::DiskSample::new(0, vec!["C:".into()]));
+        g.hist.entry(0).or_default().push_back((1.0, 2.0));
+        g.space.insert(0, Some((1, 2)));
+        g.volumes.insert(0, vec!["C:".into()]);
+        g.error = Some("boom".into());
+        g.clear_stale();
+        assert!(g.latest.is_empty() && g.hist.is_empty());
+        assert!(g.space.is_empty() && g.volumes.is_empty());
+        assert_eq!(g.error.as_deref(), Some("boom"));
+    }
 
     #[test]
     fn only_local_drive_paths_are_local() {
