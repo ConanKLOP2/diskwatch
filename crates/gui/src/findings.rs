@@ -1,7 +1,7 @@
 //! The "Findings" pane: the local anomaly rules of `diskwatch_core::report::analyze`, shown as a
 //! list. Local only; nothing is sent anywhere.
 
-use crate::i18n::{t, Lang, Text};
+use crate::i18n::{disk_title, t, Lang, Text};
 use crate::source::DiskInfo;
 use diskwatch_core::report::{Finding, Severity};
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -34,7 +34,7 @@ pub fn disk_name(lang: Lang, disk: Option<u32>, disks: &[DiskInfo]) -> String {
                 .find(|d| d.disk == n)
                 .map(|d| d.label.as_str())
                 .unwrap_or("");
-            format!("Disk {n}  {label}").trim_end().to_string()
+            disk_title(lang, n, label)
         }
     }
 }
@@ -183,5 +183,8 @@ mod tests {
         assert_eq!(disk_name(Lang::En, Some(9), &disks), "Disk 9");
         assert_eq!(disk_name(Lang::En, None, &disks), "Machine");
         assert_eq!(disk_name(Lang::Vi, None, &disks), "Toàn máy");
+        assert_eq!(disk_name(Lang::Vi, Some(1), &disks), "Ổ đĩa 1  D: E:");
+        assert_eq!(disk_name(Lang::Zh, Some(2), &disks), "磁盘 2");
+        assert_eq!(disk_name(Lang::Ja, Some(1), &disks), "ディスク 1  D: E:");
     }
 }

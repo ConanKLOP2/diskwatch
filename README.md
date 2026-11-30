@@ -20,6 +20,7 @@ diskwatch top --by file --interval 1s           # mỗi disk một khối
 diskwatch top --disk 1 --by process --sort iops
 diskwatch export --format csv --seconds 30      # in ra màn hình
 diskwatch export --format json --seconds 30 --output out.json
+diskwatch export --disk 1 --seconds 30          # chỉ một disk (mặc định: mọi disk)
 ```
 
 Giao diện đồ họa kiểu Resource Monitor, mỗi ổ một panel. Bố cục hoàn toàn do bạn quyết: kéo tab để chia đôi, di chuyển, gộp nhóm hoặc thả ra thành cửa sổ nổi; nút `+` thêm panel (bảng Storage, cả ổ, chỉ đồ thị, chỉ process, chỉ file) cho bất kỳ ổ nào; ba nút "Layout" áp dụng bố cục mẫu; mỗi ổ còn mở được ở cửa sổ hệ điều hành riêng. Bố cục chỉ nằm trong bộ nhớ, không lưu ra đĩa:
@@ -36,6 +37,12 @@ diskwatch-gui --demo             # dữ liệu giả, không cần Administrator
 Không có quyền Administrator thì cửa sổ vẫn hiện số liệu theo ổ (đồ thị, hàng đợi, phản hồi) và có nút "Restart as Administrator" để thu thêm process/file.
 
 Lọc: `--process <chữ>` và `--path <chữ>` (không phân biệt hoa thường).
+
+Tuỳ chọn của `diskwatch top`: `--disk <số>` (chỉ một ổ), `--by file|process`, `--sort bytes|iops`, `--interval <thời gian>` (ví dụ `500ms`, `1s`, `2m`; mặc định `1s`), `--window <giây>` (cửa sổ lấy trung bình, mặc định 5), `--count <số>` (số dòng mỗi ổ, mặc định 10), `--iterations <N>` (dừng sau N lần làm mới, 0 = chạy đến khi Ctrl+C).
+
+Tuỳ chọn của `diskwatch watch`: `--duration <giây>` (0 = chạy đến khi Ctrl+C), `--min-severity info|warning|critical`, `--log <file>` (ghi thêm mỗi cảnh báo mới vào file JSON Lines; mặc định `%LOCALAPPDATA%\diskwatch\alerts.jsonl`), `--no-log` (không ghi log cảnh báo), `--log-paths` (ghi cả đường dẫn file vào log; mặc định không ghi tên file).
+
+Log lỗi của ứng dụng (panic, collector lỗi) mặc định ghi vào `%LOCALAPPDATA%\diskwatch\errors.jsonl`; `--no-error-log` (có ở `top`, `watch`, `mcp`) tắt việc này.
 
 ## Cảnh báo khi có chuyện bất thường kéo dài
 
@@ -62,6 +69,7 @@ Hoặc trong file cấu hình MCP của agent: `{"mcpServers":{"diskwatch":{"com
 - Muốn có process và file thì tiến trình phải chạy bằng quyền Administrator (chạy agent hoặc terminal elevated). Không có quyền thì vẫn có số liệu theo ổ và `get_status` nói rõ lý do.
 - Mặc định agent chỉ thấy ổ đĩa và đuôi file (`C:\*.mkv`), không thấy tên file. `--allow-full-paths` cho phép đường dẫn đầy đủ; `--hide-process-names` đổi tên process thành `process-1`, `process-2`...
 - **Dùng dữ liệu của app đang chạy bằng quyền Administrator (cầu nối).** Agent thường khởi động `diskwatch mcp` không có quyền admin nên không thấy process/file. Trong giao diện (đang elevated), mở panel **MCP bridge** (nút trên thanh trên cùng) và tick "Allow AI agents to read disk data". Khi đó `diskwatch mcp` tự nối vào app qua một named pipe cục bộ và có đủ dữ liệu. **Tắt mặc định** ở mỗi lần mở app, không nhớ lại, không ghi ra đĩa. Bạn đặt **mức tối đa** (mặc định: không có tên file; có thể chọn đuôi file hoặc đường dẫn đầy đủ; bật/tắt tên process); app áp mức đó lên mọi câu trả lời nên agent không thể vượt. Lưu ý thật: khi bật, mọi tiến trình của cùng tài khoản Windows của bạn (kể cả agent) đọc được những gì mức đó cho phép. `--no-bridge` bỏ qua cầu nối.
+- Tuỳ chọn của `diskwatch mcp`: `--allow-full-paths`, `--hide-process-names`, `--no-bridge` (không tìm app đang chạy, chỉ thu cục bộ), `--no-error-log`.
 - Tên file và tên process có thể được agent gửi tiếp cho dịch vụ AI của nó: chỉ bật những tùy chọn đó khi bạn chấp nhận điều này.
 
 ## Phân tích bằng AI ngay trong ứng dụng

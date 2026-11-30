@@ -6,10 +6,27 @@ on:
 permissions:
   contents: write
 jobs:
-  package:
+  test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Tag must match the workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $m) { throw "no version found in Cargo.toml" }
+          $version = $m.Matches[0].Groups[1].Value
+          $tag = "${{ github.ref_name }}"
+          if ($tag -ne "v$version") { throw "tag $tag does not match workspace version v$version" }
+      - run: cargo test --workspace --no-fail-fast
+  package:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p diskwatch -p diskwatch-gui
       - name: Package
         shell: pwsh

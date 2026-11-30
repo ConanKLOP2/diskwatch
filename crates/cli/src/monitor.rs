@@ -95,6 +95,8 @@ pub struct LiveSource {
     watch_thread: Option<JoinHandle<()>>,
     watchdog: Arc<Mutex<Watchdog>>,
     live: Result<Arc<Live>, String>,
+    /// Set when the first-sample wait timed out: later reports do not block again.
+    wait_failed: AtomicBool,
 }
 
 impl LiveSource {
@@ -131,27 +133,49 @@ impl LiveSource {
             watch_thread,
             watchdog,
             live,
+            wait_failed: AtomicBool::new(false),
         }
     }
 
     /// Wait (bounded) until the first PDH sample AND the free-space figures of its disks exist,
     /// so the very first report is complete.
     fn wait_for_first_sample(&self) {
-        let start = Instant::now();
-        while start.elapsed() < FIRST_SAMPLE_WAIT {
-            let ready = self
-                .state
+        let ready = || {
+            self.state
                 .lock()
                 .map(|st| {
                     !st.latest.is_empty()
                         && st.latest.iter().all(|s| st.space.contains_key(&s.disk))
                 })
-                .unwrap_or(true);
-            if ready {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+                .unwrap_or(true)
+        };
+        wait_ready(
+            ready,
+            FIRST_SAMPLE_WAIT,
+            Duration::from_millis(100),
+            &self.wait_failed,
+        );
+    }
+}
+
+/// Wait up to `limit` for `ready`. When it never becomes true the failure is remembered in
+/// `failed`, and later calls only check once (no repeated blocking) until `ready` is true again.
+fn wait_ready(ready: impl Fn() -> bool, limit: Duration, step: Duration, failed: &AtomicBool) {
+    if failed.load(Ordering::Relaxed) {
+        if ready() {
+            failed.store(false, Ordering::Relaxed);
         }
+        return;
+    }
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if ready() {
+            return;
+        }
+        std::thread::sleep(step);
+    }
+    if !ready() {
+        failed.store(true, Ordering::Relaxed);
     }
 }
 
@@ -357,6 +381,42 @@ mod tests {
         assert_eq!(c.get(&dir.to_string_lossy()), None);
         assert_eq!(c.get(&format!("{path}.missing")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_wait_is_remembered_and_not_repeated() {
+        use std::cell::Cell;
+        let failed = AtomicBool::new(false);
+        let calls = Cell::new(0u32);
+        let never = || {
+            calls.set(calls.get() + 1);
+            false
+        };
+        wait_ready(
+            never,
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            &failed,
+        );
+        assert!(failed.load(Ordering::Relaxed));
+        let first = calls.get();
+        assert!(first > 1, "first wait polls repeatedly");
+        // Later calls check exactly once instead of blocking again.
+        wait_ready(
+            never,
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+            &failed,
+        );
+        assert_eq!(calls.get(), first + 1);
+        // When data finally arrives the failure state is cleared.
+        wait_ready(
+            || true,
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+            &failed,
+        );
+        assert!(!failed.load(Ordering::Relaxed));
     }
 
     #[test]

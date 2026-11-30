@@ -1,7 +1,7 @@
 //! MCP (Model Context Protocol) server over stdio: lets an agent ask diskwatch what the disks
 //! are doing. Local only: it reads stdin and writes stdout, never opens a socket.
 //!
-//! Transport: line-delimited JSON-RPC 2.0 (one message per line), tools only, no batches.
+//! Transport: line-delimited JSON-RPC 2.0 (one message per line), tools only. Batches are accepted only after protocol 2025-03-26 was negotiated.
 //!
 //! Final public signatures (the caller wires them):
 //!
@@ -33,11 +33,14 @@ pub const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
 const SUPPORTED_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const LATEST_VERSION: &str = "2025-06-18";
+/// The only supported version whose spec allows JSON-RPC batches.
+const BATCH_VERSION: &str = "2025-03-26";
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const SERVER_BUSY: i64 = -32000;
 
 /// Where the server gets its data. The binary implements it with the live collectors; tests use
 /// a fake.
@@ -107,12 +110,29 @@ shared. get_alerts returns the long-term watchdog alerts (a process or service t
 reading or writing for minutes, or re-reads the same file); check it after find_anomalies. \
 Start with get_status, then list_disks, find_anomalies and get_alerts.";
 
+/// Per-connection state: the negotiated protocol version decides whether JSON-RPC batches are
+/// accepted (2025-03-26 allows them; 2024-11-05 and 2025-06-18 do not).
+#[derive(Debug, Default)]
+struct Session {
+    batches: bool,
+}
+
 /// Handle one JSON-RPC message (one line). Returns the response line, or `None` for
-/// notifications. Pure: no I/O besides `src`.
+/// notifications. Pure: no I/O besides `src`. Stateless, so batches are always rejected here;
+/// `serve` accepts them once `2025-03-26` has been negotiated.
 pub fn handle_message(
     src: &dyn ReportSource,
     line: &str,
     options: &ServerOptions,
+) -> Option<String> {
+    handle_line(src, line, options, &mut Session::default())
+}
+
+fn handle_line(
+    src: &dyn ReportSource,
+    line: &str,
+    options: &ServerOptions,
+    session: &mut Session,
 ) -> Option<String> {
     if line.len() > MAX_LINE_BYTES {
         return Some(oversized_response());
@@ -121,15 +141,79 @@ pub fn handle_message(
         Ok(v) => v,
         Err(_) => return Some(error_response(&Value::Null, PARSE_ERROR, "parse error")),
     };
-    let obj = match &value {
-        Value::Object(o) => o,
-        Value::Array(_) => {
-            return Some(error_response(
-                &Value::Null,
-                INVALID_REQUEST,
-                "batch requests are not supported",
-            ))
+    match value {
+        Value::Array(items) => {
+            if !session.batches {
+                return Some(error_response(
+                    &Value::Null,
+                    INVALID_REQUEST,
+                    "batch requests are not supported",
+                ));
+            }
+            handle_batch(src, &items, options)
         }
+        other => handle_value(src, &other, options, Some(session)),
+    }
+}
+
+/// Handle a batch: one response per request, none for notifications; `None` when the batch holds
+/// only notifications. The summed size of the responses stays within `MAX_TOOL_OUTPUT_BYTES`:
+/// once it would be exceeded, the remaining requests are answered with a small error instead of
+/// being run.
+fn handle_batch(
+    src: &dyn ReportSource,
+    items: &[Value],
+    options: &ServerOptions,
+) -> Option<String> {
+    if items.is_empty() {
+        return Some(error_response(&Value::Null, INVALID_REQUEST, "empty batch"));
+    }
+    let mut responses: Vec<String> = Vec::new();
+    let mut total: usize = 0;
+    for item in items {
+        let resp = if total >= MAX_TOOL_OUTPUT_BYTES {
+            // Over budget: do not run it, but still answer requests (not notifications).
+            match item.get("id") {
+                Some(id @ (Value::Null | Value::String(_) | Value::Number(_))) => {
+                    Some(error_response(
+                        id,
+                        SERVER_BUSY,
+                        "batch response too large (limit is 64 KiB)",
+                    ))
+                }
+                _ => None,
+            }
+        } else if item.get("method").and_then(Value::as_str) == Some("initialize") {
+            Some(error_response(
+                item.get("id").unwrap_or(&Value::Null),
+                INVALID_REQUEST,
+                "initialize must not be part of a batch",
+            ))
+        } else {
+            handle_value(src, item, options, None)
+        };
+        if let Some(r) = resp {
+            // `+ 1` for the separating comma.
+            total = total.saturating_add(r.len()).saturating_add(1);
+            responses.push(r);
+        }
+    }
+    if responses.is_empty() {
+        return None;
+    }
+    Some(format!("[{}]", responses.join(",")))
+}
+
+/// Handle one decoded message. With a `session`, a successful `initialize` records whether the
+/// negotiated version allows batches.
+fn handle_value(
+    src: &dyn ReportSource,
+    value: &Value,
+    options: &ServerOptions,
+    session: Option<&mut Session>,
+) -> Option<String> {
+    let obj = match value {
+        Value::Object(o) => o,
         _ => {
             return Some(error_response(
                 &Value::Null,
@@ -167,7 +251,13 @@ pub fn handle_message(
     // No id: a notification, never answered, even when it is unknown or malformed.
     id_value.as_ref()?;
     Some(match dispatch(src, method, obj.get("params"), options) {
-        Ok(result) => result_response(&reply_id, result),
+        Ok(result) => {
+            if let (Some(session), "initialize") = (session, method) {
+                session.batches =
+                    result.get("protocolVersion").and_then(Value::as_str) == Some(BATCH_VERSION);
+            }
+            result_response(&reply_id, result)
+        }
         Err(e) => error_response(&reply_id, e.code, &e.message),
     })
 }
@@ -287,6 +377,7 @@ pub fn serve<R: BufRead, W: Write>(
     mut output: W,
     options: &ServerOptions,
 ) -> std::io::Result<()> {
+    let mut session = Session::default();
     while let Some(line) = read_capped_line(&mut input)? {
         let response = match line {
             Line::TooLong => Some(oversized_response()),
@@ -295,7 +386,7 @@ pub fn serve<R: BufRead, W: Write>(
                     if text.trim().is_empty() {
                         continue;
                     }
-                    handle_message(src, &text, options)
+                    handle_line(src, &text, options, &mut session)
                 }
                 Err(_) => Some(error_response(&Value::Null, PARSE_ERROR, "parse error")),
             },
