@@ -402,6 +402,7 @@ impl Watchdog {
                     st.alert.last_seen_ms = now;
                     if escalated {
                         self.pending.insert(st.alert.key.clone());
+                        self.cap_pending();
                     }
                 }
                 None => {
@@ -410,6 +411,7 @@ impl Watchdog {
                     alert.last_seen_ms = now;
                     self.pending.insert(alert.key.clone());
                     self.alerts.insert(id, AlertState { alert, below: 0 });
+                    self.cap_pending();
                 }
             },
             Verdict::Zone => {
@@ -421,10 +423,38 @@ impl Watchdog {
                 if let Some(st) = self.alerts.get_mut(&id) {
                     st.below = st.below.saturating_add(1);
                     if st.below >= CLEAR_SECS {
-                        self.alerts.remove(&id);
+                        if let Some(gone) = self.alerts.remove(&id) {
+                            // A cleared alert must not stay queued for `take_new`.
+                            self.pending.remove(&gone.alert.key);
+                        }
                     }
                 }
             }
+        }
+    }
+
+    /// Keep `pending` within `max_series` (at least 1): drop the entries of the oldest alerts
+    /// first (and any key without an active alert), so a consumer that never calls
+    /// `take_new` (the MCP server) cannot make it grow without bound.
+    fn cap_pending(&mut self) {
+        let cap = self.cfg.max_series.max(1);
+        if self.pending.len() <= cap {
+            return;
+        }
+        let first_seen: HashMap<&str, u64> = self
+            .alerts
+            .values()
+            .map(|st| (st.alert.key.as_str(), st.alert.first_seen_ms))
+            .collect();
+        let mut order: Vec<(u64, String)> = self
+            .pending
+            .iter()
+            .map(|k| (first_seen.get(k.as_str()).copied().unwrap_or(0), k.clone()))
+            .collect();
+        order.sort();
+        let excess = order.len() - cap;
+        for (_, k) in order.into_iter().take(excess) {
+            self.pending.remove(&k);
         }
     }
 
@@ -1590,6 +1620,56 @@ mod tests {
                 .collect();
         names.sort();
         assert_eq!(names, ["p10.exe", "p11.exe", "p7.exe", "p8.exe", "p9.exe"]);
+    }
+
+    #[test]
+    fn cleared_alerts_leave_the_pending_queue() {
+        let mut r = Rig::new(cfg60());
+        r.run(70, &[wr(100, "a.exe", 20 * MIB)]);
+        assert!(!r.wd.alerts().is_empty());
+        assert!(!r.wd.pending.is_empty());
+        // The load stops: the alert clears, and nobody ever calls take_new (MCP).
+        r.run(u64::from(CLEAR_SECS) + 70, &[]);
+        assert!(r.wd.alerts.is_empty());
+        assert!(r.wd.pending.is_empty(), "{:?}", r.wd.pending);
+        assert!(r.wd.take_new().is_empty());
+    }
+
+    #[test]
+    fn pending_is_capped_dropping_the_oldest() {
+        let cfg = WatchConfig {
+            max_series: 3,
+            ..cfg60()
+        };
+        let mut wd = Watchdog::new(cfg);
+        let mk = |k: &str, t: u64| AlertState {
+            alert: Alert {
+                key: k.to_string(),
+                severity: Severity::Warning,
+                code: "sustained_io",
+                disk: 0,
+                process: k.to_string(),
+                pid: 1,
+                label: None,
+                file: None,
+                title: String::new(),
+                detail: String::new(),
+                suggestion: None,
+                first_seen_ms: t,
+                last_seen_ms: t,
+            },
+            below: 0,
+        };
+        for (i, k) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            wd.alerts.insert(
+                AlertId::Sustained((i as u32, k.to_string(), String::new())),
+                mk(k, i as u64),
+            );
+            wd.pending.insert(k.to_string());
+            wd.cap_pending();
+        }
+        let left: Vec<&str> = wd.pending.iter().map(String::as_str).collect();
+        assert_eq!(left, ["c", "d", "e"]);
     }
 
     #[test]
