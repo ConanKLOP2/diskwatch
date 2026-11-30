@@ -20,6 +20,7 @@ diskwatch top --by file --interval 1s           # mỗi disk một khối
 diskwatch top --disk 1 --by process --sort iops
 diskwatch export --format csv --seconds 30      # in ra màn hình
 diskwatch export --format json --seconds 30 --output out.json
+diskwatch export --disk 1 --seconds 30          # chỉ một disk (mặc định: mọi disk)
 ```
 
 Giao diện đồ họa kiểu Resource Monitor, mỗi ổ một panel. Bố cục hoàn toàn do bạn quyết: kéo tab để chia đôi, di chuyển, gộp nhóm hoặc thả ra thành cửa sổ nổi; nút `+` thêm panel (bảng Storage, cả ổ, chỉ đồ thị, chỉ process, chỉ file) cho bất kỳ ổ nào; ba nút "Layout" áp dụng bố cục mẫu; mỗi ổ còn mở được ở cửa sổ hệ điều hành riêng. Bố cục chỉ nằm trong bộ nhớ, không lưu ra đĩa:

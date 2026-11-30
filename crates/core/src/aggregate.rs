@@ -183,6 +183,10 @@ impl Aggregator {
 
     /// One entry per second (oldest first) for the last `secs` seconds, empty seconds included.
     pub fn history(&self, disk: u32, now_ms: u64, secs: u64) -> Vec<(u64, Counters)> {
+        if secs == 0 {
+            // Same as `window`: a zero-second window holds nothing.
+            return Vec::new();
+        }
         let now = now_ms / 1000;
         let start = now.saturating_sub(secs.saturating_sub(1));
         let by_sec: HashMap<u64, Counters> = self
@@ -542,6 +546,16 @@ mod tests {
             .history(9, 5000, 4)
             .iter()
             .all(|x| x.1 == Counters::default()));
+    }
+
+    #[test]
+    fn zero_second_history_matches_empty_window() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&ev(5000, 0, 1, "a", None, IoKind::Read, 7));
+        assert_eq!(a.disk_totals(0, 5000, 0).counters, Counters::default());
+        assert!(a.history(0, 5000, 0).is_empty());
+        assert_eq!(a.history(0, 5000, 1).len(), 1);
+        assert_eq!(a.history(0, 5000, 1)[0].1.read_bytes, 7);
     }
 
     #[test]
