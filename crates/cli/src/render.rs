@@ -5,21 +5,7 @@ use diskwatch_core::report::Severity;
 use diskwatch_core::watch::Alert;
 use diskwatch_core::Counters;
 
-/// `1536` -> `1.5 KiB`.
-pub fn human_bytes(v: f64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut x = if v.is_finite() && v > 0.0 { v } else { 0.0 };
-    let mut i = 0;
-    while x >= 1024.0 && i < UNITS.len() - 1 {
-        x /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{x:.0} B")
-    } else {
-        format!("{x:.1} {}", UNITS[i])
-    }
-}
+pub use diskwatch_core::fmt::human_bytes;
 
 /// Keep the tail of a long path (the file name matters most): `…dir\file.ext`.
 pub fn shorten_path(path: &str, max: usize) -> String {
@@ -277,17 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn formats_bytes() {
-        assert_eq!(human_bytes(0.0), "0 B");
-        assert_eq!(human_bytes(1023.0), "1023 B");
-        assert_eq!(human_bytes(1536.0), "1.5 KiB");
-        assert_eq!(human_bytes(5.0 * 1024.0 * 1024.0 * 1024.0), "5.0 GiB");
-        assert_eq!(human_bytes(f64::NAN), "0 B");
-        assert_eq!(human_bytes(-3.0), "0 B");
-        assert_eq!(human_bytes(1e30), "909494701772928256.0 TiB");
-    }
-
-    #[test]
     fn shortens_keeping_the_tail() {
         assert_eq!(shorten_path("abc", 10), "abc");
         assert_eq!(
@@ -300,7 +275,6 @@ mod tests {
 
     #[test]
     fn unit_and_length_boundaries() {
-        assert_eq!(human_bytes(1024.0), "1.0 KiB");
         assert_eq!(shorten_path("abc", 3), "abc");
         assert_eq!(shorten_path("abcd", 3), "…cd");
         assert_eq!(shorten_path("abc", 2), "…c");

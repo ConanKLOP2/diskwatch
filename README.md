@@ -35,6 +35,12 @@ diskwatch-gui --open-window 1    # mở ổ 1 ở cửa sổ riêng
 diskwatch-gui --demo             # dữ liệu giả, không cần Administrator
 ```
 
+Trong cửa sổ đồ họa:
+- Nút **Pause / Resume**: chỉ đóng băng các con số đang hiển thị (bảng và đồ thị); mặc định tắt, cảnh báo vẫn chạy bình thường.
+- Chuột phải vào một dòng của bảng: **Copy row** (dòng đó) hoặc **Copy table** (cả bảng, tối đa 500 dòng) dưới dạng TSV vào clipboard; không ghi gì ra đĩa.
+- `Ctrl+F` đưa con trỏ vào ô lọc của panel dùng gần nhất, `Esc` xoá nội dung ô lọc.
+- Trong `diskwatch tui`: phím `Space` tạm dừng/tiếp tục (hiện `[PAUSED]`).
+
 Không có quyền Administrator thì cửa sổ vẫn hiện số liệu theo ổ (đồ thị, hàng đợi, phản hồi) và có nút "Restart as Administrator" để thu thêm process/file.
 
 Lọc: `--process <chữ>` và `--path <chữ>` (không phân biệt hoa thường).

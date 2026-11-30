@@ -591,23 +591,8 @@ fn is_multi(label: Option<&str>) -> bool {
     label.is_some_and(|l| l.contains(',') || l.contains(' '))
 }
 
-fn fmt_bytes(b: f64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut v = if b.is_finite() && b > 0.0 { b } else { 0.0 };
-    let mut i = 0;
-    while v >= 1024.0 && i < UNITS.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{v:.0} B")
-    } else {
-        format!("{v:.1} {}", UNITS[i])
-    }
-}
-
 fn rate_text(bps: f64) -> String {
-    format!("{}/s", fmt_bytes(bps))
+    format!("{}/s", crate::fmt::human_bytes(bps))
 }
 
 fn last_phrase(secs: f64) -> String {
@@ -729,14 +714,14 @@ fn repeated_verdict(
     }
     let mut detail = format!(
         "{who_text} read {path} {} in {}",
-        fmt_bytes(read as f64),
+        crate::fmt::human_bytes(read as f64),
         last_phrase(denom)
     );
     if let Some(sz) = size {
         detail.push_str(&format!(
             " (about {:.0} times the file size of {})",
             read as f64 / sz as f64,
-            fmt_bytes(sz as f64)
+            crate::fmt::human_bytes(sz as f64)
         ));
     }
     detail.push('.');
@@ -1796,24 +1781,6 @@ mod tests {
         assert!(!is_multi(Some("ab")));
         assert!(!is_multi(Some("")));
         assert!(!is_multi(None));
-    }
-
-    #[test]
-    fn fmt_bytes_exact_text() {
-        assert_eq!(fmt_bytes(0.0), "0 B");
-        assert_eq!(fmt_bytes(-0.0), "0 B");
-        assert_eq!(fmt_bytes(-5.0), "0 B");
-        assert_eq!(fmt_bytes(f64::NAN), "0 B");
-        assert_eq!(fmt_bytes(f64::INFINITY), "0 B");
-        assert_eq!(fmt_bytes(f64::NEG_INFINITY), "0 B");
-        assert_eq!(fmt_bytes(1.0), "1 B");
-        assert_eq!(fmt_bytes(1023.0), "1023 B");
-        assert_eq!(fmt_bytes(1024.0), "1.0 KiB");
-        assert_eq!(fmt_bytes(1536.0), "1.5 KiB");
-        assert_eq!(fmt_bytes(1024.0 * 1024.0), "1.0 MiB");
-        assert_eq!(fmt_bytes(1024.0 * 1024.0 * 1024.0), "1.0 GiB");
-        assert_eq!(fmt_bytes(1024.0_f64.powi(4)), "1.0 TiB");
-        assert_eq!(fmt_bytes(1024.0_f64.powi(6)), "1048576.0 TiB");
     }
 
     #[test]
