@@ -98,15 +98,45 @@ pub fn is_single_instance(pane: Pane) -> bool {
     matches!(pane, Pane::Findings | Pane::Ai | Pane::Bridge)
 }
 
-/// Show `pane`: select its tab when it is already open, otherwise add it to the focused group.
+/// Panels with forms and long results: they need a big area, not the short top group.
+pub fn needs_room(pane: Pane) -> bool {
+    matches!(pane, Pane::Ai | Pane::Bridge)
+}
+
+/// The group with most room: the first one holding a per-disk panel (disk, files or processes).
+fn roomy_leaf(dock: &DockState<Pane>) -> Option<(SurfaceIndex, NodeIndex)> {
+    let find = |want: fn(&Pane) -> bool| {
+        dock.iter_all_tabs()
+            .find(|(_, p)| want(p))
+            .map(|(loc, _)| loc)
+    };
+    find(|p| matches!(p, Pane::Disk(_)))
+        .or_else(|| find(|p| matches!(p, Pane::Files(_))))
+        .or_else(|| find(|p| matches!(p, Pane::Processes(_))))
+}
+
+/// Show `pane`: select its tab when it is already open, otherwise add it to the focused group
+/// (panels that need room go to the biggest group instead).
 pub fn focus_or_add(dock: &mut DockState<Pane>, pane: Pane) {
     if let Some(loc) = dock.find_tab(&pane) {
         dock.set_active_tab(loc);
         dock.set_focused_node_and_surface((loc.0, loc.1));
     } else {
+        if needs_room(pane) {
+            if let Some(loc) = roomy_leaf(dock) {
+                dock.set_focused_node_and_surface(loc);
+            }
+        }
         dock.push_to_focused_leaf(pane);
     }
 }
+
+/// Share of the height of the whole window taken by the Storage / Findings group.
+const TOP_GROUP_FRAC: f32 = 0.22;
+/// Monitor preset: share of the left column for Storage / Findings, and of the rest for the
+/// process table (the file table gets what remains).
+const MONITOR_TOP_FRAC: f32 = 0.24;
+const MONITOR_PROCS_FRAC: f32 = 0.4;
 
 /// Ready-made arrangements; the user can start from one and change it freely.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -129,7 +159,7 @@ pub fn preset(kind: Preset, disks: &[u32]) -> DockState<Pane> {
             let mut state = DockState::new(disks.iter().map(|d| Pane::Disk(*d)).collect());
             state.main_surface_mut().split_above(
                 NodeIndex::root(),
-                0.2,
+                TOP_GROUP_FRAC,
                 vec![Pane::Storage, Pane::Findings],
             );
             state
@@ -137,8 +167,11 @@ pub fn preset(kind: Preset, disks: &[u32]) -> DockState<Pane> {
         Preset::SideBySide => {
             let mut state = DockState::new(vec![Pane::Disk(first)]);
             let tree = state.main_surface_mut();
-            let [mut parent, _] =
-                tree.split_above(NodeIndex::root(), 0.2, vec![Pane::Storage, Pane::Findings]);
+            let [mut parent, _] = tree.split_above(
+                NodeIndex::root(),
+                TOP_GROUP_FRAC,
+                vec![Pane::Storage, Pane::Findings],
+            );
             for (i, d) in rest.iter().enumerate() {
                 // `parent` keeps 1/remaining of the width; the new node gets the rest.
                 let remaining = (rest.len() + 1 - i) as f32;
@@ -157,9 +190,11 @@ pub fn preset(kind: Preset, disks: &[u32]) -> DockState<Pane> {
                 let [_, new] = tree.split_below(right, 1.0 / remaining, vec![Pane::Graph(*d)]);
                 right = new;
             }
-            let [files, procs] = tree.split_above(left, 0.4, vec![Pane::Processes(first)]);
-            let _ = files;
-            tree.split_above(procs, 0.25, vec![Pane::Storage, Pane::Findings]);
+            // Storage on top with room for its rows, then the processes, then the files.
+            // (`split_above` returns `[old, new]`; the old node keeps the lower part.)
+            let [rest, _top] =
+                tree.split_above(left, MONITOR_TOP_FRAC, vec![Pane::Storage, Pane::Findings]);
+            tree.split_above(rest, MONITOR_PROCS_FRAC, vec![Pane::Processes(first)]);
             state
         }
     }
@@ -311,24 +346,30 @@ impl TabViewer for Viewer<'_> {
         let w = window.max(1) as f64;
         let Some(d) = (match *tab {
             Pane::Findings => {
-                alerts_section_ui(ui, lang, self.alerts, self.alert_actions);
-                let report = build_report(self.snap, window);
-                findings_ui(ui, lang, &analyze(&report), &self.snap.disks);
+                scrolled(ui, "findings", |ui| {
+                    alerts_section_ui(ui, lang, self.alerts, self.alert_actions);
+                    let report = build_report(self.snap, window);
+                    findings_ui(ui, lang, &analyze(&report), &self.snap.disks);
+                });
                 return;
             }
             Pane::Ai => {
                 let (snap, window) = (self.snap, window);
-                self.ai.ui(ui, lang, &|| build_report(snap, window));
+                scrolled(ui, "ai", |ui| {
+                    self.ai.ui(ui, lang, &|| build_report(snap, window))
+                });
                 return;
             }
             Pane::Bridge => {
-                bridge_ui(ui, lang, self.bridge);
+                scrolled(ui, "bridge", |ui| bridge_ui(ui, lang, self.bridge));
                 return;
             }
             Pane::Storage => None,
             Pane::Disk(d) | Pane::Graph(d) | Pane::Processes(d) | Pane::Files(d) => Some(d),
         }) else {
-            storage_table(ui, lang, &self.snap.disks, self.detach);
+            scrolled(ui, "storage", |ui| {
+                storage_table(ui, lang, &self.snap.disks, self.detach)
+            });
             return;
         };
         let Some(disk) = self.disk(d).cloned() else {
@@ -476,7 +517,11 @@ impl eframe::App for App {
         }
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(&self.snap.stats);
+                if matches!(self.snap.etw, EtwState::Demo) {
+                    ui.label(t(self.lang, Text::DemoStats));
+                } else {
+                    ui.label(&self.snap.stats);
+                }
                 if let Some(e) = self.source.pdh_error() {
                     ui.colored_label(
                         Color32::LIGHT_RED,
@@ -527,6 +572,10 @@ impl eframe::App for App {
         for (surface, node, pane) in added {
             // These two panes keep state under a fixed id: open each only once.
             if is_single_instance(pane) && self.dock.find_tab(&pane).is_some() {
+                focus_or_add(&mut self.dock, pane);
+                continue;
+            }
+            if needs_room(pane) {
                 focus_or_add(&mut self.dock, pane);
                 continue;
             }
@@ -587,7 +636,7 @@ impl eframe::App for App {
 
 impl App {
     fn top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(t(self.lang, Text::Layout));
             for (text, kind) in [
                 (Text::ModeTabs, Preset::Tabs),
@@ -627,18 +676,18 @@ impl App {
                 self.alerts_on,
                 egui::Checkbox::new(&mut self.flash, t(self.lang, Text::FlashTaskbar)),
             );
-            ui.add_enabled(
-                self.alert_log.is_some(),
+            let has_log = self.alert_log.is_some();
+            let log_box = ui.add_enabled(
+                has_log,
                 egui::Checkbox::new(&mut self.log_on, t(self.lang, Text::LogAlerts)),
             );
+            if !has_log {
+                log_box.on_disabled_hover_text(t(self.lang, Text::LogAlertsOff));
+            }
             ui.separator();
             ui.label(t(self.lang, Text::AvgWindow));
             for w in WINDOWS {
-                ui.selectable_value(
-                    &mut self.window,
-                    w,
-                    format!("{w}{}", t(self.lang, Text::Seconds)),
-                );
+                ui.selectable_value(&mut self.window, w, window_label(self.lang, w));
             }
             ui.separator();
             egui::ComboBox::from_id_salt("lang")
@@ -791,23 +840,33 @@ fn focus_filter(ctx: &egui::Context, panels: &HashMap<u32, PanelState>, only: Op
     }
 }
 
+/// A pane body that scrolls (both ways) when it is taller or wider than the pane.
+fn scrolled(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    egui::ScrollArea::both()
+        .id_salt(("pane-scroll", id))
+        .auto_shrink([false, false])
+        .show(ui, add);
+}
+
 /// Every disk in one table; the button asks for a window of its own.
 fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Option<u32>) {
     ui.push_id("storage", |ui| {
         TableBuilder::new(ui)
             .striped(true)
+            // the pane's own scroll area scrolls it; a nested vertical scroll hides rows
+            .vscroll(false)
             .column(Column::auto().at_least(70.0))
             .column(Column::auto().at_least(90.0))
             .column(Column::auto().at_least(100.0))
             .column(Column::auto().at_least(100.0))
             .column(Column::auto().at_least(80.0))
             .column(Column::auto().at_least(90.0))
-            .column(Column::auto().at_least(110.0))
+            .column(Column::auto().at_least(150.0))
             .column(Column::auto().at_least(90.0))
             .column(Column::auto().at_least(90.0))
             .column(Column::remainder())
             .header(20.0, |mut h| {
-                for text in [
+                for (i, text) in [
                     t(lang, Text::ColDisk),
                     t(lang, Text::ColVolumes),
                     t(lang, Text::ColRead),
@@ -818,9 +877,17 @@ fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Optio
                     t(lang, Text::ColFree),
                     t(lang, Text::ColTotal),
                     "",
-                ] {
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     h.col(|ui| {
-                        ui.label(RichText::new(text).strong());
+                        let label = RichText::new(text).strong();
+                        if STORAGE_NUMERIC.contains(&i) {
+                            ui.with_layout(right_aligned(), |ui| ui.label(label));
+                        } else {
+                            ui.label(label);
+                        }
                     });
                 }
             })
@@ -834,25 +901,25 @@ fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Optio
                             ui.label(&d.label);
                         });
                         row.col(|ui| {
-                            ui.colored_label(READ_COLOR, rate(d.read_bps));
+                            num_colored(ui, READ_COLOR, rate(d.read_bps));
                         });
                         row.col(|ui| {
-                            ui.colored_label(WRITE_COLOR, rate(d.write_bps));
+                            num_colored(ui, WRITE_COLOR, rate(d.write_bps));
                         });
                         row.col(|ui| {
-                            ui.label(format!("{:.2}", d.queue));
+                            num(ui, format!("{:.2}", d.queue));
                         });
                         row.col(|ui| {
-                            ui.label(format!("{:.1} ms", d.latency_ms));
+                            num(ui, format!("{:.1} ms", d.latency_ms));
                         });
                         row.col(|ui| {
-                            ui.label(percent(d.active_percent));
+                            num(ui, percent(d.active_percent));
                         });
                         row.col(|ui| {
-                            ui.label(space_text(d.space.map(|s| s.0)));
+                            num(ui, space_text(d.space.map(|s| s.0)));
                         });
                         row.col(|ui| {
-                            ui.label(space_text(d.space.map(|s| s.1)));
+                            num(ui, space_text(d.space.map(|s| s.1)));
                         });
                         row.col(|ui| {
                             if ui.small_button(t(lang, Text::OpenWindow)).clicked() {
@@ -867,6 +934,12 @@ fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Optio
 
 /// `62.4` -> `62 %` (halves round to even, as Rust formats them). Out-of-range values are
 /// clamped, non-finite ones count as 0, and `None` (no data yet) shows `-`.
+/// `5s`, or `5 giây` in Vietnamese where the unit is a separate word.
+fn window_label(lang: Lang, secs: u64) -> String {
+    let sep = if lang == Lang::Vi { " " } else { "" };
+    format!("{secs}{sep}{}", t(lang, Text::Seconds))
+}
+
 fn percent(v: Option<f64>) -> String {
     let Some(v) = v else {
         return "-".to_string();
@@ -916,27 +989,7 @@ fn disk_panel(
                 detach = true;
             }
         });
-        ui.horizontal(|ui| {
-            ui.colored_label(
-                READ_COLOR,
-                format!("{} {}", t(lang, Text::ColRead), rate(disk.read_bps)),
-            );
-            ui.colored_label(
-                WRITE_COLOR,
-                format!("{} {}", t(lang, Text::ColWrite), rate(disk.write_bps)),
-            );
-            ui.label(format!(
-                "{} {}",
-                t(lang, Text::ColActive),
-                percent(disk.active_percent)
-            ));
-            ui.label(format!("{} {:.2}", t(lang, Text::ColQueue), disk.queue));
-            ui.label(format!(
-                "{} {:.1} ms",
-                t(lang, Text::ColResponse),
-                disk.latency_ms
-            ));
-        });
+        status_line(ui, lang, disk);
         graph(ui, lang, disk, 90.0);
         filter_row(ui, lang, st, egui::Id::new(("filter", disk.disk, "panel")));
 
@@ -971,6 +1024,32 @@ fn disk_panel(
     detach
 }
 
+/// The per-disk summary line. It must wrap: a line that cannot wrap widens the whole panel, so
+/// `ui.available_width()` is then larger than the pane and the tables below overflow it.
+fn status_line(ui: &mut Ui, lang: Lang, disk: &DiskInfo) {
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(
+            READ_COLOR,
+            format!("{} {}", t(lang, Text::ColRead), rate(disk.read_bps)),
+        );
+        ui.colored_label(
+            WRITE_COLOR,
+            format!("{} {}", t(lang, Text::ColWrite), rate(disk.write_bps)),
+        );
+        ui.label(format!(
+            "{} {}",
+            t(lang, Text::ColActive),
+            percent(disk.active_percent)
+        ));
+        ui.label(format!("{} {:.2}", t(lang, Text::ColQueue), disk.queue));
+        ui.label(format!(
+            "{} {:.1} ms",
+            t(lang, Text::ColResponse),
+            disk.latency_ms
+        ));
+    });
+}
+
 fn header_cell<C: Copy + PartialEq>(
     ui: &mut Ui,
     label: &str,
@@ -987,12 +1066,32 @@ fn header_cell<C: Copy + PartialEq>(
     } else {
         ""
     };
-    if ui
-        .add(egui::Button::new(RichText::new(format!("{label}{arrow}")).strong()).frame(false))
-        .clicked()
-    {
+    let button = egui::Button::new(RichText::new(format!("{label}{arrow}")).strong()).frame(false);
+    let clicked = if text_column {
+        ui.add(button).clicked()
+    } else {
+        ui.with_layout(right_aligned(), |ui| ui.add(button).clicked())
+            .inner
+    };
+    if clicked {
         sort.click(col, text_column);
     }
+}
+
+/// Columns of the storage table that hold numbers (Read .. Total) and are right-aligned.
+const STORAGE_NUMERIC: [usize; 7] = [2, 3, 4, 5, 6, 7, 8];
+
+fn right_aligned() -> egui::Layout {
+    egui::Layout::right_to_left(egui::Align::Center)
+}
+
+/// A number in a table cell: right-aligned so digits line up for comparison.
+fn num(ui: &mut Ui, text: String) {
+    ui.with_layout(right_aligned(), |ui| ui.label(text));
+}
+
+fn num_colored(ui: &mut Ui, color: Color32, text: String) {
+    ui.with_layout(right_aligned(), |ui| ui.colored_label(color, text));
 }
 
 /// The name (or path) column should keep at least this much; below it the tables drop the
@@ -1100,23 +1199,23 @@ fn process_table(
                     ui.label(&*r.process);
                 });
                 row.col(|ui| {
-                    ui.label(r.pid.to_string());
+                    num(ui, r.pid.to_string());
                 });
                 row.col(|ui| {
-                    ui.label(rate(r.counters.read_bytes as f64 / w));
+                    num(ui, rate(r.counters.read_bytes as f64 / w));
                 });
                 row.col(|ui| {
-                    ui.label(rate(r.counters.write_bytes as f64 / w));
+                    num(ui, rate(r.counters.write_bytes as f64 / w));
                 });
                 if !compact {
                     row.col(|ui| {
-                        ui.label(rate(r.counters.bytes() as f64 / w));
+                        num(ui, rate(r.counters.bytes() as f64 / w));
                     });
                     row.col(|ui| {
-                        ui.label(latency_text(&r.counters));
+                        num(ui, latency_text(&r.counters));
                     });
                     row.col(|ui| {
-                        ui.label(format!("{:.1}", r.counters.ops() as f64 / w));
+                        num(ui, format!("{:.1}", r.counters.ops() as f64 / w));
                     });
                 }
                 copy_menu(&row.response(), lang, &process_row_tsv(r), &|| {
@@ -1192,23 +1291,23 @@ fn file_table(
                     ui.label(&*r.process);
                 });
                 row.col(|ui| {
-                    ui.label(r.pid.to_string());
+                    num(ui, r.pid.to_string());
                 });
                 row.col(|ui| {
-                    ui.label(rate(r.counters.read_bytes as f64 / w));
+                    num(ui, rate(r.counters.read_bytes as f64 / w));
                 });
                 row.col(|ui| {
-                    ui.label(rate(r.counters.write_bytes as f64 / w));
+                    num(ui, rate(r.counters.write_bytes as f64 / w));
                 });
                 if !compact {
                     row.col(|ui| {
-                        ui.label(rate(r.counters.bytes() as f64 / w));
+                        num(ui, rate(r.counters.bytes() as f64 / w));
                     });
                     row.col(|ui| {
-                        ui.label(latency_text(&r.counters));
+                        num(ui, latency_text(&r.counters));
                     });
                     row.col(|ui| {
-                        ui.label(format!("{:.1}", r.counters.ops() as f64 / w));
+                        num(ui, format!("{:.1}", r.counters.ops() as f64 / w));
                     });
                 }
                 copy_menu(&row.response(), lang, &file_row_tsv(r), &|| {
@@ -1490,6 +1589,138 @@ mod tests {
         let avail = PROC_FIXED.0 + NAME_MIN;
         assert!(!table_layout(avail, PROC_FIXED.0, PROC_FIXED.1).compact);
         assert!(table_layout(avail, FILE_FIXED.0, FILE_FIXED.1).compact);
+    }
+
+    fn sample_disk() -> DiskInfo {
+        DiskInfo {
+            disk: 0,
+            label: "C:".into(),
+            read_bps: 5.0e6,
+            write_bps: 3.0e6,
+            queue: 0.23,
+            latency_ms: 2.5,
+            active_percent: Some(9.0),
+            space: None,
+            history: Vec::new(),
+        }
+    }
+
+    /// Run one frame of a `width` x 600 panel and return what `add` measured.
+    fn in_panel<R>(width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+        let ctx = egui::Context::default();
+        let mut add = Some(add);
+        let mut out = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if let Some(f) = add.take() {
+                    out = Some(f(ui));
+                }
+            });
+        });
+        out.expect("frame ran")
+    }
+
+    #[test]
+    fn status_line_wraps_instead_of_widening_the_panel() {
+        // The Vietnamese labels are the longest; at 400 px the line cannot fit on one row.
+        let (before, after) = in_panel(400.0, |ui| {
+            let before = ui.available_width();
+            status_line(ui, Lang::Vi, &sample_disk());
+            (before, ui.available_width())
+        });
+        assert!(
+            after <= before + 0.5,
+            "the panel grew from {before} to {after}"
+        );
+    }
+
+    #[test]
+    fn numbers_are_right_aligned_in_their_cell() {
+        let (left, right) = in_panel(300.0, |ui| {
+            let left = ui.max_rect().left();
+            let rect = ui
+                .allocate_ui(egui::vec2(200.0, 20.0), |ui| {
+                    num(ui, "7".to_string());
+                    ui.min_rect()
+                })
+                .inner;
+            (left, rect.right())
+        });
+        // the short number ends at the cell's right edge (200 px wide), not at its left edge
+        assert!(right >= left + 190.0, "right edge was {right}");
+    }
+
+    #[test]
+    fn averaging_window_buttons_have_a_space_before_the_vietnamese_unit() {
+        assert_eq!(window_label(Lang::En, 5), "5s");
+        assert_eq!(window_label(Lang::Vi, 60), "60 giây");
+        assert_eq!(window_label(Lang::Zh, 5), "5秒");
+    }
+
+    #[test]
+    fn vietnamese_names_for_process_and_file_are_translated() {
+        for k in [
+            Text::PaneProcesses,
+            Text::PaneFiles,
+            Text::ColProcess,
+            Text::ColFile,
+            Text::DemoStats,
+        ] {
+            assert_ne!(t(Lang::Vi, k), t(Lang::En, k), "{k:?}");
+        }
+        for lang in [Lang::Zh, Lang::Ja] {
+            assert_ne!(t(lang, Text::DemoStats), t(Lang::En, Text::DemoStats));
+        }
+    }
+
+    #[test]
+    fn monitor_preset_keeps_storage_tall_enough_and_above_the_tables() {
+        // Each share of the left column must leave room for its rows.
+        const {
+            assert!(MONITOR_TOP_FRAC >= 0.2);
+            let procs = (1.0 - MONITOR_TOP_FRAC) * MONITOR_PROCS_FRAC;
+            let files = (1.0 - MONITOR_TOP_FRAC) * (1.0 - MONITOR_PROCS_FRAC);
+            assert!(procs >= 0.25 && files >= 0.3);
+        }
+        let dock = preset(Preset::Monitor, &[0, 1, 2]);
+        let node = |p: Pane| dock.find_tab(&p).expect("pane exists").1;
+        let storage = node(Pane::Storage);
+        let procs_node = node(Pane::Processes(0));
+        let files_node = node(Pane::Files(0));
+        assert!(storage != procs_node && procs_node != files_node && storage != files_node);
+    }
+
+    #[test]
+    fn panels_that_need_room_open_next_to_the_disk_panels_not_in_the_top_group() {
+        for kind in [Preset::Tabs, Preset::SideBySide, Preset::Monitor] {
+            for pane in [Pane::Ai, Pane::Bridge] {
+                let mut dock = preset(kind, &[0, 1, 2]);
+                focus_or_add(&mut dock, pane);
+                let at = dock.find_tab(&pane).expect("opened");
+                let storage = dock.find_tab(&Pane::Storage).expect("storage");
+                assert_ne!((at.0, at.1), (storage.0, storage.1), "{kind:?} {pane:?}");
+                let peers: Vec<Pane> = dock
+                    .iter_all_tabs()
+                    .filter(|(loc, _)| *loc == (at.0, at.1))
+                    .map(|(_, p)| *p)
+                    .collect();
+                assert!(
+                    peers
+                        .iter()
+                        .any(|p| matches!(p, Pane::Disk(_) | Pane::Files(_))),
+                    "{kind:?} {pane:?}: {peers:?}"
+                );
+            }
+        }
+        // other panes keep going to the focused group
+        assert!(!needs_room(Pane::Findings) && !needs_room(Pane::Graph(0)));
     }
 
     #[test]
