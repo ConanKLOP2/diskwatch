@@ -168,22 +168,25 @@ fn handle_batch(
     if items.is_empty() {
         return Some(error_response(&Value::Null, INVALID_REQUEST, "empty batch"));
     }
+    // Leave room for the closing error entry, so the whole array stays within the cap.
+    const BUDGET: usize = MAX_TOOL_OUTPUT_BYTES - 256;
     let mut responses: Vec<String> = Vec::new();
-    let mut total: usize = 0;
+    let mut total: usize = 2; // the brackets
+    let mut truncated = false;
+    let mut unanswered: usize = 0;
     for item in items {
-        let resp = if total >= MAX_TOOL_OUTPUT_BYTES {
-            // Over budget: do not run it, but still answer requests (not notifications).
-            match item.get("id") {
-                Some(id @ (Value::Null | Value::String(_) | Value::Number(_))) => {
-                    Some(error_response(
-                        id,
-                        SERVER_BUSY,
-                        "batch response too large (limit is 64 KiB)",
-                    ))
-                }
-                _ => None,
+        let has_id = matches!(
+            item.get("id"),
+            Some(Value::Null | Value::String(_) | Value::Number(_))
+        );
+        if truncated {
+            // Over budget: do not run it.
+            if has_id {
+                unanswered = unanswered.saturating_add(1);
             }
-        } else if item.get("method").and_then(Value::as_str) == Some("initialize") {
+            continue;
+        }
+        let resp = if item.get("method").and_then(Value::as_str) == Some("initialize") {
             Some(error_response(
                 item.get("id").unwrap_or(&Value::Null),
                 INVALID_REQUEST,
@@ -194,9 +197,24 @@ fn handle_batch(
         };
         if let Some(r) = resp {
             // `+ 1` for the separating comma.
-            total = total.saturating_add(r.len()).saturating_add(1);
+            let next = total.saturating_add(r.len()).saturating_add(1);
+            if next > BUDGET {
+                truncated = true;
+                unanswered = unanswered.saturating_add(1);
+                continue;
+            }
+            total = next;
             responses.push(r);
         }
+    }
+    if truncated {
+        responses.push(error_response(
+            &Value::Null,
+            SERVER_BUSY,
+            &format!(
+                "batch response too large (limit is 64 KiB); {unanswered} request(s) not answered"
+            ),
+        ));
     }
     if responses.is_empty() {
         return None;

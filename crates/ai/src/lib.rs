@@ -326,7 +326,8 @@ pub fn analyze(
         let (status, text) = transport
             .post(&url, &headers, &body, cfg.timeout)
             .map_err(AiError::Transport)?;
-        map_status(status, &text)
+        // Scrub BEFORE `server_message` truncates, or a key cut at the limit would no longer match.
+        map_status(status, &scrub(&text, &cfg.api_key))
     };
     run().map_err(|e| scrub_error(e, &cfg.api_key))
 }

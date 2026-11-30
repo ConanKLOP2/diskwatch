@@ -1438,21 +1438,40 @@ fn batch_response_stays_within_the_output_cap() {
     let batch = Value::Array(items).to_string();
     assert!(batch.len() <= MAX_LINE_BYTES);
     let lines = serve_lines(&[init_line("2025-03-26"), batch]);
+    assert!(
+        lines[1].len() <= MAX_TOOL_OUTPUT_BYTES,
+        "the whole batch answer is {} bytes",
+        lines[1].len()
+    );
     let arr: Vec<Value> = serde_json::from_str(&lines[1]).unwrap();
-    assert_eq!(arr.len(), n, "every request still gets an answer");
+    assert!(arr.len() < n, "the answer was cut");
     assert!(arr[0].get("result").is_some());
     let last = arr.last().unwrap();
     assert_eq!(code(last), -32000);
-    assert_eq!(last["id"], n - 1);
-    let results_bytes: usize = arr
-        .iter()
-        .filter(|r| r.get("result").is_some())
-        .map(|r| r.to_string().len())
-        .sum();
+    assert!(last["id"].is_null());
+    let answered = arr.len() - 1;
+    let msg = last["error"]["message"].as_str().unwrap();
     assert!(
-        results_bytes <= MAX_TOOL_OUTPUT_BYTES + unit,
-        "results {results_bytes} bytes exceed the cap"
+        msg.contains(&format!("{} request(s) not answered", n - answered)),
+        "{msg}"
     );
+}
+
+#[test]
+fn many_tiny_requests_cannot_exceed_the_output_cap() {
+    let items: Vec<Value> = (0..3000)
+        .map(|i| json!({"jsonrpc":"2.0","id":i,"method":"ping"}))
+        .collect();
+    let batch = Value::Array(items).to_string();
+    assert!(batch.len() <= MAX_LINE_BYTES);
+    let lines = serve_lines(&[init_line("2025-03-26"), batch]);
+    assert!(
+        lines[1].len() <= MAX_TOOL_OUTPUT_BYTES,
+        "{}",
+        lines[1].len()
+    );
+    let arr: Vec<Value> = serde_json::from_str(&lines[1]).unwrap();
+    assert_eq!(code(arr.last().unwrap()), -32000);
 }
 
 #[test]
