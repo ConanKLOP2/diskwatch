@@ -8,7 +8,7 @@ use crate::alerts::{
 use crate::bridge_panel::{bridge_ui, real_start, BridgeState, BridgeStatus};
 use crate::elevate::relaunch_as_admin;
 use crate::findings::findings_ui;
-use crate::i18n::{disk_title, t, Lang, Text};
+use crate::i18n::{disk_title, etw_stats, t, Lang, Text};
 use crate::model::{
     file_row_tsv, file_table_tsv, filter_files, filter_processes, graph_points, next_snapshot,
     nice_max, process_row_tsv, process_table_tsv, sort_files, sort_processes, FileCol, ProcCol,
@@ -520,7 +520,9 @@ impl eframe::App for App {
                 if matches!(self.snap.etw, EtwState::Demo) {
                     ui.label(t(self.lang, Text::DemoStats));
                 } else {
-                    ui.label(&self.snap.stats);
+                    if let Some((lost, dropped, unnamed, unmapped)) = self.snap.stats {
+                        ui.label(etw_stats(self.lang, lost, dropped, unnamed, unmapped));
+                    }
                 }
                 if let Some(e) = self.source.pdh_error() {
                     ui.colored_label(
@@ -734,7 +736,7 @@ fn placeholder_snapshot() -> Snapshot {
         disks: Vec::new(),
         tables: HashMap::new(),
         etw: EtwState::Demo,
-        stats: String::new(),
+        stats: None,
         lost_events: 0,
         unnamed_events: 0,
         unmapped_events: 0,
@@ -850,6 +852,7 @@ fn scrolled(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
 
 /// Every disk in one table; the button asks for a window of its own.
 fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Option<u32>) {
+    let widths = storage_widths(lang);
     ui.push_id("storage", |ui| {
         // A cell never wraps: in a squeezed last column the button text would break
         // letter by letter and make the row hundreds of pixels tall, pushing the other disks
@@ -859,15 +862,15 @@ fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Optio
             .striped(true)
             // the pane's own scroll area scrolls it; a nested vertical scroll hides rows
             .vscroll(false)
-            .column(Column::auto().at_least(70.0))
-            .column(Column::auto().at_least(90.0))
-            .column(Column::auto().at_least(100.0))
-            .column(Column::auto().at_least(100.0))
-            .column(Column::auto().at_least(80.0))
-            .column(Column::auto().at_least(90.0))
-            .column(Column::auto().at_least(150.0))
-            .column(Column::auto().at_least(90.0))
-            .column(Column::auto().at_least(90.0))
+            .column(Column::initial(widths[0]).at_least(40.0))
+            .column(Column::initial(widths[1]).at_least(40.0))
+            .column(Column::initial(widths[2]).at_least(40.0))
+            .column(Column::initial(widths[3]).at_least(40.0))
+            .column(Column::initial(widths[4]).at_least(40.0))
+            .column(Column::initial(widths[5]).at_least(40.0))
+            .column(Column::initial(widths[6]).at_least(40.0))
+            .column(Column::initial(widths[7]).at_least(40.0))
+            .column(Column::initial(widths[8]).at_least(40.0))
             .column(Column::remainder().at_least(STORAGE_ACTION_MIN))
             .header(20.0, |mut h| {
                 for (i, text) in [
@@ -1084,7 +1087,30 @@ fn header_cell<C: Copy + PartialEq>(
 
 /// Columns of the storage table that hold numbers (Read .. Total) and are right-aligned.
 /// Minimum width of the last Storage column (the button that opens a disk window).
-const STORAGE_ACTION_MIN: f32 = 70.0;
+const STORAGE_ACTION_MIN: f32 = 60.0;
+/// Starting widths of the nine data columns (Disk .. Total). They fit the header and a typical
+/// value (`465.7 GiB`, `62.5 MiB/s`) so the table needs no sideways scrolling in a ~860 px pane;
+/// the Vietnamese "Thời gian hoạt động" header needs the wide Active column.
+fn storage_widths(lang: Lang) -> [f32; 9] {
+    let active = if lang == Lang::Vi { 125.0 } else { 88.0 };
+    [60.0, 45.0, 72.0, 72.0, 52.0, 60.0, active, 66.0, 62.0]
+}
+/// Space egui puts between two table columns.
+#[cfg(test)]
+const STORAGE_COL_GAP: f32 = 8.0;
+/// Pane width the Storage table must fit without sideways scrolling (Monitor layout, 1296 px).
+#[cfg(test)]
+const STORAGE_FIT_WIDTH: f32 = 860.0;
+
+/// Sum of the nine widths, the button column and the gaps between all ten columns.
+#[cfg(test)]
+fn storage_min_width(lang: Lang) -> f32 {
+    storage_widths(lang).iter().sum::<f32>() + STORAGE_BUTTON_FIT + STORAGE_COL_GAP * 10.0
+}
+
+/// Width the "Open in new window" button needs at most.
+#[cfg(test)]
+const STORAGE_BUTTON_FIT: f32 = 120.0;
 const STORAGE_NUMERIC: [usize; 7] = [2, 3, 4, 5, 6, 7, 8];
 
 fn right_aligned() -> egui::Layout {
@@ -1732,6 +1758,14 @@ mod tests {
         assert_eq!(window_label(Lang::En, 5), "5s");
         assert_eq!(window_label(Lang::Vi, 60), "60 giây");
         assert_eq!(window_label(Lang::Zh, 5), "5秒");
+    }
+
+    #[test]
+    fn storage_columns_fit_the_monitor_pane_in_every_language() {
+        for lang in [Lang::En, Lang::Vi] {
+            let w = storage_min_width(lang);
+            assert!(w <= STORAGE_FIT_WIDTH, "{lang:?}: {w}");
+        }
     }
 
     #[test]
