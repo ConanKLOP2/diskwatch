@@ -851,6 +851,10 @@ fn scrolled(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
 /// Every disk in one table; the button asks for a window of its own.
 fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Option<u32>) {
     ui.push_id("storage", |ui| {
+        // A cell never wraps: in a squeezed last column the button text would break
+        // letter by letter and make the row hundreds of pixels tall, pushing the other disks
+        // out of the pane. A table that is too wide scrolls sideways instead.
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         TableBuilder::new(ui)
             .striped(true)
             // the pane's own scroll area scrolls it; a nested vertical scroll hides rows
@@ -864,7 +868,7 @@ fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Optio
             .column(Column::auto().at_least(150.0))
             .column(Column::auto().at_least(90.0))
             .column(Column::auto().at_least(90.0))
-            .column(Column::remainder())
+            .column(Column::remainder().at_least(STORAGE_ACTION_MIN))
             .header(20.0, |mut h| {
                 for (i, text) in [
                     t(lang, Text::ColDisk),
@@ -1079,6 +1083,8 @@ fn header_cell<C: Copy + PartialEq>(
 }
 
 /// Columns of the storage table that hold numbers (Read .. Total) and are right-aligned.
+/// Minimum width of the last Storage column (the button that opens a disk window).
+const STORAGE_ACTION_MIN: f32 = 70.0;
 const STORAGE_NUMERIC: [usize; 7] = [2, 3, 4, 5, 6, 7, 8];
 
 fn right_aligned() -> egui::Layout {
@@ -1382,6 +1388,70 @@ mod tests {
             .iter_all_tabs()
             .map(|(_, p)| *p)
             .collect()
+    }
+
+    /// Startup bug: with a squeezed last column the "open window" button text wrapped letter by
+    /// letter, one row grew a few hundred pixels tall and the other disks fell out of the pane.
+    #[test]
+    fn storage_rows_stay_one_line_tall_in_a_narrow_pane() {
+        use egui::{RawInput, Rect, Shape};
+        fn disk_rows(s: &Shape, out: &mut Vec<(String, f32)>) {
+            match s {
+                Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos.y)),
+                Shape::Vec(v) => v.iter().for_each(|x| disk_rows(x, out)),
+                _ => {}
+            }
+        }
+        let disks: Vec<DiskInfo> = (0..3)
+            .map(|n| DiskInfo {
+                disk: n,
+                label: "C:".into(),
+                read_bps: 1.0,
+                write_bps: 1.0,
+                queue: 0.1,
+                latency_ms: 1.0,
+                active_percent: Some(5.0),
+                space: Some((1 << 30, 1 << 31)),
+                history: Vec::new(),
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let mut rows = Vec::new();
+        for i in 0..4 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(500.0, 400.0),
+                )),
+                time: Some(0.1 * f64::from(i + 1)),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    scrolled(ui, "storage", |ui| {
+                        storage_table(ui, Lang::En, &disks, &mut None)
+                    })
+                });
+            });
+            rows.clear();
+            out.shapes
+                .iter()
+                .for_each(|c| disk_rows(&c.shape, &mut rows));
+        }
+        let y = |name: &str| {
+            rows.iter()
+                .find(|(t, _)| t == name)
+                .unwrap_or_else(|| panic!("{name} not drawn: {rows:?}"))
+                .1
+        };
+        let (first, last) = (
+            y(&disk_title(Lang::En, 0, "")),
+            y(&disk_title(Lang::En, 2, "")),
+        );
+        assert!(
+            last - first < 2.0 * 25.0,
+            "rows far apart: {first} .. {last}"
+        );
     }
 
     #[test]
