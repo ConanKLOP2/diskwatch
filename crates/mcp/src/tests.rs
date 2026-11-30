@@ -1302,6 +1302,169 @@ fn batch_request_gets_the_batch_message() {
     assert_eq!(r["error"]["message"], "request must be a JSON object");
 }
 
+/// Run `lines` through `serve` and return the raw output lines.
+fn serve_lines(lines: &[String]) -> Vec<String> {
+    let input = format!("{}\n", lines.join("\n"));
+    let mut out = Vec::new();
+    serve(
+        &fake(),
+        Cursor::new(input.into_bytes()),
+        &mut out,
+        &ServerOptions::default(),
+    )
+    .unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn init_line(version: &str) -> String {
+    json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":version}})
+        .to_string()
+}
+
+fn batch_after_init(version: &str, batch: &str) -> Vec<Value> {
+    serve_lines(&[init_line(version), batch.to_string()])
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn mixed_batch_answers_requests_and_skips_notifications() {
+    let batch = json!([
+        {"jsonrpc":"2.0","id":1,"method":"ping"},
+        {"jsonrpc":"2.0","method":"notifications/initialized"},
+        {"jsonrpc":"2.0","id":"b","method":"nope"},
+        5,
+        {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_status","arguments":{}}},
+    ])
+    .to_string();
+    let out = batch_after_init("2025-03-26", &batch);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0]["result"]["protocolVersion"], "2025-03-26");
+    let arr = out[1].as_array().expect("batch response is an array");
+    assert_eq!(arr.len(), 4, "the notification yields no entry: {arr:?}");
+    assert_eq!(arr[0]["id"], 1);
+    assert_eq!(arr[0]["result"], json!({}));
+    assert_eq!(arr[1]["id"], "b");
+    assert_eq!(code(&arr[1]), -32601);
+    assert_eq!(arr[2]["id"], Value::Null);
+    assert_eq!(code(&arr[2]), -32600);
+    assert_eq!(arr[3]["id"], 3);
+    assert_eq!(arr[3]["result"]["isError"], false);
+}
+
+#[test]
+fn all_notification_batch_produces_no_output() {
+    let batch = json!([
+        {"jsonrpc":"2.0","method":"notifications/initialized"},
+        {"jsonrpc":"2.0","method":"nope"},
+    ])
+    .to_string();
+    let out = batch_after_init("2025-03-26", &batch);
+    assert_eq!(out.len(), 1, "only the initialize response: {out:?}");
+}
+
+#[test]
+fn empty_batch_is_an_error() {
+    let out = batch_after_init("2025-03-26", "[]");
+    assert_eq!(out.len(), 2);
+    assert_eq!(code(&out[1]), -32600);
+    assert_eq!(out[1]["id"], Value::Null);
+}
+
+#[test]
+fn batch_rejected_for_other_versions_and_before_initialize() {
+    let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#;
+    for version in ["2025-06-18", "2024-11-05", "1999-01-01"] {
+        let out = batch_after_init(version, batch);
+        assert_eq!(code(&out[1]), -32600, "{version}");
+        assert_eq!(
+            out[1]["error"]["message"],
+            "batch requests are not supported"
+        );
+    }
+    let lines = serve_lines(&[batch.to_string()]);
+    let r: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(code(&r), -32600);
+    // A later initialize with another version turns batches off again.
+    let lines = serve_lines(&[
+        init_line("2025-03-26"),
+        init_line("2025-06-18"),
+        batch.to_string(),
+    ]);
+    let r: Value = serde_json::from_str(&lines[2]).unwrap();
+    assert_eq!(code(&r), -32600);
+}
+
+#[test]
+fn initialize_inside_a_batch_is_rejected() {
+    let batch = json!([
+        {"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2025-06-18"}},
+        {"jsonrpc":"2.0","id":10,"method":"ping"}
+    ])
+    .to_string();
+    let lines = serve_lines(&[
+        init_line("2025-03-26"),
+        batch,
+        r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#.to_string(),
+    ]);
+    let second: Value = serde_json::from_str(&lines[1]).unwrap();
+    let arr = second.as_array().unwrap();
+    assert_eq!(code(&arr[0]), -32600);
+    assert_eq!(arr[0]["id"], 9);
+    assert_eq!(arr[1]["result"], json!({}));
+    // It did not switch the session to a version without batches.
+    let last: Value = serde_json::from_str(&lines[2]).unwrap();
+    assert!(last.is_array());
+}
+
+#[test]
+fn batch_response_stays_within_the_output_cap() {
+    let one = send(
+        &fake(),
+        &ServerOptions::default(),
+        &rpc("tools/list", json!({})),
+    )
+    .unwrap();
+    let unit = one.to_string().len();
+    let n = MAX_TOOL_OUTPUT_BYTES / unit + 20;
+    let items: Vec<Value> = (0..n)
+        .map(|i| json!({"jsonrpc":"2.0","id":i,"method":"tools/list"}))
+        .collect();
+    let batch = Value::Array(items).to_string();
+    assert!(batch.len() <= MAX_LINE_BYTES);
+    let lines = serve_lines(&[init_line("2025-03-26"), batch]);
+    let arr: Vec<Value> = serde_json::from_str(&lines[1]).unwrap();
+    assert_eq!(arr.len(), n, "every request still gets an answer");
+    assert!(arr[0].get("result").is_some());
+    let last = arr.last().unwrap();
+    assert_eq!(code(last), -32000);
+    assert_eq!(last["id"], n - 1);
+    let results_bytes: usize = arr
+        .iter()
+        .filter(|r| r.get("result").is_some())
+        .map(|r| r.to_string().len())
+        .sum();
+    assert!(
+        results_bytes <= MAX_TOOL_OUTPUT_BYTES + unit,
+        "results {results_bytes} bytes exceed the cap"
+    );
+}
+
+#[test]
+fn batch_over_the_line_cap_is_rejected_as_too_long() {
+    let pad = "a".repeat(MAX_LINE_BYTES);
+    let batch = format!(r#"[{{"jsonrpc":"2.0","id":1,"method":"ping","x":"{pad}"}}]"#);
+    let lines = serve_lines(&[init_line("2025-03-26"), batch]);
+    let r: Value = serde_json::from_str(&lines[1]).unwrap();
+    assert_eq!(code(&r), -32600);
+    assert!(r["error"]["message"].as_str().unwrap().contains("too long"));
+}
+
 #[test]
 fn disk_parameter_schema_is_described() {
     let list = send(
