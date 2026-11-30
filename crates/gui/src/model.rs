@@ -143,6 +143,95 @@ pub fn graph_points(values: &[f64], slots: usize, max: f64) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// Pause the live view: while `paused` the shown snapshot is kept (a fresh one is only taken
+/// when nothing has been shown yet). Returns the snapshot to show.
+pub fn next_snapshot<T>(paused: bool, current: Option<T>, fresh: T) -> T {
+    match current {
+        Some(c) if paused => c,
+        _ => fresh,
+    }
+}
+
+/// Most rows one "Copy table" puts on the clipboard.
+pub const MAX_COPY_ROWS: usize = 500;
+
+/// One TSV cell: tabs and line breaks become spaces (they would split cells or rows) and a
+/// leading `=`, `+`, `-` or `@` gets a `'` so a spreadsheet does not run it as a formula.
+pub fn tsv_field(s: &str) -> String {
+    let flat: String = s
+        .chars()
+        .map(|c| {
+            if matches!(c, '\t' | '\r' | '\n') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    if flat.starts_with(['=', '+', '-', '@']) {
+        format!("'{flat}")
+    } else {
+        flat
+    }
+}
+
+fn latency_cell(c: &diskwatch_core::Counters) -> String {
+    latency_key(c).map(|v| v.to_string()).unwrap_or_default()
+}
+
+const PROC_HEADER: &str = "process\tpid\tread_bytes\twrite_bytes\ttotal_bytes\tavg_latency_us\tops";
+const FILE_HEADER: &str =
+    "file\tprocess\tpid\tread_bytes\twrite_bytes\ttotal_bytes\tavg_latency_us\tops";
+
+/// One process row as a TSV line (raw values, no header, no trailing newline).
+pub fn process_row_tsv(r: &ProcessRow) -> String {
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        tsv_field(&r.process),
+        r.pid,
+        r.counters.read_bytes,
+        r.counters.write_bytes,
+        r.counters.bytes(),
+        latency_cell(&r.counters),
+        r.counters.ops()
+    )
+}
+
+/// One file row as a TSV line (raw values, no header, no trailing newline).
+pub fn file_row_tsv(r: &FileRow) -> String {
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        tsv_field(&r.path),
+        tsv_field(&r.process),
+        r.pid,
+        r.counters.read_bytes,
+        r.counters.write_bytes,
+        r.counters.bytes(),
+        latency_cell(&r.counters),
+        r.counters.ops()
+    )
+}
+
+fn table_tsv<R>(header: &str, rows: &[R], line: impl Fn(&R) -> String) -> String {
+    let mut out = String::from(header);
+    for r in rows.iter().take(MAX_COPY_ROWS) {
+        out.push('\n');
+        out.push_str(&line(r));
+    }
+    out
+}
+
+/// The process table (as sorted and filtered on screen) as TSV with a header line, at most
+/// [`MAX_COPY_ROWS`] rows.
+pub fn process_table_tsv(rows: &[ProcessRow]) -> String {
+    table_tsv(PROC_HEADER, rows, process_row_tsv)
+}
+
+/// The file table as TSV with a header line, at most [`MAX_COPY_ROWS`] rows.
+pub fn file_table_tsv(rows: &[FileRow]) -> String {
+    table_tsv(FILE_HEADER, rows, file_row_tsv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +474,83 @@ mod tests {
             rows.iter().map(|r| r.pid).collect::<Vec<_>>(),
             vec![2, 3, 1]
         );
+    }
+
+    #[test]
+    fn next_snapshot_keeps_the_shown_one_only_while_paused() {
+        assert_eq!(next_snapshot(true, Some(1), 2), 1);
+        assert_eq!(next_snapshot(false, Some(1), 2), 2);
+        // paused before anything was shown: take the fresh one
+        assert_eq!(next_snapshot(true, None, 2), 2);
+        assert_eq!(next_snapshot(false, None, 2), 2);
+    }
+
+    fn f(path: &str, proc_: &str, pid: u32, read: u64, write: u64) -> FileRow {
+        FileRow {
+            path: Arc::from(path),
+            pid,
+            process: Arc::from(proc_),
+            counters: Counters {
+                read_bytes: read,
+                write_bytes: write,
+                read_ops: 2,
+                write_ops: 1,
+                ..Counters::default()
+            },
+        }
+    }
+
+    #[test]
+    fn tsv_field_neutralises_separators_and_formulas() {
+        assert_eq!(tsv_field("a\tb\r\nc"), "a b  c");
+        for lead in ["=1+1", "+1", "-1", "@SUM(A1)"] {
+            assert_eq!(tsv_field(lead), format!("'{lead}"));
+        }
+        assert_eq!(tsv_field("plain.exe"), "plain.exe");
+        assert_eq!(tsv_field(""), "");
+        // a formula hidden behind a leading line break is not run either (it starts with a space)
+        assert_eq!(tsv_field("\n=1"), " =1");
+    }
+
+    #[test]
+    fn process_row_is_raw_numbers_and_one_line() {
+        let mut r = p(7, "=evil\t.exe", 1500, 500);
+        r.counters.add_latency(300);
+        let line = process_row_tsv(&r);
+        assert_eq!(line, "'=evil .exe\t7\t1500\t500\t2000\t300\t2");
+        assert!(!line.contains('\n'));
+        // no latency measurement: empty cell, not "0"
+        let q = process_row_tsv(&p(1, "a", 0, 0));
+        assert_eq!(q.split('\t').nth(5), Some(""));
+    }
+
+    #[test]
+    fn file_row_has_path_and_process_columns() {
+        let r = f("C:/a\tb\n.txt", "x.exe", 3, 10, 20);
+        let line = file_row_tsv(&r);
+        assert_eq!(line.split('\t').count(), 8);
+        assert!(line.starts_with("C:/a b .txt\tx.exe\t3\t10\t20\t30\t"));
+    }
+
+    #[test]
+    fn table_tsv_has_a_header_and_is_capped() {
+        let rows: Vec<ProcessRow> = (0..(MAX_COPY_ROWS as u32 + 50))
+            .map(|i| p(i, "a", 1, 1))
+            .collect();
+        let out = process_table_tsv(&rows);
+        let lines: Vec<&str> = out.split('\n').collect();
+        assert_eq!(lines.len(), MAX_COPY_ROWS + 1);
+        assert!(lines[0].starts_with("process\tpid\t"));
+        assert!(lines[1].starts_with("a\t0\t"));
+        assert!(lines.iter().all(|l| l.split('\t').count() == 7));
+        let files: Vec<FileRow> = (0..(MAX_COPY_ROWS as u32 + 1))
+            .map(|i| f("p", "q", i, 1, 1))
+            .collect();
+        assert_eq!(
+            file_table_tsv(&files).split('\n').count(),
+            MAX_COPY_ROWS + 1
+        );
+        // empty table: header only
+        assert_eq!(process_table_tsv(&[]).split('\n').count(), 1);
     }
 }

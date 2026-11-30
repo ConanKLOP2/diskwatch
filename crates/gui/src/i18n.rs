@@ -152,11 +152,15 @@ pub enum Text {
     AlertDuration,
     AlertTry,
     AlertCopy,
+    Pause,
+    Resume,
+    CopyRow,
+    CopyTable,
 }
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 103] = [
+    pub const ALL: [Text; 107] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -260,6 +264,10 @@ impl Text {
         Text::AlertDuration,
         Text::AlertTry,
         Text::AlertCopy,
+        Text::Pause,
+        Text::Resume,
+        Text::CopyRow,
+        Text::CopyTable,
     ];
 }
 
@@ -387,6 +395,10 @@ fn en(k: Text) -> &'static str {
         AlertDuration => "for {} min",
         AlertTry => "What you can try (text only, never run by diskwatch):",
         AlertCopy => "Copy",
+        Pause => "Pause",
+        Resume => "Resume",
+        CopyRow => "Copy row",
+        CopyTable => "Copy table",
     }
 }
 
@@ -496,6 +508,10 @@ fn vi(k: Text) -> &'static str {
         AlertDuration => "đã {} phút",
         AlertTry => "Có thể thử (chỉ là văn bản, diskwatch không bao giờ chạy):",
         AlertCopy => "Sao chép",
+        Pause => "Tạm dừng",
+        Resume => "Tiếp tục",
+        CopyRow => "Sao chép dòng",
+        CopyTable => "Sao chép bảng",
     }
 }
 
@@ -605,6 +621,10 @@ fn zh(k: Text) -> &'static str {
         AlertDuration => "已持续 {} 分钟",
         AlertTry => "可以尝试（仅文本，diskwatch 不会执行）：",
         AlertCopy => "复制",
+        Pause => "暂停",
+        Resume => "继续",
+        CopyRow => "复制行",
+        CopyTable => "复制表格",
     }
 }
 
@@ -716,6 +736,10 @@ fn ja(k: Text) -> &'static str {
         AlertDuration => "{} 分間継続",
         AlertTry => "試せること（テキストのみ。diskwatch は実行しません）：",
         AlertCopy => "コピー",
+        Pause => "一時停止",
+        Resume => "再開",
+        CopyRow => "行をコピー",
+        CopyTable => "表をコピー",
     }
 }
 
