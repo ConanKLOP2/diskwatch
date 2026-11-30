@@ -584,14 +584,15 @@ fn other_program(image: &str, file: Option<&str>) -> Option<String> {
 }
 
 fn suggestion(code: &str, image: &str, label: Option<&str>, file: Option<&str>) -> String {
-    // A service re-reading another program's file is almost always driven by that program
-    // calling the service again and again (seen live: camsvc re-reading warp-svc.exe stopped
-    // when the WARP service stopped). Restarting the service would not help.
+    // A service re-reading another program's executable is either that program calling the
+    // service again and again (seen live: camsvc re-reading warp-svc.exe stopped when the WARP
+    // service stopped) or the service inspecting a new or updated program (seen live:
+    // InventorySvc reading a freshly installed claude.exe). Restarting the service helps in
+    // neither case, so say what to look at and how to tell the two apart.
     if code == "repeated_read" {
         if let Some(base) = other_program(image, file) {
             return format!(
-                "{base} belongs to another program, which most likely keeps asking {image} for \
-                 something. Stop that program for a minute to confirm, then update or reinstall it."
+                "{base} is a program file read by {image}, not by itself. Often this is a                  one-off check after an install or update; if it keeps repeating for more than                  an hour, stop {base} for a minute: if the reads stop, update or reinstall it."
             );
         }
     }
@@ -1014,7 +1015,7 @@ mod tests {
         // The service only reads WARP's program file because WARP keeps calling it.
         let s = a.suggestion.as_deref().unwrap_or("");
         assert!(
-            s.starts_with("warp-svc.exe belongs to another program"),
+            s.starts_with("warp-svc.exe is a program file read by svchost.exe"),
             "{s}"
         );
     }
@@ -1307,7 +1308,7 @@ mod tests {
         let warp = r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe";
         let s = suggestion("repeated_read", "svchost.exe", Some("camsvc"), Some(warp));
         assert!(
-            s.starts_with("warp-svc.exe belongs to another program"),
+            s.starts_with("warp-svc.exe is a program file read by svchost.exe"),
             "{s}"
         );
         assert!(!s.contains("Restart-Service"), "{s}");
