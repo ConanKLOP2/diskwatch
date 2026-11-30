@@ -8,7 +8,7 @@ use crate::alerts::{
 use crate::bridge_panel::{bridge_ui, real_start, BridgeState, BridgeStatus};
 use crate::elevate::relaunch_as_admin;
 use crate::findings::findings_ui;
-use crate::i18n::{t, Lang, Text};
+use crate::i18n::{disk_title, t, Lang, Text};
 use crate::model::{
     filter_files, filter_processes, graph_points, nice_max, sort_files, sort_processes, FileCol,
     ProcCol, Sort,
@@ -277,7 +277,7 @@ impl TabViewer for Viewer<'_> {
         let lang = self.lang;
         let label = |d: u32| {
             let l = self.disk(d).map(|x| x.label.clone()).unwrap_or_default();
-            format!("Disk {d} {l}")
+            disk_title(lang, d, &l)
         };
         match *tab {
             Pane::Storage | Pane::Findings | Pane::Ai | Pane::Bridge => {
@@ -367,7 +367,7 @@ impl TabViewer for Viewer<'_> {
                 let mut rows = filter_processes(&tb.procs, &st.filter);
                 sort_processes(&mut rows, st.proc_sort);
                 let h = (ui.available_height() - 6.0).max(80.0);
-                process_table(ui, lang, &rows, &mut st.proc_sort, w, h);
+                process_table(ui, lang, &rows, &st.filter, &mut st.proc_sort, w, h);
             }
             Pane::Files(_) => {
                 filter_row(ui, lang, &mut st.filter);
@@ -377,7 +377,7 @@ impl TabViewer for Viewer<'_> {
                 };
                 let mut rows = filter_files(&tb.files, &st.filter);
                 sort_files(&mut rows, st.file_sort);
-                file_table(ui, lang, &rows, &mut st.file_sort, w);
+                file_table(ui, lang, &rows, &st.filter, &mut st.file_sort, w);
             }
         }
     }
@@ -396,7 +396,7 @@ impl TabViewer for Viewer<'_> {
         });
         for d in &self.snap.disks {
             ui.separator();
-            ui.label(format!("Disk {} {}", d.disk, d.label));
+            ui.label(disk_title(self.lang, d.disk, &d.label));
             let kinds = [
                 (Text::PaneDisk, Pane::Disk(d.disk)),
                 (Text::PaneGraph, Pane::Graph(d.disk)),
@@ -467,7 +467,10 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.label(&self.snap.stats);
                 if let Some(e) = self.source.pdh_error() {
-                    ui.colored_label(Color32::LIGHT_RED, format!("PDH: {e}"));
+                    ui.colored_label(
+                        Color32::LIGHT_RED,
+                        format!("{}: {e}", t(self.lang, Text::PdhError)),
+                    );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.weak(t(self.lang, Text::DragHint));
@@ -536,7 +539,7 @@ impl eframe::App for App {
             let panels = &mut self.panels;
             let window = self.window;
             let lang = self.lang;
-            let title = format!("diskwatch - Disk {} {}", disk.disk, disk.label);
+            let title = format!("diskwatch - {}", disk_title(lang, disk.disk, &disk.label));
             ctx.show_viewport_immediate(
                 ViewportId::from_hash_of(("disk-window", d)),
                 ViewportBuilder::default()
@@ -729,7 +732,7 @@ fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Optio
                 for d in disks {
                     body.row(20.0, |mut row| {
                         row.col(|ui| {
-                            ui.label(format!("Disk {}", d.disk));
+                            ui.label(disk_title(lang, d.disk, ""));
                         });
                         row.col(|ui| {
                             ui.label(&d.label);
@@ -812,7 +815,7 @@ fn disk_panel(
     let mut detach = false;
     ui.push_id(("disk-panel", disk.disk), |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.heading(format!("Disk {}  {}", disk.disk, disk.label));
+            ui.heading(disk_title(lang, disk.disk, &disk.label));
             if can_detach && ui.button(t(lang, Text::OpenWindow)).clicked() {
                 detach = true;
             }
@@ -870,12 +873,14 @@ fn disk_panel(
         .id_salt("procs")
         .default_open(true)
         .show(ui, |ui| {
-            process_table(ui, lang, &procs, &mut st.proc_sort, w, 170.0)
+            process_table(ui, lang, &procs, &st.filter, &mut st.proc_sort, w, 170.0)
         });
         egui::CollapsingHeader::new(format!("{} ({})", t(lang, Text::FilesHeader), files.len()))
             .id_salt("files")
             .default_open(true)
-            .show(ui, |ui| file_table(ui, lang, &files, &mut st.file_sort, w));
+            .show(ui, |ui| {
+                file_table(ui, lang, &files, &st.filter, &mut st.file_sort, w)
+            });
     });
     detach
 }
@@ -910,10 +915,20 @@ const GAP: f32 = 8.0;
 /// Width of the response time column.
 const RESP_W: f32 = 72.0;
 
+/// Text under a table without rows: still waiting for data, or nothing matches the filter.
+fn empty_text(lang: Lang, filter: &str) -> &'static str {
+    if filter.is_empty() {
+        t(lang, Text::Waiting)
+    } else {
+        t(lang, Text::NoRows)
+    }
+}
+
 fn process_table(
     ui: &mut Ui,
     lang: Lang,
     rows: &[diskwatch_core::aggregate::ProcessRow],
+    filter: &str,
     sort: &mut Sort<ProcCol>,
     w: f64,
     height: f32,
@@ -988,6 +1003,9 @@ fn process_table(
                 }
             });
         });
+        if rows.is_empty() {
+            ui.weak(empty_text(lang, filter));
+        }
     });
 }
 
@@ -995,6 +1013,7 @@ fn file_table(
     ui: &mut Ui,
     lang: Lang,
     rows: &[diskwatch_core::aggregate::FileRow],
+    filter: &str,
     sort: &mut Sort<FileCol>,
     w: f64,
 ) {
@@ -1075,6 +1094,9 @@ fn file_table(
                 }
             });
         });
+        if rows.is_empty() {
+            ui.weak(empty_text(lang, filter));
+        }
     });
 }
 

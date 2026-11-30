@@ -58,6 +58,9 @@ pub enum Text {
     NeedsAdmin,
     RestartAdmin,
     EtwError,
+    PdhError,
+    AiError,
+    NoRows,
     Waiting,
     ColDisk,
     ColVolumes,
@@ -152,7 +155,7 @@ pub enum Text {
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 99] = [
+    pub const ALL: [Text; 102] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -162,6 +165,9 @@ impl Text {
         Text::NeedsAdmin,
         Text::RestartAdmin,
         Text::EtwError,
+        Text::PdhError,
+        Text::AiError,
+        Text::NoRows,
         Text::Waiting,
         Text::ColDisk,
         Text::ColVolumes,
@@ -255,6 +261,13 @@ impl Text {
     ];
 }
 
+/// `Disk 1  D:` in the chosen language (the label part is omitted when empty).
+pub fn disk_title(lang: Lang, disk: u32, label: &str) -> String {
+    format!("{} {disk}  {label}", t(lang, Text::ColDisk))
+        .trim_end()
+        .to_string()
+}
+
 pub fn t(lang: Lang, key: Text) -> &'static str {
     match lang {
         Lang::En => en(key),
@@ -276,6 +289,9 @@ fn en(k: Text) -> &'static str {
         NeedsAdmin => "Not running as Administrator: per-disk totals only",
         RestartAdmin => "Restart as Administrator",
         EtwError => "ETW error",
+        PdhError => "PDH error",
+        AiError => "AI error",
+        NoRows => "No rows match the filter.",
         Waiting => "Waiting for disk data...",
         ColDisk => "Disk",
         ColVolumes => "Volumes",
@@ -383,6 +399,9 @@ fn vi(k: Text) -> &'static str {
         NeedsAdmin => "Chưa có quyền Administrator: chỉ có số liệu theo ổ",
         RestartAdmin => "Chạy lại với quyền Administrator",
         EtwError => "ETW lỗi",
+        PdhError => "PDH lỗi",
+        AiError => "AI lỗi",
+        NoRows => "Không có dòng nào khớp bộ lọc.",
         Waiting => "Đang chờ số liệu từ các ổ đĩa...",
         ColDisk => "Ổ đĩa",
         ColVolumes => "Ổ logic",
@@ -488,6 +507,9 @@ fn zh(k: Text) -> &'static str {
         NeedsAdmin => "未以管理员身份运行：仅显示各磁盘总量",
         RestartAdmin => "以管理员身份重新运行",
         EtwError => "ETW 错误",
+        PdhError => "PDH 错误",
+        AiError => "AI 错误",
+        NoRows => "没有匹配筛选条件的行。",
         Waiting => "正在等待磁盘数据...",
         ColDisk => "磁盘",
         ColVolumes => "卷",
@@ -593,6 +615,9 @@ fn ja(k: Text) -> &'static str {
         NeedsAdmin => "管理者として実行されていません: ディスクごとの合計のみ",
         RestartAdmin => "管理者として再起動",
         EtwError => "ETW エラー",
+        PdhError => "PDH エラー",
+        AiError => "AI エラー",
+        NoRows => "フィルターに一致する行はありません。",
         Waiting => "ディスクのデータを待っています...",
         ColDisk => "ディスク",
         ColVolumes => "ボリューム",
@@ -691,6 +716,14 @@ fn ja(k: Text) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_titles_follow_the_language() {
+        assert_eq!(disk_title(Lang::En, 1, "D:"), "Disk 1  D:");
+        assert_eq!(disk_title(Lang::Vi, 1, "D:"), "Ổ đĩa 1  D:");
+        assert_eq!(disk_title(Lang::Zh, 2, ""), "磁盘 2");
+        assert_eq!(disk_title(Lang::Ja, 3, "E:"), "ディスク 3  E:");
+    }
 
     #[test]
     fn english_is_the_default() {

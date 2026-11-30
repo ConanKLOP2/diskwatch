@@ -413,7 +413,10 @@ impl AiState {
                 t(lang, Text::AiNeedConsent).to_string(),
                 Color32::from_rgb(230, 160, 40),
             ),
-            Status::Failed(e) => (e.clone(), Color32::LIGHT_RED),
+            Status::Failed(e) => (
+                format!("{}: {e}", t(lang, Text::AiError)),
+                Color32::LIGHT_RED,
+            ),
             Status::Done => {
                 let ago = self
                     .last_ok
@@ -1123,7 +1126,7 @@ mod tests {
         s.status = Status::Failed("boom".into());
         assert_eq!(
             s.status_text(l, t0),
-            ("boom".to_string(), Color32::LIGHT_RED)
+            (format!("{}: boom", t(l, Text::AiError)), Color32::LIGHT_RED)
         );
         let green = Color32::from_rgb(60, 200, 90);
         s.status = Status::Done;
