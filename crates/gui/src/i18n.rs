@@ -77,6 +77,7 @@ pub enum Text {
     OpenWindow,
     Filter,
     FilterHint,
+    FilterShortcut,
     Clear,
     ProcessesHeader,
     FilesHeader,
@@ -155,7 +156,7 @@ pub enum Text {
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 102] = [
+    pub const ALL: [Text; 103] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -184,6 +185,7 @@ impl Text {
         Text::OpenWindow,
         Text::Filter,
         Text::FilterHint,
+        Text::FilterShortcut,
         Text::Clear,
         Text::ProcessesHeader,
         Text::FilesHeader,
@@ -308,6 +310,7 @@ fn en(k: Text) -> &'static str {
         OpenWindow => "Open in new window",
         Filter => "Filter:",
         FilterHint => "process name or path",
+        FilterShortcut => "Ctrl+F focuses this box, Esc clears it",
         Clear => "Clear",
         ProcessesHeader => "Processes with disk activity",
         FilesHeader => "Disk activity (files)",
@@ -418,6 +421,7 @@ fn vi(k: Text) -> &'static str {
         OpenWindow => "Mở cửa sổ riêng",
         Filter => "Lọc:",
         FilterHint => "tên process hoặc đường dẫn",
+        FilterShortcut => "Ctrl+F để nhập bộ lọc, Esc để xóa",
         Clear => "Xóa",
         ProcessesHeader => "Process có hoạt động đĩa",
         FilesHeader => "Hoạt động file",
@@ -526,6 +530,7 @@ fn zh(k: Text) -> &'static str {
         OpenWindow => "在新窗口中打开",
         Filter => "筛选：",
         FilterHint => "进程名或路径",
+        FilterShortcut => "Ctrl+F 聚焦此框，Esc 清除",
         Clear => "清除",
         ProcessesHeader => "有磁盘活动的进程",
         FilesHeader => "磁盘活动（文件）",
@@ -634,6 +639,7 @@ fn ja(k: Text) -> &'static str {
         OpenWindow => "別ウィンドウで開く",
         Filter => "フィルター:",
         FilterHint => "プロセス名またはパス",
+        FilterShortcut => "Ctrl+F で入力、Esc でクリア",
         Clear => "クリア",
         ProcessesHeader => "ディスクを使用しているプロセス",
         FilesHeader => "ディスクアクティビティ（ファイル）",
