@@ -39,6 +39,10 @@ const KERNEL_FILE_GUID: &str = "edd08927-9cc4-4e65-b970-c2560fb5c289";
 const KEYWORDS: u64 = 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
 const NAME_TABLE_CAP: usize = 200_000;
 const PROCESS_CACHE_CAP: usize = 8192;
+/// A resolved name is trusted this long; a reused pid is corrected after at most this.
+const PROCESS_NAME_TTL_MS: u64 = 30_000;
+/// A fallback name (`pid N`, process not openable yet or gone) is retried after this.
+const PROCESS_FALLBACK_TTL_MS: u64 = 2_000;
 
 #[derive(Debug)]
 pub enum Error {
@@ -63,7 +67,7 @@ impl std::error::Error for Error {}
 
 struct Shared {
     decoder: Mutex<Decoder>,
-    procs: Mutex<HashMap<u32, Arc<str>>>,
+    procs: Mutex<ProcCache>,
     tx: SyncSender<IoEvent>,
     /// Events dropped because the consumer was too slow (channel full).
     backpressure: AtomicU64,
@@ -106,7 +110,7 @@ impl Collector {
 
         let shared = Arc::new(Shared {
             decoder: Mutex::new(Decoder::new(volumes, NAME_TABLE_CAP, qpc_frequency())),
-            procs: Mutex::new(HashMap::new()),
+            procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
             tx,
             backpressure: AtomicU64::new(0),
         });
@@ -259,20 +263,71 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
 }
 
 fn process_name(shared: &Shared, pid: u32) -> Arc<str> {
+    let now = now_ms();
     if let Ok(cache) = shared.procs.lock() {
-        if let Some(n) = cache.get(&pid) {
-            return Arc::clone(n);
+        if let Some(n) = cache.fresh(pid, now) {
+            return n;
         }
     }
-    let name: Arc<str> = Arc::from(image_name(pid).unwrap_or_else(|| format!("pid {pid}")));
+    let name = resolve_name(pid, image_name);
     if let Ok(mut cache) = shared.procs.lock() {
-        // A reused pid may keep a stale name until the cache is cleared (documented limit).
-        if cache.len() >= PROCESS_CACHE_CAP {
-            cache.clear();
-        }
-        cache.insert(pid, Arc::clone(&name));
+        cache.insert(pid, now, name.clone());
     }
-    name
+    name.name
+}
+
+/// A resolved process name; `fallback` means the image name could not be read.
+#[derive(Clone)]
+struct ResolvedName {
+    name: Arc<str>,
+    fallback: bool,
+}
+
+fn resolve_name(pid: u32, resolver: impl FnOnce(u32) -> Option<String>) -> ResolvedName {
+    match resolver(pid) {
+        Some(n) => ResolvedName {
+            name: Arc::from(n),
+            fallback: false,
+        },
+        None => ResolvedName {
+            name: Arc::from(format!("pid {pid}")),
+            fallback: true,
+        },
+    }
+}
+
+/// Pid to name cache. The session does not receive process start/stop events, so entries expire
+/// by age instead: a fallback name quickly, a resolved name after `PROCESS_NAME_TTL_MS`.
+struct ProcCache {
+    map: HashMap<u32, (ResolvedName, u64)>,
+    cap: usize,
+}
+
+impl ProcCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            cap,
+        }
+    }
+
+    /// The cached name if it is still fresh at `now` (ms).
+    fn fresh(&self, pid: u32, now: u64) -> Option<Arc<str>> {
+        let (r, at) = self.map.get(&pid)?;
+        let ttl = if r.fallback {
+            PROCESS_FALLBACK_TTL_MS
+        } else {
+            PROCESS_NAME_TTL_MS
+        };
+        (now.saturating_sub(*at) < ttl).then(|| Arc::clone(&r.name))
+    }
+
+    fn insert(&mut self, pid: u32, now: u64, r: ResolvedName) {
+        if self.map.len() >= self.cap && !self.map.contains_key(&pid) {
+            self.map.clear();
+        }
+        self.map.insert(pid, (r, now));
+    }
 }
 
 fn image_name(pid: u32) -> Option<String> {
@@ -387,13 +442,48 @@ mod tests {
             trace: None,
             shared: Arc::new(Shared {
                 decoder: Mutex::new(Decoder::new(VolumeMap::new(), 8, 10_000_000)),
-                procs: Mutex::new(HashMap::new()),
+                procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
                 tx,
                 backpressure: AtomicU64::new(0),
             }),
             name: name.to_string(),
             stop_fn: Box::new(move |n| log.lock().unwrap().push(n.to_string())),
         }
+    }
+
+    #[test]
+    fn proc_cache_re_resolves_reused_pid_after_ttl() {
+        let mut c = ProcCache::new(8);
+        c.insert(7, 1_000, resolve_name(7, |_| Some("old.exe".into())));
+        assert_eq!(
+            &*c.fresh(7, 1_000 + PROCESS_NAME_TTL_MS - 1).unwrap(),
+            "old.exe"
+        );
+        assert!(c.fresh(7, 1_000 + PROCESS_NAME_TTL_MS).is_none());
+        c.insert(7, 40_000, resolve_name(7, |_| Some("new.exe".into())));
+        assert_eq!(&*c.fresh(7, 40_001).unwrap(), "new.exe");
+    }
+
+    #[test]
+    fn proc_cache_retries_fallback_quickly() {
+        let mut c = ProcCache::new(8);
+        let r = resolve_name(9, |_| None);
+        assert!(r.fallback);
+        c.insert(9, 5_000, r);
+        assert_eq!(&*c.fresh(9, 5_000).unwrap(), "pid 9");
+        assert!(c.fresh(9, 5_000 + PROCESS_FALLBACK_TTL_MS).is_none());
+        const { assert!(PROCESS_FALLBACK_TTL_MS < PROCESS_NAME_TTL_MS) };
+    }
+
+    #[test]
+    fn proc_cache_clock_going_back_does_not_panic_and_stays_bounded() {
+        let mut c = ProcCache::new(2);
+        c.insert(1, 100, resolve_name(1, |_| Some("a".into())));
+        assert!(c.fresh(1, 50).is_some());
+        c.insert(2, 100, resolve_name(2, |_| Some("b".into())));
+        c.insert(3, 100, resolve_name(3, |_| Some("c".into())));
+        assert!(c.map.len() <= 2);
+        assert!(c.fresh(3, 100).is_some());
     }
 
     #[test]

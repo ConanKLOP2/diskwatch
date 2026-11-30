@@ -157,6 +157,37 @@ impl BridgeServer {
     }
 }
 
+/// Why a bridge call failed. `Server` is a well-formed refusal from the app (busy, refused by the
+/// ceiling, ...): the connection is healthy. `Io` is a broken or unusable connection (I/O,
+/// framing, undecodable data): the client must be replaced. `Display` shows the bare message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeError {
+    Server(String),
+    Io(String),
+}
+
+impl BridgeError {
+    /// The message text, without the kind.
+    pub fn message(&self) -> &str {
+        match self {
+            BridgeError::Server(m) | BridgeError::Io(m) => m,
+        }
+    }
+
+    /// Is this an error answer of the app (the connection still works)?
+    pub fn is_server(&self) -> bool {
+        matches!(self, BridgeError::Server(_))
+    }
+}
+
+impl std::fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for BridgeError {}
+
 /// A client of the bridge (used by `diskwatch mcp`).
 pub struct BridgeClient {
     #[cfg(windows)]
@@ -179,35 +210,43 @@ impl BridgeClient {
 
     /// The report for the last `window_secs` seconds (the server clamps it to 1..=3600), already
     /// redacted to the server's ceiling.
-    pub fn report(&mut self, window_secs: u64) -> Result<Report, String> {
+    pub fn report(&mut self, window_secs: u64) -> Result<Report, BridgeError> {
         #[cfg(windows)]
         {
             let req = serde_json::json!({"op": "report", "window_secs": window_secs});
             let resp = self.inner.call(&req.to_string())?;
-            report_from_json(resp.get("data").ok_or("missing field data")?)
+            report_from_json(
+                resp.get("data")
+                    .ok_or_else(|| BridgeError::Io("missing field data".into()))?,
+            )
+            .map_err(BridgeError::Io)
         }
         #[cfg(not(windows))]
         {
             let _ = window_secs;
-            Err("the bridge needs Windows".into())
+            Err(BridgeError::Io("the bridge needs Windows".into()))
         }
     }
 
     /// The active alerts, already limited to the server's ceiling.
-    pub fn alerts(&mut self) -> Result<Vec<Alert>, String> {
+    pub fn alerts(&mut self) -> Result<Vec<Alert>, BridgeError> {
         #[cfg(windows)]
         {
             let resp = self.inner.call("{\"op\":\"alerts\"}")?;
-            alerts_from_json(resp.get("data").ok_or("missing field data")?)
+            alerts_from_json(
+                resp.get("data")
+                    .ok_or_else(|| BridgeError::Io("missing field data".into()))?,
+            )
+            .map_err(BridgeError::Io)
         }
         #[cfg(not(windows))]
         {
-            Err("the bridge needs Windows".into())
+            Err(BridgeError::Io("the bridge needs Windows".into()))
         }
     }
 
     /// The app's one-line status text.
-    pub fn status(&mut self) -> Result<String, String> {
+    pub fn status(&mut self) -> Result<String, BridgeError> {
         #[cfg(windows)]
         {
             let resp = self.inner.call("{\"op\":\"status\"}")?;
@@ -215,11 +254,11 @@ impl BridgeClient {
                 .and_then(|d| d.get("text"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
-                .ok_or_else(|| "missing field text".to_string())
+                .ok_or_else(|| BridgeError::Io("missing field text".to_string()))
         }
         #[cfg(not(windows))]
         {
-            Err("the bridge needs Windows".into())
+            Err(BridgeError::Io("the bridge needs Windows".into()))
         }
     }
 }

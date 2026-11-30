@@ -169,6 +169,10 @@ struct PanelState {
     proc_sort: Sort<ProcCol>,
     file_sort: Sort<FileCol>,
     filter: String,
+    /// Id of the filter box last interacted with (or first drawn) for this disk.
+    filter_id: Option<egui::Id>,
+    /// Pass number of the last interaction with that box; the highest wins Ctrl+F.
+    filter_touched: u64,
 }
 
 impl Default for PanelState {
@@ -183,6 +187,8 @@ impl Default for PanelState {
                 desc: true,
             },
             filter: String::new(),
+            filter_id: None,
+            filter_touched: 0,
         }
     }
 }
@@ -359,7 +365,7 @@ impl TabViewer for Viewer<'_> {
                 graph(ui, lang, &disk, h);
             }
             Pane::Processes(_) => {
-                filter_row(ui, lang, &mut st.filter);
+                filter_row(ui, lang, st, egui::Id::new(("filter", d, "procs")));
                 let Some(tb) = tables else {
                     needs_admin(ui, lang, &self.snap.etw, self.restart);
                     return;
@@ -370,7 +376,7 @@ impl TabViewer for Viewer<'_> {
                 process_table(ui, lang, &rows, &st.filter, &mut st.proc_sort, w, h);
             }
             Pane::Files(_) => {
-                filter_row(ui, lang, &mut st.filter);
+                filter_row(ui, lang, st, egui::Id::new(("filter", d, "files")));
                 let Some(tb) = tables else {
                     needs_admin(ui, lang, &self.snap.etw, self.restart);
                     return;
@@ -457,6 +463,7 @@ impl eframe::App for App {
             );
         }
 
+        focus_filter(ctx, &self.panels, None);
         egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ui, ctx));
         if let Some(b) = banner_model(&alerts) {
             egui::TopBottomPanel::top("alert_banner").show(ctx, |ui| {
@@ -546,6 +553,7 @@ impl eframe::App for App {
                     .with_title(title)
                     .with_inner_size([760.0, 640.0]),
                 |ctx, _class| {
+                    focus_filter(ctx, panels, Some(d));
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let st = panels.entry(d).or_default();
                         disk_panel(
@@ -681,18 +689,61 @@ fn needs_admin(ui: &mut Ui, lang: Lang, etw: &EtwState, restart: &mut bool) {
     }
 }
 
-fn filter_row(ui: &mut Ui, lang: Lang, filter: &mut String) {
-    ui.horizontal(|ui| {
-        ui.label(t(lang, Text::Filter));
-        ui.add(
-            egui::TextEdit::singleline(filter)
+/// The filter box: Esc clears it while it has focus, Ctrl+F (see `focus_filter`) focuses it.
+fn filter_edit(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
+    let resp = ui
+        .add(
+            egui::TextEdit::singleline(&mut st.filter)
+                .id(id)
                 .hint_text(t(lang, Text::FilterHint))
                 .desired_width(180.0),
-        );
+        )
+        .on_hover_text(t(lang, Text::FilterShortcut));
+    // egui drops the focus at the start of the pass in which Esc is pressed, so the box that
+    // just lost focus to Esc is the one to clear (and to give the focus back).
+    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        st.filter.clear();
+        resp.request_focus();
+    }
+    if resp.has_focus() || resp.clicked() {
+        st.filter_id = Some(id);
+        st.filter_touched = ui.ctx().cumulative_pass_nr();
+    } else if st.filter_id.is_none() {
+        st.filter_id = Some(id);
+    }
+}
+
+fn filter_row(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
+    ui.horizontal(|ui| {
+        ui.label(t(lang, Text::Filter));
+        filter_edit(ui, lang, st, id);
         if ui.small_button(t(lang, Text::Clear)).clicked() {
-            filter.clear();
+            st.filter.clear();
         }
     });
+}
+
+/// The filter box Ctrl+F should focus: the most recently used one, else any drawn one. With
+/// `only` set, just that disk's panel (an operating-system window of its own).
+fn filter_target(panels: &HashMap<u32, PanelState>, only: Option<u32>) -> Option<egui::Id> {
+    panels
+        .iter()
+        .filter(|(d, _)| only.is_none_or(|o| **d == o))
+        .filter_map(|(d, p)| {
+            p.filter_id
+                .map(|id| (p.filter_touched, std::cmp::Reverse(*d), id))
+        })
+        .max_by_key(|(touched, disk, _)| (*touched, *disk))
+        .map(|(_, _, id)| id)
+}
+
+/// Ctrl+F (Cmd+F on macOS) focuses the filter box of the panel last used.
+fn focus_filter(ctx: &egui::Context, panels: &HashMap<u32, PanelState>, only: Option<u32>) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+        if let Some(id) = filter_target(panels, only) {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
 }
 
 /// Every disk in one table; the button asks for a window of its own.
@@ -842,17 +893,7 @@ fn disk_panel(
             ));
         });
         graph(ui, lang, disk, 90.0);
-        ui.horizontal(|ui| {
-            ui.label(t(lang, Text::Filter));
-            ui.add(
-                egui::TextEdit::singleline(&mut st.filter)
-                    .hint_text(t(lang, Text::FilterHint))
-                    .desired_width(180.0),
-            );
-            if ui.small_button(t(lang, Text::Clear)).clicked() {
-                st.filter.clear();
-            }
-        });
+        filter_row(ui, lang, st, egui::Id::new(("filter", disk.disk, "panel")));
 
         // The sections are always shown (empty when there is no data), so it is clear that
         // process and file tables exist; a notice explains why they are empty.
@@ -909,11 +950,47 @@ fn header_cell<C: Copy + PartialEq>(
     }
 }
 
-/// Below this width the tables drop the Total and IOPS columns so a panel stays readable.
-const COMPACT_BELOW: f32 = 640.0;
+/// The name (or path) column should keep at least this much; below it the tables drop the
+/// Total, response time and IOPS columns.
+const NAME_MIN: f32 = 120.0;
+/// Hard floor of the name column in a very narrow panel.
+const NAME_FLOOR: f32 = 40.0;
 const GAP: f32 = 8.0;
 /// Width of the response time column.
 const RESP_W: f32 = 72.0;
+
+/// Column layout of a table for an available width: `compact` drops the Total, response time
+/// and IOPS columns; the name column takes the rest. Pure, so it is tested without a UI.
+#[derive(Debug, PartialEq)]
+struct TableLayout {
+    compact: bool,
+    name_w: f32,
+}
+
+fn table_layout(avail: f32, full_fixed: f32, compact_fixed: f32) -> TableLayout {
+    let avail = if avail.is_finite() {
+        avail.max(0.0)
+    } else {
+        0.0
+    };
+    let compact = avail - full_fixed < NAME_MIN;
+    let fixed = if compact { compact_fixed } else { full_fixed };
+    TableLayout {
+        compact,
+        name_w: (avail - fixed).max(NAME_FLOOR),
+    }
+}
+
+/// Widths of the process table's fixed columns: (full, compact).
+const PROC_FIXED: (f32, f32) = (
+    46.0 * 2.0 + 80.0 * 3.0 + RESP_W + GAP * 6.0,
+    42.0 + 76.0 * 2.0 + GAP * 3.0,
+);
+/// Widths of the file table's fixed columns incl. the process column: (full, compact).
+const FILE_FIXED: (f32, f32) = (
+    46.0 * 2.0 + 80.0 * 3.0 + RESP_W + GAP * 7.0 + 100.0,
+    42.0 + 76.0 * 2.0 + GAP * 4.0 + 84.0,
+);
 
 /// Text under a table without rows: still waiting for data, or nothing matches the filter.
 fn empty_text(lang: Lang, filter: &str) -> &'static str {
@@ -933,14 +1010,9 @@ fn process_table(
     w: f64,
     height: f32,
 ) {
-    let compact = ui.available_width() < COMPACT_BELOW;
-    // PID + read + write, and Total + IOPS when there is room.
-    let fixed = if compact {
-        42.0 + 76.0 * 2.0 + GAP * 3.0
-    } else {
-        46.0 * 2.0 + 80.0 * 3.0 + RESP_W + GAP * 6.0
-    };
-    let name_w = (ui.available_width() - fixed).max(70.0);
+    // PID + read + write, and Total + response + IOPS when there is room.
+    let TableLayout { compact, name_w } =
+        table_layout(ui.available_width(), PROC_FIXED.0, PROC_FIXED.1);
     ui.push_id("proc-table", |ui| {
         let mut tb = TableBuilder::new(ui)
             .striped(true)
@@ -1017,16 +1089,13 @@ fn file_table(
     sort: &mut Sort<FileCol>,
     w: f64,
 ) {
-    let compact = ui.available_width() < COMPACT_BELOW;
     let height = (ui.available_height() - 10.0).clamp(140.0, 420.0);
+    // PID + read + write (+ total + response + IOPS) and the process column.
+    let TableLayout {
+        compact,
+        name_w: path_w,
+    } = table_layout(ui.available_width(), FILE_FIXED.0, FILE_FIXED.1);
     let proc_w = if compact { 84.0_f32 } else { 100.0 };
-    // PID + read + write (+ total + IOPS) and the process column.
-    let fixed = if compact {
-        42.0 + 76.0 * 2.0 + GAP * 4.0
-    } else {
-        46.0 * 2.0 + 80.0 * 3.0 + RESP_W + GAP * 7.0
-    } + proc_w;
-    let path_w = (ui.available_width() - fixed).max(70.0);
     ui.push_id("file-table", |ui| {
         let mut tb = TableBuilder::new(ui)
             .striped(true)
@@ -1333,5 +1402,153 @@ mod tests {
         c.add_latency(1_000);
         c.add_latency(3_000);
         assert_eq!(latency_text(&c), "2.0 ms");
+    }
+
+    #[test]
+    fn table_layout_gives_the_name_column_the_rest_and_never_overflows() {
+        let (full, compact) = PROC_FIXED;
+        // Wide: every column, the name keeps at least NAME_MIN.
+        let wide = table_layout(full + NAME_MIN, full, compact);
+        assert!(!wide.compact);
+        assert_eq!(wide.name_w, NAME_MIN);
+        // One pixel less would squeeze the name below NAME_MIN: drop columns instead.
+        let narrow = table_layout(full + NAME_MIN - 1.0, full, compact);
+        assert!(narrow.compact);
+        assert_eq!(narrow.name_w, full + NAME_MIN - 1.0 - compact);
+        // Whenever the compact columns fit, the table fits the panel exactly.
+        for avail in [compact + NAME_FLOOR, 300.0, 450.0, 560.0] {
+            let l = table_layout(avail, full, compact);
+            let used = l.name_w + if l.compact { compact } else { full };
+            assert!(used <= avail + 0.001, "{avail}: {l:?}");
+        }
+        // Absurd widths fall back to the floor instead of a negative or NaN column.
+        for avail in [0.0, -50.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+            let l = table_layout(avail, full, compact);
+            assert_eq!(
+                l,
+                TableLayout {
+                    compact: true,
+                    name_w: NAME_FLOOR
+                }
+            );
+        }
+        // The file table drops columns earlier because of its extra process column.
+        assert!(FILE_FIXED.0 > PROC_FIXED.0 && FILE_FIXED.1 > PROC_FIXED.1);
+        let avail = PROC_FIXED.0 + NAME_MIN;
+        assert!(!table_layout(avail, PROC_FIXED.0, PROC_FIXED.1).compact);
+        assert!(table_layout(avail, FILE_FIXED.0, FILE_FIXED.1).compact);
+    }
+
+    #[test]
+    fn filter_target_prefers_the_most_recently_used_panel() {
+        let mut panels: HashMap<u32, PanelState> = HashMap::new();
+        assert_eq!(filter_target(&panels, None), None);
+        let id = |d: u32| egui::Id::new(("filter", d));
+        for d in [0u32, 1, 2] {
+            let st = panels.entry(d).or_default();
+            st.filter_id = Some(id(d));
+        }
+        panels.get_mut(&1).unwrap().filter_touched = 9;
+        panels.get_mut(&2).unwrap().filter_touched = 4;
+        assert_eq!(filter_target(&panels, None), Some(id(1)));
+        assert_eq!(filter_target(&panels, Some(2)), Some(id(2)));
+        assert_eq!(filter_target(&panels, Some(7)), None);
+        // A panel that never drew a filter box is not a target.
+        panels.get_mut(&1).unwrap().filter_id = None;
+        assert_eq!(filter_target(&panels, None), Some(id(2)));
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Runs one frame of two filter boxes (disks 0 and 1) with the given key events.
+    fn frame(ctx: &egui::Context, panels: &mut HashMap<u32, PanelState>, events: Vec<egui::Event>) {
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let has_ctrl = events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Key { modifiers, .. } if modifiers.ctrl));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            modifiers: if has_ctrl { ctrl } else { Default::default() },
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |c| {
+            focus_filter(c, panels, None);
+            egui::CentralPanel::default().show(c, |ui| {
+                for d in [0u32, 1] {
+                    let st = panels.entry(d).or_default();
+                    filter_row(ui, Lang::En, st, egui::Id::new(("filter", d, "panel")));
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn ctrl_f_focuses_the_last_used_filter_and_escape_clears_it() {
+        let ctx = egui::Context::default();
+        let mut panels: HashMap<u32, PanelState> = HashMap::new();
+        let id = |d: u32| egui::Id::new(("filter", d, "panel"));
+        let focused = |ctx: &egui::Context, d: u32| ctx.memory(|m| m.has_focus(id(d)));
+        frame(&ctx, &mut panels, vec![]);
+        frame(&ctx, &mut panels, vec![]);
+        assert!(
+            !focused(&ctx, 0) && !focused(&ctx, 1),
+            "nothing focused yet"
+        );
+
+        // Disk 1's box was used last.
+        panels.get_mut(&1).unwrap().filter_touched = 7;
+        frame(&ctx, &mut panels, vec![]);
+        let ctrl_f = key(
+            egui::Key::F,
+            egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            },
+        );
+        frame(&ctx, &mut panels, vec![ctrl_f]);
+        frame(&ctx, &mut panels, vec![]);
+        assert!(focused(&ctx, 1), "Ctrl+F focuses the box last used");
+        assert!(!focused(&ctx, 0));
+
+        // Escape clears the text of the focused box only, and keeps focus there.
+        panels.get_mut(&0).unwrap().filter = "keep".into();
+        panels.get_mut(&1).unwrap().filter = "gone".into();
+        frame(
+            &ctx,
+            &mut panels,
+            vec![key(egui::Key::Escape, Default::default())],
+        );
+        assert_eq!(panels[&1].filter, "");
+        assert_eq!(panels[&0].filter, "keep");
+        assert!(focused(&ctx, 1));
+
+        // Escape with no focused filter box leaves every filter alone.
+        ctx.memory_mut(|m| m.stop_text_input());
+        ctx.memory_mut(|m| m.surrender_focus(id(1)));
+        panels.get_mut(&1).unwrap().filter = "stay".into();
+        frame(&ctx, &mut panels, vec![]);
+        frame(
+            &ctx,
+            &mut panels,
+            vec![key(egui::Key::Escape, Default::default())],
+        );
+        assert_eq!(panels[&1].filter, "stay");
     }
 }
