@@ -16,12 +16,14 @@ use crate::model::{
     nice_max, process_row_tsv, process_table_tsv, sort_files, sort_processes, FileCol, ProcCol,
     Sort,
 };
+use crate::profile_ui::{self, ProfileState};
 use crate::report_build::build_report;
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source, HISTORY_SECS};
 use diskwatch::render::human_bytes;
 use diskwatch_core::alert_log::{self, AlertLog};
 use diskwatch_core::clock::now_ms;
-use diskwatch_core::report::analyze;
+use diskwatch_core::profile::ProfileChoice;
+use diskwatch_core::report::{analyze_with, Finding, Thresholds};
 use diskwatch_core::watch::Alert;
 use eframe::egui::{
     self, Color32, RichText, Sense, Shape, Stroke, Ui, ViewportBuilder, ViewportId,
@@ -283,10 +285,23 @@ pub struct App {
     history: AlertHistory,
     /// The share the Findings group had before "Expand" (`Some` while expanded).
     findings_expanded: Option<f32>,
+    /// Threshold profile: the choice, the disk-type detection and what the watchdog runs with.
+    profile: ProfileState,
+}
+
+/// The local findings for the current snapshot under the given thresholds.
+fn findings_for(snap: &Snapshot, window: u64, thresholds: &Thresholds) -> Vec<Finding> {
+    analyze_with(&build_report(snap, window), thresholds)
 }
 
 impl App {
-    pub fn new(demo: bool, preset: Preset, detached: Vec<u32>, lang: Lang) -> Self {
+    pub fn new(
+        demo: bool,
+        preset: Preset,
+        detached: Vec<u32>,
+        lang: Lang,
+        profile: ProfileChoice,
+    ) -> Self {
         let source = Arc::new(Source::new(demo));
         let window = 5;
         let snap = source.snapshot(window);
@@ -314,7 +329,19 @@ impl App {
             },
             history: AlertHistory::default(),
             findings_expanded: None,
+            profile: ProfileState::new(profile, demo),
         }
+    }
+
+    /// Detect the disk types when the set of disks changed and hand the profile in force to the
+    /// watchdog when it changed (a choice by the user, or a new detection result).
+    fn sync_profile(&mut self) {
+        let disks = self.disk_ids();
+        self.profile.refresh(&disks, &diskwatch_pdh::detect_nvme);
+        if let Some(p) = self.profile.take_change() {
+            self.source.set_profile(p);
+        }
+        self.ai.thresholds = self.profile.thresholds();
     }
 
     fn disk_ids(&self) -> Vec<u32> {
@@ -338,6 +365,9 @@ struct Viewer<'a> {
     findings_expanded: bool,
     /// The Expand / Restore button was pressed.
     toggle_findings: &'a mut bool,
+    /// Thresholds of the local rules (the profile in force) and the Findings header line.
+    thresholds: &'a Thresholds,
+    profile_line: &'a str,
     ai: &'a mut AiState,
     bridge: &'a mut BridgeState,
     panels: &'a mut HashMap<u32, PanelState>,
@@ -388,10 +418,10 @@ impl TabViewer for Viewer<'_> {
         let w = window.max(1) as f64;
         let Some(d) = (match *tab {
             Pane::Findings => {
-                let findings = analyze(&build_report(self.snap, window));
+                let findings = findings_for(self.snap, window, self.thresholds);
                 let disks = &self.snap.disks;
                 // The buttons stay above the scrolled list, so they are always reachable.
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let size = if self.findings_expanded {
                         Text::RestorePane
                     } else {
@@ -413,6 +443,7 @@ impl TabViewer for Viewer<'_> {
                             disks,
                         ));
                     }
+                    ui.weak(self.profile_line);
                 });
                 ui.separator();
                 egui::ScrollArea::vertical()
@@ -558,6 +589,7 @@ impl eframe::App for App {
         let shown = std::mem::replace(&mut self.snap, placeholder_snapshot());
         self.snap = next_snapshot(self.paused, Some(shown), fresh);
         ctx.request_repaint_after(Duration::from_millis(500));
+        self.sync_profile();
         let view = alert_view(self.alerts_on, self.flash, &self.snap.alerts, &new_alerts);
         let alerts = view.visible;
         if self.log_on {
@@ -625,6 +657,11 @@ impl eframe::App for App {
         let mut clear_history = false;
         let ignored = self.source.ignored_processes();
         let mut toggle_findings = false;
+        // The selector in the top bar may have changed the choice this frame.
+        self.sync_profile();
+        let thresholds = self.profile.thresholds();
+        let profile_line =
+            profile_ui::findings_line(self.lang, self.profile.choice, self.profile.resolved());
         {
             let ended = if self.alerts_on {
                 self.history.ended()
@@ -640,6 +677,8 @@ impl eframe::App for App {
                 ignored: &ignored,
                 findings_expanded: self.findings_expanded.is_some(),
                 toggle_findings: &mut toggle_findings,
+                thresholds: &thresholds,
+                profile_line: &profile_line,
                 ai: &mut self.ai,
                 bridge: &mut self.bridge,
                 panels: &mut self.panels,
@@ -812,6 +851,7 @@ impl App {
                 })
                 .response
                 .on_hover_text(t(self.lang, Text::Language));
+            profile_ui::selector_ui(ui, self.lang, &mut self.profile);
             ui.separator();
             match &self.snap.etw {
                 EtwState::Running => {
@@ -1519,6 +1559,52 @@ fn graph(ui: &mut Ui, lang: Lang, disk: &DiskInfo, height: f32) {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// A snapshot with one disk whose average queue is `queue`.
+    fn snap_with_queue(queue: f64) -> Snapshot {
+        let mut snap = placeholder_snapshot();
+        snap.disks.push(DiskInfo {
+            disk: 0,
+            label: "C:".into(),
+            read_bps: 1.0,
+            write_bps: 1.0,
+            queue,
+            latency_ms: 1.0,
+            active_percent: Some(5.0),
+            space: Some((1 << 30, 1 << 31)),
+            history: Vec::new(),
+        });
+        snap
+    }
+
+    #[test]
+    fn findings_use_the_thresholds_of_the_chosen_profile() {
+        use diskwatch_core::profile::Profile;
+        use diskwatch_core::report::Severity;
+        let snap = snap_with_queue(7.0);
+        let standard = findings_for(&snap, 5, &Profile::Standard.thresholds());
+        assert!(
+            standard
+                .iter()
+                .any(|f| f.severity == Severity::Warning && f.title.contains("queue")),
+            "{standard:?}"
+        );
+        let nvme = findings_for(&snap, 5, &Profile::Nvme.thresholds());
+        assert!(!nvme.iter().any(|f| f.title.contains("queue")), "{nvme:?}");
+        // and the unchanged default path is exactly the Standard profile
+        assert_eq!(
+            standard,
+            analyze_with(&build_report(&snap, 5), &Thresholds::default())
+        );
+    }
+
+    #[test]
+    fn a_queue_above_the_nvme_levels_still_warns_on_nvme() {
+        use diskwatch_core::profile::Profile;
+        let snap = snap_with_queue(9.0);
+        let nvme = findings_for(&snap, 5, &Profile::Nvme.thresholds());
+        assert!(nvme.iter().any(|f| f.title.contains("queue")), "{nvme:?}");
+    }
 
     fn panes(kind: Preset, disks: &[u32]) -> Vec<Pane> {
         preset(kind, disks)

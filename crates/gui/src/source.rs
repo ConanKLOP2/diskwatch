@@ -3,6 +3,7 @@
 
 use diskwatch::live::{disk_labels, now_ms, Live};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::profile::Profile;
 use diskwatch_core::watch::{Alert, ProcessLabeler, WatchConfig, Watchdog};
 use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, SortBy};
 use diskwatch_etw::services::ServiceLabeler;
@@ -84,9 +85,14 @@ pub trait AlertEngine {
     fn ignored_processes(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Swap the thresholds at run time (fakes may leave it a no-op).
+    fn set_config(&mut self, _cfg: WatchConfig) {}
 }
 
 impl AlertEngine for Watchdog {
+    fn set_config(&mut self, cfg: WatchConfig) {
+        Watchdog::set_config(self, cfg);
+    }
     fn observe(
         &mut self,
         now_ms: u64,
@@ -270,6 +276,12 @@ pub fn demo_watch_config() -> WatchConfig {
     }
 }
 
+/// The watchdog thresholds to apply for `profile`, or `None` when they must stay as they are:
+/// the demo keeps its short, sensitive `demo_watch_config` whatever the profile.
+pub fn profile_watch_config(demo: bool, profile: Profile) -> Option<WatchConfig> {
+    (!demo).then(|| profile.watch_config())
+}
+
 /// The demo has no service control manager: it only knows the one demo service host.
 pub struct DemoLabeler;
 
@@ -374,6 +386,20 @@ impl Source {
     /// not disturb the UI's own alert state. `new_alerts` is always empty.
     pub fn snapshot_readonly(&self, window: u64) -> Snapshot {
         self.snapshot_inner(window, now_ms(), false)
+    }
+
+    /// Replace the watchdog thresholds; the collected history and the active alerts stay.
+    pub fn set_watch_config(&self, cfg: WatchConfig) {
+        if let Ok(mut wd) = self.watch.lock() {
+            wd.set_config(cfg);
+        }
+    }
+
+    /// Apply a threshold profile to the watchdog (not in demo mode, see `profile_watch_config`).
+    pub fn set_profile(&self, profile: Profile) {
+        if let Some(cfg) = profile_watch_config(matches!(self.mode, Mode::Demo(_)), profile) {
+            self.set_watch_config(cfg);
+        }
     }
 
     /// The active alerts right now, without consuming anything.
@@ -1260,6 +1286,8 @@ mod tests {
         unc_size: Option<Option<u64>>,
         local_size: Option<Option<u64>>,
         dismissed: Vec<(String, u64)>,
+        /// Every config the engine was given by `set_config`.
+        swapped: Vec<WatchConfig>,
         ignored: Vec<String>,
         alerts: Vec<Alert>,
         taken: usize,
@@ -1302,6 +1330,9 @@ mod tests {
         fn ignore_process(&mut self, image: &str) {
             self.seen.lock().unwrap().ignored.push(image.to_string());
         }
+        fn set_config(&mut self, cfg: WatchConfig) {
+            self.seen.lock().unwrap().swapped.push(cfg);
+        }
     }
 
     fn rec_source(probe: &str) -> (Source, Arc<Mutex<Seen>>) {
@@ -1336,6 +1367,75 @@ mod tests {
         let snap = src.snapshot_at(5, 10_000_000);
         assert_eq!(snap.alerts.len(), 1);
         assert_eq!(snap.new_alerts.len(), 1);
+    }
+
+    #[test]
+    fn set_watch_config_reaches_the_engine() {
+        let (src, seen) = rec_source(r"C:\nope");
+        assert!(seen.lock().unwrap().swapped.is_empty());
+        src.set_watch_config(Profile::Nvme.watch_config());
+        let s = seen.lock().unwrap();
+        assert_eq!(s.swapped.len(), 1);
+        assert_eq!(
+            s.swapped[0].sustained_warn_bps,
+            Profile::Nvme.watch_config().sustained_warn_bps
+        );
+    }
+
+    #[test]
+    fn a_demo_source_keeps_its_own_thresholds_whatever_the_profile() {
+        let (src, seen) = rec_source(r"C:\nope");
+        src.set_profile(Profile::Nvme);
+        src.set_profile(Profile::Standard);
+        assert!(seen.lock().unwrap().swapped.is_empty());
+    }
+
+    #[test]
+    fn profile_config_is_the_profile_outside_the_demo_and_nothing_inside_it() {
+        assert!(profile_watch_config(true, Profile::Nvme).is_none());
+        assert!(profile_watch_config(true, Profile::Standard).is_none());
+        let n = profile_watch_config(false, Profile::Nvme).expect("config");
+        assert_eq!(
+            n.sustained_warn_bps,
+            Profile::Nvme.watch_config().sustained_warn_bps
+        );
+        let s = profile_watch_config(false, Profile::Standard).expect("config");
+        assert_eq!(
+            s.sustained_warn_bps,
+            WatchConfig::default().sustained_warn_bps
+        );
+        assert_eq!(s.window_secs, WatchConfig::default().window_secs);
+    }
+
+    #[test]
+    fn a_real_watchdog_behind_the_trait_object_takes_the_swap() {
+        let mut wd = Watchdog::new(WatchConfig::default());
+        AlertEngine::set_config(&mut wd, Profile::Nvme.watch_config());
+        assert_eq!(
+            wd.config().sustained_warn_bps,
+            Profile::Nvme.watch_config().sustained_warn_bps
+        );
+        // the trait default is a no-op for fakes: it must not panic
+        struct Plain;
+        impl AlertEngine for Plain {
+            fn observe(
+                &mut self,
+                _: u64,
+                _: &Aggregator,
+                _: &dyn ProcessLabeler,
+                _: &dyn Fn(&str) -> Option<u64>,
+            ) {
+            }
+            fn alerts(&self) -> Vec<Alert> {
+                Vec::new()
+            }
+            fn take_new(&mut self) -> Vec<Alert> {
+                Vec::new()
+            }
+            fn dismiss(&mut self, _: &str, _: u64) {}
+            fn ignore_process(&mut self, _: &str) {}
+        }
+        Plain.set_config(WatchConfig::default());
     }
 
     #[test]

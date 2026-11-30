@@ -150,6 +150,35 @@ fn bad_arguments_fail_cleanly() {
 }
 
 #[test]
+fn invalid_profile_is_rejected_with_exit_code_2() {
+    for cmd in ["watch", "mcp"] {
+        let o = run(&[cmd, "--profile", "bogus"]);
+        assert_eq!(o.status.code(), Some(2), "{cmd}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("bogus"),
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn help_documents_the_profile_flag() {
+    for cmd in ["watch", "mcp"] {
+        let h = String::from_utf8_lossy(&run(&[cmd, "--help"]).stdout).to_string();
+        assert!(
+            h.contains("--profile"),
+            "{cmd}:
+{h}"
+        );
+        assert!(
+            h.contains("nvme") && h.contains("auto"),
+            "{cmd}:
+{h}"
+        );
+    }
+}
+
+#[test]
 fn disks_lists_at_least_one_physical_disk() {
     let o = run(&["disks"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));

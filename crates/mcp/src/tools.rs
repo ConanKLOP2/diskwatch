@@ -4,7 +4,7 @@ use crate::{ReportSource, RpcError, ServerOptions, MAX_TOOL_OUTPUT_BYTES};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
 use diskwatch_core::report::{
-    analyze, redact, DiskReport, PathDetail, Redaction, Report, Severity,
+    analyze_with, redact, DiskReport, PathDetail, Redaction, Report, Severity,
 };
 use diskwatch_core::watch::Alert;
 use serde_json::{json, Map, Value};
@@ -552,6 +552,7 @@ fn get_status(src: &dyn ReportSource, options: &ServerOptions) -> Value {
         json!({"full_paths_allowed": options.allow_full_paths,
                "process_names": options.process_names}),
     );
+    m.insert("profile".into(), json!(options.profile.name()));
     if !report.etw_available {
         m.insert("note".into(), json!(ETW_NOTE));
     }
@@ -708,7 +709,7 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
 fn find_anomalies(src: &dyn ReportSource, options: &ServerOptions, window: u64) -> Value {
     // Findings may quote process names, never paths.
     let (report, _) = redacted(src, options, window, PathDetail::None);
-    let findings: Vec<Value> = analyze(&report)
+    let findings: Vec<Value> = analyze_with(&report, &options.profile.thresholds())
         .iter()
         .map(|f| {
             json!({
@@ -725,6 +726,7 @@ fn find_anomalies(src: &dyn ReportSource, options: &ServerOptions, window: u64) 
         "window_secs".into(),
         json!(effective_window(&report, window)),
     );
+    m.insert("profile".into(), json!(options.profile.name()));
     m.insert("findings".into(), Value::Array(findings));
     finish(m, "findings", MAX_TOOL_OUTPUT_BYTES)
 }

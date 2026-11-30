@@ -209,6 +209,15 @@ impl Watchdog {
         &self.cfg
     }
 
+    /// Replace the thresholds while running (for example when the user picks another threshold
+    /// profile). The collected series stay: the next evaluation judges the same history with the
+    /// new numbers. Active alerts are not touched here; one that no longer qualifies clears
+    /// through the usual hysteresis, and a smaller window only shortens what is kept at the next
+    /// `observe`.
+    pub fn set_config(&mut self, cfg: WatchConfig) {
+        self.cfg = cfg;
+    }
+
     fn window(&self) -> u64 {
         self.cfg.window_secs.max(1)
     }
@@ -584,14 +593,15 @@ fn other_program(image: &str, file: Option<&str>) -> Option<String> {
 }
 
 fn suggestion(code: &str, image: &str, label: Option<&str>, file: Option<&str>) -> String {
-    // A service re-reading another program's file is almost always driven by that program
-    // calling the service again and again (seen live: camsvc re-reading warp-svc.exe stopped
-    // when the WARP service stopped). Restarting the service would not help.
+    // A service re-reading another program's executable is either that program calling the
+    // service again and again (seen live: camsvc re-reading warp-svc.exe stopped when the WARP
+    // service stopped) or the service inspecting a new or updated program (seen live:
+    // InventorySvc reading a freshly installed claude.exe). Restarting the service helps in
+    // neither case, so say what to look at and how to tell the two apart.
     if code == "repeated_read" {
         if let Some(base) = other_program(image, file) {
             return format!(
-                "{base} belongs to another program, which most likely keeps asking {image} for \
-                 something. Stop that program for a minute to confirm, then update or reinstall it."
+                "{base} is a program file read by {image}, not by itself. Often this is a                  one-off check after an install or update; if it keeps repeating for more than                  an hour, stop {base} for a minute: if the reads stop, update or reinstall it."
             );
         }
     }
@@ -1014,7 +1024,7 @@ mod tests {
         // The service only reads WARP's program file because WARP keeps calling it.
         let s = a.suggestion.as_deref().unwrap_or("");
         assert!(
-            s.starts_with("warp-svc.exe belongs to another program"),
+            s.starts_with("warp-svc.exe is a program file read by svchost.exe"),
             "{s}"
         );
     }
@@ -1307,7 +1317,7 @@ mod tests {
         let warp = r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe";
         let s = suggestion("repeated_read", "svchost.exe", Some("camsvc"), Some(warp));
         assert!(
-            s.starts_with("warp-svc.exe belongs to another program"),
+            s.starts_with("warp-svc.exe is a program file read by svchost.exe"),
             "{s}"
         );
         assert!(!s.contains("Restart-Service"), "{s}");
@@ -1750,6 +1760,92 @@ mod tests {
     fn no_labels_says_nothing() {
         assert_eq!(NoLabels.label(4, "svchost.exe"), None);
         assert_eq!(NoLabels.label(0, ""), None);
+    }
+
+    fn nvme_like_cfg60() -> WatchConfig {
+        WatchConfig {
+            window_secs: 60,
+            sustained_warn_bps: 20.0 * 1024.0 * 1024.0,
+            sustained_crit_bps: 100.0 * 1024.0 * 1024.0,
+            ..WatchConfig::default()
+        }
+    }
+
+    #[test]
+    fn set_config_replaces_the_thresholds_and_keeps_the_series() {
+        let mut r = Rig::new(cfg60());
+        r.run(60, &[wr(10, "a.exe", 3 * MIB)]);
+        assert_eq!(r.wd.alerts().len(), 1);
+        let (procs, observed) = (r.wd.procs.len(), r.wd.observed);
+        let total: Vec<u128> = r.wd.procs.values().map(|s| s.total).collect();
+        r.wd.set_config(nvme_like_cfg60());
+        assert_eq!(r.wd.config().sustained_warn_bps, 20.0 * 1024.0 * 1024.0);
+        assert_eq!(r.wd.procs.len(), procs);
+        assert_eq!(r.wd.observed, observed);
+        assert_eq!(
+            r.wd.procs.values().map(|s| s.total).collect::<Vec<_>>(),
+            total
+        );
+        assert_eq!(
+            r.wd.alerts().len(),
+            1,
+            "the alert is not dropped by the swap itself"
+        );
+    }
+
+    #[test]
+    fn a_rate_that_alerted_before_the_swap_does_not_newly_alert_after_it() {
+        let mut r = Rig::new(cfg60());
+        r.run(60, &[wr(10, "a.exe", 3 * MIB)]);
+        assert_eq!(r.wd.alerts().len(), 1);
+        r.wd.take_new();
+        r.wd.set_config(nvme_like_cfg60());
+        // A second process at the same rate: with the NVMe numbers it never alerts.
+        r.run(60, &[wr(10, "a.exe", 3 * MIB), wr(11, "b.exe", 3 * MIB)]);
+        assert!(
+            r.wd.alerts().iter().all(|a| a.process != "b.exe"),
+            "{:?}",
+            r.wd.alerts()
+        );
+        assert!(r.wd.take_new().is_empty());
+        // The old alert clears through the hysteresis (60 s below the clear level), not at once.
+        r.run(10, &[wr(10, "a.exe", 3 * MIB)]);
+        assert!(r.wd.alerts().is_empty(), "{:?}", r.wd.alerts());
+    }
+
+    #[test]
+    fn swapping_back_to_the_stricter_config_alerts_again() {
+        let mut r = Rig::new(nvme_like_cfg60());
+        r.run(60, &[wr(10, "a.exe", 3 * MIB)]);
+        assert!(r.wd.alerts().is_empty());
+        r.wd.set_config(cfg60());
+        // The collected minute is judged with the stricter numbers at the next tick.
+        r.tick(&[wr(10, "a.exe", 3 * MIB)]);
+        let a = r.wd.alerts();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].severity, Severity::Warning);
+        r.wd.set_config(nvme_like_cfg60());
+        r.wd.set_config(cfg60());
+        r.tick(&[wr(10, "a.exe", 3 * MIB)]);
+        assert_eq!(r.wd.alerts().len(), 1);
+    }
+
+    #[test]
+    fn set_config_survives_odd_values() {
+        let mut r = Rig::new(cfg60());
+        r.run(30, &[wr(10, "a.exe", 3 * MIB)]);
+        r.wd.set_config(WatchConfig {
+            window_secs: 0,
+            max_series: 0,
+            sustained_warn_bps: f64::NAN,
+            ..WatchConfig::default()
+        });
+        r.run(5, &[wr(10, "a.exe", 3 * MIB)]);
+        r.wd.set_config(WatchConfig {
+            window_secs: 10,
+            ..WatchConfig::default()
+        });
+        r.run(5, &[wr(10, "a.exe", 3 * MIB)]);
     }
 
     #[test]
