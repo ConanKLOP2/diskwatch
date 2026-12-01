@@ -161,6 +161,7 @@ pub enum Text {
     CopyAll,
     CopyAllHint,
     AlertTryShort,
+    AlertGroupTitle,
     AlertsEarlier,
     AlertStarted,
     AlertEnded,
@@ -182,7 +183,7 @@ pub enum Text {
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 129] = [
+    pub const ALL: [Text; 130] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -295,6 +296,7 @@ impl Text {
         Text::CopyAll,
         Text::CopyAllHint,
         Text::AlertTryShort,
+        Text::AlertGroupTitle,
         Text::AlertsEarlier,
         Text::AlertStarted,
         Text::AlertEnded,
@@ -466,6 +468,7 @@ fn en(k: Text) -> &'static str {
         CopyAll => "Copy all",
         CopyAllHint => "Copy every alert and finding as text, ready to paste into a message",
         AlertTryShort => "Try",
+        AlertGroupTitle => "{} keeps re-reading {} files",
         AlertsEarlier => "Earlier alerts",
         AlertStarted => "Started",
         AlertEnded => "Ended",
@@ -601,6 +604,7 @@ fn vi(k: Text) -> &'static str {
         CopyAll => "Sao chép tất cả",
         CopyAllHint => "Sao chép mọi cảnh báo và phát hiện dưới dạng văn bản, dán thẳng vào tin nhắn",
         AlertTryShort => "Có thể thử",
+        AlertGroupTitle => "{} đọc lại liên tục {} tệp",
         AlertsEarlier => "Cảnh báo trước đó",
         AlertStarted => "Bắt đầu",
         AlertEnded => "Kết thúc",
@@ -736,6 +740,7 @@ fn zh(k: Text) -> &'static str {
         CopyAll => "全部复制",
         CopyAllHint => "将所有警报和发现复制为文本，可直接粘贴到消息中",
         AlertTryShort => "可以尝试",
+        AlertGroupTitle => "{} 反复读取 {} 个文件",
         AlertsEarlier => "之前的警报",
         AlertStarted => "开始",
         AlertEnded => "结束",
@@ -873,6 +878,7 @@ fn ja(k: Text) -> &'static str {
         CopyAll => "すべてコピー",
         CopyAllHint => "すべてのアラートと検出結果をテキストとしてコピーし、メッセージにそのまま貼り付けられます",
         AlertTryShort => "試せること",
+        AlertGroupTitle => "{} が {} 個のファイルを繰り返し読み込んでいます",
         AlertsEarlier => "過去のアラート",
         AlertStarted => "開始",
         AlertEnded => "終了",

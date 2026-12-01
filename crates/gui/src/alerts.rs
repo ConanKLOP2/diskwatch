@@ -131,8 +131,179 @@ pub fn more_text(lang: Lang, n: usize) -> String {
 
 /// `for 7 min` (at least 1 minute) from the alert's first and last sighting.
 pub fn duration_text(lang: Lang, a: &Alert) -> String {
-    let mins = (a.last_seen_ms.saturating_sub(a.first_seen_ms) / 60_000).max(1);
+    span_text(lang, a.first_seen_ms, a.last_seen_ms)
+}
+
+fn span_text(lang: Lang, first_ms: u64, last_ms: u64) -> String {
+    let mins = (last_ms.saturating_sub(first_ms) / 60_000).max(1);
     t(lang, Text::AlertDuration).replace("{}", &mins.to_string())
+}
+
+/// `for 7 min` for a card of several alerts: from the earliest start to the latest sighting.
+fn group_duration_text(lang: Lang, members: &[&Alert]) -> String {
+    let first = members.iter().map(|a| a.first_seen_ms).min().unwrap_or(0);
+    let last = members.iter().map(|a| a.last_seen_ms).max().unwrap_or(0);
+    span_text(lang, first, last)
+}
+
+/// History entries of one process closer than this (by end time) share a card.
+pub const HISTORY_GROUP_GAP_MS: u64 = 60_000;
+
+/// `repeated_read` alerts of one process on one disk are shown as one card.
+fn group_key(a: &Alert) -> Option<(&str, u32, u32)> {
+    (a.code == "repeated_read").then_some((a.process.as_str(), a.pid, a.disk))
+}
+
+fn card_severity(members: &[&Alert]) -> Severity {
+    members
+        .iter()
+        .map(|a| a.severity)
+        .max()
+        .unwrap_or(Severity::Info)
+}
+
+fn card_first_seen(members: &[&Alert]) -> u64 {
+    members.iter().map(|a| a.first_seen_ms).min().unwrap_or(0)
+}
+
+/// Presentation only: the cards of the Alerts pane. `repeated_read` alerts that share
+/// (process, pid, disk) form one card with all their alerts (two or more); every other alert is
+/// a card of its own. Cards are ordered by highest severity, then earliest `first_seen_ms`,
+/// then key; the members of a card by the same rule. The alerts themselves are not changed.
+pub fn group_alerts(alerts: &[Alert]) -> Vec<Vec<&Alert>> {
+    let mut cards: Vec<Vec<&Alert>> = Vec::new();
+    for a in alerts {
+        let slot = group_key(a).and_then(|k| cards.iter().position(|c| group_key(c[0]) == Some(k)));
+        match slot {
+            Some(i) => cards[i].push(a),
+            None => cards.push(vec![a]),
+        }
+    }
+    let order = |a: &&Alert, b: &&Alert| {
+        b.severity
+            .cmp(&a.severity)
+            .then(a.first_seen_ms.cmp(&b.first_seen_ms))
+            .then_with(|| a.key.cmp(&b.key))
+    };
+    for c in &mut cards {
+        c.sort_by(order);
+    }
+    cards.sort_by(|a, b| {
+        card_severity(b)
+            .cmp(&card_severity(a))
+            .then(card_first_seen(a).cmp(&card_first_seen(b)))
+            .then_with(|| a[0].key.cmp(&b[0].key))
+    });
+    cards
+}
+
+/// Same grouping for finished alerts (given most recently ended first): entries of the same
+/// process, pid and disk whose end times are within 60 s of the previous member join one card.
+/// Cards keep the order in which their first entry appears.
+pub fn group_history<'a>(ended: &[&'a HistoryEntry]) -> Vec<Vec<&'a HistoryEntry>> {
+    let end = |e: &HistoryEntry| e.ended_ms.unwrap_or(e.started_ms);
+    let mut cards: Vec<Vec<&'a HistoryEntry>> = Vec::new();
+    for &e in ended {
+        let slot = group_key(&e.alert).and_then(|k| {
+            cards.iter().position(|c| {
+                let last = c[c.len() - 1];
+                group_key(&last.alert) == Some(k)
+                    && end(last).abs_diff(end(e)) <= HISTORY_GROUP_GAP_MS
+            })
+        });
+        match slot {
+            Some(i) => cards[i].push(e),
+            None => cards.push(vec![e]),
+        }
+    }
+    cards
+}
+
+/// The advice of a group's alerts, each distinct text once, in member order.
+pub fn group_suggestions<'a>(members: &[&'a Alert]) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    for a in members {
+        if let Some(s) = a
+            .suggestion
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// `svchost.exe keeps re-reading 3 files`.
+pub fn group_title(lang: Lang, members: &[&Alert]) -> String {
+    let who_text = members.first().map(|a| who(a)).unwrap_or_default();
+    // Fill the placeholders in one pass so a "{}" inside the process name is never replaced.
+    let count = members.len().to_string();
+    let mut parts = t(lang, Text::AlertGroupTitle).split("{}");
+    let mut out = parts.next().unwrap_or("").to_string();
+    for (i, rest) in parts.enumerate() {
+        out.push_str(if i == 0 { &who_text } else { &count });
+        out.push_str(rest);
+    }
+    out
+}
+
+/// One line per file of a group: `name: 256.0 MiB in the last minute (...)`, taken from the
+/// alert's own detail.
+pub fn file_line(a: &Alert) -> String {
+    let path = a.file.as_deref().unwrap_or("");
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let rest = (!path.is_empty())
+        .then(|| {
+            let marker = format!("read {path} ");
+            a.detail
+                .find(&marker)
+                .map(|i| a.detail[i + marker.len()..].trim())
+        })
+        .flatten()
+        .unwrap_or_else(|| a.detail.lines().next().unwrap_or("").trim());
+    if name.is_empty() {
+        rest.to_string()
+    } else {
+        format!("{name}: {rest}")
+    }
+}
+
+/// A card of several alerts as plain text; a card of one is `alert_text`.
+pub fn alert_group_text(lang: Lang, members: &[&Alert], disks: &[DiskInfo]) -> String {
+    let [first, rest @ ..] = members else {
+        return String::new();
+    };
+    if rest.is_empty() {
+        return alert_text(lang, first, disks);
+    }
+    let mut s = format!(
+        "[{}] {} ({})\n",
+        t(lang, severity_text(card_severity(members))),
+        group_title(lang, members),
+        group_duration_text(lang, members)
+    );
+    s.push_str(&format!(
+        "  {}: {} (PID {})\n",
+        t(lang, Text::ColProcess),
+        who(first),
+        first.pid
+    ));
+    s.push_str(&format!(
+        "  {}: {}\n",
+        t(lang, Text::ColDisk),
+        disk_name(lang, Some(first.disk), disks)
+    ));
+    for a in members {
+        s.push_str(&format!("  - {}\n", file_line(a)));
+    }
+    for sug in group_suggestions(members) {
+        s.push_str(&format!("  {}: {sug}\n", t(lang, Text::AlertTryShort)));
+    }
+    s
 }
 
 fn tag(ui: &mut Ui, lang: Lang, s: Severity) {
@@ -218,25 +389,27 @@ pub fn copy_all_text(
     disks: &[DiskInfo],
 ) -> String {
     let mut s = String::new();
-    if !alerts.is_empty() {
+    let cards = group_alerts(alerts);
+    if !cards.is_empty() {
         s.push_str(&format!(
             "== {} ({}) ==\n",
             t(lang, Text::AlertsSection),
-            alerts.len()
+            cards.len()
         ));
-        for a in alerts {
-            s.push_str(&alert_text(lang, a, disks));
+        for c in &cards {
+            s.push_str(&alert_group_text(lang, c, disks));
             s.push('\n');
         }
     }
-    if !ended.is_empty() {
+    let earlier = group_history(ended);
+    if !earlier.is_empty() {
         s.push_str(&format!(
             "== {} ({}) ==\n",
             t(lang, Text::AlertsEarlier),
-            ended.len()
+            earlier.len()
         ));
-        for e in ended {
-            s.push_str(&history_text(lang, e, disks));
+        for c in &earlier {
+            s.push_str(&history_group_text(lang, c, disks));
             s.push('\n');
         }
     }
@@ -279,6 +452,52 @@ pub fn history_text(lang: Lang, e: &HistoryEntry, disks: &[DiskInfo]) -> String 
     s
 }
 
+/// A card of finished alerts as text: one entry is `history_text`; several are the grouped
+/// form with the earliest start and the latest end.
+pub fn history_group_text(lang: Lang, members: &[&HistoryEntry], disks: &[DiskInfo]) -> String {
+    let [first, rest @ ..] = members else {
+        return String::new();
+    };
+    if rest.is_empty() {
+        return history_text(lang, first, disks);
+    }
+    let alerts = history_alerts(members);
+    let refs: Vec<&Alert> = alerts.iter().collect();
+    let mut s = alert_group_text(lang, &refs, disks);
+    s.push_str(&format!(
+        "  {}: {}\n  {}: {}\n",
+        t(lang, Text::AlertStarted),
+        local_time(history_start(members)),
+        t(lang, Text::AlertEnded),
+        local_time(history_end(members))
+    ));
+    s
+}
+
+/// The alerts of finished entries, each carrying its peak severity.
+fn history_alerts(members: &[&HistoryEntry]) -> Vec<Alert> {
+    members
+        .iter()
+        .map(|e| {
+            let mut a = e.alert.clone();
+            a.severity = e.peak;
+            a
+        })
+        .collect()
+}
+
+fn history_start(members: &[&HistoryEntry]) -> u64 {
+    members.iter().map(|e| e.started_ms).min().unwrap_or(0)
+}
+
+fn history_end(members: &[&HistoryEntry]) -> u64 {
+    members
+        .iter()
+        .map(|e| e.ended_ms.unwrap_or(e.started_ms))
+        .max()
+        .unwrap_or(0)
+}
+
 /// "Earlier alerts": the finished ones, most recent first, folded by default to their header.
 /// Returns true when "Clear history" was pressed.
 pub fn history_section_ui(
@@ -291,17 +510,28 @@ pub fn history_section_ui(
         return false;
     }
     let mut clear = false;
+    let cards = group_history(ended);
     ui.horizontal(|ui| {
         ui.heading(t(lang, Text::AlertsEarlier));
-        ui.label(RichText::new(ended.len().to_string()).weak().heading());
+        ui.label(RichText::new(cards.len().to_string()).weak().heading());
         if ui.small_button(t(lang, Text::ClearHistory)).clicked() {
             clear = true;
         }
     });
     ui.add_space(4.0);
-    for (i, e) in ended.iter().enumerate() {
+    for (i, members) in cards.iter().enumerate() {
+        let e = members[0];
+        let alerts = history_alerts(members);
+        let refs: Vec<&Alert> = alerts.iter().collect();
+        let grouped = members.len() > 1;
+        let peak = card_severity(&refs);
+        let title = if grouped {
+            group_title(lang, &refs)
+        } else {
+            e.alert.title.clone()
+        };
         ui.push_id(("earlier", i, &e.alert.key, e.started_ms), |ui| {
-            card(ui, e.peak, |ui| {
+            card(ui, peak, |ui| {
                 let id = ui.make_persistent_id("open");
                 egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
@@ -309,12 +539,12 @@ pub fn history_section_ui(
                     false,
                 )
                 .show_header(ui, |ui| {
-                    tag(ui, lang, e.peak);
-                    ui.label(RichText::new(&e.alert.title).strong());
+                    tag(ui, lang, peak);
+                    ui.label(RichText::new(&title).strong());
                     ui.weak(format!(
                         "{} → {}",
-                        local_time(e.started_ms),
-                        e.ended_ms.map(local_time).unwrap_or_default()
+                        local_time(history_start(members)),
+                        local_time(history_end(members))
                     ));
                 })
                 .body(|ui| {
@@ -330,10 +560,14 @@ pub fn history_section_ui(
                         disk_name(lang, Some(a.disk), disks),
                     );
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(&a.detail).size(14.0)).wrap());
+                    if grouped {
+                        files_ui(ui, &refs);
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(&a.detail).size(14.0)).wrap());
+                    }
                     ui.add_space(6.0);
                     if ui.button(t(lang, Text::AlertCopy)).clicked() {
-                        ui.ctx().copy_text(history_text(lang, e, disks));
+                        ui.ctx().copy_text(history_group_text(lang, members, disks));
                     }
                 });
             });
@@ -391,6 +625,85 @@ fn field(ui: &mut Ui, label: &str, value: impl Into<egui::WidgetText>) {
     });
 }
 
+/// The files of a grouped card, one line each.
+fn files_ui(ui: &mut Ui, members: &[&Alert]) {
+    for a in members {
+        ui.add(egui::Label::new(RichText::new(format!("•  {}", file_line(a))).size(14.0)).wrap());
+    }
+}
+
+/// One card for several `repeated_read` alerts of one process. Dismiss applies to every alert
+/// in it, Ignore to the process.
+fn group_card_ui(
+    ui: &mut Ui,
+    lang: Lang,
+    members: &[&Alert],
+    disks: &[DiskInfo],
+    out: &mut Vec<AlertAction>,
+) {
+    let first = members[0];
+    ui.push_id(("alert-group", &first.key), |ui| {
+        card(ui, card_severity(members), |ui| {
+            let id = ui.make_persistent_id("open");
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
+                .show_header(ui, |ui| {
+                    tag(ui, lang, card_severity(members));
+                    ui.label(
+                        RichText::new(group_title(lang, members))
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.weak(group_duration_text(lang, members));
+                })
+                .body(|ui| {
+                    field(
+                        ui,
+                        t(lang, Text::ColProcess),
+                        RichText::new(format!("{}  ·  PID {}", who(first), first.pid)).strong(),
+                    );
+                    field(
+                        ui,
+                        t(lang, Text::ColDisk),
+                        disk_name(lang, Some(first.disk), disks),
+                    );
+                    ui.add_space(4.0);
+                    files_ui(ui, members);
+                    let advice = group_suggestions(members);
+                    if !advice.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(t(lang, Text::AlertTry)).weak().small());
+                        for sug in advice {
+                            egui::Frame::new()
+                                .fill(ui.visuals().extreme_bg_color)
+                                .corner_radius(4)
+                                .inner_margin(egui::Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(egui::Label::new(RichText::new(sug).monospace()).wrap());
+                                });
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(t(lang, Text::AlertCopy)).clicked() {
+                            ui.ctx().copy_text(alert_group_text(lang, members, disks));
+                        }
+                        if ui.button(t(lang, Text::AlertDismiss)).clicked() {
+                            out.extend(members.iter().map(|a| AlertAction::Dismiss(a.key.clone())));
+                        }
+                        if ui
+                            .button(t(lang, Text::AlertIgnore))
+                            .on_hover_text(t(lang, Text::AlertIgnoreHint))
+                            .clicked()
+                        {
+                            out.push(AlertAction::Ignore(first.process.clone()));
+                        }
+                    });
+                });
+        });
+    });
+}
+
 /// The "Alerts" section of the Findings pane: one collapsible card per alert, no height limit
 /// (the pane scrolls). Draws nothing when `alerts` is empty.
 pub fn alerts_section_ui(
@@ -403,12 +716,18 @@ pub fn alerts_section_ui(
     if alerts.is_empty() {
         return;
     }
+    let cards = group_alerts(alerts);
     ui.horizontal(|ui| {
         ui.heading(t(lang, Text::AlertsSection));
-        ui.label(RichText::new(alerts.len().to_string()).weak().heading());
+        ui.label(RichText::new(cards.len().to_string()).weak().heading());
     });
     ui.add_space(4.0);
-    for a in alerts {
+    for members in &cards {
+        if members.len() > 1 {
+            group_card_ui(ui, lang, members, disks, out);
+            continue;
+        }
+        let a = members[0];
         ui.push_id(("alert", &a.key), |ui| {
             card(ui, a.severity, |ui| {
                 let id = ui.make_persistent_id("open");
@@ -861,6 +1180,204 @@ mod tests {
             egui::CentralPanel::default().show(c, |ui| acts = banner_ui(ui, Lang::En, &b));
         });
         assert!(acts.is_empty());
+    }
+
+    fn rr(file: &str, pid: u32, sev: Severity, first: u64) -> Alert {
+        let path = format!("C:\\Data\\{file}");
+        let mut a = alert(
+            &format!("repeated_read:0:p.exe:{path}"),
+            sev,
+            first,
+            first + 5,
+        );
+        a.code = "repeated_read";
+        a.process = "p.exe".to_string();
+        a.pid = pid;
+        a.label = None;
+        a.detail = format!("p.exe (pid {pid}) read {path} 256.0 MiB in the last minute.");
+        a.file = Some(path);
+        a
+    }
+
+    fn entry(a: Alert, started: u64, ended: u64) -> HistoryEntry {
+        HistoryEntry {
+            peak: a.severity,
+            alert: a,
+            started_ms: started,
+            ended_ms: Some(ended),
+        }
+    }
+
+    #[test]
+    fn repeated_reads_of_one_process_form_one_card_other_alerts_stay_alone() {
+        let v = vec![
+            rr("b.dat", 7, Severity::Warning, 200),
+            alert("sus", Severity::Warning, 0, 5),
+            rr("a.dat", 7, Severity::Critical, 300),
+            rr("other.dat", 8, Severity::Warning, 100),
+            rr("c.dat", 7, Severity::Warning, 100),
+        ];
+        let cards = group_alerts(&v);
+        let shape: Vec<Vec<&str>> = cards
+            .iter()
+            .map(|c| {
+                c.iter()
+                    .map(|a| a.file.as_deref().unwrap_or(&a.key))
+                    .collect()
+            })
+            .collect();
+        // the group is Critical (highest member) so it comes first; members: severity desc,
+        // then first_seen; then Warning cards by first_seen (sus 0, other 100)
+        assert_eq!(
+            shape,
+            [
+                vec!["C:\\Data\\a.dat", "C:\\Data\\c.dat", "C:\\Data\\b.dat"],
+                vec!["sus"],
+                vec!["C:\\Data\\other.dat"],
+            ]
+        );
+        assert!(group_alerts(&[]).is_empty());
+        // a lone repeated_read keeps its own card
+        assert_eq!(group_alerts(&v[..1]).len(), 1);
+        // same process and pid on another disk is another card
+        let mut other_disk = rr("d.dat", 7, Severity::Warning, 1);
+        other_disk.disk = 1;
+        let two = [rr("e.dat", 7, Severity::Warning, 1), other_disk];
+        assert_eq!(group_alerts(&two).len(), 2);
+    }
+
+    #[test]
+    fn group_title_and_file_lines() {
+        let v = vec![
+            rr("a.dat", 7, Severity::Warning, 0),
+            rr("b.dat", 7, Severity::Warning, 1),
+        ];
+        let cards = group_alerts(&v);
+        assert_eq!(
+            group_title(Lang::En, &cards[0]),
+            "p.exe keeps re-reading 2 files"
+        );
+        for lang in Lang::ALL {
+            let s = group_title(lang, &cards[0]);
+            assert!(
+                s.contains("p.exe") && s.contains('2') && !s.contains("{}"),
+                "{s}"
+            );
+        }
+        assert_eq!(file_line(&v[0]), "a.dat: 256.0 MiB in the last minute.");
+        let mut odd = v[0].clone();
+        odd.file = None;
+        odd.detail = "free text\nmore".to_string();
+        assert_eq!(file_line(&odd), "free text");
+    }
+
+    #[test]
+    fn copy_all_shows_a_group_as_one_block() {
+        let v = vec![
+            rr("a.dat", 7, Severity::Warning, 0),
+            rr("b.dat", 7, Severity::Critical, 1),
+        ];
+        let s = copy_all_text(Lang::En, &v, &[], &[], &[]);
+        assert!(s.contains("== Alerts (1) =="), "{s}");
+        let want = [
+            "[Critical] p.exe keeps re-reading 2 files (for 1 min)",
+            "  Process: p.exe (PID 7)",
+            "  Disk: Disk 0",
+            "  - b.dat: 256.0 MiB in the last minute.",
+            "  - a.dat: 256.0 MiB in the last minute.",
+        ];
+        let got: Vec<&str> = s.lines().skip(1).take(5).collect();
+        assert_eq!(got, want, "{s}");
+        // the (identical) advice is listed once, not once per file
+        assert_eq!(s.matches("  Try: sc stop camsvc").count(), 1, "{s}");
+        // one alert only: unchanged single form
+        let one = copy_all_text(Lang::En, &v[..1], &[], &[], &[]);
+        assert!(one.contains("[Warning] title "), "{one}");
+    }
+
+    #[test]
+    fn history_groups_same_process_within_a_minute() {
+        let e1 = entry(rr("a.dat", 7, Severity::Warning, 0), 0, 100_000);
+        let e2 = entry(rr("b.dat", 7, Severity::Critical, 0), 0, 70_000);
+        let e3 = entry(rr("c.dat", 7, Severity::Warning, 0), 0, 5_000);
+        let e4 = entry(rr("z.dat", 9, Severity::Warning, 0), 0, 60_000);
+        let mut e5 = entry(alert("sus", Severity::Warning, 0, 1), 0, 65_000);
+        e5.alert.process = "p.exe".to_string();
+        e5.alert.pid = 7;
+        // most recently ended first
+        let all = [&e1, &e5, &e2, &e4, &e3];
+        let cards = group_history(&all);
+        let keys: Vec<Vec<&str>> = cards
+            .iter()
+            .map(|c| c.iter().map(|e| e.alert.key.as_str()).collect())
+            .collect();
+        // e1+e2 (30 s apart) group; e5 is not a repeated_read; e4 is another pid;
+        // e3 ended 65 s after e2: separate card
+        assert_eq!(cards.len(), 4, "{keys:?}");
+        assert_eq!(cards[0].len(), 2);
+        assert!(cards[1..].iter().all(|c| c.len() == 1));
+
+        let s = copy_all_text(Lang::En, &[], &[&e1, &e2], &[], &[]);
+        assert!(s.contains("== Earlier alerts (1) =="), "{s}");
+        assert!(
+            s.contains("[Critical] p.exe keeps re-reading 2 files"),
+            "{s}"
+        );
+        assert!(
+            s.contains("  - a.dat: ") && s.contains("  - b.dat: "),
+            "{s}"
+        );
+        assert!(s.contains("  Started: ") && s.contains("  Ended: "), "{s}");
+        // a single entry keeps the old text
+        let one = history_group_text(Lang::En, &[&e3], &[]);
+        assert_eq!(one, history_text(Lang::En, &e3, &[]));
+    }
+
+    #[test]
+    fn group_title_keeps_braces_in_a_process_name() {
+        let mut a = rr("a.dat", 7, Severity::Warning, 0);
+        a.process = "x{}y.exe".to_string();
+        let b = a.clone();
+        assert_eq!(
+            group_title(Lang::En, &[&a, &b]),
+            "x{}y.exe keeps re-reading 2 files"
+        );
+    }
+
+    #[test]
+    fn group_suggestions_are_distinct_and_in_order() {
+        let mut a = rr("a.dat", 7, Severity::Warning, 0);
+        let mut b = rr("b.dat", 7, Severity::Warning, 1);
+        let mut c = rr("c.dat", 7, Severity::Warning, 2);
+        a.suggestion = Some("one".into());
+        b.suggestion = Some(" two ".into());
+        c.suggestion = Some("one".into());
+        assert_eq!(group_suggestions(&[&a, &b, &c]), ["one", "two"]);
+        c.suggestion = None;
+        assert_eq!(group_suggestions(&[&c]), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn group_buttons_dismiss_every_alert_and_ignore_the_process() {
+        let v = vec![
+            rr("a.dat", 7, Severity::Warning, 0),
+            rr("b.dat", 7, Severity::Warning, 1),
+        ];
+        let draw = |c: &egui::Context| {
+            let mut out = Vec::new();
+            egui::CentralPanel::default().show(c, |ui| {
+                alerts_section_ui(ui, Lang::En, &v, &[], &mut out);
+            });
+            out
+        };
+        let dismissed = click_nth("Dismiss", 0, draw);
+        assert_eq!(dismissed.len(), 2, "{dismissed:?}");
+        assert!(dismissed.contains(&AlertAction::Dismiss(v[0].key.clone())));
+        assert!(dismissed.contains(&AlertAction::Dismiss(v[1].key.clone())));
+        assert_eq!(
+            click_nth("Ignore process", 0, draw),
+            [AlertAction::Ignore("p.exe".to_string())]
+        );
     }
 
     #[test]
