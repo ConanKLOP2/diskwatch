@@ -20,9 +20,10 @@ pub const CLEAR_SECS: u32 = 60;
 pub const CLEAR_FRACTION: f64 = 0.7;
 /// `repeated_read` becomes Critical at this multiple of `repeat_read_bytes`.
 pub const CRITICAL_READ_MULTIPLE: u64 = 4;
-/// A file series over `repeat_read_bytes` whose size is unknown waits this many evaluated ticks
-/// (seconds) for the caller to resolve the size (the GUI does it asynchronously) before it is
-/// judged without one. During the wait it neither raises nor clears anything.
+/// A file series over `repeat_read_bytes` whose size is unknown is judged without a size on its
+/// `SIZE_GRACE_SECS`-th consecutive evaluated tick (seconds); the ticks before that (this
+/// minus one) give the caller time to resolve the size (the GUI does it asynchronously) and
+/// neither raise nor clear anything.
 pub const SIZE_GRACE_SECS: u32 = 3;
 /// When the size stays unknown after the grace period (file deleted, access denied), only a read
 /// of at least this multiple of `repeat_read_bytes` raises `repeated_read`.
