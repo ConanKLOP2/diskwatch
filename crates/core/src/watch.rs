@@ -569,6 +569,12 @@ impl Watchdog {
         self.pending.remove(key);
     }
 
+    /// Take back `dismiss`: the alert may show again at once (it is not announced as new a
+    /// second time). Unknown or not snoozed keys are ignored.
+    pub fn undismiss(&mut self, key: &str) {
+        self.snoozed.remove(key);
+    }
+
     /// Never alert about this process image name again (case-insensitive), e.g. a backup tool
     /// the user knows is heavy. Kept in memory only.
     pub fn ignore_process(&mut self, image: &str) {
@@ -1329,6 +1335,21 @@ mod tests {
         assert!(r.wd.alerts().is_empty(), "still snoozed");
         r.run(3, &[wr(10, "a.exe", 5 * MIB)]);
         assert_eq!(r.wd.alerts().len(), 1, "snooze expired");
+    }
+
+    #[test]
+    fn undismiss_shows_the_alert_again_without_announcing_it_twice() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.run(60, &[wr(10, "a.exe", 5 * MIB)]);
+        let key = r.wd.alerts()[0].key.clone();
+        r.wd.dismiss(&key, r.now());
+        assert!(r.wd.alerts().is_empty());
+        r.wd.undismiss("nope");
+        assert!(r.wd.alerts().is_empty(), "unknown key changes nothing");
+        r.wd.undismiss(&key);
+        assert_eq!(r.wd.alerts().len(), 1);
+        assert!(r.wd.take_new().is_empty(), "not a new alert");
+        assert_eq!(r.wd.config().snooze_secs, 3600);
     }
 
     #[test]

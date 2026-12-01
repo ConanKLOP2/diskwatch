@@ -3,9 +3,13 @@
 
 use crate::ai_panel::AiState;
 use crate::alert_history::{AlertHistory, HistoryEntry};
+use crate::alert_ux::{
+    copied_visible, copy_full, copy_redacted, undo_for, undo_strip_ui, CopyHeader, Freeze, Undo,
+    COPIED_MS,
+};
 use crate::alerts::{
-    alert_view, alerts_section_ui, apply_alert_actions, banner_model, banner_ui, copy_all_text,
-    history_section_ui, ignored_section_ui, AlertAction,
+    alert_view, alerts_section_ui, apply_alert_actions, banner_model, banner_ui,
+    history_section_ui, ignored_section_ui, visible_history, AlertAction, AlertSink,
 };
 use crate::bridge_panel::{bridge_ui, real_start, BridgeState, BridgeStatus};
 use crate::buildline::build_line;
@@ -27,7 +31,7 @@ use diskwatch::render::human_bytes;
 use diskwatch_core::alert_log::{self, AlertLog};
 use diskwatch_core::clock::now_ms;
 use diskwatch_core::profile::ProfileChoice;
-use diskwatch_core::report::{analyze_with, Finding, Thresholds};
+use diskwatch_core::report::{analyze_redacted_with, analyze_with, Finding, Redaction, Thresholds};
 use diskwatch_core::watch::Alert;
 use eframe::egui::{
     self, Color32, RichText, Sense, Shape, Stroke, Ui, ViewportBuilder, ViewportId,
@@ -289,6 +293,14 @@ pub struct App {
     alert_log: Option<AlertLog>,
     /// Warning/Critical alerts that went away, kept in memory (bounded) so they stay visible.
     history: AlertHistory,
+    /// The strip that follows a Dismiss or Ignore for a few seconds, with its Undo.
+    undo: Option<Undo>,
+    /// While the display is frozen: since when and how many new alerts arrived.
+    freeze: Option<Freeze>,
+    /// "Copied" is shown next to the copy buttons until this time (Unix ms).
+    copied_until: Option<u64>,
+    /// When the shown snapshot was taken (Unix ms; stays put while the display is frozen).
+    snap_ms: u64,
     /// The share the Findings group had before "Expand" (`Some` while expanded).
     findings_expanded: Option<f32>,
     /// One graph scale for every disk (default off: each graph scales to its own data).
@@ -337,6 +349,10 @@ impl App {
                 alert_log::default_path().map(|p| AlertLog::new(p, false))
             },
             history: AlertHistory::default(),
+            undo: None,
+            freeze: None,
+            copied_until: None,
+            snap_ms: now_ms(),
             findings_expanded: None,
             same_scale: false,
             profile: ProfileState::new(profile, demo),
@@ -371,6 +387,17 @@ struct Viewer<'a> {
     clear_history: &'a mut bool,
     /// Process images the user ignored (sorted), each with "Watch again".
     ignored: &'a [String],
+    /// How long Dismiss hides an alert (the watchdog's snooze), for the button wording.
+    snooze_secs: u64,
+    /// "Show alerts" is off: the lists are empty on purpose.
+    alerts_hidden: bool,
+    /// Where the alert log is while logging is on.
+    log_path: Option<&'a str>,
+    /// Build text and capture time for the header of a copy.
+    build_full: &'a str,
+    captured_ms: u64,
+    /// "Copied" is shown until this time.
+    copied_until: &'a mut Option<u64>,
     /// The Findings group is expanded; the button then offers "Restore size".
     findings_expanded: bool,
     /// The Expand / Restore button was pressed.
@@ -445,18 +472,48 @@ impl TabViewer for Viewer<'_> {
                     if ui.button(t(lang, size)).clicked() {
                         *self.toggle_findings = true;
                     }
+                    let header = CopyHeader {
+                        build_full: self.build_full,
+                        profile_line: self.profile_line,
+                        captured_ms: self.captured_ms,
+                    };
                     if ui
                         .button(t(lang, Text::CopyAll))
                         .on_hover_text(t(lang, Text::CopyAllHint))
                         .clicked()
                     {
-                        ui.ctx().copy_text(copy_all_text(
+                        ui.ctx().copy_text(copy_full(
                             lang,
+                            &header,
                             self.alerts,
                             self.history,
                             &findings,
                             disks,
                         ));
+                        *self.copied_until = Some(now_ms().saturating_add(COPIED_MS));
+                    }
+                    if ui
+                        .button(t(lang, Text::CopyNoPaths))
+                        .on_hover_text(t(lang, Text::CopyNoPathsHint))
+                        .clicked()
+                    {
+                        let safe = analyze_redacted_with(
+                            &build_report(self.snap, window),
+                            Redaction::default(),
+                            self.thresholds,
+                        );
+                        ui.ctx().copy_text(copy_redacted(
+                            lang,
+                            &header,
+                            self.alerts,
+                            self.history,
+                            &safe,
+                            disks,
+                        ));
+                        *self.copied_until = Some(now_ms().saturating_add(COPIED_MS));
+                    }
+                    if copied_visible(*self.copied_until, now_ms()) {
+                        ui.colored_label(Color32::from_rgb(60, 200, 90), t(lang, Text::Copied));
                     }
                     ui.weak(self.profile_line);
                 });
@@ -465,8 +522,24 @@ impl TabViewer for Viewer<'_> {
                     .id_salt(("pane-scroll", "findings"))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        alerts_section_ui(ui, lang, self.alerts, disks, self.alert_actions);
-                        if history_section_ui(ui, lang, self.history, disks) {
+                        if self.alerts_hidden {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(t(lang, Text::AlertsHiddenNote)).weak(),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(6.0);
+                        }
+                        alerts_section_ui(
+                            ui,
+                            lang,
+                            self.alerts,
+                            disks,
+                            self.snooze_secs,
+                            self.alert_actions,
+                        );
+                        if history_section_ui(ui, lang, self.history, disks, self.log_path) {
                             *self.clear_history = true;
                         }
                         ignored_section_ui(ui, lang, self.ignored, self.alert_actions);
@@ -600,12 +673,21 @@ impl eframe::App for App {
         // are consumed once; while paused only the tables and graphs stay frozen.
         let fresh = self.source.snapshot(self.window);
         let new_alerts = fresh.new_alerts.clone();
-        // From the fresh data, not the shown one: a pause must not end or hide an alert.
-        if self.alerts_on {
-            self.history.update(&fresh.alerts, now_ms());
+        // From the fresh data, not the shown one: a frozen display must not end or hide an alert,
+        // and "Show alerts" off only hides the lists, so the history keeps recording.
+        self.history.update(&fresh.alerts, now_ms());
+        if let Some(f) = &mut self.freeze {
+            f.note_new(new_alerts.len());
         }
         let shown = std::mem::replace(&mut self.snap, placeholder_snapshot());
         self.snap = next_snapshot(self.paused, Some(shown), fresh);
+        if !self.paused {
+            self.snap_ms = now_ms();
+        }
+        if self.undo.as_ref().is_some_and(|u| u.expired(now_ms())) {
+            self.undo = None;
+        }
+        let snooze_secs = self.source.snooze_secs();
         ctx.request_repaint_after(Duration::from_millis(500));
         self.sync_profile();
         let view = alert_view(self.alerts_on, self.flash, &self.snap.alerts, &new_alerts);
@@ -645,9 +727,22 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ui, ctx));
         if let Some(b) = banner_model(&alerts) {
             egui::TopBottomPanel::top("alert_banner").show(ctx, |ui| {
-                alert_actions.extend(banner_ui(ui, self.lang, &b));
+                alert_actions.extend(banner_ui(ui, self.lang, &b, snooze_secs));
             });
         }
+        let mut undo_pressed = false;
+        if let Some(u) = &self.undo {
+            egui::TopBottomPanel::top("alert_undo").show(ctx, |ui| {
+                undo_pressed = undo_strip_ui(ui, self.lang, u);
+            });
+        }
+        let bline = build_line(
+            self.lang,
+            &self.build,
+            diskwatch_core::buildinfo::started_ms(),
+            now_ms(),
+            diskwatch::localtime::offset_secs,
+        );
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if matches!(self.snap.etw, EtwState::Demo) {
@@ -666,13 +761,7 @@ impl eframe::App for App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Which build is this (D48): the rightmost, short and weak; hover shows
                     // the details, a click copies them.
-                    let b = build_line(
-                        self.lang,
-                        &self.build,
-                        diskwatch_core::buildinfo::started_ms(),
-                        now_ms(),
-                        diskwatch::localtime::offset_secs,
-                    );
+                    let b = &bline;
                     let r = ui
                         .add(
                             egui::Label::new(egui::RichText::new(&b.short).weak())
@@ -685,7 +774,7 @@ impl eframe::App for App {
                             t(self.lang, Text::BuildCopyHint)
                         ));
                     if r.clicked() {
-                        ctx.copy_text(b.full);
+                        ctx.copy_text(b.full.clone());
                     }
                     ui.separator();
                     let hint = t(self.lang, Text::DragHint);
@@ -710,11 +799,12 @@ impl eframe::App for App {
         let profile_line =
             profile_ui::findings_line(self.lang, self.profile.choice, self.profile.resolved());
         {
-            let ended = if self.alerts_on {
-                self.history.ended()
-            } else {
-                Vec::new()
-            };
+            let ended = visible_history(self.alerts_on, &self.history);
+            let log_path: Option<String> = self
+                .alert_log
+                .as_ref()
+                .filter(|_| self.log_on)
+                .map(|l| l.path().to_string_lossy().into_owned());
             let mut viewer = Viewer {
                 snap: &self.snap,
                 alerts: &alerts,
@@ -722,6 +812,12 @@ impl eframe::App for App {
                 history: &ended,
                 clear_history: &mut clear_history,
                 ignored: &ignored,
+                snooze_secs,
+                alerts_hidden: !self.alerts_on,
+                log_path: log_path.as_deref(),
+                build_full: &bline.full,
+                captured_ms: self.snap_ms,
+                copied_until: &mut self.copied_until,
                 findings_expanded: self.findings_expanded.is_some(),
                 toggle_findings: &mut toggle_findings,
                 thresholds: &thresholds,
@@ -759,15 +855,31 @@ impl eframe::App for App {
         if restart && relaunch_as_admin() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        let source = &self.source;
-        let show_details = apply_alert_actions(
+        if undo_pressed {
+            if let Some(u) = self.undo.take() {
+                alert_actions.extend(u.undo_actions());
+            }
+        } else if let Some(u) = undo_for(&alert_actions, &alerts, snooze_secs, now_ms()) {
+            self.undo = Some(u);
+        }
+        let fx = apply_alert_actions(
             alert_actions,
-            &mut |key| source.dismiss_alert(key),
-            &mut |image| source.ignore_process(image),
-            &mut |image| source.unignore_process(image),
+            &mut WatchSink {
+                source: &self.source,
+                history: &mut self.history,
+            },
         );
-        if show_details {
+        if fx.details {
             focus_or_add(&mut self.dock, Pane::Findings);
+        }
+        if let Some((disk, process)) = fx.show_on_disk {
+            show_on_disk(
+                &mut self.dock,
+                &mut self.panels,
+                &self.detached,
+                disk,
+                &process,
+            );
         }
         for (surface, node, pane) in added {
             // These two panes keep state under a fixed id: open each only once.
@@ -901,9 +1013,16 @@ impl App {
                 };
                 if ui
                     .selectable_label(self.paused, t(self.lang, pause_text))
+                    .on_hover_text(t(self.lang, Text::FreezeHint))
                     .clicked()
                 {
                     self.paused = !self.paused;
+                    self.freeze = self.paused.then(|| Freeze::new(self.snap_ms));
+                }
+                if let Some(f) = &self.freeze {
+                    ui.label(
+                        egui::RichText::new(f.text(self.lang)).color(ui.visuals().warn_fg_color),
+                    );
                 }
             }
             2 => {
@@ -919,7 +1038,8 @@ impl App {
                 }
             }
             3 => {
-                ui.checkbox(&mut self.alerts_on, t(self.lang, Text::AlertsSwitch));
+                ui.checkbox(&mut self.alerts_on, t(self.lang, Text::AlertsSwitch))
+                    .on_hover_text(t(self.lang, Text::AlertsSwitchHint));
                 ui.add_enabled(
                     self.alerts_on,
                     egui::Checkbox::new(&mut self.flash, t(self.lang, Text::FlashTaskbar)),
@@ -1099,6 +1219,54 @@ fn focus_filter(ctx: &egui::Context, panels: &HashMap<u32, PanelState>, only: Op
             ctx.memory_mut(|m| m.request_focus(id));
         }
     }
+}
+
+/// The alert buttons' effects: the watchdog, and the history so it can say why an alert ended.
+struct WatchSink<'a> {
+    source: &'a Source,
+    history: &'a mut AlertHistory,
+}
+
+impl AlertSink for WatchSink<'_> {
+    fn dismiss(&mut self, key: &str) {
+        self.history.note_dismissed(key);
+        self.source.dismiss_alert(key);
+    }
+    fn undismiss(&mut self, key: &str) {
+        self.history.undo_dismissed(key);
+        self.source.undismiss_alert(key);
+    }
+    fn ignore(&mut self, image: &str) {
+        self.history.note_ignored(image);
+        self.source.ignore_process(image);
+    }
+    fn unignore(&mut self, image: &str) {
+        self.source.unignore_process(image);
+    }
+}
+
+/// "Show on disk": filter that disk's tables to the process name and bring its panel forward
+/// (the disk panel, else its processes table, else a new disk panel; a disk in a window of its
+/// own just gets the filter). Returns the pane that was focused.
+fn show_on_disk(
+    dock: &mut DockState<Pane>,
+    panels: &mut HashMap<u32, PanelState>,
+    detached: &[u32],
+    disk: u32,
+    process: &str,
+) -> Option<Pane> {
+    panels.entry(disk).or_default().filter = process.to_string();
+    for pane in [Pane::Disk(disk), Pane::Processes(disk)] {
+        if dock.find_tab(&pane).is_some() {
+            focus_or_add(dock, pane);
+            return Some(pane);
+        }
+    }
+    if detached.contains(&disk) {
+        return None;
+    }
+    focus_or_add(dock, Pane::Disk(disk));
+    Some(Pane::Disk(disk))
 }
 
 /// A pane body that scrolls (both ways) when it is taller or wider than the pane.
@@ -2173,6 +2341,52 @@ mod tests {
         let mut lone = DockState::new(vec![Pane::Storage, Pane::Findings]);
         assert_eq!(set_tab_share(&mut lone, &Pane::Findings, 0.75), None);
         assert_eq!(set_tab_share(&mut lone, &Pane::Ai, 0.75), None);
+    }
+
+    #[test]
+    fn show_on_disk_filters_the_disk_and_focuses_its_panel() {
+        let mut dock = preset(Preset::Tabs, &[0, 1]);
+        let mut panels: HashMap<u32, PanelState> = HashMap::new();
+        panels.entry(0).or_default().filter = "old".into();
+        let shown = show_on_disk(&mut dock, &mut panels, &[], 1, "svchost.exe");
+        assert_eq!(shown, Some(Pane::Disk(1)));
+        assert_eq!(panels[&1].filter, "svchost.exe");
+        assert_eq!(panels[&0].filter, "old", "another disk is left alone");
+        assert_eq!(
+            dock.find_active_focused().map(|(_, p)| *p),
+            Some(Pane::Disk(1))
+        );
+        // asking again never opens a second tab
+        show_on_disk(&mut dock, &mut panels, &[], 1, "other.exe");
+        assert_eq!(panels[&1].filter, "other.exe");
+        let n = dock
+            .iter_all_tabs()
+            .filter(|(_, p)| **p == Pane::Disk(1))
+            .count();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn show_on_disk_adds_the_panel_when_closed_and_skips_a_detached_disk() {
+        let mut dock = DockState::new(vec![Pane::Findings]);
+        let mut panels: HashMap<u32, PanelState> = HashMap::new();
+        assert_eq!(
+            show_on_disk(&mut dock, &mut panels, &[], 2, "a.exe"),
+            Some(Pane::Disk(2))
+        );
+        assert!(dock.find_tab(&Pane::Disk(2)).is_some());
+        // only its processes table is open: that one is focused, nothing is added
+        let mut dock = DockState::new(vec![Pane::Findings, Pane::Processes(3)]);
+        assert_eq!(
+            show_on_disk(&mut dock, &mut panels, &[], 3, "a.exe"),
+            Some(Pane::Processes(3))
+        );
+        assert!(dock.find_tab(&Pane::Disk(3)).is_none());
+        // a disk in a window of its own: the filter is set, the dock is not touched
+        let mut dock = DockState::new(vec![Pane::Findings]);
+        assert_eq!(show_on_disk(&mut dock, &mut panels, &[4], 4, "b.exe"), None);
+        assert_eq!(panels[&4].filter, "b.exe");
+        assert!(dock.find_tab(&Pane::Disk(4)).is_none());
     }
 
     #[test]

@@ -91,6 +91,12 @@ pub trait AlertEngine {
     fn alerts(&self) -> Vec<Alert>;
     fn take_new(&mut self) -> Vec<Alert>;
     fn dismiss(&mut self, key: &str, now_ms: u64);
+    /// Undo `dismiss` (fakes may leave it a no-op).
+    fn undismiss(&mut self, _key: &str) {}
+    /// How long a dismissed alert stays hidden, in seconds.
+    fn snooze_secs(&self) -> u64 {
+        WatchConfig::default().snooze_secs
+    }
     fn ignore_process(&mut self, image: &str);
     /// Undo `ignore_process` (fakes may leave it a no-op).
     fn unignore_process(&mut self, _image: &str) {}
@@ -133,6 +139,12 @@ impl AlertEngine for Watchdog {
     }
     fn dismiss(&mut self, key: &str, now_ms: u64) {
         Watchdog::dismiss(self, key, now_ms);
+    }
+    fn undismiss(&mut self, key: &str) {
+        Watchdog::undismiss(self, key);
+    }
+    fn snooze_secs(&self) -> u64 {
+        self.config().snooze_secs
     }
     fn ignore_process(&mut self, image: &str) {
         Watchdog::ignore_process(self, image);
@@ -582,6 +594,21 @@ impl Source {
         if let Ok(mut wd) = self.watch.lock() {
             wd.dismiss(key, now_ms());
         }
+    }
+
+    /// Take back a dismissal: the alert shows again.
+    pub fn undismiss_alert(&self, key: &str) {
+        if let Ok(mut wd) = self.watch.lock() {
+            wd.undismiss(key);
+        }
+    }
+
+    /// How long a dismissed alert stays hidden (the watchdog's configured snooze, seconds).
+    pub fn snooze_secs(&self) -> u64 {
+        self.watch
+            .lock()
+            .map(|wd| wd.snooze_secs())
+            .unwrap_or_else(|_| WatchConfig::default().snooze_secs)
     }
 
     /// Never alert about this process image again (memory only).

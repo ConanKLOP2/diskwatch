@@ -5,6 +5,7 @@ use diskwatch_core::profile::ProfileChoice;
 
 mod ai_panel;
 mod alert_history;
+mod alert_ux;
 mod alerts;
 mod app;
 mod bridge_panel;

@@ -2,11 +2,12 @@
 //! Findings pane. Alert titles and details come from `diskwatch_core::watch` in English only;
 //! the surrounding UI text is translated. Suggestions are shown as text and never executed.
 
-use crate::alert_history::{local_time, HistoryEntry};
+use crate::alert_history::{local_time, AlertHistory, EndReason, HistoryEntry};
+use crate::alert_ux::duration_words;
 use crate::findings::{disk_name, severity_color, severity_text};
 use crate::i18n::{t, Lang, Text};
 use crate::source::DiskInfo;
-use diskwatch_core::cache::CacheClass;
+use diskwatch_core::cache::{CacheClass, CacheEvidence};
 use diskwatch_core::fmt::human_bytes;
 use diskwatch_core::report::{Finding, Severity};
 use diskwatch_core::watch::Alert;
@@ -23,6 +24,27 @@ pub enum AlertAction {
     Ignore(String),
     /// Watch this process image again (`Watchdog::unignore_process`).
     Unignore(String),
+    /// Take back a dismissal (`Watchdog::undismiss`); sent by the undo strip.
+    Undismiss(String),
+    /// Focus this disk's panel and filter its tables to the process name.
+    ShowOnDisk { disk: u32, process: String },
+}
+
+/// Where the alert buttons send their effects: the watchdog, behind the app.
+pub trait AlertSink {
+    fn dismiss(&mut self, key: &str);
+    fn undismiss(&mut self, key: &str);
+    fn ignore(&mut self, image: &str);
+    fn unignore(&mut self, image: &str);
+}
+
+/// What `apply_alert_actions` leaves for the app to do with the windows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ActionEffects {
+    /// Show the Findings pane.
+    pub details: bool,
+    /// Focus this disk and filter its tables to the process (the last request wins).
+    pub show_on_disk: Option<(u32, String)>,
 }
 
 /// Most severe first, then the one that has lasted longest, then by key (stable order).
@@ -68,25 +90,21 @@ pub fn alert_view(enabled: bool, flash: bool, alerts: &[Alert], new_alerts: &[Al
     }
 }
 
-/// Carry out what the user pressed: `Dismiss` calls `dismiss(key)`, `Ignore` calls
-/// `ignore(image)`, `Unignore` calls `unignore(image)`. Returns true when the Findings pane
-/// should be shown.
-pub fn apply_alert_actions(
-    actions: Vec<AlertAction>,
-    dismiss: &mut dyn FnMut(&str),
-    ignore: &mut dyn FnMut(&str),
-    unignore: &mut dyn FnMut(&str),
-) -> bool {
-    let mut details = false;
+/// Carry out what the user pressed: dismissals and ignores go to the sink, window effects are
+/// returned.
+pub fn apply_alert_actions(actions: Vec<AlertAction>, sink: &mut dyn AlertSink) -> ActionEffects {
+    let mut fx = ActionEffects::default();
     for a in actions {
         match a {
-            AlertAction::ShowDetails => details = true,
-            AlertAction::Dismiss(key) => dismiss(&key),
-            AlertAction::Ignore(image) => ignore(&image),
-            AlertAction::Unignore(image) => unignore(&image),
+            AlertAction::ShowDetails => fx.details = true,
+            AlertAction::Dismiss(key) => sink.dismiss(&key),
+            AlertAction::Undismiss(key) => sink.undismiss(&key),
+            AlertAction::Ignore(image) => sink.ignore(&image),
+            AlertAction::Unignore(image) => sink.unignore(&image),
+            AlertAction::ShowOnDisk { disk, process } => fx.show_on_disk = Some((disk, process)),
         }
     }
-    details
+    fx
 }
 
 /// `svchost.exe (camsvc)` when the labeler knew the hosted services, else the image name.
@@ -108,6 +126,8 @@ pub struct Banner {
     pub summary: String,
     /// Number of further active alerts.
     pub more: usize,
+    /// The cache evidence of the top alert (D49), shown next to its title.
+    pub cache: Option<CacheEvidence>,
 }
 
 /// `None` when there is nothing to show.
@@ -123,6 +143,7 @@ pub fn banner_model(alerts: &[Alert]) -> Option<Banner> {
         title: top.title.clone(),
         summary: format!("{}: {first_line}", who(top)),
         more: v.len().saturating_sub(1),
+        cache: top.cache_served,
     })
 }
 
@@ -241,7 +262,7 @@ pub fn group_suggestions<'a>(members: &[&'a Alert]) -> Vec<&'a str> {
 
 /// Fill the `{}` placeholders of `template` in order, in one pass (so a `{}` inside a value is
 /// never replaced).
-fn fill(template: &str, values: &[&str]) -> String {
+pub(crate) fn fill(template: &str, values: &[&str]) -> String {
     let mut parts = template.split("{}");
     let mut out = parts.next().unwrap_or("").to_string();
     for (i, rest) in parts.enumerate() {
@@ -251,11 +272,9 @@ fn fill(template: &str, values: &[&str]) -> String {
     out
 }
 
-/// The cache flag of an alert as one line (D49): where the reads probably came from, with the
-/// numbers. `None` when unknown. Extra information only; nothing else depends on it.
-pub fn cache_text(lang: Lang, a: &Alert) -> Option<String> {
-    let c = a.cache_served.as_ref()?;
-    Some(match c.class {
+/// The cache evidence as one line (D49): where the reads probably came from, with the numbers.
+pub fn evidence_text(lang: Lang, c: &CacheEvidence) -> String {
+    match c.class {
         CacheClass::MostlyCache => fill(
             t(lang, Text::CacheMostly),
             &[
@@ -264,7 +283,54 @@ pub fn cache_text(lang: Lang, a: &Alert) -> Option<String> {
             ],
         ),
         CacheClass::DiskBacked => t(lang, Text::CacheDisk).to_string(),
-    })
+    }
+}
+
+/// The cache flag of an alert as one line. `None` when unknown. Extra information only;
+/// nothing else depends on it.
+pub fn cache_text(lang: Lang, a: &Alert) -> Option<String> {
+    a.cache_served.as_ref().map(|c| evidence_text(lang, c))
+}
+
+/// The short form of the evidence for a header or the banner.
+pub fn evidence_badge(lang: Lang, c: &CacheEvidence) -> &'static str {
+    match c.class {
+        CacheClass::MostlyCache => t(lang, Text::CacheBadgeMostly),
+        CacheClass::DiskBacked => t(lang, Text::CacheBadgeDisk),
+    }
+}
+
+/// The badge of a card of several alerts: "may have been read from the disk" as soon as one
+/// member may have been (never softer than the worst member); "mostly served from the cache"
+/// only when every member is known to be; nothing when that cannot be said for the whole card
+/// (the lines under each file still say it per file).
+pub fn group_cache_badge(lang: Lang, members: &[&Alert]) -> Option<(CacheClass, &'static str)> {
+    let classes: Vec<Option<CacheClass>> = members
+        .iter()
+        .map(|a| a.cache_served.as_ref().map(|c| c.class))
+        .collect();
+    if classes.contains(&Some(CacheClass::DiskBacked)) {
+        Some((CacheClass::DiskBacked, t(lang, Text::CacheBadgeDisk)))
+    } else if !classes.is_empty() && classes.iter().all(|c| *c == Some(CacheClass::MostlyCache)) {
+        Some((CacheClass::MostlyCache, t(lang, Text::CacheBadgeMostly)))
+    } else {
+        None
+    }
+}
+
+/// The badge of one alert with its class (for the colour).
+pub fn cache_badge(lang: Lang, a: &Alert) -> Option<(CacheClass, &'static str)> {
+    group_cache_badge(lang, &[a])
+}
+
+/// The cache badge in a header: small, coloured by what it says, the full line on hover.
+fn badge_ui(ui: &mut Ui, class: CacheClass, text: &str, full: &str) {
+    let color = match class {
+        CacheClass::MostlyCache => Color32::from_rgb(120, 170, 230),
+        CacheClass::DiskBacked => severity_color(Severity::Warning),
+    };
+    ui.label(RichText::new(text).small().italics().color(color))
+        .on_hover_text(full);
 }
 
 /// `svchost.exe keeps re-reading 3 files`.
@@ -348,8 +414,58 @@ fn tag(ui: &mut Ui, lang: Lang, s: Severity) {
     );
 }
 
+/// `Hide for 1 h`: what Dismiss does, with the real snooze time.
+pub fn dismiss_label(lang: Lang, snooze_secs: u64) -> String {
+    fill(
+        t(lang, Text::AlertDismiss),
+        &[&duration_words(lang, snooze_secs)],
+    )
+}
+
+/// The tooltip of the dismiss button: scope and duration, and how many alerts a card covers.
+pub fn dismiss_hint(lang: Lang, snooze_secs: u64, count: usize) -> String {
+    let mut s = fill(
+        t(lang, Text::AlertDismissHint),
+        &[&duration_words(lang, snooze_secs)],
+    );
+    if count > 1 {
+        s.push('\n');
+        s.push_str(&fill(t(lang, Text::AlertAffects), &[&count.to_string()]));
+    }
+    s
+}
+
+/// `Ignore svchost.exe`.
+pub fn ignore_label(lang: Lang, process: &str) -> String {
+    fill(t(lang, Text::AlertIgnore), &[process])
+}
+
+pub fn ignore_hint(lang: Lang, process: &str) -> String {
+    fill(t(lang, Text::AlertIgnoreHint), &[process])
+}
+
+/// The dismiss button of a banner or card; true when pressed. `count` is the number of alerts
+/// it hides (more than one on a grouped card).
+fn dismiss_button(ui: &mut Ui, lang: Lang, snooze_secs: u64, count: usize) -> bool {
+    ui.button(dismiss_label(lang, snooze_secs))
+        .on_hover_text(dismiss_hint(lang, snooze_secs, count))
+        .clicked()
+}
+
+fn ignore_button(ui: &mut Ui, lang: Lang, process: &str) -> bool {
+    ui.button(ignore_label(lang, process))
+        .on_hover_text(ignore_hint(lang, process))
+        .clicked()
+}
+
+fn show_on_disk_button(ui: &mut Ui, lang: Lang, a: &Alert) -> bool {
+    ui.button(t(lang, Text::ShowOnDisk))
+        .on_hover_text(fill(t(lang, Text::ShowOnDiskHint), &[&a.process]))
+        .clicked()
+}
+
 /// The banner. Returns what the user pressed.
-pub fn banner_ui(ui: &mut Ui, lang: Lang, b: &Banner) -> Vec<AlertAction> {
+pub fn banner_ui(ui: &mut Ui, lang: Lang, b: &Banner, snooze_secs: u64) -> Vec<AlertAction> {
     let mut out = Vec::new();
     egui::Frame::new()
         .fill(severity_color(b.severity).gamma_multiply(0.22))
@@ -359,20 +475,24 @@ pub fn banner_ui(ui: &mut Ui, lang: Lang, b: &Banner) -> Vec<AlertAction> {
                 tag(ui, lang, b.severity);
                 ui.label(RichText::new(&b.title).strong());
                 ui.label(&b.summary);
+                if let Some(c) = &b.cache {
+                    badge_ui(
+                        ui,
+                        c.class,
+                        evidence_badge(lang, c),
+                        &evidence_text(lang, c),
+                    );
+                }
                 if b.more > 0 {
                     ui.weak(more_text(lang, b.more));
                 }
                 if ui.button(t(lang, Text::AlertDetails)).clicked() {
                     out.push(AlertAction::ShowDetails);
                 }
-                if ui.button(t(lang, Text::AlertDismiss)).clicked() {
+                if dismiss_button(ui, lang, snooze_secs, 1) {
                     out.push(AlertAction::Dismiss(b.key.clone()));
                 }
-                if ui
-                    .button(t(lang, Text::AlertIgnore))
-                    .on_hover_text(t(lang, Text::AlertIgnoreHint))
-                    .clicked()
-                {
+                if ignore_button(ui, lang, &b.process) {
                     out.push(AlertAction::Ignore(b.process.clone()));
                 }
             });
@@ -473,17 +593,42 @@ pub fn copy_all_text(
     s.trim_end().to_string() + "\n"
 }
 
-/// A finished alert as text: the alert itself plus when it started and ended.
+fn end_reason_key(r: EndReason) -> Text {
+    match r {
+        EndReason::Cleared => Text::EndCleared,
+        EndReason::Dismissed => Text::EndDismissed,
+        EndReason::Ignored => Text::EndIgnored,
+    }
+}
+
+/// Why a card of finished alerts ended: each distinct reason once, in member order
+/// (`cleared by itself, dismissed`). An entry without a recorded reason counts as cleared.
+pub fn reason_text(lang: Lang, members: &[&HistoryEntry]) -> String {
+    let mut seen: Vec<EndReason> = Vec::new();
+    for e in members {
+        let r = e.reason.unwrap_or(EndReason::Cleared);
+        if !seen.contains(&r) {
+            seen.push(r);
+        }
+    }
+    seen.iter()
+        .map(|r| t(lang, end_reason_key(*r)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A finished alert as text: the alert itself plus when it started and ended and why.
 pub fn history_text(lang: Lang, e: &HistoryEntry, disks: &[DiskInfo]) -> String {
     let mut a = e.alert.clone();
     a.severity = e.peak;
     let mut s = alert_text(lang, &a, disks);
     s.push_str(&format!(
-        "  {}: {}\n  {}: {}\n",
+        "  {}: {}\n  {}: {} ({})\n",
         t(lang, Text::AlertStarted),
         local_time(e.started_ms),
         t(lang, Text::AlertEnded),
-        e.ended_ms.map(local_time).unwrap_or_default()
+        e.ended_ms.map(local_time).unwrap_or_default(),
+        reason_text(lang, &[e])
     ));
     s
 }
@@ -501,11 +646,12 @@ pub fn history_group_text(lang: Lang, members: &[&HistoryEntry], disks: &[DiskIn
     let refs: Vec<&Alert> = alerts.iter().collect();
     let mut s = alert_group_text(lang, &refs, disks);
     s.push_str(&format!(
-        "  {}: {}\n  {}: {}\n",
+        "  {}: {}\n  {}: {} ({})\n",
         t(lang, Text::AlertStarted),
         local_time(history_start(members)),
         t(lang, Text::AlertEnded),
-        local_time(history_end(members))
+        local_time(history_end(members)),
+        reason_text(lang, members)
     ));
     s
 }
@@ -534,13 +680,16 @@ fn history_end(members: &[&HistoryEntry]) -> u64 {
         .unwrap_or(0)
 }
 
-/// "Earlier alerts": the finished ones, most recent first, folded by default to their header.
-/// Returns true when "Clear history" was pressed.
+/// "Ended alerts, this session": the finished ones, most recent first, folded by default to
+/// their header, with why each ended. In memory only; `log_path` is where the alert log on
+/// disk is while logging is on (`None` = nothing is written). Returns true when the clear
+/// button was pressed.
 pub fn history_section_ui(
     ui: &mut Ui,
     lang: Lang,
     ended: &[&HistoryEntry],
     disks: &[DiskInfo],
+    log_path: Option<&str>,
 ) -> bool {
     if ended.is_empty() {
         return false;
@@ -550,10 +699,23 @@ pub fn history_section_ui(
     ui.horizontal(|ui| {
         ui.heading(t(lang, Text::AlertsEarlier));
         ui.label(RichText::new(cards.len().to_string()).weak().heading());
-        if ui.small_button(t(lang, Text::ClearHistory)).clicked() {
+        if ui
+            .small_button(t(lang, Text::ClearHistory))
+            .on_hover_text(t(lang, Text::ClearHistoryHint))
+            .clicked()
+        {
             clear = true;
         }
     });
+    ui.add(
+        egui::Label::new(
+            RichText::new(t(lang, Text::AlertsMemoryHint))
+                .weak()
+                .small(),
+        )
+        .wrap(),
+    );
+    ui.add(egui::Label::new(RichText::new(log_line(lang, log_path)).weak().small()).wrap());
     ui.add_space(4.0);
     for (i, members) in cards.iter().enumerate() {
         let e = members[0];
@@ -578,10 +740,16 @@ pub fn history_section_ui(
                     tag(ui, lang, peak);
                     ui.label(RichText::new(&title).strong());
                     ui.weak(format!(
-                        "{} → {}",
+                        "{} → {}  ·  {}",
                         local_time(history_start(members)),
-                        local_time(history_end(members))
+                        local_time(history_end(members)),
+                        reason_text(lang, members)
                     ));
+                    if let Some((class, text)) = group_cache_badge(lang, &refs) {
+                        let full: Vec<String> =
+                            refs.iter().filter_map(|a| cache_text(lang, a)).collect();
+                        badge_ui(ui, class, text, &full.join("\n"));
+                    }
                 })
                 .body(|ui| {
                     let a = &e.alert;
@@ -614,6 +782,24 @@ pub fn history_section_ui(
     }
     ui.add_space(8.0);
     clear
+}
+
+/// Where the alert log is, or that there is none.
+pub fn log_line(lang: Lang, log_path: Option<&str>) -> String {
+    match log_path {
+        Some(p) => fill(t(lang, Text::AlertsLogAt), &[p]),
+        None => t(lang, Text::AlertsLogNone).to_string(),
+    }
+}
+
+/// The finished alerts the user may see: none while the "Show alerts" switch is off (they are
+/// still recorded, so switching it on shows them).
+pub fn visible_history(enabled: bool, h: &AlertHistory) -> Vec<&HistoryEntry> {
+    if enabled {
+        h.ended()
+    } else {
+        Vec::new()
+    }
 }
 
 /// "Ignored processes": each ignored image with a button that watches it again. Draws nothing
@@ -686,6 +872,7 @@ fn group_card_ui(
     lang: Lang,
     members: &[&Alert],
     disks: &[DiskInfo],
+    snooze_secs: u64,
     out: &mut Vec<AlertAction>,
 ) {
     let first = members[0];
@@ -701,6 +888,11 @@ fn group_card_ui(
                             .size(15.0),
                     );
                     ui.weak(group_duration_text(lang, members));
+                    if let Some((class, text)) = group_cache_badge(lang, members) {
+                        let full: Vec<String> =
+                            members.iter().filter_map(|a| cache_text(lang, a)).collect();
+                        badge_ui(ui, class, text, &full.join("\n"));
+                    }
                 })
                 .body(|ui| {
                     field(
@@ -735,14 +927,16 @@ fn group_card_ui(
                         if ui.button(t(lang, Text::AlertCopy)).clicked() {
                             ui.ctx().copy_text(alert_group_text(lang, members, disks));
                         }
-                        if ui.button(t(lang, Text::AlertDismiss)).clicked() {
+                        if show_on_disk_button(ui, lang, first) {
+                            out.push(AlertAction::ShowOnDisk {
+                                disk: first.disk,
+                                process: first.process.clone(),
+                            });
+                        }
+                        if dismiss_button(ui, lang, snooze_secs, members.len()) {
                             out.extend(members.iter().map(|a| AlertAction::Dismiss(a.key.clone())));
                         }
-                        if ui
-                            .button(t(lang, Text::AlertIgnore))
-                            .on_hover_text(t(lang, Text::AlertIgnoreHint))
-                            .clicked()
-                        {
+                        if ignore_button(ui, lang, &first.process) {
                             out.push(AlertAction::Ignore(first.process.clone()));
                         }
                     });
@@ -758,6 +952,7 @@ pub fn alerts_section_ui(
     lang: Lang,
     alerts: &[Alert],
     disks: &[DiskInfo],
+    snooze_secs: u64,
     out: &mut Vec<AlertAction>,
 ) {
     if alerts.is_empty() {
@@ -771,7 +966,7 @@ pub fn alerts_section_ui(
     ui.add_space(4.0);
     for members in &cards {
         if members.len() > 1 {
-            group_card_ui(ui, lang, members, disks, out);
+            group_card_ui(ui, lang, members, disks, snooze_secs, out);
             continue;
         }
         let a = members[0];
@@ -787,6 +982,11 @@ pub fn alerts_section_ui(
                     tag(ui, lang, a.severity);
                     ui.label(RichText::new(&a.title).strong().size(15.0));
                     ui.weak(duration_text(lang, a));
+                    if let (Some((class, text)), Some(full)) =
+                        (cache_badge(lang, a), cache_text(lang, a))
+                    {
+                        badge_ui(ui, class, text, &full);
+                    }
                 })
                 .body(|ui| {
                     field(
@@ -821,14 +1021,16 @@ pub fn alerts_section_ui(
                         if ui.button(t(lang, Text::AlertCopy)).clicked() {
                             ui.ctx().copy_text(alert_text(lang, a, disks));
                         }
-                        if ui.button(t(lang, Text::AlertDismiss)).clicked() {
+                        if show_on_disk_button(ui, lang, a) {
+                            out.push(AlertAction::ShowOnDisk {
+                                disk: a.disk,
+                                process: a.process.clone(),
+                            });
+                        }
+                        if dismiss_button(ui, lang, snooze_secs, 1) {
                             out.push(AlertAction::Dismiss(a.key.clone()));
                         }
-                        if ui
-                            .button(t(lang, Text::AlertIgnore))
-                            .on_hover_text(t(lang, Text::AlertIgnoreHint))
-                            .clicked()
-                        {
+                        if ignore_button(ui, lang, &a.process) {
                             out.push(AlertAction::Ignore(a.process.clone()));
                         }
                     });
@@ -1120,15 +1322,15 @@ mod tests {
         let b = banner_model(&two_alerts()).unwrap();
         let draw = |c: &egui::Context| {
             let mut out = Vec::new();
-            egui::CentralPanel::default().show(c, |ui| out = banner_ui(ui, Lang::En, &b));
+            egui::CentralPanel::default().show(c, |ui| out = banner_ui(ui, Lang::En, &b, 3600));
             out
         };
         assert_eq!(
-            click_nth("Dismiss", 0, draw),
+            click_nth("Hide for 1 h", 0, draw),
             [AlertAction::Dismiss("key-a".to_string())]
         );
         assert_eq!(
-            click_nth("Ignore process", 0, draw),
+            click_nth("Ignore proc-a.exe", 0, draw),
             [AlertAction::Ignore("proc-a.exe".to_string())]
         );
         assert_eq!(click_nth("Details", 0, draw), [AlertAction::ShowDetails]);
@@ -1141,24 +1343,24 @@ mod tests {
         let draw = |c: &egui::Context| {
             let mut out = Vec::new();
             egui::CentralPanel::default().show(c, |ui| {
-                alerts_section_ui(ui, Lang::En, &alerts, &[], &mut out);
+                alerts_section_ui(ui, Lang::En, &alerts, &[], 3600, &mut out);
             });
             out
         };
         assert_eq!(
-            click_nth("Dismiss", 1, draw),
+            click_nth("Hide for 1 h", 1, draw),
             [AlertAction::Dismiss("key-b".to_string())]
         );
         assert_eq!(
-            click_nth("Ignore process", 1, draw),
+            click_nth("Ignore proc-b.exe", 0, draw),
             [AlertAction::Ignore("proc-b.exe".to_string())]
         );
         assert_eq!(
-            click_nth("Dismiss", 0, draw),
+            click_nth("Hide for 1 h", 0, draw),
             [AlertAction::Dismiss("key-a".to_string())]
         );
         assert_eq!(
-            click_nth("Ignore process", 0, draw),
+            click_nth("Ignore proc-a.exe", 0, draw),
             [AlertAction::Ignore("proc-a.exe".to_string())]
         );
     }
@@ -1175,7 +1377,7 @@ mod tests {
                     ..Default::default()
                 },
                 |c| {
-                    egui::CentralPanel::default().show(c, |ui| banner_ui(ui, Lang::En, &b));
+                    egui::CentralPanel::default().show(c, |ui| banner_ui(ui, Lang::En, &b, 3600));
                 },
             );
             texts(&out)
@@ -1211,7 +1413,7 @@ mod tests {
                 },
                 |c| {
                     egui::CentralPanel::default().show(c, |ui| {
-                        alerts_section_ui(ui, Lang::En, &alerts, &[], &mut Vec::new());
+                        alerts_section_ui(ui, Lang::En, &alerts, &[], 3600, &mut Vec::new());
                     });
                 },
             ));
@@ -1228,7 +1430,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut acts = Vec::new();
         let _ = ctx.run(RawInput::default(), |c| {
-            egui::CentralPanel::default().show(c, |ui| acts = banner_ui(ui, Lang::En, &b));
+            egui::CentralPanel::default().show(c, |ui| acts = banner_ui(ui, Lang::En, &b, 3600));
         });
         assert!(acts.is_empty());
     }
@@ -1256,6 +1458,8 @@ mod tests {
             alert: a,
             started_ms: started,
             ended_ms: Some(ended),
+            reason: Some(EndReason::Cleared),
+            pending: None,
         }
     }
 
@@ -1369,7 +1573,7 @@ mod tests {
         assert!(cards[1..].iter().all(|c| c.len() == 1));
 
         let s = copy_all_text(Lang::En, &[], &[&e1, &e2], &[], &[]);
-        assert!(s.contains("== Earlier alerts (1) =="), "{s}");
+        assert!(s.contains("== Ended alerts · this session (1) =="), "{s}");
         assert!(
             s.contains("[Critical] p.exe keeps re-reading 2 files"),
             "{s}"
@@ -1417,57 +1621,373 @@ mod tests {
         let draw = |c: &egui::Context| {
             let mut out = Vec::new();
             egui::CentralPanel::default().show(c, |ui| {
-                alerts_section_ui(ui, Lang::En, &v, &[], &mut out);
+                alerts_section_ui(ui, Lang::En, &v, &[], 3600, &mut out);
             });
             out
         };
-        let dismissed = click_nth("Dismiss", 0, draw);
+        let dismissed = click_nth("Hide for 1 h", 0, draw);
         assert_eq!(dismissed.len(), 2, "{dismissed:?}");
         assert!(dismissed.contains(&AlertAction::Dismiss(v[0].key.clone())));
         assert!(dismissed.contains(&AlertAction::Dismiss(v[1].key.clone())));
         assert_eq!(
-            click_nth("Ignore process", 0, draw),
+            click_nth("Ignore p.exe", 0, draw),
             [AlertAction::Ignore("p.exe".to_string())]
         );
     }
 
+    #[derive(Default)]
+    struct Rec {
+        dis: Vec<String>,
+        undis: Vec<String>,
+        ign: Vec<String>,
+        unign: Vec<String>,
+    }
+
+    impl AlertSink for Rec {
+        fn dismiss(&mut self, k: &str) {
+            self.dis.push(k.to_string());
+        }
+        fn undismiss(&mut self, k: &str) {
+            self.undis.push(k.to_string());
+        }
+        fn ignore(&mut self, i: &str) {
+            self.ign.push(i.to_string());
+        }
+        fn unignore(&mut self, i: &str) {
+            self.unign.push(i.to_string());
+        }
+    }
+
     #[test]
     fn apply_routes_each_action_to_its_own_callback() {
-        let (mut dis, mut ign) = (Vec::new(), Vec::new());
-        let details = apply_alert_actions(
+        let mut r = Rec::default();
+        let fx = apply_alert_actions(
             vec![
                 AlertAction::Dismiss("k1".into()),
                 AlertAction::Ignore("p.exe".into()),
                 AlertAction::Dismiss("k2".into()),
+                AlertAction::Undismiss("k3".into()),
+                AlertAction::Unignore("b.exe".into()),
             ],
-            &mut |k| dis.push(k.to_string()),
-            &mut |i| ign.push(i.to_string()),
-            &mut |_| {},
+            &mut r,
         );
-        assert!(!details);
-        assert_eq!(dis, ["k1", "k2"]);
-        assert_eq!(ign, ["p.exe"]);
-        let details = apply_alert_actions(
-            vec![AlertAction::ShowDetails],
-            &mut |_| {},
-            &mut |_| {},
-            &mut |_| {},
+        assert_eq!(fx, ActionEffects::default());
+        assert_eq!(r.dis, ["k1", "k2"]);
+        assert_eq!(r.ign, ["p.exe"]);
+        assert_eq!(r.undis, ["k3"]);
+        assert_eq!(r.unign, ["b.exe"]);
+        let fx = apply_alert_actions(vec![AlertAction::ShowDetails], &mut Rec::default());
+        assert!(fx.details && fx.show_on_disk.is_none());
+        assert_eq!(
+            apply_alert_actions(vec![], &mut Rec::default()),
+            ActionEffects::default()
         );
-        assert!(details);
-        assert!(!apply_alert_actions(
-            vec![],
-            &mut |_| {},
-            &mut |_| {},
-            &mut |_| {}
-        ));
-        let mut un = Vec::new();
-        apply_alert_actions(
-            vec![AlertAction::Unignore("b.exe".into())],
-            &mut |_| {},
-            &mut |_| {},
-            &mut |i| un.push(i.to_string()),
+    }
+
+    #[test]
+    fn show_on_disk_reaches_the_app_and_the_last_request_wins() {
+        let mut r = Rec::default();
+        let fx = apply_alert_actions(
+            vec![
+                AlertAction::ShowOnDisk {
+                    disk: 0,
+                    process: "a.exe".into(),
+                },
+                AlertAction::ShowOnDisk {
+                    disk: 2,
+                    process: "b.exe".into(),
+                },
+            ],
+            &mut r,
         );
-        assert_eq!(un, ["b.exe"]);
+        assert_eq!(fx.show_on_disk, Some((2, "b.exe".to_string())));
+        assert!(!fx.details);
+        assert!(r.dis.is_empty() && r.ign.is_empty());
+    }
+
+    #[test]
+    fn cards_offer_show_on_disk_for_their_own_disk_and_process() {
+        let mut a = alert("k", Severity::Warning, 0, 10);
+        a.disk = 3;
+        a.process = "x.exe".into();
+        let v = vec![a];
+        let draw = |c: &egui::Context| {
+            let mut out = Vec::new();
+            egui::CentralPanel::default().show(c, |ui| {
+                alerts_section_ui(ui, Lang::En, &v, &[], 3600, &mut out);
+            });
+            out
+        };
+        assert_eq!(
+            click_nth("Show on disk", 0, draw),
+            [AlertAction::ShowOnDisk {
+                disk: 3,
+                process: "x.exe".into()
+            }]
+        );
+        // grouped card
+        let g = vec![
+            rr("a.dat", 7, Severity::Warning, 0),
+            rr("b.dat", 7, Severity::Warning, 1),
+        ];
+        let draw = |c: &egui::Context| {
+            let mut out = Vec::new();
+            egui::CentralPanel::default().show(c, |ui| {
+                alerts_section_ui(ui, Lang::En, &g, &[], 3600, &mut out);
+            });
+            out
+        };
+        assert_eq!(
+            click_nth("Show on disk", 0, draw),
+            [AlertAction::ShowOnDisk {
+                disk: g[0].disk,
+                process: "p.exe".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn button_wording_says_what_it_does_with_the_real_numbers() {
+        assert_eq!(dismiss_label(Lang::En, 3600), "Hide for 1 h");
+        assert_eq!(dismiss_label(Lang::En, 900), "Hide for 15 min");
+        let h = dismiss_hint(Lang::En, 900, 1);
+        assert!(h.contains("15 min") && h.contains("only this alert"), "{h}");
+        assert!(!h.contains("covers"), "{h}");
+        let g = dismiss_hint(Lang::En, 900, 4);
+        assert!(g.contains("15 min") && g.contains("covers 4 alerts"), "{g}");
+        assert_eq!(ignore_label(Lang::En, "svchost.exe"), "Ignore svchost.exe");
+        let i = ignore_hint(Lang::En, "svchost.exe");
+        assert!(
+            i.contains("svchost.exe")
+                && i.contains("Ignored processes")
+                && i.contains("every disk"),
+            "{i}"
+        );
+        // a name with braces is never treated as a placeholder
+        assert_eq!(ignore_label(Lang::En, "a{}b.exe"), "Ignore a{}b.exe");
+        for lang in Lang::ALL {
+            assert!(dismiss_label(lang, 3600).contains(&duration_words(lang, 3600)));
+            assert!(dismiss_hint(lang, 3600, 2).contains(&duration_words(lang, 3600)));
+            assert!(ignore_label(lang, "p.exe").contains("p.exe"));
+        }
+    }
+
+    use super::cache_tests::{flagged, MIB};
+
+    fn evidence(class: CacheClass) -> CacheEvidence {
+        CacheEvidence {
+            class,
+            file_read_bytes: 1024 * MIB,
+            disk_read_bytes: 100 * MIB,
+        }
+    }
+
+    #[test]
+    fn banner_and_card_header_show_the_cache_evidence() {
+        // banner
+        let mut a = alert("c", Severity::Critical, 0, 10);
+        a.cache_served = Some(evidence(CacheClass::MostlyCache));
+        let b = banner_model(&[a.clone()]).unwrap();
+        assert_eq!(b.cache, a.cache_served);
+        let shown = |b: &Banner| {
+            let ctx = egui::Context::default();
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 700.0))),
+                    ..Default::default()
+                },
+                |c| {
+                    egui::CentralPanel::default().show(c, |ui| banner_ui(ui, Lang::En, b, 3600));
+                },
+            );
+            texts(&out).into_iter().map(|(t, _)| t).collect::<Vec<_>>()
+        };
+        let v = shown(&b);
+        assert!(
+            v.iter().any(|t| t == "Mostly served from the OS cache"),
+            "{v:?}"
+        );
+        // disk-backed
+        a.cache_served = Some(evidence(CacheClass::DiskBacked));
+        let v = shown(&banner_model(&[a.clone()]).unwrap());
+        assert!(
+            v.iter().any(|t| t == "May have been read from the disk"),
+            "{v:?}"
+        );
+        // unknown: no badge, nothing else changes
+        a.cache_served = None;
+        let b = banner_model(&[a]).unwrap();
+        assert!(b.cache.is_none());
+        let v = shown(&b);
+        assert!(!v
+            .iter()
+            .any(|t| t.contains("OS cache") || t.contains("read from the disk")));
+    }
+
+    #[test]
+    fn card_header_badge_is_never_softer_than_its_worst_member() {
+        let m = flagged(CacheClass::MostlyCache, 1024 * MIB, 100 * MIB);
+        let d = flagged(CacheClass::DiskBacked, MIB, 2 * MIB);
+        let none = alert("n", Severity::Warning, 0, 1);
+        assert_eq!(
+            group_cache_badge(Lang::En, &[&m, &m]).map(|b| b.0),
+            Some(CacheClass::MostlyCache)
+        );
+        assert_eq!(
+            group_cache_badge(Lang::En, &[&m, &d]).map(|b| b.0),
+            Some(CacheClass::DiskBacked)
+        );
+        assert_eq!(
+            group_cache_badge(Lang::En, &[&d, &none]).map(|b| b.0),
+            Some(CacheClass::DiskBacked)
+        );
+        // some unknown: cannot say "mostly cache" for the whole card
+        assert_eq!(group_cache_badge(Lang::En, &[&m, &none]), None);
+        assert_eq!(group_cache_badge(Lang::En, &[&none]), None);
+        assert_eq!(group_cache_badge(Lang::En, &[]), None);
+        assert_eq!(
+            cache_badge(Lang::En, &m).map(|b| b.0),
+            Some(CacheClass::MostlyCache)
+        );
+    }
+
+    #[test]
+    fn card_headers_draw_the_badge_single_and_grouped() {
+        let drawn = |alerts: &[Alert]| {
+            let ctx = egui::Context::default();
+            let mut out = None;
+            for i in 0..4 {
+                out = Some(ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(1400.0, 900.0),
+                        )),
+                        time: Some(0.1 * f64::from(i + 1)),
+                        ..Default::default()
+                    },
+                    |c| {
+                        egui::CentralPanel::default().show(c, |ui| {
+                            alerts_section_ui(ui, Lang::En, alerts, &[], 3600, &mut Vec::new());
+                        });
+                    },
+                ));
+            }
+            texts(&out.unwrap())
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect::<Vec<_>>()
+        };
+        let mut one = alert("k", Severity::Warning, 0, 10);
+        one.cache_served = Some(evidence(CacheClass::DiskBacked));
+        let v = drawn(&[one]);
+        assert!(
+            v.iter().any(|t| t == "May have been read from the disk"),
+            "{v:?}"
+        );
+        let mut a = rr("a.dat", 7, Severity::Warning, 0);
+        let mut b = rr("b.dat", 7, Severity::Warning, 1);
+        a.cache_served = Some(evidence(CacheClass::MostlyCache));
+        b.cache_served = Some(evidence(CacheClass::MostlyCache));
+        let v = drawn(&[a, b]);
+        assert!(
+            v.iter().any(|t| t == "Mostly served from the OS cache"),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn history_says_why_each_alert_ended() {
+        let mut e1 = entry(alert("a", Severity::Warning, 0, 10), 0, 100);
+        e1.reason = Some(EndReason::Dismissed);
+        let mut e2 = entry(alert("b", Severity::Warning, 0, 10), 0, 200);
+        e2.reason = Some(EndReason::Ignored);
+        let e3 = entry(alert("c", Severity::Warning, 0, 10), 0, 300);
+        assert_eq!(reason_text(Lang::En, &[&e1]), "dismissed");
+        assert_eq!(reason_text(Lang::En, &[&e2]), "process ignored");
+        assert_eq!(reason_text(Lang::En, &[&e3]), "cleared by itself");
+        assert_eq!(
+            reason_text(Lang::En, &[&e1, &e3, &e1]),
+            "dismissed, cleared by itself"
+        );
+        assert!(history_text(Lang::En, &e1, &[]).contains("(dismissed)"));
+        let g = history_group_text(Lang::En, &[&e1, &e2], &[]);
+        assert!(g.contains("(dismissed, process ignored)"), "{g}");
+        for lang in Lang::ALL {
+            assert!(!reason_text(lang, &[&e1, &e2, &e3]).is_empty());
+        }
+    }
+
+    #[test]
+    fn history_section_is_labelled_memory_only_and_names_the_log() {
+        let e = entry(alert("a", Severity::Warning, 0, 10), 0, 100);
+        let drawn = |log: Option<&str>| {
+            let ctx = egui::Context::default();
+            let mut out = None;
+            for i in 0..4 {
+                out = Some(ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(1400.0, 900.0),
+                        )),
+                        time: Some(0.1 * f64::from(i + 1)),
+                        ..Default::default()
+                    },
+                    |c| {
+                        egui::CentralPanel::default().show(c, |ui| {
+                            history_section_ui(ui, Lang::En, &[&e], &[], log);
+                        });
+                    },
+                ));
+            }
+            texts(&out.unwrap())
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect::<Vec<_>>()
+        };
+        let v = drawn(Some(r"C:\logslerts.jsonl"));
+        for want in [
+            "Ended alerts · this session",
+            "Kept in memory only: this list is lost when diskwatch closes.",
+            r"On-disk alert log: C:\logslerts.jsonl",
+            "Clear list in memory",
+        ] {
+            assert!(v.iter().any(|t| t == want), "{want:?} missing in {v:?}");
+        }
+        let v = drawn(None);
+        assert!(
+            v.iter()
+                .any(|t| t == "The alert log is off, so nothing is kept on disk."),
+            "{v:?}"
+        );
+        assert!(!v.iter().any(|t| t.contains("On-disk alert log")));
+        // the clear button still reports the press
+        let draw = |c: &egui::Context| {
+            let mut cleared = false;
+            egui::CentralPanel::default().show(c, |ui| {
+                cleared = history_section_ui(ui, Lang::En, &[&e], &[], None);
+            });
+            if cleared {
+                vec![AlertAction::ShowDetails]
+            } else {
+                vec![]
+            }
+        };
+        assert_eq!(click_nth("Clear list in memory", 0, draw).len(), 1);
+    }
+
+    #[test]
+    fn alerts_off_hides_the_ended_list_but_the_history_kept_recording() {
+        let mut h = AlertHistory::default();
+        h.update(&[alert("a", Severity::Warning, 0, 10)], 5);
+        h.update(&[], 6); // ended while "Show alerts" was off
+        assert!(visible_history(false, &h).is_empty());
+        assert_eq!(
+            visible_history(true, &h).len(),
+            1,
+            "it is there once alerts are shown"
+        );
     }
 
     #[test]
@@ -1494,9 +2014,9 @@ mod cache_tests {
     use super::*;
     use diskwatch_core::cache::CacheEvidence;
 
-    const MIB: u64 = 1024 * 1024;
+    pub(super) const MIB: u64 = 1024 * 1024;
 
-    fn flagged(class: CacheClass, file: u64, disk: u64) -> Alert {
+    pub(super) fn flagged(class: CacheClass, file: u64, disk: u64) -> Alert {
         let mut a = alert("k", Severity::Warning, 0, 5);
         a.cache_served = Some(CacheEvidence {
             class,
@@ -1563,6 +2083,8 @@ mod cache_tests {
             alert: a.clone(),
             started_ms: 0,
             ended_ms: Some(1),
+            reason: Some(EndReason::Cleared),
+            pending: None,
         };
         assert!(history_text(Lang::En, &e, &[]).contains(&line));
         // grouped card: the line sits under its own file
