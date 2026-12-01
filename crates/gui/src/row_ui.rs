@@ -63,6 +63,36 @@ pub fn chips(ui: &mut Ui, lang: Lang, st: &mut PanelState) {
     }
 }
 
+/// The strip that says a filter came from an alert's "Show this process on Disk N", which
+/// filter it is, and clears it on request (D61). It goes away when the user changes the filter.
+pub fn applied_filter(ui: &mut Ui, lang: Lang, st: &mut PanelState) {
+    let Some(f) = st.rows.show_filter.clone() else {
+        return;
+    };
+    if st.filter != f {
+        st.rows.show_filter = None;
+        return;
+    }
+    let p = pal(ui);
+    let mut clear = false;
+    egui::Frame::new()
+        .fill(p.warn_fill)
+        .corner_radius(3.0)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(fill(t(lang, Text::ShowFilterNote), &[&f])).color(p.warn_text),
+                );
+                clear = crate::alerts::recovery_btn(ui, t(lang, Text::RowClearFilter)).clicked();
+            });
+        });
+    if clear {
+        st.filter.clear();
+        st.rows.show_filter = None;
+    }
+}
+
 /// The short message of the last row action (it goes away by itself), with its button.
 pub fn notice(ui: &mut Ui, lang: Lang, st: &mut PanelState) {
     if st

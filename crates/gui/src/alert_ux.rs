@@ -4,7 +4,7 @@
 //! the watchdog finds or what is logged.
 
 use crate::alert_history::{local_time, HistoryEntry};
-use crate::alerts::{copy_all_text, fill, AlertAction};
+use crate::alerts::{copy_all_text, fill, more_text, recovery_btn, who, AlertAction};
 use crate::i18n::{t, Lang, Text};
 use crate::source::DiskInfo;
 use diskwatch_core::report::Finding;
@@ -30,10 +30,92 @@ pub fn duration_words(lang: Lang, secs: u64) -> String {
 /// What the user just did, so the strip can say it and undo it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UndoKind {
-    /// These alerts were hidden for `secs`.
-    Hidden { keys: Vec<String>, secs: u64 },
+    /// These alerts were hidden for `secs`; `items` name what was hidden (a process, a file or a
+    /// group of files), D61.
+    Hidden {
+        keys: Vec<String>,
+        secs: u64,
+        items: Vec<HiddenItem>,
+    },
     /// This process image is ignored; `alerts` active alerts disappeared with it.
     Ignored { process: String, alerts: usize },
+}
+
+/// One thing the Hide button hid, named for the strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenItem {
+    /// `svchost.exe (camsvc)`, or the alert key when the alert is no longer in view.
+    pub subject: String,
+    /// More than one file of this process (a grouped card): how many; 0 or 1 otherwise.
+    pub files: usize,
+    /// The file name, for one re-read file.
+    pub file: Option<String>,
+}
+
+impl HiddenItem {
+    /// `svchost.exe: warp-svc.exe` / `svchost.exe (3 files)` / `backup.exe`.
+    pub fn text(&self, lang: Lang) -> String {
+        if self.files > 1 {
+            format!(
+                "{} ({})",
+                self.subject,
+                fill(t(lang, Text::AlFilesCount), &[&self.files.to_string()])
+            )
+        } else if let Some(f) = &self.file {
+            format!("{}: {f}", self.subject)
+        } else {
+            self.subject.clone()
+        }
+    }
+}
+
+/// At most this many names are listed in the strip; the rest is "+N more".
+const UNDO_NAMES: usize = 3;
+
+/// What `keys` stand for among the alerts on screen: re-read files of one process are one item.
+fn hidden_items(keys: &[String], active: &[Alert]) -> Vec<HiddenItem> {
+    let mut items: Vec<HiddenItem> = Vec::new();
+    let mut seen_groups: Vec<(&str, u32, u32)> = Vec::new();
+    for k in keys {
+        let Some(a) = active.iter().find(|a| &a.key == k) else {
+            items.push(HiddenItem {
+                subject: k.clone(),
+                files: 0,
+                file: None,
+            });
+            continue;
+        };
+        if a.code == "repeated_read" {
+            let group = (a.process.as_str(), a.pid, a.disk);
+            if seen_groups.contains(&group) {
+                continue;
+            }
+            seen_groups.push(group);
+            let n = keys
+                .iter()
+                .filter_map(|k| active.iter().find(|b| &b.key == k))
+                .filter(|b| {
+                    b.code == "repeated_read" && (b.process.as_str(), b.pid, b.disk) == group
+                })
+                .count();
+            items.push(HiddenItem {
+                subject: who(a),
+                files: n,
+                file: a
+                    .file
+                    .as_deref()
+                    .and_then(|f| f.rsplit(['\\', '/']).next())
+                    .map(str::to_string),
+            });
+        } else {
+            items.push(HiddenItem {
+                subject: who(a),
+                files: 0,
+                file: None,
+            });
+        }
+    }
+    items
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,10 +133,23 @@ impl Undo {
     /// `Hidden for 1 h: 3 alert(s).` / `Ignoring svchost.exe: 2 active alert(s) hidden. ...`
     pub fn text(&self, lang: Lang) -> String {
         match &self.kind {
-            UndoKind::Hidden { keys, secs } => fill(
-                t(lang, Text::UndoHidden),
-                &[&duration_words(lang, *secs), &keys.len().to_string()],
-            ),
+            UndoKind::Hidden { secs, items, .. } => {
+                let names: Vec<String> = items
+                    .iter()
+                    .take(UNDO_NAMES)
+                    .map(|i| i.text(lang))
+                    .collect();
+                let rest = items.len().saturating_sub(UNDO_NAMES);
+                let mut list = names.join(", ");
+                if rest > 0 {
+                    list.push(' ');
+                    list.push_str(&more_text(lang, rest));
+                }
+                fill(
+                    t(lang, Text::UndoHidden),
+                    &[&duration_words(lang, *secs), &list],
+                )
+            }
             UndoKind::Ignored { process, alerts } => {
                 fill(t(lang, Text::UndoIgnored), &[process, &alerts.to_string()])
             }
@@ -104,8 +199,9 @@ pub fn undo_for(
             }
         }
     }
-    (!keys.is_empty()).then_some(Undo {
+    (!keys.is_empty()).then(|| Undo {
         kind: UndoKind::Hidden {
+            items: hidden_items(&keys, active),
             keys,
             secs: snooze_secs,
         },
@@ -122,7 +218,7 @@ pub fn undo_strip_ui(ui: &mut Ui, lang: Lang, u: &Undo) -> bool {
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(u.text(lang)));
-                let mut b = ui.small_button(t(lang, Text::UndoButton));
+                let mut b = recovery_btn(ui, t(lang, Text::UndoButton));
                 if matches!(u.kind, UndoKind::Ignored { .. }) {
                     b = b.on_hover_text(t(lang, Text::UndoIgnoredNote));
                 }
@@ -324,14 +420,12 @@ mod tests {
             AlertAction::Dismiss("a".into()),
         ];
         let u = undo_for(&acts, &[], 3600, 0).unwrap();
-        assert_eq!(
-            u.kind,
-            UndoKind::Hidden {
-                keys: vec!["a".into(), "b".into()],
-                secs: 3600
-            }
-        );
-        assert_eq!(u.text(Lang::En), "Hidden for 1 h: 2 alert(s).");
+        assert!(matches!(
+            &u.kind,
+            UndoKind::Hidden { keys, secs: 3600, .. } if keys == &["a", "b"]
+        ));
+        // alerts no longer in view are named by their key
+        assert_eq!(u.text(Lang::En), "Hidden for 1 h: a, b.");
         assert_eq!(
             u.undo_actions(),
             [
@@ -507,5 +601,84 @@ mod tests {
                 assert_eq!(t(lang, k).matches("{}").count(), n, "{lang:?} {k:?}");
             }
         }
+    }
+
+    fn named(key: &str, code: &'static str, process: &str, file: Option<&str>) -> Alert {
+        let mut a = crate::alert_text::tests::sustained(None, None);
+        a.key = key.into();
+        a.code = code;
+        a.process = process.into();
+        a.label = None;
+        a.file = file.map(str::to_string);
+        a
+    }
+
+    #[test]
+    fn the_hide_strip_names_the_process_the_file_or_the_group() {
+        let active = [
+            named("s1", "sustained_io", "backup.exe", None),
+            named("r1", "repeated_read", "svchost.exe", Some(r"C:\x\one.dat")),
+            named("r2", "repeated_read", "camsvc.exe", Some(r"C:\x\a.dat")),
+            named("r3", "repeated_read", "camsvc.exe", Some(r"C:\x\b.dat")),
+            named("r4", "repeated_read", "camsvc.exe", Some(r"C:\x\c.dat")),
+        ];
+        let one = |k: &str| [AlertAction::Dismiss(k.into())];
+        let strip = |acts: &[AlertAction], lang| {
+            undo_for(acts, &active, 3600, 0)
+                .expect("a strip")
+                .text(lang)
+        };
+        assert_eq!(strip(&one("s1"), Lang::En), "Hidden for 1 h: backup.exe.");
+        assert_eq!(
+            strip(&one("r1"), Lang::En),
+            "Hidden for 1 h: svchost.exe: one.dat."
+        );
+        // the three files of one process are one named group
+        let group: Vec<AlertAction> = ["r2", "r3", "r4"]
+            .iter()
+            .map(|k| AlertAction::Dismiss((*k).into()))
+            .collect();
+        assert_eq!(
+            strip(&group, Lang::En),
+            "Hidden for 1 h: camsvc.exe (3 files)."
+        );
+        // many things: the first three by name, the rest counted
+        let many: Vec<AlertAction> = ["s1", "r1", "r2", "r3", "r4"]
+            .iter()
+            .map(|k| AlertAction::Dismiss((*k).into()))
+            .collect();
+        let s = strip(&many, Lang::En);
+        assert!(
+            s.contains("backup.exe") && s.contains("svchost.exe: one.dat"),
+            "{s}"
+        );
+        assert!(
+            s.contains("camsvc.exe (3 files)") && !s.contains("more"),
+            "{s}"
+        );
+        for lang in Lang::ALL {
+            let s = strip(&group, lang);
+            assert!(
+                s.contains("camsvc.exe") && s.contains('3') && !s.contains('{'),
+                "{lang:?} {s}"
+            );
+        }
+        // Undo still takes every key back
+        let u = undo_for(&group, &active, 3600, 0).expect("a strip");
+        assert_eq!(u.undo_actions().len(), 3);
+    }
+
+    #[test]
+    fn a_long_hide_list_is_cut_to_three_names_and_a_count() {
+        let active: Vec<Alert> = (0..5)
+            .map(|i| named(&format!("k{i}"), "sustained_io", &format!("p{i}.exe"), None))
+            .collect();
+        let acts: Vec<AlertAction> = (0..5)
+            .map(|i| AlertAction::Dismiss(format!("k{i}")))
+            .collect();
+        let s = undo_for(&acts, &active, 3600, 0)
+            .expect("a strip")
+            .text(Lang::En);
+        assert_eq!(s, "Hidden for 1 h: p0.exe, p1.exe, p2.exe +2 more.");
     }
 }

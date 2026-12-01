@@ -43,6 +43,11 @@ pub struct Palette {
     pub scrim: Color32,
     /// Soft tint of the rows related to the selected row (D60).
     pub row_link: Color32,
+    /// Secondary text that must still be easy to read (times, reasons, notes): stronger than
+    /// egui's `weak` colour (D61).
+    pub muted: Color32,
+    /// Running text of the alert cards (sentences and advice): clearer than egui's default grey.
+    pub body: Color32,
 }
 
 impl Palette {
@@ -78,6 +83,8 @@ impl Palette {
                 switch_off: Color32::from_rgb(88, 88, 92),
                 scrim: Color32::from_black_alpha(130),
                 row_link: Color32::from_rgba_unmultiplied(90, 160, 230, 46),
+                muted: Color32::from_gray(190),
+                body: Color32::from_gray(225),
             }
         } else {
             Self {
@@ -110,6 +117,8 @@ impl Palette {
                 switch_off: Color32::from_rgb(200, 200, 205),
                 scrim: Color32::from_black_alpha(70),
                 row_link: Color32::from_rgba_unmultiplied(0, 100, 220, 40),
+                muted: Color32::from_gray(75),
+                body: Color32::from_gray(30),
             }
         }
     }
@@ -221,6 +230,16 @@ mod tests {
                 contrast(p.footnote, p.sheet_bg) >= 3.5,
                 "dark={dark} footnote"
             );
+            // the secondary text of the alert cards: on the panel and on a card
+            let card_bg = if dark {
+                Color32::from_gray(35)
+            } else {
+                Color32::from_gray(240)
+            };
+            for bg in [panel, card_bg] {
+                assert!(contrast(p.muted, bg) >= 4.5, "dark={dark} muted {bg:?}");
+                assert!(contrast(p.body, bg) >= 7.0, "dark={dark} body {bg:?}");
+            }
         }
     }
 }

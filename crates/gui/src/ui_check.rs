@@ -136,6 +136,43 @@ fn show_findings_expanded(h: &mut H, lang: Lang) {
     click_exact(h, t(lang, Text::ExpandPane));
 }
 
+/// Open every alert card (D61: a long list starts compact). A short list is open already, so
+/// the button then offers "Compact" and nothing is clicked.
+fn expand_cards(h: &mut H, lang: Lang) {
+    let label = t(lang, Text::AlExpandAll);
+    if count_label(h, label) > 0 {
+        click_exact(h, label);
+    }
+}
+
+/// Open the Findings pane, open its cards and press the first button whose label contains
+/// `label` (the banner of a narrow window has no Hide / Ignore: the cards do).
+fn press_on_a_card(h: &mut H, lang: Lang, label: &str) {
+    show_pane(h, Pane::Findings);
+    expand_cards(h, lang);
+    // a button, not any text that happens to contain the word
+    let Some(node) = h
+        .query_all_by_label_contains(label)
+        .find(|n| n.role() == egui::accesskit::Role::Button)
+    else {
+        panic!("no button with a label containing {label:?}");
+    };
+    node.click();
+    h.run_steps(3);
+}
+
+/// Open the card of the most recently ended alert (its header is the last one with that
+/// process name on the page).
+fn open_last_card_of(h: &mut H) {
+    let who = {
+        let ended = h.state().history.ended();
+        crate::alerts::who(&ended.first().expect("an ended alert").alert)
+    };
+    let at = *label_rects(h, &who).last().expect("the header");
+    left_click(h, at.center());
+    h.run_steps(3);
+}
+
 /// True when `pane` is the selected tab of its group.
 fn is_active(dock: &DockState<Pane>, pane: Pane) -> bool {
     let Some((surface, node, tab)) = dock.find_tab(&pane) else {
@@ -332,7 +369,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 24] = [
+const SCENES: [&str; 29] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -357,6 +394,11 @@ const SCENES: [&str; 24] = [
     "rows-menu-process",
     "rows-menu-file",
     "rows-chip-notice",
+    "alerts-expanded",
+    "history-open",
+    "show-on-disk",
+    "etw-error-admin",
+    "etw-error-unknown",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -401,12 +443,12 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
         }
         "undo-strip" => {
             let mut h = alerted(lang, size, Preset::Tabs);
-            click_contains(&mut h, &stem(lang, Text::AlertDismiss));
+            press_on_a_card(&mut h, lang, &crate::alerts::dismiss_label(lang, 3600));
             h
         }
         "history" => {
             let mut h = alerted(lang, size, Preset::Tabs);
-            click_contains(&mut h, &stem(lang, Text::AlertDismiss));
+            press_on_a_card(&mut h, lang, &crate::alerts::dismiss_label(lang, 3600));
             // the undo strip goes away, the hidden alert stays listed under the ended ones
             pass_time(&mut h, 10);
             show_findings_expanded(&mut h, lang);
@@ -415,7 +457,7 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
         }
         "ignored-list" => {
             let mut h = alerted(lang, size, Preset::Tabs);
-            click_contains(&mut h, &stem(lang, Text::AlertIgnore));
+            press_on_a_card(&mut h, lang, &stem(lang, Text::AlertIgnore));
             pass_time(&mut h, 10);
             show_findings_expanded(&mut h, lang);
             scroll_findings(&mut h, size, 100_000.0);
@@ -507,6 +549,37 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             click_exact(&mut h, t(lang, Text::RowGoTo));
             h
         }
+        "alerts-expanded" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            show_findings_expanded(&mut h, lang);
+            expand_cards(&mut h, lang);
+            h
+        }
+        "history-open" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            press_on_a_card(&mut h, lang, &crate::alerts::dismiss_label(lang, 3600));
+            pass_time(&mut h, 10);
+            show_findings_expanded(&mut h, lang);
+            scroll_findings(&mut h, size, 100_000.0);
+            open_last_card_of(&mut h);
+            scroll_findings(&mut h, size, 100_000.0);
+            h
+        }
+        "show-on-disk" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            press_on_a_card(&mut h, lang, &stem(lang, Text::ShowOnDisk));
+            h
+        }
+        "etw-error-admin" => without_collector(
+            lang,
+            size,
+            EtwState::Failed("Access is denied. (os error 5)".into()),
+        ),
+        "etw-error-unknown" => without_collector(
+            lang,
+            size,
+            EtwState::Failed("The session failed with code 0x8000FFFF".into()),
+        ),
         other => panic!("unknown scene {other}"),
     }
 }
@@ -664,7 +737,8 @@ fn show_on_disk_sets_the_filter_and_focuses_the_disk_tab() {
     assert!(is_active(&h.state().dock, Pane::Disk(2)));
     assert!(h.state().panels.values().all(|p| p.filter.is_empty()));
 
-    click_contains(&mut h, "Show on disk");
+    expand_cards(&mut h, Lang::En);
+    click_contains(&mut h, "Show this process on Disk");
     let (disk, filter) = h
         .state()
         .panels
@@ -759,14 +833,14 @@ fn close_findings_and_replace_layout(h: &mut H, lang: Lang) {
 fn closing_a_panel_makes_restore_layout_stand_out_and_it_brings_the_panel_back() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
     let disks = h.state().disk_ids();
-    assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks));
+    assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks, false));
     let tab = h.state().dock.find_tab(&Pane::Findings).expect("Findings");
     h.state_mut().dock.remove_tab(tab);
     h.run_steps(2);
-    assert!(is_customised(&h.state().dock, Preset::Tabs, &disks));
+    assert!(is_customised(&h.state().dock, Preset::Tabs, &disks, false));
     click_exact(&mut h, "Restore layout");
     assert!(h.state().dock.find_tab(&Pane::Findings).is_some());
-    assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks));
+    assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks, false));
     // restoring a customised layout is itself undoable
     assert!(h.state().layout_undo.is_some());
     click_exact(&mut h, "Undo");
@@ -779,13 +853,13 @@ fn a_preset_change_over_a_customised_layout_offers_undo_for_a_few_seconds() {
     let tab = h.state().dock.find_tab(&Pane::Findings).expect("Findings");
     h.state_mut().dock.remove_tab(tab);
     h.run_steps(2);
-    let before = layout_signature(&h.state().dock);
+    let before = layout_signature(&h.state().dock, true);
     click_exact(&mut h, "Disks side by side");
     assert_eq!(h.state().current_preset, Preset::SideBySide);
     assert_eq!(count_contains(&h, "your own arrangement was replaced"), 1);
     // Undo brings the closed-Findings arrangement and its preset back
     click_exact(&mut h, "Undo");
-    assert_eq!(layout_signature(&h.state().dock), before);
+    assert_eq!(layout_signature(&h.state().dock, true), before);
     assert_eq!(h.state().current_preset, Preset::Tabs);
     assert_eq!(count_contains(&h, "your own arrangement was replaced"), 0);
     // not pressed: the strip goes away by itself
@@ -2830,5 +2904,485 @@ fn the_row_menu_fits_the_narrow_window_in_every_language() {
                 "{lang:?} {k:?}: the menu stays on screen: {rect:?}"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// D61: alert wording and scope, compact cards, readable recovery, ETW advice, narrow window
+// ---------------------------------------------------------------------------------------------
+
+/// The share of its parent split that the group holding `pane` has.
+fn share_of(dock: &DockState<Pane>, pane: Pane) -> f32 {
+    let (surface, node, _) = dock.find_tab(&pane).expect("the tab");
+    let parent = node.parent().expect("a split");
+    match &dock[surface][parent] {
+        Node::Vertical { fraction, .. } | Node::Horizontal { fraction, .. } => {
+            if node.is_left() {
+                *fraction
+            } else {
+                1.0 - *fraction
+            }
+        }
+        other => panic!("not a split: {other:?}"),
+    }
+}
+
+/// The height of the button with this exact label (the first one on the page).
+#[track_caller]
+fn button_height(h: &H, label: &str) -> f32 {
+    label_rects(h, label)
+        .first()
+        .unwrap_or_else(|| panic!("no button {label:?}"))
+        .height()
+}
+
+#[test]
+fn the_ignore_button_names_its_real_scope_and_undo_and_watch_again_stay_easy_to_hit() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    wait_for(&mut h, |a| a.process.eq_ignore_ascii_case("svchost.exe"));
+    show_findings_expanded(&mut h, Lang::En);
+    // open the svchost card (the list is compact), its header is its process name
+    let header = label_rects(&h, "svchost.exe (camsvc)")[0];
+    left_click(&mut h, header.center());
+    h.run_steps(3);
+    // every Ignore says every disk; the service host says it silences all its services
+    assert!(count_contains(&h, "(every disk)") >= 2);
+    let host = "Ignore ALL services in svchost.exe (every disk)";
+    assert_eq!(
+        count_label(&h, host),
+        1,
+        "the svchost card says its real scope"
+    );
+    assert!(
+        count_label(&h, "Ignore svchost.exe") == 0,
+        "the old, narrower wording is gone"
+    );
+    click_exact(&mut h, host);
+    assert_eq!(h.state().source.ignored_processes().len(), 1);
+    // Undo is a target of at least 24 points
+    assert!(
+        button_height(&h, "Undo") >= 24.0,
+        "Undo is too small to hit"
+    );
+    click_exact(&mut h, "Undo");
+    assert!(h.state().source.ignored_processes().is_empty());
+    // ... and so is Watch again, once the strip is gone (the alert returns when the problem
+    // builds up again)
+    wait_for(&mut h, |a| a.process.eq_ignore_ascii_case("svchost.exe"));
+    // it came back as a card of its own (closed): open it again
+    if count_label(&h, host) == 0 {
+        let header = label_rects(&h, "svchost.exe (camsvc)")[0];
+        left_click(&mut h, header.center());
+        h.run_steps(3);
+    }
+    click_exact(&mut h, host);
+    pass_time(&mut h, 10);
+    show_pane(&mut h, Pane::Findings);
+    assert!(button_height(&h, "Watch again") >= 24.0);
+    click_exact(&mut h, "Watch again");
+    assert!(h.state().source.ignored_processes().is_empty());
+}
+
+#[test]
+fn every_alert_text_follows_the_ui_language_in_cards_banner_and_copies() {
+    use crate::alert_text;
+    for lang in [Lang::Vi, Lang::Zh, Lang::Ja] {
+        let mut h = demo(lang, BIG, Preset::Tabs);
+        wait_for(&mut h, |a| a.code == "repeated_read");
+        wait_for(&mut h, |a| a.code == "sustained_io");
+        let alerts = h.state().snap.alerts.clone();
+        assert!(alerts.iter().all(|a| a.params().is_some()));
+        // the banner
+        let top = banner_model(&alerts).expect("a banner").alert;
+        assert!(
+            count_contains(&h, &alert_text::title(lang, &top)) >= 1,
+            "{lang:?} banner"
+        );
+        assert_eq!(
+            count_contains(&h, &top.title),
+            0,
+            "{lang:?}: no English title left"
+        );
+        // the open cards: the kind line of the top card
+        show_findings_expanded(&mut h, lang);
+        expand_cards(&mut h, lang);
+        let kind = alert_text::kind_line(lang, &top).expect("a kind");
+        assert!(count_label(&h, kind) >= 1, "{lang:?} kind line {kind}");
+        // Copy all
+        let copied = click_and_copy(&mut h, t(lang, Text::CopyAll));
+        let text = copied.first().expect("copied text");
+        for a in &alerts {
+            for want in [alert_text::title(lang, a), alert_text::detail(lang, a)] {
+                assert!(
+                    text.contains(&want),
+                    "{lang:?}: {want} missing from the copy"
+                );
+            }
+            if let Some(adv) = alert_text::advice(lang, a) {
+                assert!(text.contains(&adv.flat()), "{lang:?}: advice missing");
+            }
+            assert!(
+                !text.contains(&a.title),
+                "{lang:?}: English title in the copy"
+            );
+            assert!(
+                text.contains(&alert_text::key_number(a).expect("numbers")),
+                "{lang:?}: the key number is in the copy"
+            );
+        }
+        // the copy without paths: localised too, and no path or file name
+        let copied = click_and_copy(&mut h, t(lang, Text::CopyNoPaths));
+        let safe = copied.first().expect("copied text");
+        for a in &crate::alert_ux::redacted_alerts(&alerts) {
+            assert!(
+                safe.contains(&alert_text::title(lang, a)),
+                "{lang:?} redacted title"
+            );
+            assert!(
+                safe.contains(&alert_text::detail(lang, a)),
+                "{lang:?} redacted detail"
+            );
+        }
+        for a in alerts.iter().filter_map(|a| a.file.as_deref()) {
+            let name = a.rsplit('\\').next().unwrap_or(a);
+            assert!(
+                !safe.contains(a) && !safe.contains(name),
+                "{lang:?}: {a} leaked"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_long_list_is_compact_and_cards_open_one_by_one_or_all_at_once() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    assert!(
+        crate::alerts::group_alerts(&h.state().snap.alerts).len() > 2,
+        "the demo has a long list"
+    );
+    show_findings_expanded(&mut h, Lang::En);
+    let copy = t(Lang::En, Text::AlertCopy);
+    // compact: a line per alert with its key number, no card body and no buttons
+    assert_eq!(count_label(&h, copy), 0);
+    assert_eq!(
+        count_label(&h, "Hide for 1 h"),
+        1,
+        "only the banner has Hide"
+    );
+    for a in h.state().snap.alerts.clone() {
+        let key = crate::alert_text::key_number(&a).expect("numbers");
+        assert!(
+            count_contains(&h, &key) >= 1,
+            "{key} is on the compact card"
+        );
+    }
+    // one card opens by a click on its process name
+    let first = h.state().snap.alerts.iter().min_by_key(|a| {
+        (
+            std::cmp::Reverse(a.severity),
+            a.first_seen_ms,
+            a.key.clone(),
+        )
+    });
+    let who = crate::alerts::who(first.expect("an alert"));
+    let at = label_rects(&h, &who)[0];
+    left_click(&mut h, at.center());
+    h.run_steps(3);
+    assert_eq!(count_label(&h, copy), 1, "exactly that card opened");
+    // all at once, then compact again (the opened card closes too)
+    click_exact(&mut h, t(Lang::En, Text::AlExpandAll));
+    assert!(count_label(&h, copy) >= 1);
+    assert_eq!(count_label(&h, t(Lang::En, Text::AlExpandAll)), 0);
+    click_exact(&mut h, t(Lang::En, Text::AlCompact));
+    assert_eq!(count_label(&h, copy), 0);
+    assert_eq!(count_label(&h, t(Lang::En, Text::AlExpandAll)), 1);
+}
+
+#[test]
+fn a_card_of_several_files_says_how_many_in_its_one_line() {
+    fresh_clock();
+    let source = Arc::new(Source::demo(|c| Box::new(Grouped(Watchdog::new(c)))));
+    let app = App::with_source(
+        source,
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        Lang::En,
+        ProfileChoice::Auto,
+    );
+    let mut h = harness_for(app, BIG);
+    h.run_steps(3);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    show_findings_expanded(&mut h, Lang::En);
+    assert!(
+        count_label(&h, "3 files") >= 1,
+        "the file count is in the header"
+    );
+}
+
+#[test]
+fn the_sentences_do_not_repeat_the_process_name() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    wait_for(&mut h, |a| a.code == "sustained_io");
+    for lang in Lang::ALL {
+        for a in &h.state().snap.alerts {
+            let d = crate::alert_text::detail(lang, a);
+            assert!(!d.contains(&a.process), "{lang:?}: {d}");
+            if let Some(adv) = crate::alert_text::advice(lang, a) {
+                if a.code == "sustained_io" || adv.command.is_none() {
+                    assert!(!adv.text.contains(&a.process), "{lang:?}: {}", adv.text);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_undo_strip_names_what_was_hidden_and_show_again_brings_it_back() {
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    press_on_a_card(&mut h, Lang::En, "Hide for");
+    let undo = h.state().undo.clone().expect("the strip");
+    let UndoKind::Hidden { keys, items, .. } = &undo.kind else {
+        panic!("a hide");
+    };
+    assert_eq!(keys.len(), 1);
+    let subject = items[0].subject.clone();
+    assert!(
+        !subject.is_empty() && subject != keys[0],
+        "named by process, not by key"
+    );
+    assert!(
+        count_contains(&h, &subject) >= 1 && count_contains(&h, "Hidden for 1 h:") == 1,
+        "the strip says what it hid: {subject}"
+    );
+    assert!(button_height(&h, "Undo") >= 24.0);
+    let key = keys[0].clone();
+    // let the strip go, then bring the hidden alert back from the ended list
+    pass_time(&mut h, 10);
+    assert!(h.state().undo.is_none());
+    assert!(!h.state().snap.alerts.iter().any(|a| a.key == key));
+    show_findings_expanded(&mut h, Lang::En);
+    scroll_findings(&mut h, BIG, 100_000.0);
+    open_last_card_of(&mut h);
+    assert!(button_height(&h, "Show again") >= 24.0);
+    click_exact(&mut h, "Show again");
+    h.run_steps(3);
+    assert!(
+        h.state().snap.alerts.iter().any(|a| a.key == key),
+        "the alert is shown again"
+    );
+    assert!(
+        !h.state()
+            .history
+            .ended()
+            .iter()
+            .any(|e| e.alert.key == key
+                && e.reason == Some(crate::alert_history::EndReason::Dismissed)),
+        "and it is no longer listed as hidden"
+    );
+}
+
+#[test]
+fn a_hide_that_is_over_has_no_show_again() {
+    // after the snooze the alert is not hidden any more: nothing to take back
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    press_on_a_card(&mut h, Lang::En, "Hide for");
+    let snooze = h.state().source.snooze_secs();
+    pass_time(&mut h, 10);
+    let e = h
+        .state()
+        .history
+        .ended()
+        .first()
+        .map(|e| (*e).clone())
+        .expect("ended");
+    let ended = e.ended_ms.expect("ended at");
+    assert!(crate::alerts::still_snoozed(&e, snooze, ended + 1));
+    assert!(!crate::alerts::still_snoozed(
+        &e,
+        snooze,
+        ended + snooze * 1000
+    ));
+}
+
+#[test]
+fn the_etw_advice_follows_the_kind_of_error_in_every_language() {
+    use crate::states::etw_error_kind;
+    use crate::states::EtwErrorKind::*;
+    let cases = [
+        (
+            "Access is denied. (os error 5)",
+            NeedsAdmin,
+            Text::StateEtwAdvAdmin,
+        ),
+        (
+            "The system cannot find the file specified. (os error 2)",
+            Missing,
+            Text::StateEtwAdvMissing,
+        ),
+        (
+            "Cannot create a file when that file already exists. (os error 183)",
+            Busy,
+            Text::StateEtwAdvBusy,
+        ),
+        (
+            "the session failed with 0x8000FFFF",
+            Unknown,
+            Text::StateEtwAdvUnknown,
+        ),
+    ];
+    let all = [
+        Text::StateEtwAdvAdmin,
+        Text::StateEtwAdvMissing,
+        Text::StateEtwAdvBusy,
+        Text::StateEtwAdvUnknown,
+    ];
+    for lang in Lang::ALL {
+        for (err, kind, want) in cases {
+            assert_eq!(etw_error_kind(err), kind);
+            let mut h = without_collector(lang, BIG, EtwState::Failed(err.into()));
+            // the raw error is on screen, and so is what keeps working
+            assert!(count_contains(&h, err) >= 1, "{lang:?} {err}");
+            assert!(count_label(&h, t(lang, Text::StateEtwFailedNext)) >= 1);
+            // only the advice of this kind
+            for k in all {
+                let n = count_label(&h, t(lang, k));
+                assert_eq!(n >= 1, k == want, "{lang:?} {err}: {k:?} shown {n} times");
+            }
+            // the raw text can be copied exactly
+            let copied = click_and_copy(&mut h, t(lang, Text::StateCopyError));
+            assert_eq!(copied, [err.to_string()], "{lang:?}");
+        }
+    }
+}
+
+#[test]
+fn a_narrow_banner_keeps_severity_subject_and_details_only() {
+    let wide = alerted(Lang::En, BIG, Preset::Tabs);
+    assert!(count_contains(&wide, "Hide for") >= 1 && count_contains(&wide, "Ignore ") >= 1);
+
+    let mut h = alerted(Lang::En, SMALL, Preset::Tabs);
+    let top = banner_model(&h.state().snap.alerts)
+        .expect("a banner")
+        .alert;
+    assert!(
+        count_contains(&h, &crate::alert_text::title(Lang::En, &top)) >= 1,
+        "the subject is there"
+    );
+    assert_eq!(count_label(&h, "Details"), 1);
+    assert_eq!(
+        count_contains(&h, "Hide for"),
+        0,
+        "no Hide in the narrow banner"
+    );
+    assert_eq!(
+        count_contains(&h, "Ignore "),
+        0,
+        "no Ignore in the narrow banner"
+    );
+    // nothing was lost: the cards still have both
+    show_pane(&mut h, Pane::Findings);
+    expand_cards(&mut h, Lang::En);
+    assert!(count_contains(&h, "Hide for") >= 1 && count_contains(&h, "Ignore ") >= 1);
+}
+
+#[test]
+fn a_narrow_window_gives_the_focused_group_most_of_the_room() {
+    let mut h = alerted(Lang::En, SMALL, Preset::Tabs);
+    show_pane(&mut h, Pane::Findings);
+    assert!(
+        share_of(&h.state().dock, Pane::Findings) > 0.7,
+        "Findings in focus"
+    );
+    focus_or_add(&mut h.state_mut().dock, Pane::Disk(0));
+    h.run_steps(3);
+    assert!(
+        share_of(&h.state().dock, Pane::Disk(0)) > 0.7,
+        "the disk in focus"
+    );
+    assert!(share_of(&h.state().dock, Pane::Findings) < 0.3);
+    // the program's own resizing is not "customised": Restore layout stays quiet
+    let disks = h.state().disk_ids();
+    assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks, true));
+    // a wide window is left alone
+    let mut w = alerted(Lang::En, BIG, Preset::Tabs);
+    show_pane(&mut w, Pane::Findings);
+    assert!((share_of(&w.state().dock, Pane::Findings) - TOP_GROUP_FRAC).abs() < 0.01);
+}
+
+#[test]
+fn the_disk_summary_line_stays_in_view_while_the_body_scrolls() {
+    // a short window: the sections add up to more than the height, so the body scrolls
+    let mut h = demo(Lang::En, (760.0, 330.0), Preset::Tabs);
+    show_disk(&mut h, 0);
+    let queue = |h: &H| {
+        contains_rects(h, "Queue")
+            .iter()
+            .map(|r| r.top())
+            .collect::<Vec<_>>()
+    };
+    let procs = |h: &H| contains_rects(h, "Processes with disk activity")[0].top();
+    let (before, p_before) = (queue(&h), procs(&h));
+    assert!(!before.is_empty());
+    let input = h.input_mut();
+    input
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(380.0, 250.0)));
+    input.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -300.0),
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(6);
+    assert!(
+        (procs(&h) - p_before).abs() > 20.0,
+        "the body really scrolled"
+    );
+    let after = queue(&h);
+    assert_eq!(before.len(), after.len(), "the summary line is still drawn");
+    for (b, a) in before.iter().zip(&after) {
+        assert!((a - b).abs() < 0.5, "the summary line moved: {b} -> {a}");
+    }
+}
+
+#[test]
+fn show_on_disk_says_which_filter_it_set_and_clear_filter_undoes_it() {
+    for lang in [Lang::En, Lang::Vi, Lang::Zh, Lang::Ja] {
+        let mut h = alerted(lang, BIG, Preset::Tabs);
+        show_pane(&mut h, Pane::Findings);
+        expand_cards(&mut h, lang);
+        // the button says where it goes and that it is a filter
+        click_contains(&mut h, &stem(lang, Text::ShowOnDisk));
+        let (disk, filter) = h
+            .state()
+            .panels
+            .iter()
+            .find(|(_, p)| !p.filter.is_empty())
+            .map(|(d, p)| (*d, p.filter.clone()))
+            .expect("one disk got a filter");
+        let note = crate::alerts::fill(t(lang, Text::ShowFilterNote), &[&filter]);
+        assert!(count_label(&h, &note) >= 1, "{lang:?}: the filter is named");
+        assert!(
+            crate::alerts::show_on_disk_label(lang, disk).contains(&disk.to_string()),
+            "{lang:?}: the button names the disk"
+        );
+        // Clear filter empties the box and the strip goes
+        let clear = t(lang, Text::RowClearFilter);
+        assert!(button_height(&h, clear) >= 24.0);
+        click_exact(&mut h, clear);
+        assert!(h.state().panels[&disk].filter.is_empty());
+        assert_eq!(count_label(&h, &note), 0, "{lang:?}: the strip is gone");
+        // a filter typed by the user is not announced as the alert's
+        h.state_mut()
+            .panels
+            .get_mut(&disk)
+            .expect("panel")
+            .rows
+            .show_filter = Some(filter.clone());
+        h.state_mut().panels.get_mut(&disk).expect("panel").filter = "other".into();
+        h.run_steps(3);
+        assert_eq!(count_label(&h, &note), 0);
     }
 }

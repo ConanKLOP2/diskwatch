@@ -184,6 +184,31 @@ pub fn set_tab_share(dock: &mut DockState<Pane>, tab: &Pane, share: f32) -> Opti
 /// Share the Findings group gets when the user presses "Expand".
 const FINDINGS_EXPANDED_SHARE: f32 = 0.75;
 
+/// Narrow window: the share of the room the group in focus gets, in every split around it.
+pub const NARROW_FOCUS_SHARE: f32 = 0.78;
+
+/// Narrow window (D61): one content area at a time. Give the group `node` `share` of every split
+/// that contains it (the others keep their tab strip and the rest, and the user can still drag
+/// the splitters).
+pub fn prioritise_leaf(
+    dock: &mut DockState<Pane>,
+    surface: SurfaceIndex,
+    node: NodeIndex,
+    share: f32,
+) {
+    let share = share.clamp(0.05, 0.95);
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        match &mut dock[surface][parent] {
+            Node::Vertical { fraction, .. } | Node::Horizontal { fraction, .. } => {
+                *fraction = if cur.is_left() { share } else { 1.0 - share };
+            }
+            _ => break,
+        }
+        cur = parent;
+    }
+}
+
 /// Share of the height of the whole window taken by the Storage / Findings group.
 const TOP_GROUP_FRAC: f32 = 0.22;
 /// Monitor preset: share of the left column for Storage / Findings, and of the rest for the
@@ -341,6 +366,10 @@ pub struct App {
     snap_ms: u64,
     /// The share the Findings group had before "Expand" (`Some` while expanded).
     findings_expanded: Option<f32>,
+    /// The window is narrow (D61): one group at a time gets most of the room.
+    was_narrow: bool,
+    /// The group that last got that room (the priority is given again only when the focus moves).
+    narrow_focus: Option<(SurfaceIndex, NodeIndex)>,
     /// One graph scale for every disk (default off: each graph scales to its own data).
     same_scale: bool,
     /// Threshold profile: the choice, the disk-type detection and what the watchdog runs with.
@@ -496,6 +525,8 @@ impl App {
             copied_until: None,
             snap_ms: now_ms(),
             findings_expanded: None,
+            was_narrow: false,
+            narrow_focus: None,
             same_scale: false,
             profile: ProfileState::new(profile, demo),
             settings_open: false,
@@ -621,6 +652,24 @@ impl App {
         self.ai.thresholds = self.profile.thresholds();
     }
 
+    /// In a narrow window the group in focus gets most of the room (once per change of focus, so
+    /// dragging a splitter is respected). Wide again: nothing is touched.
+    fn prioritise_for_narrow(&mut self, ctx: &egui::Context) {
+        let narrow = crate::alerts::is_narrow(ctx);
+        if narrow {
+            let focus = self.dock.focused_leaf().or_else(|| roomy_leaf(&self.dock));
+            if !self.was_narrow || focus != self.narrow_focus {
+                if let Some((surface, node)) = focus {
+                    prioritise_leaf(&mut self.dock, surface, node, NARROW_FOCUS_SHARE);
+                }
+                self.narrow_focus = focus;
+            }
+        } else {
+            self.narrow_focus = None;
+        }
+        self.was_narrow = narrow;
+    }
+
     fn disk_ids(&self) -> Vec<u32> {
         self.snap.disks.iter().map(|d| d.disk).collect()
     }
@@ -631,7 +680,7 @@ impl App {
         let disks = self.disk_ids();
         // A layout the user arranged (panels closed, moved, resized) is about to be replaced:
         // keep it for a few seconds so one click brings it back.
-        let customised = is_customised(&self.dock, self.current_preset, &disks);
+        let customised = is_customised(&self.dock, self.current_preset, &disks, self.was_narrow);
         let old = customised.then(|| LayoutUndo {
             dock: self.dock.clone(),
             preset: self.current_preset,
@@ -704,21 +753,24 @@ struct LayoutUndo {
 /// The shape of a dock without screen positions: the tabs of every group in order and the split
 /// fractions (to 1 %), so two docks compare equal exactly when the user would see the same
 /// arrangement.
-fn layout_signature(dock: &DockState<Pane>) -> Vec<String> {
+fn layout_signature(dock: &DockState<Pane>, with_fractions: bool) -> Vec<String> {
     dock.iter_all_nodes()
         .map(|(_, node)| match node {
             Node::Leaf { tabs, .. } => format!("{tabs:?}"),
-            Node::Vertical { fraction, .. } => format!("v{fraction:.2}"),
-            Node::Horizontal { fraction, .. } => format!("h{fraction:.2}"),
+            Node::Vertical { fraction, .. } if with_fractions => format!("v{fraction:.2}"),
+            Node::Horizontal { fraction, .. } if with_fractions => format!("h{fraction:.2}"),
+            Node::Vertical { .. } => "v".to_string(),
+            Node::Horizontal { .. } => "h".to_string(),
             Node::Empty => "-".to_string(),
         })
         .collect()
 }
 
 /// True when the dock no longer looks like the preset it was last given (a panel was closed,
-/// added, moved or resized): what "Restore layout" would change.
-fn is_customised(dock: &DockState<Pane>, kind: Preset, disks: &[u32]) -> bool {
-    layout_signature(dock) != layout_signature(&preset(kind, disks))
+/// added, moved or resized): what "Restore layout" would change. In a narrow window the sizes
+/// do not count: the program resizes the groups itself there (`prioritise_leaf`).
+fn is_customised(dock: &DockState<Pane>, kind: Preset, disks: &[u32], narrow: bool) -> bool {
+    layout_signature(dock, !narrow) != layout_signature(&preset(kind, disks), !narrow)
 }
 
 /// The text of a layout preset (its toolbar button).
@@ -904,7 +956,15 @@ impl TabViewer for Viewer<'_> {
                             self.snooze_secs,
                             self.alert_actions,
                         );
-                        if history_section_ui(ui, lang, self.history, disks, self.log_path) {
+                        if history_section_ui(
+                            ui,
+                            lang,
+                            self.history,
+                            disks,
+                            self.log_path,
+                            self.snooze_secs,
+                            self.alert_actions,
+                        ) {
                             *self.clear_history = true;
                         }
                         ignored_section_ui(ui, lang, self.ignored, self.alert_actions);
@@ -993,6 +1053,7 @@ impl TabViewer for Viewer<'_> {
             Pane::Processes(_) => {
                 filter_row(ui, lang, st, egui::Id::new(("filter", d, "procs")));
                 row_ui::chips(ui, lang, st);
+                row_ui::applied_filter(ui, lang, st);
                 row_ui::notice(ui, lang, st);
                 state_notice(ui, lang, &state, self.restart);
                 let empty = table_empty_text(lang, &state, &st.filter, window);
@@ -1018,6 +1079,7 @@ impl TabViewer for Viewer<'_> {
             Pane::Files(_) => {
                 filter_row(ui, lang, st, egui::Id::new(("filter", d, "files")));
                 row_ui::chips(ui, lang, st);
+                row_ui::applied_filter(ui, lang, st);
                 row_ui::notice(ui, lang, st);
                 state_notice(ui, lang, &state, self.restart);
                 let empty = table_empty_text(lang, &state, &st.filter, window);
@@ -1363,6 +1425,7 @@ impl eframe::App for App {
                 &process,
             );
         }
+        self.prioritise_for_narrow(ctx);
         for (surface, node, pane) in added {
             // These two panes keep state under a fixed id: open each only once.
             if is_single_instance(pane) && self.dock.find_tab(&pane).is_some() {
@@ -1574,7 +1637,12 @@ impl App {
                     }
                 }
                 let current = t(self.lang, preset_text(self.current_preset));
-                let differs = is_customised(&self.dock, self.current_preset, &self.disk_ids());
+                let differs = is_customised(
+                    &self.dock,
+                    self.current_preset,
+                    &self.disk_ids(),
+                    self.was_narrow,
+                );
                 let mut label = RichText::new(t(self.lang, Text::RestoreLayout));
                 let mut tip = states::fill(t(self.lang, Text::RestoreLayoutHint), &[current]);
                 if differs {
@@ -1688,7 +1756,12 @@ impl App {
                         pal(ui).err,
                         format!("{}: {e}", t(self.lang, Text::EtwError)),
                     )
-                    .on_hover_text(t(self.lang, Text::StateEtwFailedNext));
+                    .on_hover_text(format!(
+                        "{}
+{}",
+                        states::etw_advice(self.lang, e),
+                        t(self.lang, Text::StateEtwFailedNext)
+                    ));
                 }
             },
         }
@@ -1806,6 +1879,8 @@ fn state_notice(ui: &mut Ui, lang: Lang, state: &DataState, restart: &mut bool) 
                 });
         }
         DataState::EtwFailed(e) => {
+            // The raw error is selectable and can be copied; the cause line follows the kind
+            // of error; the last line says what keeps working.
             egui::Frame::group(ui.style())
                 .fill(pal(ui).err_fill)
                 .show(ui, |ui| {
@@ -1814,9 +1889,23 @@ fn state_notice(ui: &mut Ui, lang: Lang, state: &DataState, restart: &mut bool) 
                             RichText::new(states::fill(t(lang, Text::StateEtwFailed), &[e]))
                                 .color(pal(ui).err),
                         )
+                        .selectable(true)
                         .wrap(),
                     );
+                    ui.add(egui::Label::new(states::etw_advice(lang, e)).wrap());
                     ui.add(egui::Label::new(t(lang, Text::StateEtwFailedNext)).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        if crate::alerts::recovery_btn(ui, t(lang, Text::StateCopyError)).clicked()
+                        {
+                            ui.ctx().copy_text(e.clone());
+                        }
+                        if states::etw_error_kind(e) == states::EtwErrorKind::NeedsAdmin
+                            && crate::alerts::recovery_btn(ui, t(lang, Text::RestartAdmin))
+                                .clicked()
+                        {
+                            *restart = true;
+                        }
+                    });
                 });
         }
         DataState::Stale(age) => {
@@ -2004,7 +2093,9 @@ fn show_on_disk(
     disk: u32,
     process: &str,
 ) -> Option<Pane> {
-    panels.entry(disk).or_default().filter = process.to_string();
+    let st = panels.entry(disk).or_default();
+    st.filter = process.to_string();
+    st.rows.show_filter = Some(process.to_string());
     for pane in [Pane::Disk(disk), Pane::Processes(disk)] {
         if dock.find_tab(&pane).is_some() {
             focus_or_add(dock, pane);
@@ -2226,9 +2317,17 @@ fn disk_panel(
     env: &mut RowEnv<'_>,
 ) -> bool {
     let mut detach = false;
-    // The visible height: the sections may add up to more than this (the body then scrolls).
-    let viewport = resize::sane_viewport(ui.available_height());
     ui.push_id(("disk-panel", disk.disk), |ui| {
+        // The disk name and its summary line stay in place while the body scrolls (D61).
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(disk_title(lang, disk.disk, &disk.label));
+            if can_detach && open_window_button(ui, lang) {
+                detach = true;
+            }
+        });
+        status_line(ui, lang, disk);
+        // The visible height: the sections may add up to more than this (the body then scrolls).
+        let viewport = resize::sane_viewport(ui.available_height());
         egui::ScrollArea::vertical()
             .id_salt("disk-body")
             .auto_shrink([false, false])
@@ -2241,11 +2340,9 @@ fn disk_panel(
                     st,
                     window,
                     state,
-                    can_detach,
                     restart,
                     (scale_max, same_scale),
                     viewport,
-                    &mut detach,
                     env,
                 )
             });
@@ -2263,22 +2360,13 @@ fn disk_body(
     st: &mut PanelState,
     window: u64,
     state: &DataState,
-    can_detach: bool,
     restart: &mut bool,
     (scale_max, same_scale): (f64, bool),
     viewport: f32,
-    detach: &mut bool,
     env: &mut RowEnv<'_>,
 ) {
     {
         let top = ui.cursor().top();
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(disk_title(lang, disk.disk, &disk.label));
-            if can_detach && open_window_button(ui, lang) {
-                *detach = true;
-            }
-        });
-        status_line(ui, lang, disk);
         let gh = resize::graph_height(st.sizes.graph, viewport);
         graph(ui, lang, disk, gh, scale_max, same_scale);
         let split = resize::handle(ui, lang, "graph");
@@ -2286,6 +2374,7 @@ fn disk_body(
         st.sizes.apply(Section::Graph, split, gh, glo, ghi);
         filter_row(ui, lang, st, egui::Id::new(("filter", disk.disk, "panel")));
         row_ui::chips(ui, lang, st);
+        row_ui::applied_filter(ui, lang, st);
         row_ui::notice(ui, lang, st);
 
         // The sections are always shown (empty when there is no data), so it is clear that
@@ -2588,10 +2677,15 @@ const HEADER_H: f32 = 22.0;
 
 /// A small button with a taller hit area than egui's `small_button`.
 fn small_btn(ui: &mut Ui, text: &str) -> egui::Response {
+    tall_btn(ui, text, ROW_H + 2.0)
+}
+
+/// A small button at least `height` points tall (the recovery buttons use 26).
+pub(crate) fn tall_btn(ui: &mut Ui, text: &str, height: f32) -> egui::Response {
     ui.add(
         egui::Button::new(text)
             .small()
-            .min_size(egui::vec2(0.0, ROW_H + 2.0)),
+            .min_size(egui::vec2(0.0, height)),
     )
 }
 

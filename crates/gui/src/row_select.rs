@@ -240,6 +240,9 @@ pub struct RowState {
     pub esc_pass: u64,
     /// "Go to process" wants the process table brought forward.
     pub reveal_procs: bool,
+    /// The filter text that "Show this process on Disk N" set from an alert (D61): the panel
+    /// says so and offers "Clear filter" for as long as the filter still is this text.
+    pub show_filter: Option<String>,
 }
 
 impl RowState {
