@@ -219,12 +219,36 @@ pub fn group_history<'a>(ended: &[&'a HistoryEntry]) -> Vec<Vec<&'a HistoryEntry
     cards
 }
 
+/// The advice of a group's alerts, each distinct text once, in member order.
+pub fn group_suggestions<'a>(members: &[&'a Alert]) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    for a in members {
+        if let Some(s) = a
+            .suggestion
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
 /// `svchost.exe keeps re-reading 3 files`.
 pub fn group_title(lang: Lang, members: &[&Alert]) -> String {
     let who_text = members.first().map(|a| who(a)).unwrap_or_default();
-    t(lang, Text::AlertGroupTitle)
-        .replacen("{}", &who_text, 1)
-        .replacen("{}", &members.len().to_string(), 1)
+    // Fill the placeholders in one pass so a "{}" inside the process name is never replaced.
+    let count = members.len().to_string();
+    let mut parts = t(lang, Text::AlertGroupTitle).split("{}");
+    let mut out = parts.next().unwrap_or("").to_string();
+    for (i, rest) in parts.enumerate() {
+        out.push_str(if i == 0 { &who_text } else { &count });
+        out.push_str(rest);
+    }
+    out
 }
 
 /// One line per file of a group: `name: 256.0 MiB in the last minute (...)`, taken from the
@@ -275,6 +299,9 @@ pub fn alert_group_text(lang: Lang, members: &[&Alert], disks: &[DiskInfo]) -> S
     ));
     for a in members {
         s.push_str(&format!("  - {}\n", file_line(a)));
+    }
+    for sug in group_suggestions(members) {
+        s.push_str(&format!("  {}: {sug}\n", t(lang, Text::AlertTryShort)));
     }
     s
 }
@@ -641,6 +668,21 @@ fn group_card_ui(
                     );
                     ui.add_space(4.0);
                     files_ui(ui, members);
+                    let advice = group_suggestions(members);
+                    if !advice.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(t(lang, Text::AlertTry)).weak().small());
+                        for sug in advice {
+                            egui::Frame::new()
+                                .fill(ui.visuals().extreme_bg_color)
+                                .corner_radius(4)
+                                .inner_margin(egui::Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(egui::Label::new(RichText::new(sug).monospace()).wrap());
+                                });
+                        }
+                    }
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(t(lang, Text::AlertCopy)).clicked() {
@@ -1246,7 +1288,8 @@ mod tests {
         ];
         let got: Vec<&str> = s.lines().skip(1).take(5).collect();
         assert_eq!(got, want, "{s}");
-        assert!(!s.contains("Try:"), "{s}");
+        // the (identical) advice is listed once, not once per file
+        assert_eq!(s.matches("  Try: sc stop camsvc").count(), 1, "{s}");
         // one alert only: unchanged single form
         let one = copy_all_text(Lang::En, &v[..1], &[], &[], &[]);
         assert!(one.contains("[Warning] title "), "{one}");
@@ -1288,6 +1331,30 @@ mod tests {
         // a single entry keeps the old text
         let one = history_group_text(Lang::En, &[&e3], &[]);
         assert_eq!(one, history_text(Lang::En, &e3, &[]));
+    }
+
+    #[test]
+    fn group_title_keeps_braces_in_a_process_name() {
+        let mut a = rr("a.dat", 7, Severity::Warning, 0);
+        a.process = "x{}y.exe".to_string();
+        let b = a.clone();
+        assert_eq!(
+            group_title(Lang::En, &[&a, &b]),
+            "x{}y.exe keeps re-reading 2 files"
+        );
+    }
+
+    #[test]
+    fn group_suggestions_are_distinct_and_in_order() {
+        let mut a = rr("a.dat", 7, Severity::Warning, 0);
+        let mut b = rr("b.dat", 7, Severity::Warning, 1);
+        let mut c = rr("c.dat", 7, Severity::Warning, 2);
+        a.suggestion = Some("one".into());
+        b.suggestion = Some(" two ".into());
+        c.suggestion = Some("one".into());
+        assert_eq!(group_suggestions(&[&a, &b, &c]), ["one", "two"]);
+        c.suggestion = None;
+        assert_eq!(group_suggestions(&[&c]), Vec::<&str>::new());
     }
 
     #[test]
