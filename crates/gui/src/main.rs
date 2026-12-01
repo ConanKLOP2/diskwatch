@@ -19,20 +19,24 @@ mod model;
 mod profile_ui;
 mod report_build;
 mod section_resize;
+mod settings;
+mod settings_ui;
 mod source;
 mod states;
+mod theme;
 
 const USAGE: &str = "usage: diskwatch-gui [--demo] [--tabs|--monitor] [--open-window N] \
 [--lang en|vi|zh|ja] [--profile auto|standard|nvme] [--no-error-log]";
 
-/// The value of `--profile`: `Auto` when the flag is absent, `Err` when it is missing its value
+/// The value of `--profile`: `None` when the flag is absent, `Err` when it is missing its value
 /// or the value is not `auto`, `standard` or `nvme`.
-fn parse_profile_arg(args: &[String]) -> Result<ProfileChoice, ()> {
+fn parse_profile_arg(args: &[String]) -> Result<Option<ProfileChoice>, ()> {
     let Some(i) = args.iter().position(|a| a == "--profile") else {
-        return Ok(ProfileChoice::Auto);
+        return Ok(None);
     };
     args.get(i + 1)
         .and_then(|v| ProfileChoice::parse(v))
+        .map(Some)
         .ok_or(())
 }
 
@@ -46,13 +50,14 @@ fn main() -> eframe::Result {
         diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "gui");
     }
     // Starting arrangement (the user can rearrange everything afterwards).
-    let preset = if args.iter().any(|a| a == "--monitor") {
-        app::Preset::Monitor
+    let preset_flag = if args.iter().any(|a| a == "--monitor") {
+        Some(app::Preset::Monitor)
     } else if args.iter().any(|a| a == "--tabs") {
-        app::Preset::Tabs
+        Some(app::Preset::Tabs)
     } else {
-        app::Preset::SideBySide
+        None
     };
+    let preset = preset_flag.unwrap_or(app::Preset::SideBySide);
     // `--open-window N` opens disk N in its own window at start (repeatable).
     let open: Vec<u32> = args
         .windows(2)
@@ -60,18 +65,25 @@ fn main() -> eframe::Result {
         .filter_map(|w| w[1].parse().ok())
         .collect();
     // `--lang en|vi|zh|ja` (default English).
-    let lang = args
+    let lang_flag = args
         .windows(2)
         .find(|w| w[0] == "--lang")
-        .and_then(|w| i18n::Lang::parse(&w[1]))
-        .unwrap_or_default();
+        .and_then(|w| i18n::Lang::parse(&w[1]));
+    let lang = lang_flag.unwrap_or_default();
     // `--profile auto|standard|nvme` (default auto): threshold profile of the findings and alerts.
-    let profile = match parse_profile_arg(&args) {
+    let profile_flag = match parse_profile_arg(&args) {
         Ok(p) => p,
         Err(()) => {
             eprintln!("{USAGE}");
             std::process::exit(2);
         }
+    };
+    let profile = profile_flag.unwrap_or(ProfileChoice::Auto);
+    // What the command line chose wins over the settings file (D59).
+    let given = app::Given {
+        lang: lang_flag.is_some(),
+        profile: profile_flag.is_some(),
+        preset: preset_flag.is_some(),
     };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -89,13 +101,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             app::install_fonts(&cc.egui_ctx);
-            Ok(Box::new(app::App::new(
-                demo,
-                preset,
-                open.clone(),
-                lang,
-                profile,
-            )))
+            Ok(Box::new(
+                app::App::new(demo, preset, open.clone(), lang, profile)
+                    .with_settings(settings::Store::default_dir(), given),
+            ))
         }),
     )
 }
@@ -113,19 +122,20 @@ mod tests {
     fn profile_flag_defaults_to_auto_and_parses_each_value() {
         assert_eq!(
             parse_profile_arg(&args(&["gui", "--demo"])),
-            Ok(ProfileChoice::Auto)
+            Ok(None),
+            "no flag: the settings file (or Auto) decides"
         );
         assert_eq!(
             parse_profile_arg(&args(&["gui", "--profile", "nvme"])),
-            Ok(ProfileChoice::Fixed(Profile::Nvme))
+            Ok(Some(ProfileChoice::Fixed(Profile::Nvme)))
         );
         assert_eq!(
             parse_profile_arg(&args(&["gui", "--profile", "STANDARD", "--demo"])),
-            Ok(ProfileChoice::Fixed(Profile::Standard))
+            Ok(Some(ProfileChoice::Fixed(Profile::Standard)))
         );
         assert_eq!(
             parse_profile_arg(&args(&["gui", "--profile", "auto"])),
-            Ok(ProfileChoice::Auto)
+            Ok(Some(ProfileChoice::Auto))
         );
     }
 

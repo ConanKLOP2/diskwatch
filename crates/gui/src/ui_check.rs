@@ -172,33 +172,6 @@ fn click_contains(h: &mut H, label: &str) {
     h.run_steps(3);
 }
 
-/// The toolbar drop-downs, in the order the toolbar draws them (their AccessKit nodes have no
-/// label: the shown text is painted).
-const LANG_COMBO: usize = 0;
-const PROFILE_COMBO: usize = 1;
-
-/// Open the `nth` combo box (drop-down) of the window with an AccessKit click and wait until
-/// its item `item` is listed. A click right after another popup closed can be swallowed by egui
-/// (the popup was still open in that frame), so the click is repeated a few times.
-#[track_caller]
-fn open_combo(h: &mut H, nth: usize, item: &str) {
-    for _ in 0..4 {
-        if count_label(h, item) > 0 {
-            return;
-        }
-        let found = h
-            .query_all_by(|n| n.role() == egui::accesskit::Role::ComboBox)
-            .nth(nth)
-            .map(|n| n.click());
-        assert!(found.is_some(), "no combo box number {nth}");
-        h.run_steps(3);
-    }
-    assert!(
-        count_label(h, item) > 0,
-        "combo box {nth} never listed {item:?}"
-    );
-}
-
 #[track_caller]
 fn click_exact(h: &mut H, label: &str) {
     let Some(node) = h.query_all_by_label(label).next() else {
@@ -353,7 +326,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 14] = [
+const SCENES: [&str; 20] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -368,6 +341,12 @@ const SCENES: [&str; 14] = [
     "layout-undo",
     "resize-default",
     "resize-dragged",
+    "settings-dark-top",
+    "settings-dark-bottom",
+    "settings-light-top",
+    "settings-light-bottom",
+    "light-banner",
+    "light-findings",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -467,6 +446,23 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             drag_handle(&mut h, lang, 2, -30.0);
             drag_handle(&mut h, lang, 1, 40.0);
             drag_handle(&mut h, lang, 0, 60.0);
+            h
+        }
+        "settings-dark-top" => settings_scene(lang, size, Appearance::Dark, 0.0),
+        "settings-dark-bottom" => settings_scene(lang, size, Appearance::Dark, 100_000.0),
+        "settings-light-top" => settings_scene(lang, size, Appearance::Light, 0.0),
+        "settings-light-bottom" => settings_scene(lang, size, Appearance::Light, 100_000.0),
+        "light-banner" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            h.state_mut().appearance = Appearance::Light;
+            h.run_steps(3);
+            h
+        }
+        "light-findings" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            h.state_mut().appearance = Appearance::Light;
+            h.run_steps(3);
+            show_findings_expanded(&mut h, lang);
             h
         }
         other => panic!("unknown scene {other}"),
@@ -604,48 +600,6 @@ fn ignore_can_be_undone_from_the_strip() {
     assert!(!h.state().source.ignored_processes().is_empty());
     click_exact(&mut h, "Undo");
     assert!(h.state().source.ignored_processes().is_empty());
-}
-
-#[test]
-fn switching_the_language_changes_every_text() {
-    let mut h = demo(Lang::En, BIG, Preset::Tabs);
-    assert_eq!(count_label(&h, "Restore layout"), 1);
-    open_combo(&mut h, LANG_COMBO, Lang::Vi.name());
-    click_exact(&mut h, Lang::Vi.name());
-    assert_eq!(h.state().lang, Lang::Vi);
-    assert_eq!(count_label(&h, "Restore layout"), 0);
-    assert_eq!(count_label(&h, t(Lang::Vi, Text::RestoreLayout)), 1);
-    // and back
-    open_combo(&mut h, LANG_COMBO, "English");
-    click_exact(&mut h, "English");
-    assert_eq!(h.state().lang, Lang::En);
-    assert_eq!(count_label(&h, "Restore layout"), 1);
-}
-
-#[test]
-fn changing_the_profile_changes_the_choice_and_the_findings_line() {
-    use diskwatch_core::profile::Profile;
-    let mut h = demo(Lang::En, BIG, Preset::Tabs);
-    assert_eq!(h.state().profile.choice, ProfileChoice::Auto);
-    let auto = h.state().ai.thresholds.clone();
-
-    open_combo(&mut h, PROFILE_COMBO, "NVMe");
-    click_exact(&mut h, "NVMe");
-    assert_eq!(
-        h.state().profile.choice,
-        ProfileChoice::Fixed(Profile::Nvme)
-    );
-    assert_ne!(
-        h.state().ai.thresholds,
-        auto,
-        "the levels follow the profile"
-    );
-
-    show_pane(&mut h, Pane::Findings);
-    assert!(
-        count_contains(&h, "Threshold profile: NVMe") >= 1,
-        "the Findings header names the profile"
-    );
 }
 
 #[test]
@@ -1097,6 +1051,20 @@ fn handle_rects(h: &H, lang: Lang) -> Vec<egui::Rect> {
     v
 }
 
+/// A key pressed and released with synthetic events (never the real keyboard).
+fn press_key(h: &mut H, key: egui::Key) {
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.step();
+}
+
 fn button_event(pos: egui::Pos2, pressed: bool) -> egui::Event {
     egui::Event::PointerButton {
         pos,
@@ -1277,4 +1245,628 @@ fn the_resize_hint_is_translated() {
     for lang in [Lang::Vi, Lang::Zh, Lang::Ja] {
         assert_ne!(t(lang, Text::ResizeHint), en);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings sheet and "Remember settings" (D59)
+// ---------------------------------------------------------------------------------------------
+
+use crate::settings::{Appearance, Loaded, Remember, Saved, Store};
+
+/// A fresh empty folder under the system temp dir (never the real diskwatch folder).
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("dw-ui-check-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("temp dir");
+    d
+}
+
+fn entries(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, Iterator::count)
+}
+
+/// Give the app a settings folder (an empty temp one, or the one passed).
+fn with_store(h: &mut H, dir: &std::path::Path) {
+    h.state_mut().remember = Remember::new(Some(Store::in_dir(dir.to_path_buf())));
+}
+
+/// Run frames until the sheet has finished sliding (bounded).
+fn settle(h: &mut H) {
+    h.run_steps(12);
+}
+
+fn open_settings(h: &mut H, lang: Lang) {
+    click_exact(h, t(lang, Text::SettingsTitle));
+    settle(h);
+    assert!(h.state().settings_open, "the gear opens the sheet");
+}
+
+/// The demo with the sheet open, scrolled down by `points` (0 = top).
+fn settings_scene(lang: Lang, size: (f32, f32), look: Appearance, points: f32) -> H {
+    let mut h = demo(lang, size, Preset::Tabs);
+    // a made-up folder: nothing is ever written to it (the scene never turns Remember on)
+    h.state_mut().remember = Remember::new(Some(Store::in_dir(std::path::PathBuf::from(
+        r"C:\Users\you\AppData\Local\diskwatch",
+    ))));
+    h.state_mut().appearance = look;
+    h.run_steps(3);
+    open_settings(&mut h, lang);
+    if points > 0.0 {
+        let (w, hgt) = size;
+        let input = h.input_mut();
+        input
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(w - 120.0, hgt * 0.5)));
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -points),
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(6);
+    }
+    h
+}
+
+#[test]
+fn the_toolbar_is_short_and_the_gear_opens_and_closes_the_sheet() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    // what moved into the sheet is no longer in the toolbar
+    for gone in [
+        "Show alerts",
+        "Same scale for all disks",
+        "Flash the taskbar",
+    ] {
+        assert_eq!(count_label(&h, gone), 0, "{gone} is only in the sheet");
+    }
+    // what stays
+    for kept in ["Restore layout", "5s", "10s", "30s", "60s", "Settings"] {
+        assert_eq!(count_label(&h, kept), 1, "{kept} stays in the toolbar");
+    }
+    assert!(!h.state().settings_open);
+    assert_eq!(count_label(&h, "Remember settings"), 0);
+
+    // button
+    open_settings(&mut h, Lang::En);
+    assert_eq!(count_label(&h, "Remember settings"), 1);
+    click_exact(&mut h, "Done");
+    settle(&mut h);
+    assert!(!h.state().settings_open, "Done closes");
+    assert_eq!(count_label(&h, "Remember settings"), 0, "and it slid away");
+
+    // Esc
+    open_settings(&mut h, Lang::En);
+    press_key(&mut h, egui::Key::Escape);
+    settle(&mut h);
+    assert!(!h.state().settings_open, "Esc closes");
+
+    // the dimmed window behind (its accessible name)
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Close settings");
+    settle(&mut h);
+    assert!(!h.state().settings_open, "the scrim closes");
+
+    // a real pointer click outside the sheet (left of it) closes it ...
+    open_settings(&mut h, Lang::En);
+    let outside = egui::pos2(100.0, 400.0);
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(outside));
+    h.step();
+    h.input_mut().events.push(button_event(outside, true));
+    h.step();
+    h.input_mut().events.push(button_event(outside, false));
+    settle(&mut h);
+    assert!(!h.state().settings_open, "a click outside closes");
+
+    // ... and a click on the empty header of the sheet does not
+    open_settings(&mut h, Lang::En);
+    let inside = egui::pos2(BIG.0 - SHEET_W_FOR_TEST + 120.0, 26.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(inside));
+    h.step();
+    h.input_mut().events.push(button_event(inside, true));
+    h.step();
+    h.input_mut().events.push(button_event(inside, false));
+    settle(&mut h);
+    assert!(
+        h.state().settings_open,
+        "a click inside the sheet keeps it open"
+    );
+}
+
+const SHEET_W_FOR_TEST: f32 = crate::settings_ui::SHEET_W;
+
+#[test]
+fn the_toolbar_segmented_window_changes_the_averaging_window() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    assert_eq!(h.state().window, 5);
+    click_exact(&mut h, "30s");
+    assert_eq!(h.state().window, 30);
+    click_exact(&mut h, "5s");
+    assert_eq!(h.state().window, 5);
+}
+
+#[test]
+fn the_switches_change_the_state_they_stand_for() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    let s = h.state();
+    assert!(s.alerts_on && s.flash && !s.same_scale && !s.hint_dismissed);
+
+    click_exact(&mut h, "Show alerts");
+    assert!(!h.state().alerts_on);
+    click_exact(&mut h, "Show alerts");
+    assert!(h.state().alerts_on);
+
+    click_exact(&mut h, "Flash the taskbar");
+    assert!(!h.state().flash);
+    click_exact(&mut h, "Flash the taskbar");
+    assert!(h.state().flash);
+
+    click_exact(&mut h, "Same scale for all disks");
+    assert!(h.state().same_scale);
+    click_exact(&mut h, "Same scale for all disks");
+    assert!(!h.state().same_scale);
+
+    click_exact(&mut h, "Show tips");
+    assert!(
+        h.state().hint_dismissed,
+        "tips off = the bottom tip is hidden"
+    );
+    click_exact(&mut h, "Show tips");
+    assert!(!h.state().hint_dismissed);
+
+    // the demo has no alert log: the switch is disabled and stays put
+    let before = h.state().log_on;
+    click_exact(&mut h, "Log alerts to a file");
+    assert_eq!(
+        h.state().log_on,
+        before,
+        "a disabled switch does not change"
+    );
+
+    // Flash is disabled while alerts are hidden
+    click_exact(&mut h, "Show alerts");
+    click_exact(&mut h, "Flash the taskbar");
+    assert!(h.state().flash, "flash stays while alerts are hidden");
+}
+
+#[test]
+fn a_hidden_alerts_switch_puts_a_dot_on_the_gear() {
+    // the dot is painted; the tooltip carries the reason: check the model that feeds both
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    assert!(h.state().alerts_on, "no dot by default");
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Show alerts");
+    assert!(
+        !h.state().alerts_on,
+        "this is what puts the dot on the gear"
+    );
+}
+
+#[test]
+fn the_language_segmented_control_switches_every_text() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    assert_eq!(count_label(&h, "Restore layout"), 1);
+    click_exact(&mut h, Lang::Vi.name());
+    assert_eq!(h.state().lang, Lang::Vi);
+    assert_eq!(count_label(&h, "Restore layout"), 0);
+    assert_eq!(count_label(&h, t(Lang::Vi, Text::RestoreLayout)), 1);
+    assert_eq!(
+        count_label(&h, t(Lang::Vi, Text::RememberLabel)),
+        1,
+        "the sheet follows"
+    );
+    for lang in [Lang::Zh, Lang::Ja, Lang::En] {
+        click_exact(&mut h, lang.name());
+        assert_eq!(h.state().lang, lang);
+        assert_eq!(count_label(&h, t(lang, Text::RestoreLayout)), 1);
+    }
+}
+
+#[test]
+fn the_profile_list_selects_one_and_the_findings_line_follows() {
+    use diskwatch_core::profile::Profile;
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    assert_eq!(h.state().profile.choice, ProfileChoice::Auto);
+    let auto = h.state().ai.thresholds.clone();
+    open_settings(&mut h, Lang::En);
+    // Auto says what it detected (nothing in demo mode, so Standard)
+    assert_eq!(count_label(&h, "Auto (Standard)"), 1);
+
+    click_exact(&mut h, "NVMe");
+    assert_eq!(
+        h.state().profile.choice,
+        ProfileChoice::Fixed(Profile::Nvme)
+    );
+    assert_ne!(
+        h.state().ai.thresholds,
+        auto,
+        "the levels follow the profile"
+    );
+    click_exact(&mut h, "Standard");
+    assert_eq!(
+        h.state().profile.choice,
+        ProfileChoice::Fixed(Profile::Standard)
+    );
+    click_exact(&mut h, "Auto (Standard)");
+    assert_eq!(h.state().profile.choice, ProfileChoice::Auto);
+    assert_eq!(h.state().ai.thresholds, auto);
+
+    click_exact(&mut h, "NVMe");
+    click_exact(&mut h, "Done");
+    settle(&mut h);
+    show_pane(&mut h, Pane::Findings);
+    assert!(
+        count_contains(&h, "Threshold profile: NVMe") >= 1,
+        "the Findings header names the profile"
+    );
+}
+
+#[test]
+fn the_appearance_control_switches_the_theme() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Light");
+    assert_eq!(h.state().appearance, Appearance::Light);
+    h.run_steps(2);
+    assert!(!h.ctx.style().visuals.dark_mode, "light theme is in force");
+    click_exact(&mut h, "Dark");
+    h.run_steps(2);
+    assert!(h.ctx.style().visuals.dark_mode);
+    click_exact(&mut h, "System");
+    assert_eq!(h.state().appearance, Appearance::System);
+}
+
+#[test]
+fn light_mode_draws_every_main_scene_without_panicking() {
+    for name in ["light-banner", "light-findings"] {
+        let h = scene(name, Lang::En, BIG);
+        assert!(!h.ctx.style().visuals.dark_mode, "{name}");
+        assert!(h.query_all_by(|_| true).count() > 5, "{name}");
+    }
+}
+
+#[test]
+fn remember_off_writes_nothing_and_on_writes_and_off_deletes() {
+    let dir = temp_dir("remember");
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    with_store(&mut h, &dir);
+    open_settings(&mut h, Lang::En);
+    assert!(!h.state().remember.is_on());
+    // change things while it is off: the folder stays empty however long it runs
+    click_exact(&mut h, Lang::Vi.name());
+    click_exact(&mut h, &window_label(Lang::Vi, 30));
+    pass_time(&mut h, 20);
+    assert_eq!(entries(&dir), 0, "nothing is written while Remember is off");
+
+    let remember = t(Lang::Vi, Text::RememberLabel);
+    click_exact(&mut h, remember);
+    assert!(h.state().remember.is_on());
+    let file = dir.join("settings.json");
+    assert!(file.is_file(), "turning it on writes at once");
+    let Loaded::Present(saved) = Store::in_dir(dir.clone()).load() else {
+        panic!("file missing")
+    };
+    assert_eq!(saved.lang, Some(Lang::Vi));
+    assert_eq!(saved.window, Some(30));
+
+    // a later change is written after the debounce, not before
+    click_exact(&mut h, Lang::Ja.name());
+    let Loaded::Present(early) = Store::in_dir(dir.clone()).load() else {
+        panic!("file missing")
+    };
+    assert_eq!(early.lang, Some(Lang::Vi), "debounced: not written yet");
+    pass_time(&mut h, 5);
+    let Loaded::Present(later) = Store::in_dir(dir.clone()).load() else {
+        panic!("file missing")
+    };
+    assert_eq!(later.lang, Some(Lang::Ja));
+
+    click_exact(&mut h, t(Lang::Ja, Text::RememberLabel));
+    assert!(!h.state().remember.is_on());
+    assert_eq!(entries(&dir), 0, "turning it off deletes the file at once");
+    click_exact(&mut h, Lang::En.name());
+    pass_time(&mut h, 20);
+    assert_eq!(entries(&dir), 0, "and nothing is written afterwards");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn without_a_settings_folder_the_remember_switch_is_disabled() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    assert!(!h.state().remember.available());
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Remember settings");
+    assert!(!h.state().remember.is_on(), "nothing to write to");
+}
+
+#[test]
+fn saved_settings_come_back_at_the_next_start() {
+    use diskwatch_core::profile::Profile;
+    let dir = temp_dir("restart");
+    let store = Store::in_dir(dir.clone());
+    store
+        .save(&Saved {
+            lang: Some(Lang::Vi),
+            appearance: Some(Appearance::Light),
+            profile: Some(ProfileChoice::Fixed(Profile::Nvme)),
+            window: Some(30),
+            alerts_on: Some(false),
+            flash: Some(false),
+            same_scale: Some(true),
+            show_tips: Some(false),
+            sizes: SectionHeights {
+                graph: Some(150.0),
+                procs: None,
+                files: None,
+            },
+            preset: Some(Preset::Monitor),
+            ..Saved::default()
+        })
+        .unwrap();
+    fresh_clock();
+    let app = App::new(
+        true,
+        Preset::SideBySide,
+        Vec::new(),
+        Lang::En,
+        ProfileChoice::Auto,
+    )
+    .with_settings(Some(store), crate::app::Given::default());
+    let mut h = harness_for(app, BIG);
+    h.run_steps(4);
+    let s = h.state();
+    assert_eq!(s.lang, Lang::Vi);
+    assert_eq!(s.appearance, Appearance::Light);
+    assert_eq!(s.profile.choice, ProfileChoice::Fixed(Profile::Nvme));
+    assert_eq!(s.window, 30);
+    assert!(!s.alerts_on && !s.flash && s.same_scale && s.hint_dismissed);
+    assert_eq!(s.current_preset, Preset::Monitor);
+    assert!(s.remember.is_on(), "the file existing is the switch");
+    assert!(!h.ctx.style().visuals.dark_mode, "light was applied");
+    assert_eq!(
+        s.panels.get(&0).map(|p| p.sizes.graph),
+        Some(Some(150.0)),
+        "a new panel starts with the remembered heights"
+    );
+    assert!(
+        h.state().dock.find_tab(&Pane::Files(0)).is_some(),
+        "Monitor layout built"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn command_line_flags_win_over_the_file_and_the_file_keeps_its_own_value() {
+    let dir = temp_dir("flags");
+    let store = Store::in_dir(dir.clone());
+    store
+        .save(&Saved {
+            lang: Some(Lang::Vi),
+            window: Some(30),
+            preset: Some(Preset::Monitor),
+            ..Saved::default()
+        })
+        .unwrap();
+    fresh_clock();
+    let given = crate::app::Given {
+        lang: true,
+        profile: false,
+        preset: true,
+    };
+    let app = App::new(
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        Lang::Ja,
+        ProfileChoice::Auto,
+    )
+    .with_settings(Some(store.clone()), given);
+    let mut h = harness_for(app, BIG);
+    h.run_steps(4);
+    assert_eq!(h.state().lang, Lang::Ja, "--lang wins");
+    assert_eq!(h.state().current_preset, Preset::Tabs, "--tabs wins");
+    assert_eq!(
+        h.state().window,
+        30,
+        "no flag for this one: the file decides"
+    );
+    // the session runs on; the flag's value is not written over the file's
+    pass_time(&mut h, 20);
+    let Loaded::Present(now) = store.load() else {
+        panic!("file missing")
+    };
+    assert_eq!(now.lang, Some(Lang::Vi), "the file keeps its language");
+    assert_eq!(now.preset, Some(Preset::Monitor));
+    // once the user picks a language in the sheet, that is what is remembered
+    open_settings(&mut h, Lang::Ja);
+    click_exact(&mut h, Lang::Zh.name());
+    pass_time(&mut h, 5);
+    let Loaded::Present(now) = store.load() else {
+        panic!("file missing")
+    };
+    assert_eq!(now.lang, Some(Lang::Zh));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_corrupt_settings_file_starts_with_defaults_and_does_not_crash() {
+    let dir = temp_dir("corrupt");
+    std::fs::write(dir.join("settings.json"), "{ not json at all").unwrap();
+    fresh_clock();
+    let app = App::new(
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        Lang::En,
+        ProfileChoice::Auto,
+    )
+    .with_settings(
+        Some(Store::in_dir(dir.clone())),
+        crate::app::Given::default(),
+    );
+    let mut h = harness_for(app, BIG);
+    h.run_steps(4);
+    assert_eq!(h.state().lang, Lang::En);
+    assert_eq!(h.state().window, 5);
+    assert!(h.state().alerts_on);
+    // the file is rewritten as a valid one after the debounce
+    pass_time(&mut h, 5);
+    assert!(matches!(
+        Store::in_dir(dir.clone()).load(),
+        Loaded::Present(s) if s.lang == Some(Lang::En)
+    ));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn what_is_saved_never_contains_names_paths_alerts_or_filters() {
+    let dir = temp_dir("privacy");
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    with_store(&mut h, &dir);
+    // fill the state with sentinel strings everywhere text can live
+    {
+        let a = h.state_mut();
+        a.panels.entry(0).or_default().filter = "SENTINEL-FILTER.exe".into();
+        a.ai.api_key = "SENTINEL-API-KEY".into();
+        a.ai.answer = "SENTINEL-ANSWER".into();
+        a.source.ignore_process("SENTINEL-IGNORED.exe");
+    }
+    h.run_steps(2);
+    let sentinels = [
+        "SENTINEL",
+        r"C:\",
+        "svchost",
+        "warp-svc",
+        "Cloudflare",
+        "repeated_read",
+        "sustained_io",
+    ];
+    let processes: Vec<String> = h
+        .state()
+        .snap
+        .alerts
+        .iter()
+        .flat_map(|a| {
+            [
+                a.process.clone(),
+                a.file.clone().unwrap_or_default(),
+                a.key.clone(),
+            ]
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert!(
+        !processes.is_empty(),
+        "the demo has alerts with names and files"
+    );
+
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Remember settings");
+    pass_time(&mut h, 10);
+    let text = std::fs::read_to_string(dir.join("settings.json")).expect("the file");
+    for bad in sentinels.iter().map(|s| s.to_string()).chain(processes) {
+        assert!(
+            !text.contains(&bad),
+            "{bad:?} leaked into the file:\n{text}"
+        );
+    }
+    let direct = h.state().saved().to_json();
+    assert!(!direct.contains("SENTINEL"));
+    assert!(text.contains("\"version\": 1"), "{text}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dragged_section_heights_are_remembered_and_start_new_panels() {
+    let dir = temp_dir("heights");
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    with_store(&mut h, &dir);
+    h.state_mut().remember.enable(&Saved::default());
+    show_disk(&mut h, 0);
+    drag_handle(&mut h, Lang::En, 0, 60.0);
+    let graph = sizes(&h, 0).graph.expect("dragged");
+    pass_time(&mut h, 5);
+    let Loaded::Present(saved) = Store::in_dir(dir.clone()).load() else {
+        panic!("file missing")
+    };
+    assert_eq!(saved.sizes.graph, Some(graph));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+thread_local! {
+    static OPENED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_open(dir: &std::path::Path) {
+    OPENED.with(|o| o.borrow_mut().push(dir.to_path_buf()));
+}
+
+#[test]
+fn open_folder_and_copy_in_the_sheet_do_what_they_say() {
+    let dir = temp_dir("folder");
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    with_store(&mut h, &dir);
+    h.state_mut().open_folder = record_open;
+    OPENED.with(|o| o.borrow_mut().clear());
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Open folder");
+    assert_eq!(OPENED.with(|o| o.borrow().clone()), vec![dir.clone()]);
+
+    let copied = click_and_copy(&mut h, "Copy");
+    assert_eq!(copied.len(), 1, "{copied:?}");
+    assert!(copied[0].starts_with("Version: "), "{}", copied[0]);
+    assert!(copied[0].contains("Commit: "), "{}", copied[0]);
+    assert_eq!(count_label(&h, "Copied"), 1, "the button confirms");
+    assert_eq!(entries(&dir), 0, "neither writes a file");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_sheet_fits_a_narrow_window_in_every_language() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, SMALL, Preset::Tabs);
+        open_settings(&mut h, lang);
+        let done = h
+            .query_all_by_label(t(lang, Text::SettingsDone))
+            .next()
+            .and_then(|n| n.bounding_box())
+            .expect("Done is on screen");
+        assert!(done.x1 <= f64::from(SMALL.0), "{lang:?} Done at {done:?}");
+        assert!(done.x0 >= 0.0);
+        for text in [Text::AlertsSwitch, Text::SameScale, Text::RememberLabel] {
+            let b = h
+                .query_all_by_label(t(lang, text))
+                .next()
+                .and_then(|n| n.bounding_box())
+                .unwrap_or_else(|| panic!("{lang:?} {text:?} missing"));
+            assert!(
+                b.x0 >= 0.0 && b.x1 <= f64::from(SMALL.0),
+                "{lang:?} {text:?} sticks out: {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_sheet_can_be_driven_by_the_keyboard() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    // Tab walks over the controls; Space presses the one that has the focus
+    let mut seen_alerts = false;
+    for _ in 0..40 {
+        press_key(&mut h, egui::Key::Tab);
+        h.run_steps(2);
+        if let Some(n) = h.query_all_by_label("Show alerts").next() {
+            if n.is_focused() {
+                seen_alerts = true;
+                break;
+            }
+        }
+    }
+    assert!(seen_alerts, "Tab reaches the Show alerts switch");
+    press_key(&mut h, egui::Key::Space);
+    h.run_steps(3);
+    assert!(!h.state().alerts_on, "Space toggles the focused switch");
 }

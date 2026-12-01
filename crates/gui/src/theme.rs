@@ -1,0 +1,188 @@
+//! Colours that depend on the light / dark appearance (D59). Everything the app paints with a
+//! fixed colour goes through `Palette::of(dark)` so it stays readable in both: read/write
+//! colours, status text, the notice frames, the graph, and the colours of the Settings sheet.
+
+use eframe::egui::{Color32, Ui};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub read: Color32,
+    pub write: Color32,
+    /// "Everything fine" text (ETW running, copied, clean result).
+    pub ok: Color32,
+    /// Amber text: warnings, no admin, incomplete data.
+    pub warn: Color32,
+    /// Error text.
+    pub err: Color32,
+    /// Demo / running status text.
+    pub notice: Color32,
+    /// Grey status text (AI idle).
+    pub idle: Color32,
+    /// Cache badge "mostly cache".
+    pub cache: Color32,
+    pub warn_fill: Color32,
+    pub warn_text: Color32,
+    pub err_fill: Color32,
+    pub graph_bg: Color32,
+    pub graph_grid: Color32,
+    pub graph_label: Color32,
+    pub graph_label_dim: Color32,
+    // The Settings sheet (iOS-like grouped lists).
+    pub sheet_bg: Color32,
+    pub card: Color32,
+    pub card_hover: Color32,
+    pub separator: Color32,
+    pub caption: Color32,
+    pub footnote: Color32,
+    pub accent_on: Color32,
+    pub accent: Color32,
+    pub seg_track: Color32,
+    pub seg_selected: Color32,
+    pub knob: Color32,
+    pub switch_off: Color32,
+    pub scrim: Color32,
+}
+
+impl Palette {
+    pub fn of(dark: bool) -> Self {
+        if dark {
+            Self {
+                read: Color32::from_rgb(60, 200, 90),
+                write: Color32::from_rgb(70, 150, 255),
+                ok: Color32::from_rgb(60, 200, 90),
+                warn: Color32::from_rgb(230, 160, 40),
+                err: Color32::LIGHT_RED,
+                notice: Color32::YELLOW,
+                idle: Color32::GRAY,
+                cache: Color32::from_rgb(120, 170, 230),
+                warn_fill: Color32::from_rgb(60, 44, 10),
+                warn_text: Color32::from_rgb(240, 180, 60),
+                err_fill: Color32::from_rgb(64, 24, 24),
+                graph_bg: Color32::from_rgb(18, 22, 26),
+                graph_grid: Color32::from_rgb(45, 52, 58),
+                graph_label: Color32::from_gray(210),
+                graph_label_dim: Color32::from_gray(160),
+                sheet_bg: Color32::from_rgb(28, 28, 30),
+                card: Color32::from_rgb(44, 44, 46),
+                card_hover: Color32::from_rgb(58, 58, 60),
+                separator: Color32::from_rgb(70, 70, 73),
+                caption: Color32::from_gray(160),
+                footnote: Color32::from_gray(150),
+                accent_on: Color32::from_rgb(52, 199, 89),
+                accent: Color32::from_rgb(10, 132, 255),
+                seg_track: Color32::from_rgb(28, 28, 30),
+                seg_selected: Color32::from_rgb(99, 99, 102),
+                knob: Color32::WHITE,
+                switch_off: Color32::from_rgb(88, 88, 92),
+                scrim: Color32::from_black_alpha(130),
+            }
+        } else {
+            Self {
+                read: Color32::from_rgb(18, 130, 50),
+                write: Color32::from_rgb(20, 90, 190),
+                ok: Color32::from_rgb(18, 125, 48),
+                warn: Color32::from_rgb(150, 85, 0),
+                err: Color32::from_rgb(190, 30, 30),
+                notice: Color32::from_rgb(140, 100, 0),
+                idle: Color32::from_gray(100),
+                cache: Color32::from_rgb(30, 90, 170),
+                warn_fill: Color32::from_rgb(255, 238, 205),
+                warn_text: Color32::from_rgb(130, 70, 0),
+                err_fill: Color32::from_rgb(255, 224, 224),
+                graph_bg: Color32::from_rgb(246, 248, 250),
+                graph_grid: Color32::from_rgb(214, 220, 226),
+                graph_label: Color32::from_gray(50),
+                graph_label_dim: Color32::from_gray(95),
+                sheet_bg: Color32::from_rgb(242, 242, 247),
+                card: Color32::WHITE,
+                card_hover: Color32::from_rgb(235, 235, 240),
+                separator: Color32::from_rgb(214, 214, 218),
+                caption: Color32::from_gray(105),
+                footnote: Color32::from_gray(105),
+                accent_on: Color32::from_rgb(52, 199, 89),
+                accent: Color32::from_rgb(0, 100, 220),
+                seg_track: Color32::from_rgb(226, 226, 231),
+                seg_selected: Color32::WHITE,
+                knob: Color32::WHITE,
+                switch_off: Color32::from_rgb(200, 200, 205),
+                scrim: Color32::from_black_alpha(70),
+            }
+        }
+    }
+
+    pub fn of_ui(ui: &Ui) -> Self {
+        Self::of(ui.visuals().dark_mode)
+    }
+}
+
+/// `Palette` of the theme the context is drawing with now.
+pub fn pal(ui: &Ui) -> Palette {
+    Palette::of_ui(ui)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast ratio of two opaque colours.
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        fn lum(c: Color32) -> f32 {
+            let f = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        }
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn status_colours_are_readable_on_their_background_in_both_themes() {
+        for (dark, panel) in [
+            (true, Color32::from_gray(27)),
+            (false, Color32::from_gray(248)),
+        ] {
+            let p = Palette::of(dark);
+            for (name, c) in [
+                ("read", p.read),
+                ("write", p.write),
+                ("ok", p.ok),
+                ("warn", p.warn),
+                ("err", p.err),
+                ("notice", p.notice),
+                ("idle", p.idle),
+                ("cache", p.cache),
+            ] {
+                assert!(
+                    contrast(c, panel) >= 3.5,
+                    "dark={dark} {name}: {}",
+                    contrast(c, panel)
+                );
+            }
+            assert!(
+                contrast(p.warn_text, p.warn_fill) >= 4.5,
+                "dark={dark} warn frame"
+            );
+            assert!(contrast(p.err, p.err_fill) >= 3.5, "dark={dark} err frame");
+            for (name, c) in [("label", p.graph_label), ("dim", p.graph_label_dim)] {
+                assert!(contrast(c, p.graph_bg) >= 4.5, "dark={dark} graph {name}");
+            }
+            for (name, c) in [("read", p.read), ("write", p.write)] {
+                assert!(contrast(c, p.graph_bg) >= 3.0, "dark={dark} graph {name}");
+            }
+            assert!(
+                contrast(p.caption, p.sheet_bg) >= 3.5,
+                "dark={dark} caption"
+            );
+            assert!(
+                contrast(p.footnote, p.sheet_bg) >= 3.5,
+                "dark={dark} footnote"
+            );
+        }
+    }
+}

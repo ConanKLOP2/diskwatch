@@ -1,6 +1,7 @@
 //! Resizable sections of a disk panel (D55): the graph, the process table and the file table each
 //! have a splitter handle below them. This module holds the pure rules (default, clamp, drag) and
-//! the handle widget. The heights live in memory only, per disk, in `PanelState`; nothing is saved.
+//! the handle widget. The heights live in memory only, per disk, in `PanelState`; they are saved only when the
+//! user turns on "Remember settings" (D59).
 
 use crate::i18n::{t, Lang, Text};
 use eframe::egui::{self, Sense, Ui};

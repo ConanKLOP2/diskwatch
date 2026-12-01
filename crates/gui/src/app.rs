@@ -28,8 +28,11 @@ use crate::model::{
 use crate::profile_ui::{self, ProfileState};
 use crate::report_build::build_report;
 use crate::section_resize::{self as resize, Section, SectionHeights};
+use crate::settings::{Appearance, Remember, Saved, Store};
+use crate::settings_ui::{self, SheetModel};
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source, HISTORY_SECS};
 use crate::states::{self, table_empty_text, DataState};
+use crate::theme::pal;
 use diskwatch::render::human_bytes;
 use diskwatch_core::alert_log::{self, AlertLog};
 use diskwatch_core::profile::ProfileChoice;
@@ -44,9 +47,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-const READ_COLOR: Color32 = Color32::from_rgb(60, 200, 90);
-const WRITE_COLOR: Color32 = Color32::from_rgb(70, 150, 255);
-const WINDOWS: [u64; 4] = [5, 10, 30, 60];
+pub(crate) const WINDOWS: [u64; 4] = [5, 10, 30, 60];
 
 /// Font files that exist on this machine, read once per process: `(name, bytes)` in priority
 /// order. The real app installs its fonts once at start-up; the UI checks (D53) build one app per
@@ -257,8 +258,17 @@ struct PanelState {
     filter_id: Option<egui::Id>,
     /// Pass number of the last interaction with that box; the highest wins Ctrl+F.
     filter_touched: u64,
-    /// Section heights the user dragged (memory only, never saved; D55).
+    /// Section heights the user dragged (memory only unless "Remember settings" is on; D55, D59).
     sizes: SectionHeights,
+}
+
+impl PanelState {
+    fn with_sizes(sizes: SectionHeights) -> Self {
+        Self {
+            sizes,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for PanelState {
@@ -328,6 +338,67 @@ pub struct App {
     same_scale: bool,
     /// Threshold profile: the choice, the disk-type detection and what the watchdog runs with.
     profile: ProfileState,
+    /// The Settings sheet is open (or sliding in).
+    settings_open: bool,
+    /// Light / dark choice, and the one last handed to egui.
+    appearance: Appearance,
+    applied_appearance: Option<Appearance>,
+    /// "Remember settings" (D59): off at every start unless the settings file exists.
+    remember: Remember,
+    /// Section heights last dragged on any disk (what "Remember settings" keeps and new panels
+    /// start with), and what each panel had when it was last compared.
+    size_pref: SectionHeights,
+    sizes_seen: HashMap<u32, SectionHeights>,
+    /// Values a command-line flag set for this run, with what the settings file held: the file
+    /// keeps its own value until the user changes that choice (a flag is for one run).
+    pins: Pins,
+    /// "Copied" on the About card until this time (Unix ms).
+    about_copied_until: Option<u64>,
+    /// Opens the settings folder (a hook so the checks never open a real window).
+    open_folder: fn(&std::path::Path),
+}
+
+/// A choice the command line fixed for this run, and the file's own value for it.
+struct Pin<T> {
+    run: T,
+    file: Option<T>,
+}
+
+#[derive(Default)]
+struct Pins {
+    lang: Option<Pin<Lang>>,
+    profile: Option<Pin<ProfileChoice>>,
+    preset: Option<Pin<Preset>>,
+}
+
+/// Which choices the command line gave (those win over the settings file).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Given {
+    pub lang: bool,
+    pub profile: bool,
+    pub preset: bool,
+}
+
+/// Open a folder in Explorer (the user pressed "Open folder").
+pub fn open_in_explorer(dir: &std::path::Path) {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    // the folder may not exist yet (nothing was ever written): the click creates it
+    let _ = std::fs::create_dir_all(dir);
+    let mut path: Vec<u16> = dir.to_string_lossy().encode_utf16().collect();
+    path.push(0);
+    // SAFETY: both strings are NUL-terminated and outlive the call; no window handle is passed.
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 /// The local findings for the current snapshot under the given thresholds.
@@ -398,7 +469,115 @@ impl App {
             findings_expanded: None,
             same_scale: false,
             profile: ProfileState::new(profile, demo),
+            settings_open: false,
+            appearance: Appearance::System,
+            applied_appearance: None,
+            remember: Remember::new(None),
+            size_pref: SectionHeights::default(),
+            sizes_seen: HashMap::new(),
+            pins: Pins::default(),
+            about_copied_until: None,
+            open_folder: open_in_explorer,
         }
+    }
+
+    /// Attach the settings folder and read what the user chose to remember (D59). `given` says
+    /// which choices the command line already made: those win for this run.
+    pub fn with_settings(mut self, store: Option<Store>, given: Given) -> Self {
+        self.remember = Remember::new(store);
+        if let Some(saved) = self.remember.load() {
+            self.apply_saved(&saved, given);
+        }
+        self
+    }
+
+    /// Put the saved choices in place. Every field is optional and already validated.
+    fn apply_saved(&mut self, s: &Saved, given: Given) {
+        if given.lang {
+            self.pins.lang = Some(Pin {
+                run: self.lang,
+                file: s.lang,
+            });
+        } else if let Some(l) = s.lang {
+            self.lang = l;
+        }
+        if given.profile {
+            self.pins.profile = Some(Pin {
+                run: self.profile.choice,
+                file: s.profile,
+            });
+        } else if let Some(c) = s.profile {
+            self.profile.choice = c;
+        }
+        if given.preset {
+            self.pins.preset = Some(Pin {
+                run: self.current_preset,
+                file: s.preset,
+            });
+        } else if let Some(p) = s.preset {
+            self.current_preset = p;
+            // the dock is only built once the disks are known
+            if self.preset.is_some() {
+                self.preset = Some(p);
+            }
+        }
+        if let Some(a) = s.appearance {
+            self.appearance = a;
+        }
+        if let Some(w) = s.window {
+            self.window = w;
+        }
+        if let Some(b) = s.alerts_on {
+            self.alerts_on = b;
+        }
+        if let Some(b) = s.flash {
+            self.flash = b;
+        }
+        if let Some(b) = s.log_on {
+            // never in demo mode (no log is attached there)
+            self.log_on = b && self.alert_log.is_some();
+        }
+        if let Some(b) = s.same_scale {
+            self.same_scale = b;
+        }
+        if let Some(b) = s.show_tips {
+            self.hint_dismissed = !b;
+        }
+        self.size_pref = s.sizes;
+    }
+
+    /// The choices "Remember settings" keeps: nothing but enums, numbers and switches.
+    fn saved(&self) -> Saved {
+        let mut s = Saved {
+            lang: Some(self.lang),
+            appearance: Some(self.appearance),
+            profile: Some(self.profile.choice),
+            window: Some(self.window),
+            alerts_on: Some(self.alerts_on),
+            flash: Some(self.flash),
+            log_on: Some(self.log_on),
+            same_scale: Some(self.same_scale),
+            show_tips: Some(!self.hint_dismissed),
+            sizes: self.size_pref,
+            preset: Some(self.current_preset),
+        };
+        // a flag fixed this choice for the run: the file keeps its value until it is changed
+        if let Some(p) = &self.pins.lang {
+            if self.lang == p.run {
+                s.lang = p.file;
+            }
+        }
+        if let Some(p) = &self.pins.profile {
+            if self.profile.choice == p.run {
+                s.profile = p.file;
+            }
+        }
+        if let Some(p) = &self.pins.preset {
+            if self.current_preset == p.run {
+                s.preset = p.file;
+            }
+        }
+        s
     }
 
     /// Detect the disk types when the set of disks changed and hand the profile in force to the
@@ -666,7 +845,7 @@ impl TabViewer for Viewer<'_> {
                         *self.copied_until = Some(now_ms().saturating_add(COPIED_MS));
                     }
                     if copied_visible(*self.copied_until, now_ms()) {
-                        ui.colored_label(Color32::from_rgb(60, 200, 90), t(lang, Text::Copied));
+                        ui.colored_label(pal(ui).ok, t(lang, Text::Copied));
                     }
                     ui.weak(self.profile_line);
                     profile_ui::info_button(ui, lang, self.profile_help);
@@ -760,12 +939,13 @@ impl TabViewer for Viewer<'_> {
             }
             Pane::Graph(_) => {
                 ui.horizontal_wrapped(|ui| {
+                    let p = pal(ui);
                     ui.colored_label(
-                        READ_COLOR,
+                        p.read,
                         format!("{} {}", t(lang, Text::ColRead), rate(disk.read_bps)),
                     );
                     ui.colored_label(
-                        WRITE_COLOR,
+                        p.write,
                         format!("{} {}", t(lang, Text::ColWrite), rate(disk.write_bps)),
                     );
                 });
@@ -863,6 +1043,16 @@ impl eframe::App for App {
             self.layout_undo = None;
         }
         let snooze_secs = self.source.snooze_secs();
+        if self.applied_appearance != Some(self.appearance) {
+            ctx.set_theme(self.appearance.preference());
+            self.applied_appearance = Some(self.appearance);
+        }
+        // every disk's panel starts with the section heights the user last chose
+        for d in &self.snap.disks {
+            self.panels
+                .entry(d.disk)
+                .or_insert_with(|| PanelState::with_sizes(self.size_pref));
+        }
         ctx.request_repaint_after(Duration::from_millis(500));
         self.sync_profile();
         let view = alert_view(self.alerts_on, self.flash, &self.snap.alerts, &new_alerts);
@@ -933,8 +1123,7 @@ impl eframe::App for App {
         if let Some(note) = relaunch_note(ctx, now_ms()) {
             egui::TopBottomPanel::top("relaunch_note").show(ctx, |ui| {
                 ui.add(
-                    egui::Label::new(RichText::new(t(self.lang, note)).color(Color32::LIGHT_RED))
-                        .wrap(),
+                    egui::Label::new(RichText::new(t(self.lang, note)).color(pal(ui).err)).wrap(),
                 );
             });
         }
@@ -956,7 +1145,7 @@ impl eframe::App for App {
                 }
                 if let Some(e) = self.source.pdh_error() {
                     ui.colored_label(
-                        Color32::LIGHT_RED,
+                        pal(ui).err,
                         format!("{}: {e}", t(self.lang, Text::PdhError)),
                     );
                 }
@@ -1121,6 +1310,72 @@ impl eframe::App for App {
             }
         }
 
+        // Remember what the user changed in the panels: the last section heights dragged.
+        for (d, p) in &self.panels {
+            let seen = self.sizes_seen.entry(*d).or_insert(self.size_pref);
+            if p.sizes != *seen {
+                *seen = p.sizes;
+                self.size_pref = p.sizes;
+            }
+        }
+
+        // The Settings sheet (D59), above everything else.
+        {
+            let log_path = self
+                .alert_log
+                .as_ref()
+                .map(|l| l.path().to_string_lossy().into_owned());
+            let remember_path = self
+                .remember
+                .store()
+                .map(|s| s.path().to_string_lossy().into_owned());
+            let mut tips = !self.hint_dismissed;
+            let about_copied = copied_visible(self.about_copied_until, now_ms());
+            let mut model = SheetModel {
+                lang: &mut self.lang,
+                appearance: &mut self.appearance,
+                same_scale: &mut self.same_scale,
+                show_tips: &mut tips,
+                alerts_on: &mut self.alerts_on,
+                flash: &mut self.flash,
+                log_on: &mut self.log_on,
+                log_path,
+                profile: &mut self.profile,
+                remember_on: self.remember.is_on(),
+                remember_available: self.remember.available(),
+                remember_failed: self.remember.failed,
+                remember_path,
+                about: &bline,
+                copied: about_copied,
+            };
+            let out = settings_ui::sheet(ctx, self.settings_open, &mut model);
+            self.hint_dismissed = !tips;
+            if out.close {
+                self.settings_open = false;
+            }
+            match out.remember {
+                Some(true) => {
+                    let now = self.saved();
+                    self.remember.enable(&now);
+                }
+                Some(false) => self.remember.disable(),
+                None => {}
+            }
+            if out.open_folder {
+                if let Some(store) = self.remember.store() {
+                    (self.open_folder)(store.dir());
+                }
+            }
+            if out.copy_about {
+                ctx.copy_text(bline.full.clone());
+                self.about_copied_until = Some(now_ms().saturating_add(COPIED_MS));
+            }
+        }
+        if self.remember.is_on() {
+            let now = self.saved();
+            self.remember.tick(&now, now_ms());
+        }
+
         // Operating-system windows: one per detached disk.
         let mut closed = Vec::new();
         let mut window_restart = false;
@@ -1264,7 +1519,7 @@ impl App {
                     );
                 }
             }
-            2 => {
+            3 => {
                 if ui.button(t(self.lang, Text::PaneAi)).clicked() {
                     focus_or_add(&mut self.dock, Pane::Ai);
                 }
@@ -1276,64 +1531,69 @@ impl App {
                     focus_or_add(&mut self.dock, Pane::Bridge);
                 }
             }
-            3 => {
-                ui.checkbox(&mut self.alerts_on, t(self.lang, Text::AlertsSwitch))
-                    .on_hover_text(t(self.lang, Text::AlertsSwitchHint));
-                ui.add_enabled(
-                    self.alerts_on,
-                    egui::Checkbox::new(&mut self.flash, t(self.lang, Text::FlashTaskbar)),
-                );
-                let has_log = self.alert_log.is_some();
-                let log_box = ui.add_enabled(
-                    has_log,
-                    egui::Checkbox::new(&mut self.log_on, t(self.lang, Text::LogAlerts)),
-                );
-                if !has_log {
-                    log_box.on_disabled_hover_text(t(self.lang, Text::LogAlertsOff));
+            2 => {
+                ui.label(t(self.lang, Text::AvgWindow));
+                let p = pal(ui);
+                let labels: Vec<String> = WINDOWS
+                    .iter()
+                    .map(|w| window_label(self.lang, *w))
+                    .collect();
+                let color = ui.visuals().text_color();
+                let widest = labels
+                    .iter()
+                    .map(|l| {
+                        ui.painter()
+                            .layout_no_wrap(l.clone(), egui::FontId::proportional(13.0), color)
+                            .size()
+                            .x
+                    })
+                    .fold(0.0_f32, f32::max);
+                let selected = WINDOWS.iter().position(|w| *w == self.window).unwrap_or(0);
+                if let Some(i) = settings_ui::segmented(
+                    ui,
+                    &p,
+                    "window",
+                    &labels,
+                    selected,
+                    (widest + 18.0) * labels.len() as f32,
+                    24.0,
+                ) {
+                    self.window = WINDOWS[i];
                 }
             }
             4 => {
-                ui.label(t(self.lang, Text::AvgWindow));
-                for w in WINDOWS {
-                    ui.selectable_value(&mut self.window, w, window_label(self.lang, w));
+                let p = pal(ui);
+                let mut tip = t(self.lang, Text::SettingsTitle).to_string();
+                if !self.alerts_on {
+                    tip = format!("{tip}\n{}", t(self.lang, Text::SettingsDotAlerts));
                 }
-            }
-            5 => {
-                ui.checkbox(&mut self.same_scale, t(self.lang, Text::SameScale));
-            }
-            6 => {
-                egui::ComboBox::from_id_salt("lang")
-                    .selected_text(self.lang.name())
-                    .show_ui(ui, |ui| {
-                        for l in Lang::ALL {
-                            ui.selectable_value(&mut self.lang, l, l.name());
-                        }
-                    })
-                    .response
-                    .on_hover_text(t(self.lang, Text::Language));
-            }
-            7 => {
-                profile_ui::selector_ui(ui, self.lang, &mut self.profile);
+                if settings_ui::gear_button(
+                    ui,
+                    &p,
+                    t(self.lang, Text::SettingsTitle),
+                    &tip,
+                    !self.alerts_on,
+                    self.settings_open,
+                ) {
+                    self.settings_open = !self.settings_open;
+                }
             }
             _ => match &self.snap.etw.clone() {
                 EtwState::Running => {
-                    ui.colored_label(READ_COLOR, t(self.lang, Text::EtwRunning));
+                    ui.colored_label(pal(ui).ok, t(self.lang, Text::EtwRunning));
                 }
                 EtwState::Demo => {
-                    ui.colored_label(Color32::YELLOW, t(self.lang, Text::Demo));
+                    ui.colored_label(pal(ui).notice, t(self.lang, Text::Demo));
                 }
                 EtwState::NeedsAdmin => {
-                    ui.colored_label(
-                        Color32::from_rgb(230, 160, 40),
-                        t(self.lang, Text::NeedsAdmin),
-                    );
+                    ui.colored_label(pal(ui).warn, t(self.lang, Text::NeedsAdmin));
                     if ui.button(t(self.lang, Text::RestartAdmin)).clicked() {
                         self.relaunch(ctx);
                     }
                 }
                 EtwState::Failed(e) => {
                     ui.colored_label(
-                        Color32::LIGHT_RED,
+                        pal(ui).err,
                         format!("{}: {e}", t(self.lang, Text::EtwError)),
                     )
                     .on_hover_text(t(self.lang, Text::StateEtwFailedNext));
@@ -1344,7 +1604,7 @@ impl App {
 }
 
 /// Number of unbreakable groups in the toolbar (see `toolbar_group`).
-const TOOLBAR_GROUPS: usize = 9;
+const TOOLBAR_GROUPS: usize = 6;
 /// Space plus separator between two toolbar groups.
 const TOOLBAR_GAP: f32 = 22.0;
 
@@ -1394,12 +1654,11 @@ fn state_notice(ui: &mut Ui, lang: Lang, state: &DataState, restart: &mut bool) 
     match state {
         DataState::NoAdmin => {
             egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(60, 44, 10))
+                .fill(pal(ui).warn_fill)
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(t(lang, Text::NeedsAdminPanel))
-                                .color(Color32::from_rgb(240, 180, 60)),
+                            RichText::new(t(lang, Text::NeedsAdminPanel)).color(pal(ui).warn_text),
                         )
                         .wrap(),
                     );
@@ -1408,22 +1667,20 @@ fn state_notice(ui: &mut Ui, lang: Lang, state: &DataState, restart: &mut bool) 
                     }
                     if let Some(note) = relaunch_note(ui.ctx(), now_ms()) {
                         ui.add(
-                            egui::Label::new(
-                                RichText::new(t(lang, note)).color(Color32::LIGHT_RED),
-                            )
-                            .wrap(),
+                            egui::Label::new(RichText::new(t(lang, note)).color(pal(ui).err))
+                                .wrap(),
                         );
                     }
                 });
         }
         DataState::EtwFailed(e) => {
             egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(64, 24, 24))
+                .fill(pal(ui).err_fill)
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
                             RichText::new(states::fill(t(lang, Text::StateEtwFailed), &[e]))
-                                .color(Color32::LIGHT_RED),
+                                .color(pal(ui).err),
                         )
                         .wrap(),
                     );
@@ -1703,7 +1960,7 @@ fn storage_table(
                                 Some((sev, n)) => {
                                     // a dot in the severity colour and the name in it: this
                                     // disk has an active alert
-                                    let color = crate::findings::severity_color(sev);
+                                    let color = crate::findings::severity_text_color(ui, sev);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 3.0;
                                         let (dot, _) = ui.allocate_exact_size(
@@ -1727,10 +1984,12 @@ fn storage_table(
                             ui.label(primary(ui, d.label.clone()));
                         });
                         row.col(|ui| {
-                            num_colored(ui, READ_COLOR, rate(d.read_bps));
+                            let c = pal(ui).read;
+                            num_colored(ui, c, rate(d.read_bps));
                         });
                         row.col(|ui| {
-                            num_colored(ui, WRITE_COLOR, rate(d.write_bps));
+                            let c = pal(ui).write;
+                            num_colored(ui, c, rate(d.write_bps));
                         });
                         row.col(|ui| {
                             num(ui, format!("{:.2}", d.queue));
@@ -1942,10 +2201,17 @@ fn disk_body(
 }
 
 /// One cell of the per-disk summary: label, value (with its unit) and the tooltip explaining it.
+/// Which of the two I/O colours a summary value uses.
+#[derive(Clone, Copy)]
+enum Tint {
+    Read,
+    Write,
+}
+
 struct StatusCell {
     label: &'static str,
     value: String,
-    color: Option<Color32>,
+    color: Option<Tint>,
     tip: Option<&'static str>,
 }
 
@@ -1973,13 +2239,13 @@ fn status_cells(lang: Lang, disk: &DiskInfo, sample: bool) -> [StatusCell; 5] {
         StatusCell {
             label: t(lang, Text::ColRead),
             value: read,
-            color: Some(READ_COLOR),
+            color: Some(Tint::Read),
             tip: None,
         },
         StatusCell {
             label: t(lang, Text::ColWrite),
             value: write,
-            color: Some(WRITE_COLOR),
+            color: Some(Tint::Write),
             tip: None,
         },
         StatusCell {
@@ -2041,7 +2307,8 @@ fn status_line(ui: &mut Ui, lang: Lang, disk: &DiskInfo) {
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             ui.label(RichText::new(c.label).color(guidance_color(ui)));
                             let v = match c.color {
-                                Some(col) => RichText::new(&c.value).color(col),
+                                Some(Tint::Read) => RichText::new(&c.value).color(pal(ui).read),
+                                Some(Tint::Write) => RichText::new(&c.value).color(pal(ui).write),
                                 None => primary(ui, c.value.clone()),
                             };
                             ui.label(v);
@@ -2507,17 +2774,18 @@ fn graph(ui: &mut Ui, lang: Lang, disk: &DiskInfo, height: f32, max: f64, same_s
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 2.0, Color32::from_rgb(18, 22, 26));
+    let pl = pal(ui);
+    p.rect_filled(rect, 2.0, pl.graph_bg);
     for i in 1..4 {
         let y = rect.top() + rect.height() * i as f32 / 4.0;
         p.line_segment(
             [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            Stroke::new(1.0_f32, Color32::from_rgb(45, 52, 58)),
+            Stroke::new(1.0_f32, pl.graph_grid),
         );
     }
     let reads: Vec<f64> = disk.history.iter().map(|h| h.0).collect();
     let writes: Vec<f64> = disk.history.iter().map(|h| h.1).collect();
-    for (vals, color) in [(&reads, READ_COLOR), (&writes, WRITE_COLOR)] {
+    for (vals, color) in [(&reads, pl.read), (&writes, pl.write)] {
         let pts: Vec<egui::Pos2> = graph_points(vals, HISTORY_SECS, max)
             .into_iter()
             .map(|(x, y)| {
@@ -2541,14 +2809,14 @@ fn graph(ui: &mut Ui, lang: Lang, disk: &DiskInfo, height: f32, max: f64, same_s
         egui::Align2::LEFT_TOP,
         t(lang, key).replacen("{}", &rate(max), 1),
         egui::FontId::proportional(12.0),
-        Color32::from_gray(210),
+        pl.graph_label,
     );
     p.text(
         rect.right_bottom() - egui::vec2(4.0, 2.0),
         egui::Align2::RIGHT_BOTTOM,
         format!("{HISTORY_SECS} {}", t(lang, Text::Seconds)),
         egui::FontId::proportional(11.0),
-        Color32::from_gray(160),
+        pl.graph_label_dim,
     );
 }
 

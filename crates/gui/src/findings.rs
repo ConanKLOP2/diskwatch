@@ -17,6 +17,19 @@ pub fn severity_color(s: Severity) -> Color32 {
     }
 }
 
+/// The severity colour for TEXT and dots on the panel background: the tag colour on a dark
+/// theme, a darker shade of it on a light one (the tag colours are too pale there).
+pub fn severity_text_color(ui: &Ui, s: Severity) -> Color32 {
+    if ui.visuals().dark_mode {
+        return severity_color(s);
+    }
+    match s {
+        Severity::Critical => Color32::from_rgb(190, 30, 30),
+        Severity::Warning => Color32::from_rgb(150, 85, 0),
+        Severity::Info => Color32::from_gray(95),
+    }
+}
+
 /// Tag text key.
 pub fn severity_text(s: Severity) -> Text {
     match s {
@@ -109,8 +122,8 @@ pub fn findings_ui(
     if findings.is_empty() {
         ui.add_space(6.0);
         let color = match basis.kind {
-            BasisKind::Clean => Color32::from_rgb(60, 200, 90),
-            BasisKind::NoData | BasisKind::Incomplete => Color32::from_rgb(230, 160, 40),
+            BasisKind::Clean => crate::theme::pal(ui).ok,
+            BasisKind::NoData | BasisKind::Incomplete => crate::theme::pal(ui).warn,
         };
         ui.add(egui::Label::new(RichText::new(&basis.text).color(color)).wrap());
         return;

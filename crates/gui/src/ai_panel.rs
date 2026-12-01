@@ -409,35 +409,21 @@ impl AiState {
         self.auto = on;
     }
 
-    fn status_text(&self, lang: Lang, now: Instant) -> (String, Color32) {
+    fn status_text(&self, lang: Lang, now: Instant, dark: bool) -> (String, Color32) {
+        let p = crate::theme::Palette::of(dark);
         match &self.status {
-            Status::Idle => (t(lang, Text::AiIdle).to_string(), Color32::GRAY),
-            Status::Running => (t(lang, Text::AiRunning).to_string(), Color32::YELLOW),
-            Status::RateLimited(s) => (
-                format!("{} ({s} s)", t(lang, Text::AiRateLimited)),
-                Color32::from_rgb(230, 160, 40),
-            ),
-            Status::Blocked(Block::NoKey) => (
-                t(lang, Text::AiNeedKey).to_string(),
-                Color32::from_rgb(230, 160, 40),
-            ),
-            Status::Blocked(Block::NoConsent) => (
-                t(lang, Text::AiNeedConsent).to_string(),
-                Color32::from_rgb(230, 160, 40),
-            ),
-            Status::Failed(e) => (
-                format!("{}: {e}", t(lang, Text::AiError)),
-                Color32::LIGHT_RED,
-            ),
+            Status::Idle => (t(lang, Text::AiIdle).to_string(), p.idle),
+            Status::Running => (t(lang, Text::AiRunning).to_string(), p.notice),
+            Status::RateLimited(s) => (format!("{} ({s} s)", t(lang, Text::AiRateLimited)), p.warn),
+            Status::Blocked(Block::NoKey) => (t(lang, Text::AiNeedKey).to_string(), p.warn),
+            Status::Blocked(Block::NoConsent) => (t(lang, Text::AiNeedConsent).to_string(), p.warn),
+            Status::Failed(e) => (format!("{}: {e}", t(lang, Text::AiError)), p.err),
             Status::Done => {
                 let ago = self
                     .last_ok
                     .map(|l| ago_text(self.since_epoch(now).saturating_sub(l).as_secs()))
                     .unwrap_or_default();
-                (
-                    format!("{}: {ago}", t(lang, Text::AiLastRun)),
-                    Color32::from_rgb(60, 200, 90),
-                )
+                (format!("{}: {ago}", t(lang, Text::AiLastRun)), p.ok)
             }
         }
     }
@@ -465,7 +451,7 @@ impl AiState {
                     }
                 });
                 if self.env_missing {
-                    ui.colored_label(Color32::LIGHT_RED, t(lang, Text::AiEnvMissing));
+                    ui.colored_label(crate::theme::pal(ui).err, t(lang, Text::AiEnvMissing));
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(t(lang, Text::AiModel));
@@ -521,7 +507,7 @@ impl AiState {
                         );
                     }
                 });
-                let (text, color) = self.status_text(lang, now);
+                let (text, color) = self.status_text(lang, now, ui.visuals().dark_mode);
                 ui.colored_label(color, text);
                 let shown = self.current_preview(code).map(str::to_string);
                 if let Some(p) = &shown {
@@ -1152,49 +1138,49 @@ mod tests {
         let l = Lang::En;
         s.status = Status::Idle;
         assert_eq!(
-            s.status_text(l, t0),
+            s.status_text(l, t0, true),
             (t(l, Text::AiIdle).to_string(), Color32::GRAY)
         );
         s.status = Status::Running;
         assert_eq!(
-            s.status_text(l, t0),
+            s.status_text(l, t0, true),
             (t(l, Text::AiRunning).to_string(), Color32::YELLOW)
         );
         s.status = Status::RateLimited(7);
         assert_eq!(
-            s.status_text(l, t0),
+            s.status_text(l, t0, true),
             (format!("{} (7 s)", t(l, Text::AiRateLimited)), amber)
         );
         s.status = Status::Blocked(Block::NoKey);
         assert_eq!(
-            s.status_text(l, t0),
+            s.status_text(l, t0, true),
             (t(l, Text::AiNeedKey).to_string(), amber)
         );
         s.status = Status::Blocked(Block::NoConsent);
         assert_eq!(
-            s.status_text(l, t0),
+            s.status_text(l, t0, true),
             (t(l, Text::AiNeedConsent).to_string(), amber)
         );
         s.status = Status::Failed("boom".into());
         assert_eq!(
-            s.status_text(l, t0),
+            s.status_text(l, t0, true),
             (format!("{}: boom", t(l, Text::AiError)), Color32::LIGHT_RED)
         );
         let green = Color32::from_rgb(60, 200, 90);
         s.status = Status::Done;
         s.last_ok = Some(Duration::from_secs(10));
         assert_eq!(
-            s.status_text(l, t0 + Duration::from_secs(100)),
+            s.status_text(l, t0 + Duration::from_secs(100), true),
             (format!("{}: 1 min 30 s", t(l, Text::AiLastRun)), green)
         );
         // a clock before the finish time never underflows
         assert_eq!(
-            s.status_text(l, t0).0,
+            s.status_text(l, t0, true).0,
             format!("{}: 0 s", t(l, Text::AiLastRun))
         );
         s.last_ok = None;
         assert_eq!(
-            s.status_text(l, t0),
+            s.status_text(l, t0, true),
             (format!("{}: ", t(l, Text::AiLastRun)), green)
         );
         // the states are told apart
@@ -1207,7 +1193,7 @@ mod tests {
         .into_iter()
         .map(|st| {
             s.status = st;
-            s.status_text(l, t0).0
+            s.status_text(l, t0, true).0
         })
         .collect();
         for (i, a) in texts.iter().enumerate() {

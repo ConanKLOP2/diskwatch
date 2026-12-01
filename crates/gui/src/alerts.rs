@@ -330,9 +330,10 @@ pub fn cache_badge(lang: Lang, a: &Alert) -> Option<(CacheClass, &'static str)> 
 
 /// The cache badge in a header: small, coloured by what it says, the full line on hover.
 fn badge_ui(ui: &mut Ui, class: CacheClass, text: &str, full: &str) {
+    let p = crate::theme::pal(ui);
     let color = match class {
-        CacheClass::MostlyCache => Color32::from_rgb(120, 170, 230),
-        CacheClass::DiskBacked => severity_color(Severity::Warning),
+        CacheClass::MostlyCache => p.cache,
+        CacheClass::DiskBacked => p.warn,
     };
     ui.label(RichText::new(text).small().italics().color(color))
         .on_hover_text(full);
