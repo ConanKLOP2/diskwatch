@@ -675,7 +675,9 @@ fn suggestion(code: &str, image: &str, label: Option<&str>, file: Option<&str>) 
     if code == "repeated_read" {
         if let Some(base) = other_program(image, file) {
             return format!(
-                "{base} is a program file read by {image}, not by itself. Often this is a                  one-off check after an install or update; if it keeps repeating for more than                  an hour, stop {base} for a minute: if the reads stop, update or reinstall it."
+                "{base} is a program file read by {image}, not by itself. Often this is a \
+                 one-off check after an install or update; if it keeps repeating for more than \
+                 an hour, stop {base} for a minute: if the reads stop, update or reinstall it."
             );
         }
     }
@@ -1450,6 +1452,8 @@ mod tests {
             "{s}"
         );
         assert!(!s.contains("Restart-Service"), "{s}");
+        // one sentence with single spaces (a source line break once leaked runs of spaces)
+        assert!(!s.contains("  "), "{s}");
         // a data file, or the reader's own image, keeps the old advice
         let data = suggestion(
             "repeated_read",
