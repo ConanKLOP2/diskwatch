@@ -10,6 +10,7 @@ mod alerts;
 mod app;
 mod bridge_panel;
 mod buildline;
+mod clock;
 mod elevate;
 mod findings;
 mod i18n;

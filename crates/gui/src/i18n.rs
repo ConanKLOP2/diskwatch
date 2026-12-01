@@ -644,7 +644,7 @@ fn en(k: Text) -> &'static str {
         AlertsLogNone => "The alert log is off, so nothing is kept on disk.",
         ClearHistoryHint => "Clears only this list in memory. The alert log on disk is not touched.",
         EndCleared => "cleared by itself",
-        EndDismissed => "dismissed",
+        EndDismissed => "hidden",
         EndIgnored => "process ignored",
         CopyNoPaths => "Copy without file paths",
         CopyNoPathsHint => "Same text with file paths removed (process names and numbers stay), safer to paste into a message",

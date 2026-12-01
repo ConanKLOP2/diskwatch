@@ -1903,16 +1903,16 @@ mod tests {
         let mut e2 = entry(alert("b", Severity::Warning, 0, 10), 0, 200);
         e2.reason = Some(EndReason::Ignored);
         let e3 = entry(alert("c", Severity::Warning, 0, 10), 0, 300);
-        assert_eq!(reason_text(Lang::En, &[&e1]), "dismissed");
+        assert_eq!(reason_text(Lang::En, &[&e1]), "hidden");
         assert_eq!(reason_text(Lang::En, &[&e2]), "process ignored");
         assert_eq!(reason_text(Lang::En, &[&e3]), "cleared by itself");
         assert_eq!(
             reason_text(Lang::En, &[&e1, &e3, &e1]),
-            "dismissed, cleared by itself"
+            "hidden, cleared by itself"
         );
-        assert!(history_text(Lang::En, &e1, &[]).contains("(dismissed)"));
+        assert!(history_text(Lang::En, &e1, &[]).contains("(hidden)"));
         let g = history_group_text(Lang::En, &[&e1, &e2], &[]);
-        assert!(g.contains("(dismissed, process ignored)"), "{g}");
+        assert!(g.contains("(hidden, process ignored)"), "{g}");
         for lang in Lang::ALL {
             assert!(!reason_text(lang, &[&e1, &e2, &e3]).is_empty());
         }

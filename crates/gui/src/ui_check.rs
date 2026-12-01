@@ -1,0 +1,729 @@
+//! Headless UI checks (D53). The real `App` runs inside `egui_kittest`: frames are produced by an
+//! `egui::Context` fed with SYNTHETIC input events (AccessKit actions), and pictures are rendered
+//! by a software wgpu adapter to an image in memory. No window is ever shown and the real mouse,
+//! keyboard, foreground window and screen are never used.
+//!
+//! * `cargo test -p diskwatch-gui ui_check` runs the E2E checks (fast, no pictures).
+//! * `DW_SHOTS_DIR=<dir> cargo test -p diskwatch-gui ui_check::shots -- --ignored` also writes
+//!   the screenshots (PNG) of every scene, in every language and size, into `<dir>`
+//!   (`DW_SHOTS_FILTER=<text>` keeps only the files whose name contains the text).
+//!
+//! The demo source runs on an injected clock (`crate::clock::advance`), so "the alert is two
+//! minutes old" costs milliseconds. Nothing here starts ETW, PDH or any thread.
+
+use super::*;
+use crate::source::AlertEngine;
+use diskwatch_core::watch::{ProcessLabeler, Watchdog};
+use egui_kittest::kittest::Queryable;
+use egui_kittest::Harness;
+
+type H = Harness<'static, App>;
+
+const BIG: (f32, f32) = (1296.0, 839.0);
+const SMALL: (f32, f32) = (760.0, 700.0);
+
+// ---------------------------------------------------------------------------------------------
+// building blocks
+// ---------------------------------------------------------------------------------------------
+
+fn harness_for(app: App, (w, h): (f32, f32)) -> H {
+    Harness::builder()
+        .with_size(egui::vec2(w, h))
+        .wgpu()
+        .build_eframe(move |cc| {
+            install_fonts(&cc.egui_ctx);
+            app
+        })
+}
+
+fn demo_app(lang: Lang, preset: Preset) -> App {
+    App::new(true, preset, Vec::new(), lang, ProfileChoice::Auto)
+}
+
+/// The demo app, a few frames in.
+fn demo(lang: Lang, size: (f32, f32), preset: Preset) -> H {
+    let mut h = harness_for(demo_app(lang, preset), size);
+    h.run_steps(3);
+    h
+}
+
+/// Move the injected clock forward by `secs`, one frame per 5 s so the watchdog sees every step.
+fn pass_time(h: &mut H, secs: u64) {
+    for _ in 0..secs.div_ceil(5).max(1) {
+        crate::clock::advance(5_000);
+        h.step();
+    }
+}
+
+/// Let the demo run on until the watchdog raised an alert for which `wanted` is true (bounded:
+/// fails instead of hanging).
+fn wait_for(h: &mut H, wanted: impl Fn(&Alert) -> bool) {
+    for _ in 0..60 {
+        if h.state().snap.alerts.iter().any(&wanted) {
+            h.run_steps(2);
+            return;
+        }
+        pass_time(h, 10);
+    }
+    panic!("the demo watchdog raised no such alert within 10 simulated minutes");
+}
+
+/// Let the demo run on until the watchdog raised its alerts.
+fn wait_for_alerts(h: &mut H) {
+    wait_for(h, |_| true);
+}
+
+/// Scroll the Findings pane down by `points` with a synthetic wheel event over it.
+fn scroll_findings(h: &mut H, (w, hgt): (f32, f32), points: f32) {
+    let input = h.input_mut();
+    input
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(w * 0.5, hgt * 0.35)));
+    input.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -points),
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(8);
+}
+
+/// The demo with the alerts of the real watchdog present.
+fn alerted(lang: Lang, size: (f32, f32), preset: Preset) -> H {
+    let mut h = demo(lang, size, preset);
+    wait_for_alerts(&mut h);
+    h
+}
+
+/// Show the pane (the same call the app makes for "Details").
+fn show_pane(h: &mut H, pane: Pane) {
+    focus_or_add(&mut h.state_mut().dock, pane);
+    h.run_steps(2);
+}
+
+/// The Findings pane open and expanded (its buttons are what the user presses to read it).
+fn show_findings_expanded(h: &mut H, lang: Lang) {
+    show_pane(h, Pane::Findings);
+    click_exact(h, t(lang, Text::ExpandPane));
+}
+
+/// True when `pane` is the selected tab of its group.
+fn is_active(dock: &DockState<Pane>, pane: Pane) -> bool {
+    let Some((surface, node, tab)) = dock.find_tab(&pane) else {
+        return false;
+    };
+    matches!(&dock[surface][node], Node::Leaf { active, .. } if *active == tab)
+}
+
+/// The text a button shows, without its `{}` placeholder: enough to find it in any language.
+fn stem(lang: Lang, text: Text) -> String {
+    t(lang, text)
+        .split("{}")
+        .map(str::trim)
+        .max_by_key(|s| s.chars().count())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn count_label(h: &H, label: &str) -> usize {
+    h.query_all_by_label(label).count()
+}
+
+fn count_contains(h: &H, label: &str) -> usize {
+    h.query_all_by_label_contains(label).count()
+}
+
+/// Click the first widget whose label contains `label` (an AccessKit click, not a mouse click),
+/// then run a few frames. Panics when there is none.
+#[track_caller]
+fn click_contains(h: &mut H, label: &str) {
+    let Some(node) = h.query_all_by_label_contains(label).next() else {
+        panic!("no widget with a label containing {label:?}");
+    };
+    node.click();
+    h.run_steps(3);
+}
+
+/// The toolbar drop-downs, in the order the toolbar draws them (their AccessKit nodes have no
+/// label: the shown text is painted).
+const LANG_COMBO: usize = 0;
+const PROFILE_COMBO: usize = 1;
+
+/// Open the `nth` combo box (drop-down) of the window with an AccessKit click and wait until
+/// its item `item` is listed. A click right after another popup closed can be swallowed by egui
+/// (the popup was still open in that frame), so the click is repeated a few times.
+#[track_caller]
+fn open_combo(h: &mut H, nth: usize, item: &str) {
+    for _ in 0..4 {
+        if count_label(h, item) > 0 {
+            return;
+        }
+        let found = h
+            .query_all_by(|n| n.role() == egui::accesskit::Role::ComboBox)
+            .nth(nth)
+            .map(|n| n.click());
+        assert!(found.is_some(), "no combo box number {nth}");
+        h.run_steps(3);
+    }
+    assert!(
+        count_label(h, item) > 0,
+        "combo box {nth} never listed {item:?}"
+    );
+}
+
+#[track_caller]
+fn click_exact(h: &mut H, label: &str) {
+    let Some(node) = h.query_all_by_label(label).next() else {
+        panic!("no widget labelled {label:?}");
+    };
+    node.click();
+    h.run_steps(3);
+}
+
+/// Click, then collect every text the app put on the clipboard while the frames ran.
+#[track_caller]
+fn click_and_copy(h: &mut H, label: &str) -> Vec<String> {
+    let Some(node) = h.query_all_by_label(label).next() else {
+        panic!("no widget labelled {label:?}");
+    };
+    node.click();
+    let mut copied = Vec::new();
+    for _ in 0..3 {
+        h.step();
+        for c in &h.output().platform_output.commands {
+            if let egui::OutputCommand::CopyText(s) = c {
+                copied.push(s.clone());
+            }
+        }
+    }
+    copied
+}
+
+// ---------------------------------------------------------------------------------------------
+// scenes (the screenshots; the E2E tests below use the same building blocks)
+// ---------------------------------------------------------------------------------------------
+
+/// A watchdog that also reports two more files re-read by the process of a `repeated_read`
+/// alert, so the grouped card can be pictured (the demo only reads one file).
+struct Grouped(Watchdog);
+
+impl Grouped {
+    fn extend(&self, mut v: Vec<Alert>) -> Vec<Alert> {
+        let extra: Vec<Alert> = v
+            .iter()
+            .filter(|a| a.code == "repeated_read")
+            .flat_map(|a| {
+                ["games.pak", "textures.pak"].into_iter().map(move |f| {
+                    let mut b = a.clone();
+                    b.key = format!("{}#{f}", a.key);
+                    b.file = Some(format!(r"C:\Program Files\Cloudflare\Cloudflare WARP\{f}"));
+                    b
+                })
+            })
+            .collect();
+        v.extend(extra);
+        v
+    }
+}
+
+impl AlertEngine for Grouped {
+    fn observe(
+        &mut self,
+        now_ms: u64,
+        agg: &diskwatch_core::Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_size: &dyn Fn(&str) -> Option<u64>,
+    ) {
+        AlertEngine::observe(&mut self.0, now_ms, agg, labeler, file_size);
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        self.extend(self.0.alerts())
+    }
+    fn take_new(&mut self) -> Vec<Alert> {
+        let v = self.0.take_new();
+        self.extend(v)
+    }
+    fn dismiss(&mut self, key: &str, now_ms: u64) {
+        AlertEngine::dismiss(&mut self.0, key, now_ms);
+    }
+    fn ignore_process(&mut self, image: &str) {
+        AlertEngine::ignore_process(&mut self.0, image);
+    }
+}
+
+fn disk_sample(disk: u32, volumes: &[&str], read: f64, write: f64) -> diskwatch_pdh::DiskSample {
+    diskwatch_pdh::DiskSample {
+        disk,
+        volumes: volumes.iter().map(|v| (*v).to_string()).collect(),
+        read_bytes_per_sec: read,
+        write_bytes_per_sec: write,
+        queue_length: 0.4,
+        sec_per_transfer: 0.003,
+        active_percent: Some(35.0),
+    }
+}
+
+/// An app on a source that has PDH disks but no collector: the no-admin / ETW-error states.
+fn without_collector(lang: Lang, size: (f32, f32), state: EtwState) -> H {
+    let disks = vec![
+        disk_sample(0, &["C:"], 6.0e6, 2.0e6),
+        disk_sample(1, &["D:", "E:"], 51.0e6, 44.0e6),
+    ];
+    let source = Arc::new(Source::fixed_state(state, disks));
+    let app = App::with_source(
+        source,
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        lang,
+        ProfileChoice::Auto,
+    );
+    let mut h = harness_for(app, size);
+    h.run_steps(4);
+    h
+}
+
+/// Save the picture of the idle disk panel (no `App`: the panel is drawn on its own).
+fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
+    let disk = DiskInfo {
+        disk: 3,
+        label: "G:".into(),
+        read_bps: 0.0,
+        write_bps: 0.0,
+        queue: 0.0,
+        latency_ms: 0.0,
+        active_percent: Some(0.0),
+        space: Some((300_000_000_000, 1_000_000_000_000)),
+        history: vec![(0.0, 0.0); 120],
+    };
+    let mut st = PanelState::default();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(w, hgt))
+        .wgpu()
+        .build_ui(move |ui| {
+            let mut restart = false;
+            disk_panel(
+                ui,
+                lang,
+                &disk,
+                None,
+                &mut st,
+                5,
+                &states::DataState::Idle,
+                false,
+                &mut restart,
+                1_000_000.0,
+                false,
+            );
+        });
+    h.run_steps(2);
+    h.render()
+        .expect("render")
+        .save(path)
+        .expect("save the PNG");
+}
+
+/// Every scene, by name.
+const SCENES: [&str; 10] = [
+    "storage-banner",
+    "findings-cards",
+    "findings-grouped",
+    "undo-strip",
+    "history",
+    "ignored-list",
+    "no-admin",
+    "etw-error",
+    "idle-disk",
+    "narrow-tables",
+];
+
+/// Render a scene to a PNG file. `size` is the window size.
+fn save_scene(name: &str, lang: Lang, size: (f32, f32), path: &std::path::Path) {
+    if name == "idle-disk" {
+        return save_idle_disk(lang, size, path);
+    }
+    let mut h = scene(name, lang, size);
+    h.step();
+    h.render()
+        .unwrap_or_else(|e| panic!("render {name}: {e}"))
+        .save(path)
+        .expect("save the PNG");
+}
+
+/// The app of a scene (every scene but "idle-disk").
+fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
+    match name {
+        "storage-banner" => alerted(lang, size, Preset::Tabs),
+        "findings-cards" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            show_findings_expanded(&mut h, lang);
+            h
+        }
+        "findings-grouped" => {
+            let source = Arc::new(Source::demo(|c| Box::new(Grouped(Watchdog::new(c)))));
+            let app = App::with_source(
+                source,
+                true,
+                Preset::Tabs,
+                Vec::new(),
+                lang,
+                ProfileChoice::Auto,
+            );
+            let mut h = harness_for(app, size);
+            h.run_steps(3);
+            wait_for(&mut h, |a| a.code == "repeated_read");
+            show_findings_expanded(&mut h, lang);
+            scroll_findings(&mut h, size, 300.0);
+            h
+        }
+        "undo-strip" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            click_contains(&mut h, &stem(lang, Text::AlertDismiss));
+            h
+        }
+        "history" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            click_contains(&mut h, &stem(lang, Text::AlertDismiss));
+            // the undo strip goes away, the hidden alert stays listed under the ended ones
+            pass_time(&mut h, 10);
+            show_findings_expanded(&mut h, lang);
+            scroll_findings(&mut h, size, 100_000.0);
+            h
+        }
+        "ignored-list" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            click_contains(&mut h, &stem(lang, Text::AlertIgnore));
+            pass_time(&mut h, 10);
+            show_findings_expanded(&mut h, lang);
+            scroll_findings(&mut h, size, 100_000.0);
+            h
+        }
+        "no-admin" => without_collector(lang, size, EtwState::NeedsAdmin),
+        "etw-error" => without_collector(
+            lang,
+            size,
+            EtwState::Failed("The system cannot find the file specified. (os error 2)".into()),
+        ),
+        "narrow-tables" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            h.state_mut().dock = DockState::new(vec![Pane::Processes(0)]);
+            h.run_steps(2);
+            h
+        }
+        other => panic!("unknown scene {other}"),
+    }
+}
+
+/// Render every scene to `DW_SHOTS_DIR` (ignored unless asked: `-- --ignored`).
+#[test]
+#[ignore = "writes PNG files: set DW_SHOTS_DIR and pass --ignored"]
+fn shots() {
+    let dir = std::env::var_os("DW_SHOTS_DIR").expect("set DW_SHOTS_DIR to the output folder");
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create the output folder");
+    // Optional: only the files whose name contains this text (e.g. `en-760x700` or `history`).
+    let only = std::env::var("DW_SHOTS_FILTER").unwrap_or_default();
+    let mut written = 0;
+    for lang in Lang::ALL {
+        for (w, hgt) in [BIG, SMALL] {
+            for name in SCENES {
+                let file = format!("{}-{}x{}-{name}.png", lang.code(), w as u32, hgt as u32);
+                if !file.contains(&only) {
+                    continue;
+                }
+                save_scene(name, lang, (w, hgt), &dir.join(&file));
+                written += 1;
+            }
+        }
+    }
+    println!("{written} screenshots written to {}", dir.display());
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E checks (synthetic input only)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_demo_watchdog_raises_alerts_and_the_banner_shows_them() {
+    let h = alerted(Lang::En, BIG, Preset::Tabs);
+    assert!(!h.state().snap.alerts.is_empty());
+    assert!(count_contains(&h, "Hide for") >= 1, "banner has Hide");
+    assert!(count_contains(&h, "Ignore ") >= 1, "banner has Ignore");
+    assert_eq!(count_label(&h, "Details"), 1, "banner has Details");
+}
+
+#[test]
+fn dismiss_shows_the_undo_strip_and_undo_restores_the_alert() {
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    let before = h.state().snap.alerts.len();
+    assert!(h.state().undo.is_none());
+    assert_eq!(count_label(&h, "Undo"), 0);
+
+    click_contains(&mut h, "Hide for");
+    assert!(h.state().undo.is_some(), "the strip appears");
+    assert_eq!(count_label(&h, "Undo"), 1);
+    assert!(
+        h.state().snap.alerts.len() < before,
+        "the alert is hidden for now"
+    );
+
+    click_exact(&mut h, "Undo");
+    assert!(h.state().undo.is_none(), "the strip is gone");
+    assert_eq!(count_label(&h, "Undo"), 0);
+    assert_eq!(h.state().snap.alerts.len(), before, "the alert is back");
+}
+
+#[test]
+fn the_undo_strip_goes_away_by_itself() {
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    click_contains(&mut h, "Hide for");
+    assert!(h.state().undo.is_some());
+    pass_time(&mut h, 15);
+    assert!(h.state().undo.is_none());
+    assert_eq!(count_label(&h, "Undo"), 0);
+}
+
+#[test]
+fn ignore_lists_the_process_and_watch_again_removes_it() {
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    assert!(h.state().source.ignored_processes().is_empty());
+    let process = h.state().snap.alerts[0].process.clone();
+
+    click_contains(&mut h, "Ignore ");
+    assert!(h.state().source.ignored_processes().contains(&process));
+    assert!(h.state().undo.is_some(), "Ignore has its undo strip too");
+
+    show_pane(&mut h, Pane::Findings);
+    assert_eq!(count_label(&h, "Ignored processes"), 1);
+    assert!(count_label(&h, &process) >= 1, "{process} is listed");
+
+    click_exact(&mut h, "Watch again");
+    assert!(h.state().source.ignored_processes().is_empty());
+    assert_eq!(count_label(&h, "Ignored processes"), 0);
+}
+
+#[test]
+fn ignore_can_be_undone_from_the_strip() {
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    click_contains(&mut h, "Ignore ");
+    assert!(!h.state().source.ignored_processes().is_empty());
+    click_exact(&mut h, "Undo");
+    assert!(h.state().source.ignored_processes().is_empty());
+}
+
+#[test]
+fn switching_the_language_changes_every_text() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    assert_eq!(count_label(&h, "Restore layout"), 1);
+    open_combo(&mut h, LANG_COMBO, Lang::Vi.name());
+    click_exact(&mut h, Lang::Vi.name());
+    assert_eq!(h.state().lang, Lang::Vi);
+    assert_eq!(count_label(&h, "Restore layout"), 0);
+    assert_eq!(count_label(&h, t(Lang::Vi, Text::RestoreLayout)), 1);
+    // and back
+    open_combo(&mut h, LANG_COMBO, "English");
+    click_exact(&mut h, "English");
+    assert_eq!(h.state().lang, Lang::En);
+    assert_eq!(count_label(&h, "Restore layout"), 1);
+}
+
+#[test]
+fn changing_the_profile_changes_the_choice_and_the_findings_line() {
+    use diskwatch_core::profile::Profile;
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    assert_eq!(h.state().profile.choice, ProfileChoice::Auto);
+    let auto = h.state().ai.thresholds.clone();
+
+    open_combo(&mut h, PROFILE_COMBO, "NVMe");
+    click_exact(&mut h, "NVMe");
+    assert_eq!(
+        h.state().profile.choice,
+        ProfileChoice::Fixed(Profile::Nvme)
+    );
+    assert_ne!(
+        h.state().ai.thresholds,
+        auto,
+        "the levels follow the profile"
+    );
+
+    show_pane(&mut h, Pane::Findings);
+    assert!(
+        count_contains(&h, "Threshold profile: NVMe") >= 1,
+        "the Findings header names the profile"
+    );
+}
+
+#[test]
+fn details_opens_alerts_and_findings() {
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    assert!(!is_active(&h.state().dock, Pane::Findings));
+    assert_eq!(count_label(&h, "Copy all"), 0, "the pane is not shown yet");
+    click_exact(&mut h, "Details");
+    assert!(is_active(&h.state().dock, Pane::Findings));
+    assert_eq!(count_label(&h, "Copy all"), 1, "the pane is shown");
+}
+
+#[test]
+fn show_on_disk_sets_the_filter_and_focuses_the_disk_tab() {
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    show_pane(&mut h, Pane::Findings);
+    // look at another disk first, so the click has something to change
+    focus_or_add(&mut h.state_mut().dock, Pane::Disk(2));
+    h.run_steps(2);
+    assert!(is_active(&h.state().dock, Pane::Disk(2)));
+    assert!(h.state().panels.values().all(|p| p.filter.is_empty()));
+
+    click_contains(&mut h, "Show on disk");
+    let (disk, filter) = h
+        .state()
+        .panels
+        .iter()
+        .find(|(_, p)| !p.filter.is_empty())
+        .map(|(d, p)| (*d, p.filter.clone()))
+        .expect("one disk got a filter");
+    assert!(
+        h.state()
+            .snap
+            .alerts
+            .iter()
+            .any(|a| a.disk == disk && a.process == filter),
+        "the filter is the process of an alert of that disk"
+    );
+    assert!(is_active(&h.state().dock, Pane::Disk(disk)));
+}
+
+#[test]
+fn copy_all_copies_the_full_text_and_the_redacted_copy_has_no_paths() {
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    show_pane(&mut h, Pane::Findings);
+
+    let full = click_and_copy(&mut h, "Copy all");
+    assert_eq!(full.len(), 1, "one text copied: {full:?}");
+    let full = &full[0];
+    assert!(full.contains("svchost.exe"), "{full}");
+    assert!(full.contains("== Alerts"), "{full}");
+    assert!(
+        full.contains(r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe"),
+        "the full copy keeps the file path: {full}"
+    );
+    assert_eq!(count_label(&h, "Copied"), 1, "the confirmation shows");
+
+    let safe = click_and_copy(&mut h, "Copy without file paths");
+    assert_eq!(safe.len(), 1, "one text copied: {safe:?}");
+    let safe = &safe[0];
+    assert!(safe.contains("svchost.exe"), "names stay: {safe}");
+    assert!(safe.contains("== Alerts"), "{safe}");
+    assert!(!safe.contains("warp-svc.exe"), "no file name: {safe}");
+    assert!(!safe.contains(r"C:\"), "no path: {safe}");
+    assert!(!safe.contains("Cloudflare"), "no folder: {safe}");
+    assert!(safe.contains("File paths removed"), "says so: {safe}");
+}
+
+#[test]
+fn restore_layout_brings_back_the_closed_panels() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    // the user closed everything but the Storage table
+    h.state_mut().dock = DockState::new(vec![Pane::Storage]);
+    h.run_steps(2);
+    assert!(h.state().dock.find_tab(&Pane::Findings).is_none());
+    assert!(h.state().dock.find_tab(&Pane::Disk(1)).is_none());
+
+    click_exact(&mut h, "Restore layout");
+    for pane in [
+        Pane::Storage,
+        Pane::Findings,
+        Pane::Disk(0),
+        Pane::Disk(1),
+        Pane::Disk(2),
+    ] {
+        assert!(h.state().dock.find_tab(&pane).is_some(), "{pane:?} is back");
+    }
+    assert_eq!(h.state().current_preset, Preset::Tabs);
+}
+
+#[test]
+fn a_layout_button_changes_the_arrangement_and_restore_keeps_that_one() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    click_exact(&mut h, "Disks side by side");
+    assert_eq!(h.state().current_preset, Preset::SideBySide);
+    h.state_mut().dock = DockState::new(vec![Pane::Storage]);
+    h.run_steps(2);
+    click_exact(&mut h, "Restore layout");
+    assert_eq!(h.state().current_preset, Preset::SideBySide);
+    assert!(h.state().dock.find_tab(&Pane::Disk(2)).is_some());
+}
+
+/// The narrow-table check: in a panel of this width the process table must still show the name,
+/// Read and Write headers, and the file table its file, Read and Write headers.
+fn narrow_headers(width: f32) {
+    for (pane, first) in [
+        (Pane::Processes(0), Text::ColName),
+        (Pane::Files(0), Text::ColFile),
+    ] {
+        let mut h = demo(Lang::En, (width, 600.0), Preset::Tabs);
+        h.state_mut().dock = DockState::new(vec![pane]);
+        h.run_steps(3);
+        for text in [first, Text::ColRead, Text::ColWrite] {
+            let label = t(Lang::En, text);
+            // a sorted column carries an arrow after its name
+            assert!(
+                count_contains(&h, label) >= 1,
+                "{pane:?} at {width}px lost its {label:?} column"
+            );
+        }
+    }
+}
+
+#[test]
+fn tables_keep_name_read_and_write_at_every_width() {
+    for width in [1296.0, 760.0, 520.0, 400.0, 330.0] {
+        narrow_headers(width);
+    }
+}
+
+#[test]
+fn the_narrow_tables_drop_the_extra_columns_but_keep_the_rows() {
+    let mut h = demo(Lang::En, (400.0, 600.0), Preset::Tabs);
+    h.state_mut().dock = DockState::new(vec![Pane::Processes(0)]);
+    h.run_steps(3);
+    assert_eq!(count_label(&h, "IOPS"), 0, "IOPS is dropped when narrow");
+    assert!(count_contains(&h, "chrome.exe") >= 1, "the rows stay");
+}
+
+#[test]
+fn without_administrator_rights_the_ui_says_so_and_offers_the_restart() {
+    let h = without_collector(Lang::En, BIG, EtwState::NeedsAdmin);
+    assert!(count_label(&h, t(Lang::En, Text::RestartAdmin)) >= 1);
+    assert!(h.state().snap.alerts.is_empty());
+}
+
+#[test]
+fn an_etw_failure_shows_the_error_text() {
+    let h = without_collector(Lang::En, BIG, EtwState::Failed("boom-123".into()));
+    assert!(count_contains(&h, "boom-123") >= 1);
+}
+
+#[test]
+fn every_scene_builds_and_draws_something() {
+    // no pictures here (fast): only that no scene panics or lays out nothing; the other
+    // languages and sizes are covered by `shots`
+    let mut runs: Vec<(&str, Lang, (f32, f32))> = SCENES
+        .into_iter()
+        .filter(|n| *n != "idle-disk")
+        .map(|n| (n, Lang::En, BIG))
+        .collect();
+    runs.extend(Lang::ALL.map(|l| ("findings-cards", l, SMALL)));
+    for (name, lang, size) in runs {
+        let h = scene(name, lang, size);
+        assert!(
+            h.query_all_by(|_| true).count() > 5,
+            "scene {name} in {lang:?} drew almost nothing"
+        );
+    }
+}
+
+#[test]
+fn the_wall_clock_can_be_moved_forward() {
+    let before = now_ms();
+    crate::clock::advance(60_000);
+    assert!(now_ms() >= before + 60_000);
+}

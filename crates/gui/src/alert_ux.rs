@@ -121,7 +121,7 @@ pub fn undo_strip_ui(ui: &mut Ui, lang: Lang, u: &Undo) -> bool {
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(u.text(lang)).small());
+                ui.label(RichText::new(u.text(lang)));
                 let mut b = ui.small_button(t(lang, Text::UndoButton));
                 if matches!(u.kind, UndoKind::Ignored { .. }) {
                     b = b.on_hover_text(t(lang, Text::UndoIgnoredNote));
@@ -458,7 +458,7 @@ mod tests {
         // what stays: the process, the disk, the severity, the reason of the ended alert
         assert!(safe.contains("p.exe"), "{safe}");
         assert!(safe.contains("Warning"), "{safe}");
-        assert!(safe.contains("dismissed"), "{safe}");
+        assert!(safe.contains("hidden"), "{safe}");
         // the sections are still there
         assert!(safe.contains("== Alerts (1) =="), "{safe}");
     }

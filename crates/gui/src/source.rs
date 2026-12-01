@@ -1,7 +1,8 @@
 //! Data source of the GUI: PDH sampling thread (per-disk graphs and Storage table, no admin),
 //! the ETW collector (process and file tables, admin) or a synthetic demo.
 
-use diskwatch::live::{disk_labels, now_ms, Live};
+use crate::clock::now_ms;
+use diskwatch::live::{disk_labels, Live};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
@@ -418,7 +419,7 @@ impl Source {
 
     /// The demo source: synthetic data, the demo's short watchdog thresholds and the demo
     /// labeler. `make` builds the engine from those thresholds.
-    fn demo(make: impl FnOnce(WatchConfig) -> Box<dyn AlertEngine + Send>) -> Self {
+    pub(crate) fn demo(make: impl FnOnce(WatchConfig) -> Box<dyn AlertEngine + Send>) -> Self {
         Self {
             pdh: Arc::new(Mutex::new(PdhShared::default())),
             reads: Arc::new(Mutex::new(DiskReadHistory::new())),
@@ -427,6 +428,31 @@ impl Source {
             labels: HashMap::new(),
             mode: Mode::Demo(Mutex::new(Demo::new())),
             watch: Mutex::new(make(demo_watch_config())),
+            sizes: Arc::new(Mutex::new(SizeBook::default())),
+            labeler: Box::new(DemoLabeler),
+        }
+    }
+
+    /// A source that never collects anything and reports `state` (UI checks only): the states
+    /// without Administrator rights or with a failed ETW start, with `disks` known from PDH.
+    #[cfg(test)]
+    pub(crate) fn fixed_state(state: EtwState, disks: Vec<diskwatch_pdh::DiskSample>) -> Self {
+        let pdh = PdhShared {
+            space: disks
+                .iter()
+                .map(|d| (d.disk, Some((200_000_000_000, 500_000_000_000))))
+                .collect(),
+            latest: disks,
+            ..PdhShared::default()
+        };
+        Self {
+            pdh: Arc::new(Mutex::new(pdh)),
+            reads: Arc::new(Mutex::new(DiskReadHistory::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            labels: HashMap::new(),
+            mode: Mode::Real(Box::new(Err(state))),
+            watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
         }

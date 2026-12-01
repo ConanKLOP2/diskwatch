@@ -13,6 +13,7 @@ use crate::alerts::{
 };
 use crate::bridge_panel::{bridge_ui, real_start, BridgeState, BridgeStatus};
 use crate::buildline::build_line;
+use crate::clock::now_ms;
 use crate::elevate::{feedback_text, relaunch_as_admin, Relaunch};
 use crate::findings::{basis_for, findings_ui, Basis};
 use crate::i18n::{disk_title, etw_stats, t, Lang, Text};
@@ -30,7 +31,6 @@ use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source, HISTORY_SE
 use crate::states::{self, table_empty_text, DataState};
 use diskwatch::render::human_bytes;
 use diskwatch_core::alert_log::{self, AlertLog};
-use diskwatch_core::clock::now_ms;
 use diskwatch_core::profile::ProfileChoice;
 use diskwatch_core::report::{analyze_redacted_with, analyze_with, Finding, Redaction, Thresholds};
 use diskwatch_core::watch::Alert;
@@ -327,7 +327,25 @@ impl App {
         lang: Lang,
         profile: ProfileChoice,
     ) -> Self {
-        let source = Arc::new(Source::new(demo));
+        Self::with_source(
+            Arc::new(Source::new(demo)),
+            demo,
+            preset,
+            detached,
+            lang,
+            profile,
+        )
+    }
+
+    /// The app on a source built by the caller (the UI checks use sources without any thread).
+    fn with_source(
+        source: Arc<Source>,
+        demo: bool,
+        preset: Preset,
+        detached: Vec<u32>,
+        lang: Lang,
+        profile: ProfileChoice,
+    ) -> Self {
         let window = 5;
         let snap = source.snapshot(window);
         let bridge = BridgeState::new(Arc::clone(&source) as _, real_start());
@@ -400,6 +418,10 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ui_check.rs"]
+mod ui_check;
 
 /// How long the "could not relaunch" note stays visible.
 const RELAUNCH_NOTE_MS: u64 = 20_000;
@@ -1321,7 +1343,8 @@ fn filter_edit(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
             egui::TextEdit::singleline(&mut st.filter)
                 .id(id)
                 .hint_text(t(lang, Text::FilterHint))
-                .desired_width(180.0),
+                // Leave room for the Clear button so a narrow panel does not clip it.
+                .desired_width((ui.available_width() - 76.0).clamp(60.0, 180.0)),
         )
         .on_hover_text(t(lang, Text::FilterShortcut));
     // egui drops the focus at the start of the pass in which Esc is pressed, so the box that
