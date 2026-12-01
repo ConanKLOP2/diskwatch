@@ -132,7 +132,9 @@ pub(crate) fn definitions() -> Value {
     `repeated_read`), disk, title, detail, suggestion (advice text, null when none), process, pid, \
     label (the Windows services a shared host such as svchost.exe runs, null when unknown), file \
     (for repeated_read), first_seen_ms / last_seen_ms (milliseconds timestamps) and duration_secs. \
-    `params` (when known) holds the numbers behind detail and suggestion, so a client can phrase \n    them in its own language. `watching` tells whether the watchdog is running (it needs ETW, i.e. administrator rights). \
+    `params` (when known) holds the numbers behind detail and suggestion, so a client can phrase \
+    them in its own language. `watching` tells whether the watchdog is running (it needs ETW, \
+    i.e. administrator rights). \
     Process names, labels and file names follow the user's privacy options; with hidden process \
     names the text fields are generic. An empty list means nothing suspicious right now.",
             "inputSchema": schema(json!({}), &[])
