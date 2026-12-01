@@ -141,7 +141,12 @@ pub fn banner_model(alerts: &[Alert]) -> Option<Banner> {
         key: top.key.clone(),
         process: top.process.clone(),
         title: top.title.clone(),
-        summary: format!("{}: {first_line}", who(top)),
+        // A detail that already starts with the process name is not prefixed a second time.
+        summary: if first_line.starts_with(top.process.as_str()) {
+            first_line.to_string()
+        } else {
+            format!("{}: {first_line}", who(top))
+        },
         more: v.len().saturating_sub(1),
         cache: top.cache_served,
     })
@@ -1094,6 +1099,14 @@ mod tests {
         // one line: the first line of the detail, with the hosted service
         assert_eq!(b.summary, "svchost.exe (camsvc): reads 5 MiB/s");
         assert!(!b.summary.contains('\n'));
+    }
+
+    #[test]
+    fn banner_summary_does_not_repeat_the_process_name() {
+        let mut a = alert("c", Severity::Critical, 0, 10);
+        a.detail = "svchost.exe (camsvc, pid 4360) read a.bin 3 MiB".into();
+        let b = banner_model(&[a]).expect("banner");
+        assert_eq!(b.summary, "svchost.exe (camsvc, pid 4360) read a.bin 3 MiB");
     }
 
     #[test]

@@ -1144,7 +1144,7 @@ impl App {
                     Text::Pause
                 };
                 if ui
-                    .selectable_label(self.paused, t(self.lang, pause_text))
+                    .add(egui::Button::new(t(self.lang, pause_text)).selected(self.paused))
                     .on_hover_text(t(self.lang, Text::FreezeHint))
                     .clicked()
                 {
