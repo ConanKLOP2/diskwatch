@@ -125,7 +125,7 @@ fn disk_extents(guid_path: &[u16]) -> Option<Vec<u32>> {
 
 fn query_extents(handle: HANDLE) -> Option<Vec<u32>> {
     // u64 elements give 8-byte alignment for `VOLUME_DISK_EXTENTS`.
-    let mut buf = vec![0u64; 512]; // 4 KiB: room for ~100 extents
+    let mut buf = vec![0u64; 512]; // 4 KB: room for ~100 extents
     let mut returned = 0u32;
     let size = u32::try_from(buf.len().checked_mul(8)?).ok()?;
     // SAFETY: `buf` is a writable buffer of `size` bytes; no input buffer is used.

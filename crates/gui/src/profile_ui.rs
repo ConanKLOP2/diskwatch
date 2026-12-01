@@ -189,7 +189,7 @@ pub fn selected_text(lang: Lang, c: ProfileChoice, resolved: Profile) -> String 
     }
 }
 
-/// `Standard: queue 4/16, latency 50/200 ms, sustained 2/20 MiB/s (warning/critical)`.
+/// `Standard: queue 4/16, latency 50/200 ms, sustained 2/20 MB/s (warning/critical)`.
 pub fn numbers_text(lang: Lang, p: Profile) -> String {
     let th = p.thresholds();
     let w = p.watch_config();
@@ -398,11 +398,11 @@ mod tests {
     fn tooltip_lists_the_real_numbers_of_every_profile() {
         assert_eq!(
             numbers_text(Lang::En, Profile::Standard),
-            "Standard: queue 4/16, latency 50/200 ms, sustained 2/20 MiB/s (warning/critical)"
+            "Standard: queue 4/16, latency 50/200 ms, sustained 2/20 MB/s (warning/critical)"
         );
         assert_eq!(
             numbers_text(Lang::En, Profile::Nvme),
-            "NVMe: queue 8/32, latency 30/100 ms, sustained 20/100 MiB/s (warning/critical)"
+            "NVMe: queue 8/32, latency 30/100 ms, sustained 20/100 MB/s (warning/critical)"
         );
         let tip = tooltip_text(Lang::En);
         assert!(tip.contains("every detected disk"));

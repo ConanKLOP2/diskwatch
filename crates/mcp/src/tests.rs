@@ -495,7 +495,7 @@ fn sustained_alert() -> Alert {
         label: Some("camsvc".into()),
         file: None,
         title: "svchost.exe (camsvc) keeps the disk busy".into(),
-        detail: "5.0 MiB/s for 12 minutes".into(),
+        detail: "5.0 MB/s for 12 minutes".into(),
         suggestion: Some("Check what camsvc is doing".into()),
         first_seen_ms: 1_000,
         last_seen_ms: 721_000,
@@ -568,7 +568,7 @@ fn get_alerts_shape_and_visible_names() {
     assert_eq!(a["label"], "camsvc");
     assert_eq!(a["file"], Value::Null);
     assert_eq!(a["title"], "svchost.exe (camsvc) keeps the disk busy");
-    assert_eq!(a["detail"], "5.0 MiB/s for 12 minutes");
+    assert_eq!(a["detail"], "5.0 MB/s for 12 minutes");
     assert_eq!(a["suggestion"], "Check what camsvc is doing");
     assert_eq!(a["first_seen_ms"], 1_000);
     assert_eq!(a["last_seen_ms"], 721_000);
@@ -1269,7 +1269,7 @@ impl ReportSource for StatusFake {
 fn line_limit_is_exactly_one_mebibyte() {
     assert_eq!(MAX_LINE_BYTES, 1_048_576);
     assert_eq!(MAX_TOOL_OUTPUT_BYTES, 65_536);
-    // A 100 KiB request is far below the limit and must be parsed.
+    // A 100 KB request is far below the limit and must be parsed.
     let src = fake();
     let pad = "a".repeat(100 * 1024);
     let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"ping","x":"{pad}"}}"#);
@@ -1298,7 +1298,7 @@ fn serve_one_line(len: usize, with_newline: bool) -> Value {
 #[test]
 fn serve_line_limit_boundary_is_exact() {
     for nl in [true, false] {
-        // Exactly 1 MiB is accepted (and is garbage: parse error); one more byte is too long.
+        // Exactly 1 MB is accepted (and is garbage: parse error); one more byte is too long.
         assert_eq!(code(&serve_one_line(1_048_576, nl)), -32700, "nl={nl}");
         assert_eq!(code(&serve_one_line(1_048_577, nl)), -32600, "nl={nl}");
     }

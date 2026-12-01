@@ -50,7 +50,7 @@ const WINDOWS: [u64; 4] = [5, 10, 30, 60];
 
 /// Font files that exist on this machine, read once per process: `(name, bytes)` in priority
 /// order. The real app installs its fonts once at start-up; the UI checks (D53) build one app per
-/// test, and re-reading the same 20 MiB of font files hundreds of times is slow and shows up in
+/// test, and re-reading the same 20 MB of font files hundreds of times is slow and shows up in
 /// diskwatch itself as "keeps re-reading YuGothM.ttc".
 fn font_files() -> &'static [(&'static str, Vec<u8>)] {
     static FILES: std::sync::OnceLock<Vec<(&'static str, Vec<u8>)>> = std::sync::OnceLock::new();
@@ -1784,7 +1784,7 @@ fn latency_text(c: &diskwatch_core::Counters) -> String {
         .map_or_else(|| "-".to_string(), |ms| format!("{ms:.1} ms"))
 }
 
-/// Bytes as `1.5 GiB`, or `-` when unknown.
+/// Bytes as `1.5 GB`, or `-` when unknown.
 fn space_text(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| "-".to_string(), |b| human_bytes(b as f64))
 }
@@ -1950,12 +1950,12 @@ struct StatusCell {
 }
 
 /// The five summary cells in reading order. `sample` swaps the live numbers for worst-case ones
-/// (`999.9 MiB/s`, `100 %`), so the grid keeps the same shape while the values change.
+/// (`999.9 MB/s`, `100 %`), so the grid keeps the same shape while the values change.
 fn status_cells(lang: Lang, disk: &DiskInfo, sample: bool) -> [StatusCell; 5] {
     let (read, write, active, queue, resp) = if sample {
         (
-            "999.9 MiB/s".to_string(),
-            "999.9 MiB/s".to_string(),
+            "999.9 MB/s".to_string(),
+            "999.9 MB/s".to_string(),
             "100 %".to_string(),
             "99.99".to_string(),
             "9999.9 ms".to_string(),
@@ -2107,7 +2107,7 @@ fn header_cell_tip<C: Copy + PartialEq>(
 /// Minimum width of the last Storage column (the button that opens a disk window).
 const STORAGE_ACTION_MIN: f32 = 60.0;
 /// Starting widths of the nine data columns (Disk .. Total). They fit the header and a typical
-/// value (`465.7 GiB`, `62.5 MiB/s`) so the table needs no sideways scrolling in a ~860 px pane;
+/// value (`465.7 GB`, `62.5 MB/s`) so the table needs no sideways scrolling in a ~860 px pane;
 /// the Vietnamese "Thời gian hoạt động" header needs the wide Active column.
 fn storage_widths(lang: Lang) -> [f32; 9] {
     let active = match lang {
@@ -2897,7 +2897,7 @@ mod tests {
         assert_eq!(percent(Some(62.5)), "62 %"); // tie rounds to even
         assert_eq!(space_text(None), "-");
         assert_eq!(space_text(Some(0)), "0 B");
-        assert_eq!(space_text(Some(1536)), "1.5 KiB");
+        assert_eq!(space_text(Some(1536)), "1.5 KB");
     }
 
     #[test]

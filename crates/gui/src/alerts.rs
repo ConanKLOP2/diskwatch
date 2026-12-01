@@ -352,7 +352,7 @@ pub fn group_title(lang: Lang, members: &[&Alert]) -> String {
     out
 }
 
-/// One line per file of a group: `name: 256.0 MiB in the last minute (...)`, taken from the
+/// One line per file of a group: `name: 256.0 MB in the last minute (...)`, taken from the
 /// alert's own detail.
 pub fn file_line(a: &Alert) -> String {
     let path = a.file.as_deref().unwrap_or("");
@@ -1061,7 +1061,7 @@ mod tests {
             label: Some("camsvc".to_string()),
             file: None,
             title: format!("title {key}"),
-            detail: "reads 5 MiB/s\nsecond line".to_string(),
+            detail: "reads 5 MB/s\nsecond line".to_string(),
             suggestion: Some("sc stop camsvc".to_string()),
             first_seen_ms: first,
             last_seen_ms: last,
@@ -1098,16 +1098,16 @@ mod tests {
         assert_eq!(b.more, 2);
         assert_eq!(b.process, "svchost.exe");
         // one line: the first line of the detail, with the hosted service
-        assert_eq!(b.summary, "svchost.exe (camsvc): reads 5 MiB/s");
+        assert_eq!(b.summary, "svchost.exe (camsvc): reads 5 MB/s");
         assert!(!b.summary.contains('\n'));
     }
 
     #[test]
     fn banner_summary_does_not_repeat_the_process_name() {
         let mut a = alert("c", Severity::Critical, 0, 10);
-        a.detail = "svchost.exe (camsvc, pid 4360) read a.bin 3 MiB".into();
+        a.detail = "svchost.exe (camsvc, pid 4360) read a.bin 3 MB".into();
         let b = banner_model(&[a]).expect("banner");
-        assert_eq!(b.summary, "svchost.exe (camsvc, pid 4360) read a.bin 3 MiB");
+        assert_eq!(b.summary, "svchost.exe (camsvc, pid 4360) read a.bin 3 MB");
     }
 
     #[test]
@@ -1203,7 +1203,7 @@ mod tests {
             "[Warning] title k (for 3 min)",
             "  Process: svchost.exe (camsvc) (PID 4360)",
             "  Disk: Disk 0",
-            "  reads 5 MiB/s",
+            "  reads 5 MB/s",
             "  second line",
             "  Try: sc stop camsvc",
         ];
@@ -1461,7 +1461,7 @@ mod tests {
         a.process = "p.exe".to_string();
         a.pid = pid;
         a.label = None;
-        a.detail = format!("p.exe (pid {pid}) read {path} 256.0 MiB in the last minute.");
+        a.detail = format!("p.exe (pid {pid}) read {path} 256.0 MB in the last minute.");
         a.file = Some(path);
         a
     }
@@ -1533,7 +1533,7 @@ mod tests {
                 "{s}"
             );
         }
-        assert_eq!(file_line(&v[0]), "a.dat: 256.0 MiB in the last minute.");
+        assert_eq!(file_line(&v[0]), "a.dat: 256.0 MB in the last minute.");
         let mut odd = v[0].clone();
         odd.file = None;
         odd.detail = "free text\nmore".to_string();
@@ -1552,8 +1552,8 @@ mod tests {
             "[Critical] p.exe keeps re-reading 2 files (for 1 min)",
             "  Process: p.exe (PID 7)",
             "  Disk: Disk 0",
-            "  - b.dat: 256.0 MiB in the last minute.",
-            "  - a.dat: 256.0 MiB in the last minute.",
+            "  - b.dat: 256.0 MB in the last minute.",
+            "  - a.dat: 256.0 MB in the last minute.",
         ];
         let got: Vec<&str> = s.lines().skip(1).take(5).collect();
         assert_eq!(got, want, "{s}");
@@ -2046,7 +2046,7 @@ mod cache_tests {
         a.code = "repeated_read";
         a.process = "p.exe".to_string();
         a.file = Some(path.clone());
-        a.detail = format!("p.exe (pid 4360) read {path} 5 MiB in the last minute.");
+        a.detail = format!("p.exe (pid 4360) read {path} 5 MB in the last minute.");
         a
     }
 
@@ -2062,12 +2062,12 @@ mod cache_tests {
         let a = flagged(CacheClass::MostlyCache, 1024 * MIB, 100 * MIB);
         assert_eq!(
             cache_text(Lang::En, &a).unwrap(),
-            "Mostly served from the OS cache: the disk itself read only 100.0 MiB of 1.0 GiB in that time"
+            "Mostly served from the OS cache: the disk itself read only 100.0 MB of 1.0 GB in that time"
         );
         for lang in Lang::ALL {
             let s = cache_text(lang, &a).unwrap();
             assert!(
-                s.contains("100.0 MiB") && s.contains("1.0 GiB"),
+                s.contains("100.0 MB") && s.contains("1.0 GB"),
                 "{lang:?} {s}"
             );
             assert!(!s.contains("{}"), "{lang:?} {s}");

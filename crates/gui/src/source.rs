@@ -1638,7 +1638,7 @@ mod tests {
     }
 
     /// The REAL watchdog on the demo data: the camsvc-style situation (svchost.exe reading one
-    /// 64 MB executable at ~5 MiB/s) must raise an alert within two minutes, with the service name.
+    /// 64 MB executable at ~5 MB/s) must raise an alert within two minutes, with the service name.
     #[test]
     fn demo_data_raises_the_camsvc_alert_with_the_real_watchdog() {
         let mut demo = Demo::new();

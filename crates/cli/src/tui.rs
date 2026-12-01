@@ -552,7 +552,7 @@ mod tests {
         let d0 = &snap.disks[0];
         assert!((d0.read_bps - 1_048_576.0 / 5.0).abs() < 1e-6);
         assert_eq!(d0.write_bps, 0.0);
-        assert!(render(&app, &a).contains("204.8 KiB/s"));
+        assert!(render(&app, &a).contains("204.8 KB/s"));
     }
 
     #[test]
@@ -574,7 +574,7 @@ mod tests {
         let snap = build_snapshot(&a, 10_000, &app, &HashMap::new(), 5, String::new());
         assert!((snap.disks[0].write_bps - 3_145_728.0 / 5.0).abs() < 1e-6);
         let s = render(&app, &a);
-        assert!(s.contains("409.6 KiB/s"), "row a missing");
-        assert!(s.contains("204.8 KiB/s"), "row b missing");
+        assert!(s.contains("409.6 KB/s"), "row a missing");
+        assert!(s.contains("204.8 KB/s"), "row b missing");
     }
 }

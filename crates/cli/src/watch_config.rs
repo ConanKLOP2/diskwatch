@@ -108,9 +108,9 @@ mod tests {
     #[test]
     fn rejects_critical_below_warning_even_against_the_default() {
         assert!(watch_config(S, Some(10.0), Some(5.0), None).is_err());
-        // default crit is 20 MiB/s
+        // default crit is 20 MB/s
         assert!(watch_config(S, Some(30.0), None, None).is_err());
-        // default warn is 2 MiB/s
+        // default warn is 2 MB/s
         assert!(watch_config(S, None, Some(1.0), None).is_err());
         // equal is allowed
         assert!(watch_config(S, Some(5.0), Some(5.0), None).is_ok());

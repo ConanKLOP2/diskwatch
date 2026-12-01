@@ -56,15 +56,15 @@ pub struct WatchConfig {
     /// Length of the long window in seconds (default 300 = 5 minutes).
     pub window_secs: u64,
     /// A process whose average rate over the window reaches this (bytes per second) is worth a
-    /// Warning (default 2 MiB/s) ...
+    /// Warning (default 2 MB/s) ...
     pub sustained_warn_bps: f64,
-    /// ... or a Critical (default 20 MiB/s).
+    /// ... or a Critical (default 20 MB/s).
     pub sustained_crit_bps: f64,
     /// ... but only when it was active in at least this fraction of the window's seconds
     /// (default 0.8): a one-off copy is not "sustained".
     pub min_active_fraction: f64,
     /// A (process, file) pair that READ at least this many bytes over the window is a
-    /// repeated-read candidate (default 256 MiB).
+    /// repeated-read candidate (default 256 MB).
     pub repeat_read_bytes: u64,
     /// When the file size is known, flag a repeated read once the bytes read are at least this
     /// many times the file size (default 10.0). Without a size (after `SIZE_GRACE_SECS`), the
@@ -1350,7 +1350,7 @@ mod tests {
         );
         assert!(a
             .detail
-            .starts_with("svchost.exe (camsvc, pid 4360) read C:\\Program Files\\W\\warp-svc.exe 58.6 KiB in the last minute"));
+            .starts_with("svchost.exe (camsvc, pid 4360) read C:\\Program Files\\W\\warp-svc.exe 58.6 KB in the last minute"));
         assert!(a
             .detail
             .contains("(about 60 times the file size of 1000 B)"));
@@ -1375,7 +1375,7 @@ mod tests {
         assert_eq!(a.key, "sustained_io:0:svchost.exe:camsvc");
         assert_eq!(a.title, "svchost.exe (camsvc) keeps using Disk 0");
         assert_eq!(a.label.as_deref(), Some("camsvc"));
-        assert!(a.detail.contains("5.0 MiB/s"));
+        assert!(a.detail.contains("5.0 MB/s"));
         assert!(a.detail.contains("100%"));
         assert!(a.detail.contains("the last minute"));
         assert!(a.detail.contains("write"));
@@ -1415,8 +1415,8 @@ mod tests {
         let mut r = Rig::new(cfg60());
         r.run(60, &[wr(10, "a.exe", 5 * MIB)]);
         assert_eq!(r.wd.alerts().len(), 1);
-        // The average (5 MiB/s * (60 - k) / 60) first drops below 70 % of the warning rate
-        // (1.4 MiB/s) after k = 44 quiet seconds, so 59 s below is k = 102.
+        // The average (5 MB/s * (60 - k) / 60) first drops below 70 % of the warning rate
+        // (1.4 MB/s) after k = 44 quiet seconds, so 59 s below is k = 102.
         r.run(102, &[]);
         assert_eq!(r.wd.alerts().len(), 1, "59 s below 70 % must not clear");
         r.tick(&[]);
@@ -1839,7 +1839,7 @@ mod tests {
             .unwrap();
         assert_eq!(cam.pid, 4);
         assert!(
-            cam.detail.contains("5.0 MiB/s"),
+            cam.detail.contains("5.0 MB/s"),
             "not merged: {}",
             cam.detail
         );
@@ -1920,7 +1920,7 @@ mod tests {
         let a = r.wd.alerts().remove(0);
         assert_eq!(
             a.detail,
-            "4.0 MiB/s on average over the last minute (3.0 MiB/s read, 1.0 MiB/s write), active 100% of the time."
+            "4.0 MB/s on average over the last minute (3.0 MB/s read, 1.0 MB/s write), active 100% of the time."
         );
     }
 
@@ -2254,7 +2254,7 @@ mod tests {
         let a = r.wd.alerts().remove(0);
         assert_eq!(a.pid, 10);
         assert_eq!(a.process, "A.exe");
-        assert!(a.detail.contains("6.0 MiB/s"), "{}", a.detail);
+        assert!(a.detail.contains("6.0 MB/s"), "{}", a.detail);
     }
 
     #[test]
@@ -2353,7 +2353,7 @@ mod tests {
         let a = repeated(4000, Some(0)).unwrap();
         assert_eq!(
             a.detail,
-            r"a.exe (pid 10) read C:\x\f.dat 234.4 KiB in the last minute."
+            r"a.exe (pid 10) read C:\x\f.dat 234.4 KB in the last minute."
         );
         let a = repeated(1000, Some(1000)).unwrap();
         assert!(a
@@ -2400,10 +2400,10 @@ mod tests {
             window_secs: 60,
             ..WatchConfig::default()
         };
-        // 300 MiB over the window is 1.2x the 256 MiB threshold: not enough without a size.
+        // 300 MB over the window is 1.2x the 256 MB threshold: not enough without a size.
         let mut r = Rig::new(cfg.clone());
         assert!(size_run(&mut r, 90, 5 * MIB, None).is_empty());
-        // 1 GiB (4x the threshold) does alert.
+        // 1 GB (4x the threshold) does alert.
         let mut r = Rig::new(cfg);
         let a = size_run(&mut r, 90, 18 * MIB, None);
         assert_eq!(a.len(), 1);
@@ -2453,7 +2453,7 @@ mod tests {
 
     const CMIB: u64 = 1024 * 1024;
 
-    /// A 60 s window reading 18 MiB/s of one tiny file (about 1.05 GiB: a Critical
+    /// A 60 s window reading 18 MB/s of one tiny file (about 1.05 GB: a Critical
     /// `repeated_read`) while the disk read `disk` bytes over the same window.
     fn cache_run(disk: Option<u64>) -> Vec<Alert> {
         let mut r = Rig::new(cfg60());
@@ -2608,7 +2608,7 @@ mod tests {
 
     #[test]
     fn srudb_style_case_flag_never_creates_or_hides_an_alert() {
-        // A 355 MiB file read 256 MiB (0.7x its size): no alert, whatever the disk says.
+        // A 355 MB file read 256 MB (0.7x its size): no alert, whatever the disk says.
         let run = |disk: Option<u64>| {
             let mut r = Rig::new(WatchConfig::default());
             r.size = Some(355 * CMIB);
@@ -2668,7 +2668,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(a.detail.contains("5.0 MiB/s"));
+        assert!(a.detail.contains("5.0 MB/s"));
     }
 
     #[test]

@@ -133,13 +133,13 @@ enum Cmd {
         /// Also record file paths in the alert log (default: no file names)
         #[arg(long, conflicts_with = "no_log")]
         log_paths: bool,
-        /// Warning when a process averages at least this many MiB/s over 5 minutes (default 2)
+        /// Warning when a process averages at least this many MB/s over 5 minutes (default 2)
         #[arg(long, value_name = "MIB_S", allow_negative_numbers = true)]
         warn_mib_s: Option<f64>,
-        /// Critical at this many MiB/s (default 20; not below --warn-mib-s)
+        /// Critical at this many MB/s (default 20; not below --warn-mib-s)
         #[arg(long, value_name = "MIB_S", allow_negative_numbers = true)]
         crit_mib_s: Option<f64>,
-        /// Flag a repeated read once one process read this many MiB of one file (default 256)
+        /// Flag a repeated read once one process read this many MB of one file (default 256)
         #[arg(long, value_name = "MIB")]
         repeat_read_mib: Option<u64>,
         /// Threshold profile: auto (NVMe numbers only when every detected disk is NVMe),

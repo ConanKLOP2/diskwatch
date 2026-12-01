@@ -1,8 +1,8 @@
 //! Shared text formatting.
 
-/// `1536` -> `1.5 KiB`. Non-finite and non-positive values give `0 B`.
+/// `1536` -> `1.5 KB`. Non-finite and non-positive values give `0 B`.
 pub fn human_bytes(v: f64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut x = if v.is_finite() && v > 0.0 { v } else { 0.0 };
     let mut i = 0;
     while x >= 1024.0 && i < UNITS.len() - 1 {
@@ -25,18 +25,18 @@ mod tests {
         assert_eq!(human_bytes(0.0), "0 B");
         assert_eq!(human_bytes(-0.0), "0 B");
         assert_eq!(human_bytes(1.0), "1 B");
-        assert_eq!(human_bytes(1536.0), "1.5 KiB");
-        assert_eq!(human_bytes(1024.0 * 1024.0), "1.0 MiB");
-        assert_eq!(human_bytes(5.0 * 1024.0 * 1024.0 * 1024.0), "5.0 GiB");
-        assert_eq!(human_bytes(1024.0_f64.powi(4)), "1.0 TiB");
-        assert_eq!(human_bytes(1024.0_f64.powi(6)), "1048576.0 TiB");
-        assert_eq!(human_bytes(1e30), "909494701772928256.0 TiB");
+        assert_eq!(human_bytes(1536.0), "1.5 KB");
+        assert_eq!(human_bytes(1024.0 * 1024.0), "1.0 MB");
+        assert_eq!(human_bytes(5.0 * 1024.0 * 1024.0 * 1024.0), "5.0 GB");
+        assert_eq!(human_bytes(1024.0_f64.powi(4)), "1.0 TB");
+        assert_eq!(human_bytes(1024.0_f64.powi(6)), "1048576.0 TB");
+        assert_eq!(human_bytes(1e30), "909494701772928256.0 TB");
     }
 
     #[test]
     fn unit_boundaries() {
         assert_eq!(human_bytes(1023.0), "1023 B");
-        assert_eq!(human_bytes(1024.0), "1.0 KiB");
+        assert_eq!(human_bytes(1024.0), "1.0 KB");
     }
 
     #[test]
@@ -49,6 +49,16 @@ mod tests {
 
     #[test]
     fn max_does_not_panic() {
-        assert!(human_bytes(f64::MAX).ends_with(" TiB"));
+        assert!(human_bytes(f64::MAX).ends_with(" TB"));
+    }
+
+    #[test]
+    fn never_emits_an_i_unit() {
+        // D57: labels are B/KB/MB/GB/TB (1024-based), never KiB/MiB/GiB/TiB.
+        for e in 0..=7 {
+            let text = human_bytes(1024.0_f64.powi(e) * 3.0);
+            assert!(!text.contains('i'), "{text}");
+        }
+        assert!(!human_bytes(f64::MAX).contains('i'));
     }
 }
