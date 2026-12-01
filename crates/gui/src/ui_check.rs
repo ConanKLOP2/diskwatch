@@ -26,17 +26,46 @@ const SMALL: (f32, f32) = (760.0, 700.0);
 // building blocks
 // ---------------------------------------------------------------------------------------------
 
+/// One wgpu instance, adapter, device and queue for the whole test process. Every harness gets
+/// its own fresh `RenderState` (renderer and textures) on top of them, so creating a harness no
+/// longer creates a device: many harnesses in one process (and several test threads) stay well
+/// inside the limits of the software adapter.
+fn shared_wgpu() -> eframe::egui_wgpu::WgpuSetup {
+    use eframe::egui_wgpu::{wgpu, WgpuSetupExisting};
+    static SHARED: std::sync::OnceLock<WgpuSetupExisting> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let first =
+                egui_kittest::wgpu::create_render_state(egui_kittest::wgpu::default_wgpu_setup());
+            WgpuSetupExisting {
+                instance: wgpu::Instance::default(),
+                adapter: first.adapter.clone(),
+                device: first.device.clone(),
+                queue: first.queue.clone(),
+            }
+        })
+        .clone()
+        .into()
+}
+
 fn harness_for(app: App, (w, h): (f32, f32)) -> H {
     Harness::builder()
         .with_size(egui::vec2(w, h))
-        .wgpu()
+        .wgpu_setup(shared_wgpu())
         .build_eframe(move |cc| {
             install_fonts(&cc.egui_ctx);
             app
         })
 }
 
+/// The test clock back at its fixed epoch: every scene starts at the same instant, whatever
+/// ran before it on this thread.
+fn fresh_clock() {
+    crate::clock::reset();
+}
+
 fn demo_app(lang: Lang, preset: Preset) -> App {
+    fresh_clock();
     App::new(true, preset, Vec::new(), lang, ProfileChoice::Auto)
 }
 
@@ -268,6 +297,7 @@ fn without_collector(lang: Lang, size: (f32, f32), state: EtwState) -> H {
         disk_sample(0, &["C:"], 6.0e6, 2.0e6),
         disk_sample(1, &["D:", "E:"], 51.0e6, 44.0e6),
     ];
+    fresh_clock();
     let source = Arc::new(Source::fixed_state(state, disks));
     let app = App::with_source(
         source,
@@ -298,7 +328,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
     let mut st = PanelState::default();
     let mut h = Harness::builder()
         .with_size(egui::vec2(w, hgt))
-        .wgpu()
+        .wgpu_setup(shared_wgpu())
         .build_ui(move |ui| {
             let mut restart = false;
             disk_panel(
@@ -363,6 +393,7 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             h
         }
         "findings-grouped" => {
+            fresh_clock();
             let source = Arc::new(Source::demo(|c| Box::new(Grouped(Watchdog::new(c)))));
             let app = App::with_source(
                 source,
@@ -528,10 +559,25 @@ fn the_undo_strip_goes_away_by_itself() {
 fn ignore_lists_the_process_and_watch_again_removes_it() {
     let mut h = alerted(Lang::En, BIG, Preset::Tabs);
     assert!(h.state().source.ignored_processes().is_empty());
-    let process = h.state().snap.alerts[0].process.clone();
+    let seen: Vec<String> = h
+        .state()
+        .snap
+        .alerts
+        .iter()
+        .map(|a| a.process.clone())
+        .collect();
 
     click_contains(&mut h, "Ignore ");
-    assert!(h.state().source.ignored_processes().contains(&process));
+    // The banner button ignores the process of the alert it shows. Which alert that is depends on
+    // the alert set of the frame that handled the click, so read the answer instead of assuming
+    // `alerts[0]` (the old assumption).
+    let ignored = h.state().source.ignored_processes();
+    assert_eq!(ignored.len(), 1, "exactly one process ignored: {ignored:?}");
+    let process = ignored[0].clone();
+    assert!(
+        seen.iter().any(|p| p.eq_ignore_ascii_case(&process)),
+        "{process} was one of the alerting processes {seen:?}"
+    );
     assert!(h.state().undo.is_some(), "Ignore has its undo strip too");
 
     show_pane(&mut h, Pane::Findings);
@@ -918,10 +964,100 @@ fn every_scene_builds_and_draws_something() {
 }
 
 #[test]
-fn the_wall_clock_can_be_moved_forward() {
-    let before = now_ms();
+fn the_wall_clock_is_fixed_and_only_moves_when_told() {
+    crate::clock::reset();
+    assert_eq!(now_ms(), crate::clock::TEST_EPOCH_MS);
+    // no real time leaks in: two reads with work in between are identical
+    let burn: u64 = (0..200_000u64).fold(0, u64::wrapping_add);
+    assert!(burn > 0);
+    assert_eq!(now_ms(), crate::clock::TEST_EPOCH_MS);
     crate::clock::advance(60_000);
-    assert!(now_ms() >= before + 60_000);
+    assert_eq!(now_ms(), crate::clock::TEST_EPOCH_MS + 60_000);
+    assert_eq!(
+        crate::clock::started_ms(),
+        Some(crate::clock::TEST_EPOCH_MS)
+    );
+    crate::clock::reset();
+    assert_eq!(now_ms(), crate::clock::TEST_EPOCH_MS);
+}
+
+/// What a scripted session produced: everything a user could see or copy that depends on time.
+#[derive(Debug, PartialEq, Eq)]
+struct Outcome {
+    /// Alert keys in the order the app lists them, at each checkpoint.
+    keys: Vec<Vec<String>>,
+    banner_texts: Vec<String>,
+    hidden_after_dismiss: Vec<String>,
+    ignored: Vec<String>,
+    copied_full: String,
+    copied_safe: String,
+    history_len: usize,
+    now: u64,
+}
+
+/// One scripted session on the demo: wait for alerts, hide one, let the strip expire, ignore a
+/// process, undo, read the Findings pane and copy both texts.
+fn scripted_session() -> Outcome {
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    let keys_of = |h: &H| -> Vec<String> {
+        h.state()
+            .snap
+            .alerts
+            .iter()
+            .map(|a| a.key.clone())
+            .collect()
+    };
+    let mut keys = vec![keys_of(&h)];
+    let mut banner_texts = vec![banner_model(&h.state().snap.alerts)
+        .map(|b| b.summary)
+        .unwrap_or_default()];
+
+    click_contains(&mut h, "Hide for");
+    let hidden_after_dismiss: Vec<String> = keys[0]
+        .iter()
+        .filter(|k| !keys_of(&h).contains(k))
+        .cloned()
+        .collect();
+    keys.push(keys_of(&h));
+    pass_time(&mut h, 15);
+    keys.push(keys_of(&h));
+
+    click_contains(&mut h, "Ignore ");
+    banner_texts.push(
+        banner_model(&h.state().snap.alerts)
+            .map(|b| b.summary)
+            .unwrap_or_default(),
+    );
+    let ignored = h.state().source.ignored_processes();
+    click_exact(&mut h, "Undo");
+    keys.push(keys_of(&h));
+
+    show_pane(&mut h, Pane::Findings);
+    let full = click_and_copy(&mut h, "Copy all");
+    let safe = click_and_copy(&mut h, "Copy without file paths");
+    Outcome {
+        keys,
+        banner_texts,
+        hidden_after_dismiss,
+        ignored,
+        copied_full: full.concat(),
+        copied_safe: safe.concat(),
+        history_len: h.state().history.len(),
+        now: now_ms(),
+    }
+}
+
+#[test]
+fn the_same_scripted_session_gives_identical_results_twice() {
+    let first = scripted_session();
+    let second = scripted_session();
+    assert!(!first.keys[0].is_empty(), "the script saw alerts");
+    assert!(!first.copied_full.is_empty() && !first.copied_safe.is_empty());
+    assert_eq!(
+        first, second,
+        "the session depends on something but the script"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
