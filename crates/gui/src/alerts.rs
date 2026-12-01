@@ -1226,7 +1226,7 @@ mod tests {
         // no alerts: no alert header; no findings: says so
         let only = copy_all_text(Lang::En, &[], &[], &[], &[]);
         assert!(!only.contains("Alerts"));
-        assert!(only.contains("== Findings (0) ==") && only.contains("No anomalies detected"));
+        assert!(only.contains("== Findings (0) ==") && only.contains("No anomaly rule fired"));
     }
 
     #[test]

@@ -2,7 +2,8 @@
 //! against the detected disk types), the small selector of the top bar and its texts. Chosen at
 //! start-up (`--profile`, default Auto), never remembered, nothing written to disk.
 
-use crate::i18n::{t, Lang, Text};
+use crate::i18n::{disk_title, t, Lang, Text};
+use crate::states::fill;
 use diskwatch_core::profile::{Profile, ProfileChoice};
 use diskwatch_core::report::Thresholds;
 use eframe::egui::{self, Ui};
@@ -54,6 +55,19 @@ impl ProfileState {
         true
     }
 
+    /// What detection found, for the explanation: nothing is claimed that was not detected.
+    pub fn detection(&self) -> Detection {
+        Detection {
+            demo: self.demo,
+            disks: self.detected_for.as_ref().map_or_else(Vec::new, |d| {
+                d.iter()
+                    .copied()
+                    .zip(self.detected.iter().copied())
+                    .collect()
+            }),
+        }
+    }
+
     /// The profile in force.
     pub fn resolved(&self) -> Profile {
         self.choice.resolve(&self.detected)
@@ -74,6 +88,74 @@ impl ProfileState {
             Some(now)
         }
     }
+}
+
+/// The result of the disk-type detection: per disk number, `Some(true)` NVMe, `Some(false)`
+/// something else, `None` unknown or detection failed. Empty before the first run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Detection {
+    pub demo: bool,
+    pub disks: Vec<(u32, Option<bool>)>,
+}
+
+/// Why the profile is what it is, and what changing it does. The detected disks are listed as
+/// found; unknown ones are called unknown, and Auto's verdict says so instead of guessing.
+pub fn explanation(lang: Lang, c: ProfileChoice, det: &Detection) -> String {
+    let mut s = t(lang, Text::ProfileTipAuto).to_string();
+    s.push_str("\n\n");
+    let verdict = if det.demo {
+        s.push_str(t(lang, Text::ProfDetDemo));
+        None
+    } else if det.disks.is_empty() {
+        s.push_str(t(lang, Text::ProfDetNone));
+        None
+    } else {
+        let list: Vec<String> = det
+            .disks
+            .iter()
+            .map(|(n, d)| {
+                let kind = match d {
+                    Some(true) => Text::ProfDiskNvme,
+                    Some(false) => Text::ProfDiskOther,
+                    None => Text::ProfDiskUnknown,
+                };
+                format!("{}: {}", disk_title(lang, *n, ""), t(lang, kind))
+            })
+            .collect();
+        s.push_str(&fill(t(lang, Text::ProfDetList), &[&list.join(", ")]));
+        let flags: Vec<Option<bool>> = det.disks.iter().map(|(_, d)| *d).collect();
+        Some(if Profile::auto(&flags) == Profile::Nvme {
+            Text::ProfWhyNvme
+        } else if flags.iter().any(Option::is_none) {
+            Text::ProfWhyUnknown
+        } else {
+            Text::ProfWhyStd
+        })
+    };
+    if let Some(v) = verdict {
+        s.push('\n');
+        s.push_str(t(lang, v));
+    }
+    if let ProfileChoice::Fixed(p) = c {
+        let auto = if det.demo {
+            Profile::Standard
+        } else {
+            let flags: Vec<Option<bool>> = det.disks.iter().map(|(_, d)| *d).collect();
+            Profile::auto(&flags)
+        };
+        s.push('\n');
+        s.push_str(&fill(
+            t(lang, Text::ProfChosen),
+            &[profile_name(lang, p), profile_name(lang, auto)],
+        ));
+    }
+    s.push_str("\n\n");
+    s.push_str(t(lang, Text::ProfEffect));
+    for p in Profile::ALL {
+        s.push('\n');
+        s.push_str(&numbers_text(lang, p));
+    }
+    s
 }
 
 /// The profile's own name in the user's language.
@@ -158,7 +240,23 @@ pub fn selector_ui(ui: &mut Ui, lang: Lang, state: &mut ProfileState) -> bool {
         })
         .response
         .on_hover_text(tooltip_text(lang));
+    info_button(
+        ui,
+        lang,
+        &explanation(lang, state.choice, &state.detection()),
+    );
     state.choice != before
+}
+
+/// A small `?` that is always reachable (click, not only hover) and opens the explanation of
+/// the profile in force.
+pub fn info_button(ui: &mut Ui, lang: Lang, text: &str) {
+    ui.menu_button("?", |ui| {
+        ui.set_max_width(380.0);
+        ui.add(egui::Label::new(text).wrap());
+    })
+    .response
+    .on_hover_text(t(lang, Text::ProfileInfoTip));
 }
 
 #[cfg(test)]
@@ -322,6 +420,91 @@ mod tests {
                 "{lang:?}: {line}"
             );
         }
+    }
+
+    fn det(disks: &[(u32, Option<bool>)]) -> Detection {
+        Detection {
+            demo: false,
+            disks: disks.to_vec(),
+        }
+    }
+
+    #[test]
+    fn auto_explanation_lists_what_was_detected_and_why_nvme() {
+        let d = det(&[(0, Some(true)), (1, Some(true))]);
+        let e = explanation(Lang::En, ProfileChoice::Auto, &d);
+        assert!(
+            e.contains("Disk 0: NVMe, Disk 1: NVMe"),
+            "the detected disks are listed: {e}"
+        );
+        assert!(e.contains("Auto picked NVMe because every disk above is NVMe"));
+        assert!(e.contains("nothing is saved") && e.contains("queue 8/32"));
+    }
+
+    #[test]
+    fn auto_explanation_says_why_standard_for_a_mixed_machine() {
+        let d = det(&[(0, Some(true)), (1, Some(false))]);
+        let e = explanation(Lang::En, ProfileChoice::Auto, &d);
+        assert!(e.contains("Disk 1: not NVMe"));
+        assert!(e.contains("Auto picked Standard because at least one disk is not NVMe"));
+        assert!(!e.contains("Auto picked NVMe"));
+    }
+
+    #[test]
+    fn a_failed_detection_is_called_unknown_never_nvme_or_not_nvme() {
+        let d = det(&[(0, None), (1, Some(true))]);
+        let e = explanation(Lang::En, ProfileChoice::Auto, &d);
+        assert!(e.contains("Disk 0: unknown (could not be detected)"));
+        assert!(e.contains("type of at least one disk is unknown"));
+        assert!(!e.contains("not NVMe"), "no false claim: {e}");
+    }
+
+    #[test]
+    fn demo_and_not_yet_detected_claim_nothing_about_disks() {
+        let demo = Detection {
+            demo: true,
+            disks: Vec::new(),
+        };
+        let e = explanation(Lang::En, ProfileChoice::Auto, &demo);
+        assert!(e.contains("demo data has no real disks") && !e.contains("Disk 0"));
+        let e = explanation(Lang::En, ProfileChoice::Auto, &det(&[]));
+        assert!(e.contains("no disks yet") && !e.contains("Auto picked"));
+    }
+
+    #[test]
+    fn a_fixed_choice_says_what_auto_would_have_picked() {
+        let d = det(&[(0, Some(true))]);
+        let e = explanation(Lang::En, STD, &d);
+        assert!(e.contains("You chose Standard by hand; Auto would pick NVMe."));
+        let e = explanation(Lang::En, NVME, &det(&[(0, Some(false))]));
+        assert!(e.contains("You chose NVMe by hand; Auto would pick Standard."));
+    }
+
+    #[test]
+    fn explanation_is_complete_in_every_language() {
+        let d = det(&[(0, Some(true)), (1, None)]);
+        for lang in Lang::ALL {
+            for c in [ProfileChoice::Auto, STD, NVME] {
+                let e = explanation(lang, c, &d);
+                assert!(!e.contains("{}"), "{lang:?}: {e}");
+                assert!(e.contains("8/32"), "{lang:?} has the numbers");
+            }
+        }
+    }
+
+    #[test]
+    fn detection_reports_the_disks_it_ran_for() {
+        let mut s = ProfileState::new(ProfileChoice::Auto, false);
+        assert!(
+            s.detection().disks.is_empty(),
+            "nothing before the first run"
+        );
+        s.refresh(&[2, 1], &|d| d.iter().map(|n| Some(*n == 1)).collect());
+        assert_eq!(
+            s.detection().disks,
+            vec![(1, Some(true)), (2, Some(false))],
+            "sorted, each with its own result"
+        );
     }
 
     #[test]

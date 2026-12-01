@@ -18,6 +18,7 @@ mod model;
 mod profile_ui;
 mod report_build;
 mod source;
+mod states;
 
 const USAGE: &str = "usage: diskwatch-gui [--demo] [--tabs|--monitor] [--open-window N] \
 [--lang en|vi|zh|ja] [--profile auto|standard|nvme] [--no-error-log]";

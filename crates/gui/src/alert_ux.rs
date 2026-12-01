@@ -182,6 +182,8 @@ pub struct CopyHeader<'a> {
     pub profile_line: &'a str,
     /// When the shown data was taken (Unix ms).
     pub captured_ms: u64,
+    /// What "no anomalies" is based on (window, disks, completeness); empty to leave it out.
+    pub findings_basis: &'a str,
 }
 
 fn header_text(lang: Lang, h: &CopyHeader, redacted: bool) -> String {
@@ -197,6 +199,10 @@ fn header_text(lang: Lang, h: &CopyHeader, redacted: bool) -> String {
         t(lang, Text::CopyCaptured),
         local_time(h.captured_ms)
     ));
+    if !h.findings_basis.trim().is_empty() {
+        s.push_str(h.findings_basis.trim());
+        s.push('\n');
+    }
     if redacted {
         s.push_str(t(lang, Text::CopyPathsRemoved));
         s.push('\n');
@@ -396,6 +402,8 @@ mod tests {
             build_full: "Version: 0.2.0\nCommit: abc1234\n",
             profile_line: "Threshold profile: Standard",
             captured_ms: 1_764_500_000_000,
+            findings_basis:
+                "No anomalies detected, based on the last 5 seconds of data from 1 disk(s).",
         }
     }
 
@@ -427,6 +435,10 @@ mod tests {
             assert!(
                 text.contains(&format!("Captured: {}", local_time(1_764_500_000_000))),
                 "{text}"
+            );
+            assert!(
+                text.contains("based on the last 5 seconds of data from 1 disk(s)"),
+                "the copy states what the findings are based on: {text}"
             );
         }
     }

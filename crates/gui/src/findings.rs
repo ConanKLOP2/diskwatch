@@ -2,7 +2,9 @@
 //! list. Local only; nothing is sent anywhere.
 
 use crate::i18n::{disk_title, t, Lang, Text};
-use crate::source::DiskInfo;
+use crate::report_build::etw_available;
+use crate::source::{DiskInfo, Snapshot};
+use crate::states::fill;
 use diskwatch_core::report::{Finding, Severity};
 use eframe::egui::{self, Color32, RichText, Ui};
 
@@ -39,11 +41,78 @@ pub fn disk_name(lang: Lang, disk: Option<u32>, disks: &[DiskInfo]) -> String {
     }
 }
 
-/// The list, in the order given (`analyze` already sorts: critical first).
-pub fn findings_ui(ui: &mut Ui, lang: Lang, findings: &[Finding], disks: &[DiskInfo]) {
+/// How far an empty findings list can be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BasisKind {
+    /// Data from at least one disk and nothing lost or missing.
+    Clean,
+    /// No disk is known yet: nothing was checked.
+    NoData,
+    /// Events were lost or unnamed, or there is no process and file data.
+    Incomplete,
+}
+
+/// What "no anomalies" is based on; shown instead of a bare "all clear".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Basis {
+    pub kind: BasisKind,
+    pub text: String,
+}
+
+/// The basis text: the window, the number of disks, and whether the data was complete. It only
+/// reads as clean when there is data and nothing was lost, unnamed, unmapped or missing.
+pub fn basis_text(
+    lang: Lang,
+    window_secs: u64,
+    disks: usize,
+    etw_ok: bool,
+    lost_or_unnamed: u64,
+) -> Basis {
+    let (secs, n) = (window_secs.to_string(), disks.to_string());
+    let (kind, key) = if disks == 0 {
+        (BasisKind::NoData, Text::FindingsBasisNoData)
+    } else if !etw_ok || lost_or_unnamed > 0 {
+        (BasisKind::Incomplete, Text::FindingsBasisIncomplete)
+    } else {
+        (BasisKind::Clean, Text::FindingsBasisClean)
+    };
+    Basis {
+        kind,
+        text: fill(t(lang, key), &[&secs, &n]),
+    }
+}
+
+/// The basis of the current snapshot.
+pub fn basis_for(lang: Lang, window_secs: u64, snap: &Snapshot) -> Basis {
+    let bad = snap
+        .lost_events
+        .saturating_add(snap.unnamed_events)
+        .saturating_add(snap.unmapped_events);
+    basis_text(
+        lang,
+        window_secs,
+        snap.disks.len(),
+        etw_available(&snap.etw),
+        bad,
+    )
+}
+
+/// The list, in the order given (`analyze` already sorts: critical first). With no findings it
+/// shows `basis`: green only when the result is clean, amber otherwise.
+pub fn findings_ui(
+    ui: &mut Ui,
+    lang: Lang,
+    findings: &[Finding],
+    disks: &[DiskInfo],
+    basis: &Basis,
+) {
     if findings.is_empty() {
         ui.add_space(6.0);
-        ui.colored_label(Color32::from_rgb(60, 200, 90), t(lang, Text::NoFindings));
+        let color = match basis.kind {
+            BasisKind::Clean => Color32::from_rgb(60, 200, 90),
+            BasisKind::NoData | BasisKind::Incomplete => Color32::from_rgb(230, 160, 40),
+        };
+        ui.add(egui::Label::new(RichText::new(&basis.text).color(color)).wrap());
         return;
     }
     // No scroll area of its own: the pane scrolls, so the list is never cut to a fixed height.
@@ -110,7 +179,7 @@ mod tests {
     }
 
     /// Every text one headless frame of `findings_ui` draws.
-    fn drawn(findings: &[Finding], disks: &[DiskInfo]) -> Vec<String> {
+    fn drawn(findings: &[Finding], disks: &[DiskInfo], basis: &Basis) -> Vec<String> {
         use eframe::egui::{Pos2, RawInput, Rect, Shape, Vec2};
         fn walk(s: &Shape, v: &mut Vec<String>) {
             match s {
@@ -130,7 +199,7 @@ mod tests {
             };
             out = Some(ctx.run(input, |c| {
                 egui::CentralPanel::default()
-                    .show(c, |ui| findings_ui(ui, Lang::En, findings, disks));
+                    .show(c, |ui| findings_ui(ui, Lang::En, findings, disks, basis));
             }));
         }
         let out = out.expect("frames ran");
@@ -152,13 +221,14 @@ mod tests {
     #[test]
     fn the_list_draws_every_finding_and_the_empty_state_says_so() {
         let disks = [disk(1, "D:")];
-        let none = drawn(&[], &disks);
-        assert!(none.iter().any(|x| x == t(Lang::En, Text::NoFindings)));
+        let basis = basis_text(Lang::En, 30, 1, true, 0);
+        let none = drawn(&[], &disks, &basis);
+        assert!(none.contains(&basis.text));
         let list = [
             finding(Severity::Critical, Some(1), "Title one", "Detail one"),
             finding(Severity::Info, None, "Title two", "Detail two"),
         ];
-        let v = drawn(&list, &disks);
+        let v = drawn(&list, &disks, &basis);
         for want in [
             "Title one",
             "Detail one",
@@ -171,7 +241,7 @@ mod tests {
         ] {
             assert!(v.iter().any(|x| x == want), "{want:?} missing in {v:?}");
         }
-        assert!(!v.iter().any(|x| x == t(Lang::En, Text::NoFindings)));
+        assert!(!v.contains(&basis.text));
     }
 
     #[test]
@@ -185,5 +255,45 @@ mod tests {
         assert_eq!(disk_name(Lang::Vi, Some(1), &disks), "Ổ đĩa 1  D: E:");
         assert_eq!(disk_name(Lang::Zh, Some(2), &disks), "磁盘 2");
         assert_eq!(disk_name(Lang::Ja, Some(1), &disks), "ディスク 1  D: E:");
+    }
+
+    #[test]
+    fn basis_names_the_window_and_the_disks_when_the_data_is_complete() {
+        let b = basis_text(Lang::En, 30, 3, true, 0);
+        assert_eq!(b.kind, BasisKind::Clean);
+        assert_eq!(
+            b.text,
+            "No anomalies detected, based on the last 30 seconds of data from 3 disk(s)."
+        );
+    }
+
+    #[test]
+    fn no_disks_means_no_data_never_a_clean_result() {
+        let b = basis_text(Lang::En, 30, 0, true, 0);
+        assert_eq!(b.kind, BasisKind::NoData);
+        assert!(b.text.starts_with("No data yet"));
+        assert!(!b.text.contains("No anomalies detected"));
+    }
+
+    #[test]
+    fn lost_unnamed_or_missing_data_is_never_called_clean() {
+        for (etw_ok, bad) in [(false, 0), (true, 1), (false, 5)] {
+            let b = basis_text(Lang::En, 10, 2, etw_ok, bad);
+            assert_eq!(b.kind, BasisKind::Incomplete, "etw_ok={etw_ok} bad={bad}");
+            assert!(b.text.contains("not a clean result"), "{}", b.text);
+            assert!(b.text.contains("10 seconds") && b.text.contains("2 disk"));
+        }
+    }
+
+    #[test]
+    fn basis_is_filled_in_every_language() {
+        for lang in Lang::ALL {
+            for (disks, etw_ok, bad) in [(2, true, 0), (0, true, 0), (2, false, 0)] {
+                let b = basis_text(lang, 30, disks, etw_ok, bad);
+                assert!(!b.text.contains("{}"), "{lang:?}: {}", b.text);
+            }
+            let clean = basis_text(lang, 30, 2, true, 0).text;
+            assert!(clean.contains("30") && clean.contains('2'), "{clean}");
+        }
     }
 }
