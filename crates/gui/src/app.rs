@@ -1657,7 +1657,7 @@ impl App {
                 let mut tip = states::fill(t(self.lang, Text::RestoreLayoutHint), &[current]);
                 if differs {
                     // a panel was closed or moved: make the way back stand out
-                    label = label.color(ui.visuals().hyperlink_color);
+                    label = label.color(crate::theme::pal(ui).link);
                     tip = format!(
                         "{}\n\n{}",
                         states::fill(t(self.lang, Text::RestoreLayoutDiffers), &[current]),

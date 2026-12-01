@@ -720,9 +720,11 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
             let ui = &mut inner;
             // header: the title and Done
             let head_h = 52.0;
+            // the header lines up with the column of cards on a wide sheet
+            let side = ((w - COLUMN_MAX) / 2.0).clamp(0.0, 100.0);
             let (head, _) = ui.allocate_exact_size(vec2(w, head_h), Sense::hover());
             ui.painter().text(
-                pos2(head.left() + PAD + 2.0, head.center().y),
+                pos2(head.left() + side + PAD + 2.0, head.center().y),
                 Align2::LEFT_CENTER,
                 t(lang, Text::SettingsTitle),
                 FontId::proportional(21.0),
@@ -734,7 +736,7 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
                     .layout_no_wrap(done.to_string(), FontId::proportional(15.5), p.accent);
             let done_rect = Rect::from_center_size(
                 pos2(
-                    head.right() - PAD - (done_galley.size().x + 24.0) / 2.0,
+                    head.right() - side - PAD - (done_galley.size().x + 24.0) / 2.0,
                     head.center().y,
                 ),
                 vec2(done_galley.size().x + 24.0, 34.0),
@@ -756,9 +758,14 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
             if open && !was_open {
                 ui.memory_mut(|mem| mem.request_focus(done_resp.id));
             }
+            // a hairline under the header, so the scrolling cards never run into the title
+            ui.painter().line_segment(
+                [head.left_bottom(), head.right_bottom()],
+                Stroke::new(1.0_f32, p.separator),
+            );
             // the cards
             let body = Rect::from_min_max(pos2(x, head.bottom()), full.right_bottom());
-            let side = ((w - COLUMN_MAX) / 2.0).clamp(0.0, 100.0) as i8;
+            let side = side as i8;
             let mut body_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(body)

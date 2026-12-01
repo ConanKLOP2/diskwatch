@@ -2112,6 +2112,17 @@ fn the_sheet_fits_a_narrow_window_in_every_language() {
             .expect("Done is on screen");
         assert!(done.x1 <= f64::from(SMALL.0), "{lang:?} Done at {done:?}");
         assert!(done.x0 >= 0.0);
+        // the header lines up with the column of cards: Done ends where the cards end
+        let card = h
+            .query_all_by_label(t(lang, Text::AlertsSwitch))
+            .next()
+            .and_then(|n| n.bounding_box())
+            .expect("a row is on screen");
+        assert!(
+            done.x1 < f64::from(SMALL.0) - 40.0,
+            "{lang:?} Done is inset like the column: {done:?}"
+        );
+        assert!(card.x0 > 40.0, "{lang:?} the column is inset: {card:?}");
         for text in [Text::AlertsSwitch, Text::SameScale, Text::RememberLabel] {
             let b = h
                 .query_all_by_label(t(lang, text))

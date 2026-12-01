@@ -48,6 +48,9 @@ pub struct Palette {
     pub muted: Color32,
     /// Running text of the alert cards (sentences and advice): clearer than egui's default grey.
     pub body: Color32,
+    /// Emphasised button text (Restore layout when the layout was changed): readable on egui's
+    /// button fill, which egui's own light hyperlink blue is not.
+    pub link: Color32,
 }
 
 impl Palette {
@@ -85,6 +88,7 @@ impl Palette {
                 row_link: Color32::from_rgba_unmultiplied(90, 160, 230, 46),
                 muted: Color32::from_gray(190),
                 body: Color32::from_gray(225),
+                link: Color32::from_rgb(120, 190, 255),
             }
         } else {
             Self {
@@ -119,6 +123,7 @@ impl Palette {
                 row_link: Color32::from_rgba_unmultiplied(0, 100, 220, 40),
                 muted: Color32::from_gray(75),
                 body: Color32::from_gray(30),
+                link: Color32::from_rgb(0, 85, 190),
             }
         }
     }
@@ -190,6 +195,23 @@ mod tests {
                 let tinted = over(p.row_link, under);
                 assert!(contrast(text, tinted) >= 4.5, "dark={dark} linked row");
                 assert_ne!(tinted, under, "dark={dark}: the tint must be visible");
+            }
+        }
+    }
+
+    #[test]
+    fn emphasised_button_text_is_readable_on_the_button_fill_in_both_themes() {
+        for (dark, visuals) in [
+            (true, eframe::egui::Visuals::dark()),
+            (false, eframe::egui::Visuals::light()),
+        ] {
+            let p = Palette::of(dark);
+            for fill in [
+                visuals.widgets.inactive.weak_bg_fill,
+                visuals.widgets.hovered.weak_bg_fill,
+            ] {
+                let fill = over(fill, visuals.panel_fill);
+                assert!(contrast(p.link, fill) >= 4.5, "dark={dark} {fill:?}");
             }
         }
     }
