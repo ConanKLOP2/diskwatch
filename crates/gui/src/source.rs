@@ -375,6 +375,13 @@ pub struct Source {
 
 impl Source {
     pub fn new(demo: bool) -> Self {
+        // Tests never start the real collector or its PDH / space / size threads (D58): their
+        // results depend on the machine and on real time.
+        #[cfg(test)]
+        assert!(
+            demo,
+            "tests must use the demo source (no ETW, PDH or worker threads)"
+        );
         if demo {
             return Self::demo(|c| Box::new(Watchdog::new(c)));
         }
@@ -1593,6 +1600,20 @@ mod tests {
         assert_eq!(s.local_size, Some(None), "metadata was read on the tick");
         let b = src.sizes.lock().unwrap();
         assert_eq!(b.pending, [p], "the miss is queued for the worker");
+    }
+
+    #[test]
+    fn the_demo_source_starts_no_thread_and_never_answers_file_sizes() {
+        // The deterministic test setup (D58): no PDH / space / size worker exists in the demo,
+        // so a file size is always "unknown" and nothing depends on how fast a thread runs.
+        let src = Source::demo(|c| Box::new(Watchdog::new(c)));
+        assert!(src.thread.is_none());
+        let _ = src.snapshot(60);
+        crate::clock::advance(10_000);
+        let _ = src.snapshot(60);
+        let mut book = src.sizes.lock().unwrap();
+        assert_eq!(book.lookup(r"C:\x\y.bin", now_ms()), None);
+        assert_eq!(book.lookup(r"C:\x\y.bin", now_ms()), None, "still unknown");
     }
 
     #[test]

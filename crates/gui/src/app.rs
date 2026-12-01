@@ -941,7 +941,7 @@ impl eframe::App for App {
         let bline = build_line(
             self.lang,
             &self.build,
-            diskwatch_core::buildinfo::started_ms(),
+            crate::clock::started_ms(),
             now_ms(),
             diskwatch::localtime::offset_secs,
         );
