@@ -12,6 +12,7 @@ mod buildline;
 mod elevate;
 mod findings;
 mod i18n;
+mod layout;
 mod model;
 mod profile_ui;
 mod report_build;

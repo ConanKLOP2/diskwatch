@@ -451,7 +451,7 @@ pub fn copy_all_text(
     }
     s.push_str(&format!(
         "== {} ({}) ==\n",
-        t(lang, Text::PaneFindings),
+        t(lang, Text::FindingsSection),
         findings.len()
     ));
     if findings.is_empty() {

@@ -375,14 +375,14 @@ mod tests {
         let mut s = ProfileState::new(ProfileChoice::Auto, false);
         s.refresh(&[0], &all_nvme);
         let v = drawn(Lang::En, &mut s);
-        assert!(v.iter().any(|x| x == "Profile"), "{v:?}");
+        assert!(v.iter().any(|x| x == "Alert thresholds"), "{v:?}");
         assert!(v.iter().any(|x| x == "Auto (NVMe)"), "{v:?}");
         s.choice = STD;
         let v = drawn(Lang::En, &mut s);
         assert!(v.iter().any(|x| x == "Standard"), "{v:?}");
         let v = drawn(Lang::Vi, &mut s);
         assert!(
-            v.iter().any(|x| x == "Ngưỡng") && v.iter().any(|x| x == "Chuẩn"),
+            v.iter().any(|x| x == "Ngưỡng cảnh báo") && v.iter().any(|x| x == "Chuẩn"),
             "{v:?}"
         );
     }
