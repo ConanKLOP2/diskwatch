@@ -3,6 +3,7 @@
 
 use diskwatch::live::{disk_labels, now_ms, Live};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::watch::{Alert, ProcessLabeler, WatchConfig, Watchdog};
 use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, SortBy};
@@ -75,6 +76,18 @@ pub trait AlertEngine {
         labeler: &dyn ProcessLabeler,
         file_size: &dyn Fn(&str) -> Option<u64>,
     );
+    /// `observe` plus the physical read bytes of a disk over the last N seconds (D49), which
+    /// only feeds the alerts' cache flag. Fakes without a use for it keep this default.
+    fn observe_with_disk_reads(
+        &mut self,
+        now_ms: u64,
+        agg: &Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_size: &dyn Fn(&str) -> Option<u64>,
+        _disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+    ) {
+        self.observe(now_ms, agg, labeler, file_size);
+    }
     fn alerts(&self) -> Vec<Alert>;
     fn take_new(&mut self) -> Vec<Alert>;
     fn dismiss(&mut self, key: &str, now_ms: u64);
@@ -102,6 +115,16 @@ impl AlertEngine for Watchdog {
     ) {
         Watchdog::observe(self, now_ms, agg, labeler, file_size);
     }
+    fn observe_with_disk_reads(
+        &mut self,
+        now_ms: u64,
+        agg: &Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_size: &dyn Fn(&str) -> Option<u64>,
+        disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+    ) {
+        Watchdog::observe_with_disk_reads(self, now_ms, agg, labeler, file_size, disk_reads);
+    }
     fn alerts(&self) -> Vec<Alert> {
         Watchdog::alerts(self)
     }
@@ -123,6 +146,8 @@ impl AlertEngine for Watchdog {
 }
 
 /// One watchdog tick with an injected clock: feed the aggregator, return `(active, new)`.
+/// The app itself uses `tick_watchdog_with_reads`; this form (no PDH data) is for the tests.
+#[cfg(test)]
 pub fn tick_watchdog<E: AlertEngine + ?Sized>(
     engine: &mut E,
     now_ms: u64,
@@ -131,6 +156,19 @@ pub fn tick_watchdog<E: AlertEngine + ?Sized>(
     file_size: &dyn Fn(&str) -> Option<u64>,
 ) -> (Vec<Alert>, Vec<Alert>) {
     engine.observe(now_ms, agg, labeler, file_size);
+    (engine.alerts(), engine.take_new())
+}
+
+/// `tick_watchdog` with the disk's physical read bytes (D49).
+pub fn tick_watchdog_with_reads<E: AlertEngine + ?Sized>(
+    engine: &mut E,
+    now_ms: u64,
+    agg: &Aggregator,
+    labeler: &dyn ProcessLabeler,
+    file_size: &dyn Fn(&str) -> Option<u64>,
+    disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+) -> (Vec<Alert>, Vec<Alert>) {
+    engine.observe_with_disk_reads(now_ms, agg, labeler, file_size, disk_reads);
     (engine.alerts(), engine.take_new())
 }
 
@@ -310,6 +348,9 @@ enum Mode {
 
 pub struct Source {
     pdh: Arc<Mutex<PdhShared>>,
+    /// Physical read bytes per disk from the PDH thread (D49). Own lock, never held together
+    /// with another: the watchdog reads it while the aggregator is locked.
+    reads: Arc<Mutex<DiskReadHistory>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     labels: HashMap<u32, String>,
@@ -339,8 +380,9 @@ impl Source {
                 }
             },
         ));
-        let (p, s) = (Arc::clone(&pdh), Arc::clone(&stop));
-        let thread = std::thread::spawn(move || pdh_loop(p, s));
+        let reads = Arc::new(Mutex::new(DiskReadHistory::new()));
+        let (p, s, rd) = (Arc::clone(&pdh), Arc::clone(&stop), Arc::clone(&reads));
+        let thread = std::thread::spawn(move || pdh_loop(p, s, rd));
         let (p2, s2) = (Arc::clone(&pdh), Arc::clone(&stop));
         // Detached on purpose: `GetDiskFreeSpaceExW` can block for a long time on a sleeping or
         // failing drive, and neither the UI nor `Drop` may wait for it.
@@ -351,6 +393,7 @@ impl Source {
         std::thread::spawn(move || size_loop(b, s3));
         Self {
             pdh,
+            reads,
             stop,
             thread: Some(thread),
             labels: disk_labels(),
@@ -366,6 +409,7 @@ impl Source {
     fn demo(make: impl FnOnce(WatchConfig) -> Box<dyn AlertEngine + Send>) -> Self {
         Self {
             pdh: Arc::new(Mutex::new(PdhShared::default())),
+            reads: Arc::new(Mutex::new(DiskReadHistory::new())),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             labels: HashMap::new(),
@@ -519,7 +563,18 @@ impl Source {
         // Cache-only: never touches the disk here (the aggregator lock is held by the caller).
         let sizes = &self.sizes;
         let size = |p: &str| sizes.lock().ok().and_then(|mut b| b.lookup(p, now));
-        tick_watchdog(&mut **wd, now, agg, self.labeler.as_ref(), &size)
+        // Cache-only as well: a short lock on the PDH read history, nothing else held.
+        let reads = &self.reads;
+        let disk_reads =
+            |disk: u32, secs: u64| reads.lock().ok().and_then(|r| r.bytes_in(disk, now, secs));
+        tick_watchdog_with_reads(
+            &mut **wd,
+            now,
+            agg,
+            self.labeler.as_ref(),
+            &size,
+            &disk_reads,
+        )
     }
 
     /// The user dismissed the alert with this key (hidden for the watchdog's snooze time).
@@ -689,7 +744,11 @@ impl PdhShared {
     }
 }
 
-fn pdh_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
+fn pdh_loop(
+    shared: Arc<Mutex<PdhShared>>,
+    stop: Arc<AtomicBool>,
+    reads: Arc<Mutex<DiskReadHistory>>,
+) {
     let mut sampler: Option<Sampler> = None;
     let mut recovery = PdhRecovery::default();
     while !stop.load(Ordering::Relaxed) {
@@ -712,7 +771,16 @@ fn pdh_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
                         if let Ok(mut g) = shared.lock() {
                             g.clear_stale();
                         }
+                        if let Ok(mut r) = reads.lock() {
+                            r.clear();
+                        }
                     } else if !rows.is_empty() {
+                        if let Ok(mut r) = reads.lock() {
+                            let now = now_ms();
+                            for row in &rows {
+                                r.record(row.disk, now, row.read_bytes_per_sec);
+                            }
+                        }
                         if let Ok(mut g) = shared.lock() {
                             for r in &rows {
                                 let h = g.hist.entry(r.disk).or_default();
@@ -737,6 +805,9 @@ fn pdh_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
                     }
                     if recovery.on_result(false) == PdhAction::Recreate {
                         sampler = None;
+                        if let Ok(mut r) = reads.lock() {
+                            r.clear();
+                        }
                         if let Ok(mut g) = shared.lock() {
                             g.clear_stale();
                         }
@@ -1213,6 +1284,7 @@ mod tests {
             suggestion: None,
             first_seen_ms: 0,
             last_seen_ms: 0,
+            cache_served: None,
         }
     }
 

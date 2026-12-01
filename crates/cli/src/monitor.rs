@@ -3,6 +3,7 @@
 
 use crate::live::Live;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::report::{DiskReport, Report};
 use diskwatch_core::watch::{Alert, ProcessLabeler, Watchdog};
@@ -77,7 +78,22 @@ fn is_drive_path(path: &str) -> bool {
 
 /// Feed the watchdog one tick from the live aggregator.
 pub fn watch_tick(live: &Live, wd: &mut Watchdog, labeler: &dyn ProcessLabeler, sizes: &SizeCache) {
-    let _ = live.with(|agg, now| wd.observe(now, agg, labeler, &|p: &str| sizes.get(p)));
+    watch_tick_with_reads(live, wd, labeler, sizes, &|_, _| None);
+}
+
+/// `watch_tick` plus the physical read bytes of a disk over the last N seconds (D49). Only
+/// feeds the alerts' cache flag. `disk_reads` runs while the aggregator is locked: it must take
+/// no lock that is ever held while waiting for the aggregator.
+pub fn watch_tick_with_reads(
+    live: &Live,
+    wd: &mut Watchdog,
+    labeler: &dyn ProcessLabeler,
+    sizes: &SizeCache,
+    disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+) {
+    let _ = live.with(|agg, now| {
+        wd.observe_with_disk_reads(now, agg, labeler, &|p: &str| sizes.get(p), disk_reads)
+    });
 }
 
 #[derive(Default)]
@@ -117,15 +133,19 @@ impl LiveSource {
             }
             other => other.to_string(),
         });
-        let (s, st) = (Arc::clone(&state), Arc::clone(&stop));
-        let thread = std::thread::spawn(move || pdh_loop(s, st));
+        // Physical read bytes per disk for the alerts' cache flag. Its own small lock, never held
+        // together with another one (the watchdog reads it while the aggregator is locked).
+        let reads = Arc::new(Mutex::new(DiskReadHistory::new()));
+        let (s, st, rd) = (Arc::clone(&state), Arc::clone(&stop), Arc::clone(&reads));
+        let thread = std::thread::spawn(move || pdh_loop(s, st, rd));
         let (s2, st2) = (Arc::clone(&state), Arc::clone(&stop));
         // Detached: GetDiskFreeSpaceExW may block on a sleeping drive and nothing may wait on it.
         std::thread::spawn(move || space_loop(s2, st2));
         let watchdog = Arc::new(Mutex::new(Watchdog::new(profile.watch_config())));
         let watch_thread = live.as_ref().ok().map(|l| {
             let (l, w, st) = (Arc::clone(l), Arc::clone(&watchdog), Arc::clone(&stop));
-            std::thread::spawn(move || watch_loop(&l, &w, &st))
+            let rd = Arc::clone(&reads);
+            std::thread::spawn(move || watch_loop(&l, &w, &st, &rd))
         });
         Self {
             state,
@@ -266,12 +286,23 @@ impl ReportSource for LiveSource {
     }
 }
 
-fn watch_loop(live: &Live, watchdog: &Mutex<Watchdog>, stop: &AtomicBool) {
+fn watch_loop(
+    live: &Live,
+    watchdog: &Mutex<Watchdog>,
+    stop: &AtomicBool,
+    reads: &Mutex<DiskReadHistory>,
+) {
     let labeler = ServiceLabeler::new();
     let sizes = SizeCache::new();
     while !stop.load(Ordering::Relaxed) {
         if let Ok(mut wd) = watchdog.lock() {
-            watch_tick(live, &mut wd, &labeler, &sizes);
+            let disk_reads = |disk: u32, secs: u64| {
+                reads
+                    .lock()
+                    .ok()
+                    .and_then(|r| r.bytes_in(disk, crate::live::now_ms(), secs))
+            };
+            watch_tick_with_reads(live, &mut wd, &labeler, &sizes, &disk_reads);
         }
         for _ in 0..10 {
             if stop.load(Ordering::Relaxed) {
@@ -282,13 +313,19 @@ fn watch_loop(live: &Live, watchdog: &Mutex<Watchdog>, stop: &AtomicBool) {
     }
 }
 
-fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>) {
+fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<DiskReadHistory>>) {
     let Ok(mut sampler) = Sampler::new() else {
         return;
     };
     while !stop.load(Ordering::Relaxed) {
         if let Ok(rows) = sampler.sample() {
             if !rows.is_empty() {
+                if let Ok(mut r) = reads.lock() {
+                    let now = crate::live::now_ms();
+                    for row in &rows {
+                        r.record(row.disk, now, row.read_bytes_per_sec);
+                    }
+                }
                 if let Ok(mut st) = state.lock() {
                     for r in &rows {
                         let h = st.history.entry(r.disk).or_default();

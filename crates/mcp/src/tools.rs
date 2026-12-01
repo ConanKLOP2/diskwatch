@@ -830,7 +830,7 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
             None,
         )
     };
-    json!({
+    let mut v = json!({
         "severity": severity_name(a.severity),
         "code": a.code,
         "disk": a.disk,
@@ -844,7 +844,19 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
         "first_seen_ms": a.first_seen_ms,
         "last_seen_ms": a.last_seen_ms,
         "duration_secs": duration_secs,
-    })
+    });
+    // Additive (D49): present only when known; numbers and a fixed word, never a name.
+    if let (Some(c), Some(m)) = (&a.cache_served, v.as_object_mut()) {
+        m.insert(
+            "cache".into(),
+            json!({
+                "state": c.class.as_str(),
+                "file_read_bytes": c.file_read_bytes,
+                "disk_read_bytes": c.disk_read_bytes,
+            }),
+        );
+    }
+    v
 }
 
 fn get_alerts(src: &dyn ReportSource, options: &ServerOptions) -> Value {

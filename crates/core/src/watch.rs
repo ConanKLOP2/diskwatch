@@ -8,6 +8,7 @@
 //! same file again and again). Alerts clear with hysteresis and can be snoozed or ignored.
 
 use crate::aggregate::{Aggregator, Filter, SortBy, OTHER, UNKNOWN_FILE};
+use crate::cache::{classify, CacheClass, CacheEvidence};
 use crate::report::Severity;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -118,6 +119,10 @@ pub struct Alert {
     /// Milliseconds timestamps (the clock passed to `observe`).
     pub first_seen_ms: u64,
     pub last_seen_ms: u64,
+    /// Extra information only (D49): whether the reads can have been served from the OS cache,
+    /// judged against the disk's physical read bytes. `None` = unknown (no PDH data, or a
+    /// write-dominated `sustained_io`). Never changes severity, ordering or whether it alerts.
+    pub cache_served: Option<CacheEvidence>,
 }
 
 /// (disk, image lower-case, label or file path)
@@ -139,6 +144,8 @@ struct Series {
     entries: VecDeque<(u64, u64, u64)>,
     total: u128,
     read: u128,
+    /// Last cache class given to an alert of this series (hysteresis, D49).
+    cache_class: Option<CacheClass>,
 }
 
 impl Series {
@@ -152,6 +159,7 @@ impl Series {
             entries: VecDeque::new(),
             total: 0,
             read: 0,
+            cache_class: None,
         }
     }
 
@@ -246,6 +254,20 @@ impl Watchdog {
         labeler: &dyn ProcessLabeler,
         file_size: &dyn Fn(&str) -> Option<u64>,
     ) {
+        self.observe_with_disk_reads(now_ms, agg, labeler, file_size, &|_, _| None);
+    }
+
+    /// Like `observe`, plus `disk_reads(disk, secs)`: the physical bytes the disk READ in the
+    /// last `secs` seconds (PDH), or `None` when that is not known for the whole span. It only
+    /// feeds `Alert::cache_served`; nothing else depends on it (D49). Must not block.
+    pub fn observe_with_disk_reads(
+        &mut self,
+        now_ms: u64,
+        agg: &Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_size: &dyn Fn(&str) -> Option<u64>,
+        disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+    ) {
         self.now_ms = self.now_ms.max(now_ms);
         self.snoozed.retain(|_, until| *until > self.now_ms);
         let Some(target) = (now_ms / 1000).checked_sub(1) else {
@@ -263,7 +285,7 @@ impl Watchdog {
             self.observed = self.observed.saturating_add(1);
             self.ingest(sec, agg, labeler);
             self.evict_and_cap(sec);
-            self.evaluate(file_size);
+            self.evaluate(file_size, disk_reads);
         }
     }
 
@@ -380,23 +402,32 @@ impl Watchdog {
         }
     }
 
-    fn evaluate(&mut self, file_size: &dyn Fn(&str) -> Option<u64>) {
+    fn evaluate(
+        &mut self,
+        file_size: &dyn Fn(&str) -> Option<u64>,
+        disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+    ) {
         let warm = MIN_WARMUP_SECS.max(self.window() / 5);
         if self.observed < warm {
             return;
         }
         let denom = self.observed.min(self.window()) as f64;
         let now = self.now_ms;
+        let secs = self.observed.min(self.window());
         let mut verdicts: Vec<(AlertId, Verdict)> = Vec::new();
-        for (key, s) in &self.procs {
-            verdicts.push((
-                AlertId::Sustained(key.clone()),
-                sustained_verdict(&self.cfg, s, denom, now),
-            ));
+        for (key, s) in &mut self.procs {
+            let mut v = sustained_verdict(&self.cfg, s, denom, now);
+            if let Verdict::Hold(a) = &mut v {
+                a.cache_served = cache_evidence(s, true, secs, disk_reads);
+            }
+            verdicts.push((AlertId::Sustained(key.clone()), v));
         }
-        for (key, s) in &self.files {
+        for (key, s) in &mut self.files {
             let mut n = self.unknown_ticks.get(key).copied().unwrap_or(0);
-            let v = repeated_verdict(&self.cfg, s, denom, now, file_size, &mut n);
+            let mut v = repeated_verdict(&self.cfg, s, denom, now, file_size, &mut n);
+            if let Verdict::Hold(a) = &mut v {
+                a.cache_served = cache_evidence(s, false, secs, disk_reads);
+            }
             if n == 0 {
                 self.unknown_ticks.remove(key);
             } else {
@@ -575,6 +606,30 @@ impl Watchdog {
     }
 }
 
+/// The cache flag of a held alert (D49). A `sustained_io` series gets one only when reads are
+/// the larger part of its traffic; a write-dominated one is left unflagged (and forgets its
+/// class). `None` also when the physical read bytes are unknown.
+fn cache_evidence(
+    s: &mut Series,
+    sustained: bool,
+    secs: u64,
+    disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+) -> Option<CacheEvidence> {
+    if sustained && s.read.saturating_mul(2) <= s.total {
+        s.cache_class = None;
+        return None;
+    }
+    let file_read = u64::try_from(s.read).unwrap_or(u64::MAX);
+    let disk = disk_reads(s.disk, secs);
+    let class = classify(file_read, disk, s.cache_class)?;
+    s.cache_class = Some(class);
+    Some(CacheEvidence {
+        class,
+        file_read_bytes: file_read,
+        disk_read_bytes: disk?,
+    })
+}
+
 /// Image names and paths come from the event stream and any process can choose them: replace
 /// control characters (newlines, ESC) so they cannot forge lines or terminal escapes in the
 /// CLI or MCP output.
@@ -733,6 +788,7 @@ fn sustained_verdict(cfg: &WatchConfig, s: &Series, denom: f64, now: u64) -> Ver
         suggestion: Some(suggestion("sustained_io", &s.image, label, None)),
         first_seen_ms: now,
         last_seen_ms: now,
+        cache_served: None,
     }))
 }
 
@@ -829,6 +885,7 @@ fn repeated_verdict(
         suggestion: Some(suggestion("repeated_read", &s.image, label, Some(path))),
         first_seen_ms: now,
         last_seen_ms: now,
+        cache_served: None,
     }))
 }
 
@@ -886,6 +943,8 @@ mod tests {
         sec: u64,
         labels: Labels,
         size: Option<u64>,
+        /// Physical read bytes of every disk over the asked window; `None` = PDH unavailable.
+        disk_read: Option<u64>,
     }
 
     impl Rig {
@@ -898,6 +957,7 @@ mod tests {
                 // A small file by default (every read is many times its size); tests about an
                 // unknown size set `None` explicitly.
                 size: Some(1000),
+                disk_read: None,
             }
         }
 
@@ -915,9 +975,15 @@ mod tests {
 
         fn observe_now(&mut self) {
             let size = self.size;
+            let reads = self.disk_read;
             let now = self.now();
-            self.wd
-                .observe(now, &self.agg, &self.labels, &move |_| size);
+            self.wd.observe_with_disk_reads(
+                now,
+                &self.agg,
+                &self.labels,
+                &move |_| size,
+                &move |_, _| reads,
+            );
         }
 
         /// Record one second of events, then let the clock pass into the next second.
@@ -1794,6 +1860,7 @@ mod tests {
                 suggestion: None,
                 first_seen_ms: t,
                 last_seen_ms: t,
+                cache_served: None,
             },
             below: 0,
         };
@@ -2154,5 +2221,180 @@ mod tests {
         r.size = None;
         r.run(70, &[]);
         assert!(r.wd.unknown_ticks.is_empty());
+    }
+
+    // ---- cache flag (D49): extra information only ----
+
+    const CMIB: u64 = 1024 * 1024;
+
+    /// A 60 s window reading 18 MiB/s of one tiny file (about 1.05 GiB: a Critical
+    /// `repeated_read`) while the disk read `disk` bytes over the same window.
+    fn cache_run(disk: Option<u64>) -> Vec<Alert> {
+        let mut r = Rig::new(cfg60());
+        r.disk_read = disk;
+        r.run(70, &[rd(10, "a.exe", r"C:\x\f.dat", 18 * CMIB)]);
+        r.wd.alerts()
+            .into_iter()
+            .filter(|a| a.code == "repeated_read")
+            .collect()
+    }
+
+    fn without_flag(mut v: Vec<Alert>) -> Vec<Alert> {
+        for a in &mut v {
+            a.cache_served = None;
+        }
+        v
+    }
+
+    #[test]
+    fn mostly_cache_when_the_disk_read_far_less_and_nothing_else_changes() {
+        let plain = cache_run(None);
+        let flagged = cache_run(Some(100 * CMIB));
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].severity, Severity::Critical);
+        assert_eq!(plain[0].cache_served, None);
+        let c = flagged[0].cache_served.expect("flag");
+        assert_eq!(c.class, CacheClass::MostlyCache);
+        assert_eq!(c.disk_read_bytes, 100 * CMIB);
+        assert_eq!(c.file_read_bytes, 60 * 18 * CMIB);
+        // Severity, key, texts, times: exactly as without the flag.
+        assert_eq!(without_flag(flagged), plain);
+    }
+
+    #[test]
+    fn disk_backed_when_the_disk_read_as_much() {
+        for d in [60 * 18 * CMIB, 100 * 1024 * CMIB] {
+            let a = cache_run(Some(d));
+            assert_eq!(a[0].cache_served.unwrap().class, CacheClass::DiskBacked);
+            assert_eq!(a[0].severity, Severity::Critical);
+        }
+    }
+
+    #[test]
+    fn unknown_disk_reads_mean_no_flag_and_unchanged_behaviour() {
+        let a = cache_run(None);
+        assert!(a.iter().all(|x| x.cache_served.is_none()));
+        // `observe` (no PDH input at all) is the same as an unknown answer.
+        let mut r = Rig::new(cfg60());
+        for _ in 0..70 {
+            r.record(&[rd(10, "a.exe", r"C:\x\f.dat", 18 * CMIB)]);
+            r.sec += 1;
+            let (size, now) = (r.size, r.now());
+            r.wd.observe(now, &r.agg, &r.labels, &move |_| size);
+        }
+        let b: Vec<Alert> =
+            r.wd.alerts()
+                .into_iter()
+                .filter(|x| x.code == "repeated_read")
+                .collect();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn cache_flag_has_hysteresis() {
+        let mut r = Rig::new(cfg60());
+        let ev = [rd(10, "a.exe", r"C:\x\f.dat", 18 * CMIB)];
+        let rr = 60 * 18 * CMIB;
+        let class_at = |r: &mut Rig, d: u64| {
+            r.disk_read = Some(d);
+            r.tick(&ev);
+            r.wd.alerts()
+                .into_iter()
+                .find(|a| a.code == "repeated_read")
+                .and_then(|a| a.cache_served)
+                .map(|c| c.class)
+        };
+        r.run(65, &ev);
+        let pct = |p: u64| rr / 100 * p;
+        assert_eq!(class_at(&mut r, pct(10)), Some(CacheClass::MostlyCache));
+        // Between 50 % and 70 %: still MostlyCache.
+        assert_eq!(class_at(&mut r, pct(60)), Some(CacheClass::MostlyCache));
+        assert_eq!(class_at(&mut r, pct(69)), Some(CacheClass::MostlyCache));
+        assert_eq!(class_at(&mut r, pct(71)), Some(CacheClass::DiskBacked));
+        // Back in the band: stays DiskBacked until it drops under 50 %.
+        assert_eq!(class_at(&mut r, pct(60)), Some(CacheClass::DiskBacked));
+        assert_eq!(class_at(&mut r, pct(49)), Some(CacheClass::MostlyCache));
+    }
+
+    #[test]
+    fn write_heavy_sustained_io_gets_no_flag_read_heavy_does() {
+        let mut w = Rig::new(cfg60());
+        w.disk_read = Some(0);
+        w.run(70, &[wr(10, "a.exe", 30 * CMIB)]);
+        let a = w.wd.alerts();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].code, "sustained_io");
+        assert_eq!(a[0].severity, Severity::Critical);
+        assert_eq!(a[0].cache_served, None);
+
+        // Mostly reads (a tiny write on top): flagged, same severity as without the PDH data.
+        let run = |disk: Option<u64>| {
+            let mut r = Rig::new(cfg60());
+            r.disk_read = disk;
+            r.run(
+                70,
+                &[
+                    rd(10, "a.exe", r"C:\x\f.dat", 30 * CMIB),
+                    wr(10, "a.exe", CMIB),
+                ],
+            );
+            r.wd.alerts()
+                .into_iter()
+                .filter(|x| x.code == "sustained_io")
+                .collect::<Vec<_>>()
+        };
+        let (plain, flagged) = (run(None), run(Some(CMIB)));
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].cache_served, None);
+        assert_eq!(
+            flagged[0].cache_served.map(|c| c.class),
+            Some(CacheClass::MostlyCache)
+        );
+        assert_eq!(without_flag(flagged), plain);
+    }
+
+    #[test]
+    fn warp_camsvc_case_keeps_its_severity_and_advice_with_the_flag() {
+        let run = |disk: Option<u64>| {
+            let mut r = Rig::new(small_read_cfg());
+            r.labels = Labels(vec![(4360, "camsvc")]);
+            r.disk_read = disk;
+            r.run(
+                60,
+                &[rd(
+                    4360,
+                    "svchost.exe",
+                    r"C:\Program Files\W\warp-svc.exe",
+                    1000,
+                )],
+            );
+            r.wd.alerts()
+        };
+        let plain = run(None);
+        let flagged = run(Some(0));
+        assert!(!plain.is_empty());
+        assert!(plain.iter().all(|a| a.severity >= Severity::Warning));
+        assert!(flagged
+            .iter()
+            .any(|a| a.cache_served.map(|c| c.class) == Some(CacheClass::MostlyCache)));
+        assert_eq!(without_flag(flagged), plain);
+    }
+
+    #[test]
+    fn srudb_style_case_flag_never_creates_or_hides_an_alert() {
+        // A 355 MiB file read 256 MiB (0.7x its size): no alert, whatever the disk says.
+        let run = |disk: Option<u64>| {
+            let mut r = Rig::new(WatchConfig::default());
+            r.size = Some(355 * CMIB);
+            r.disk_read = disk;
+            r.run(
+                310,
+                &[rd(10, "svchost.exe", r"C:\Win\SRUDB.dat", 1_000_000)],
+            );
+            r.wd.alerts()
+        };
+        assert!(run(None).is_empty());
+        assert!(run(Some(0)).is_empty());
+        assert!(run(Some(u64::MAX)).is_empty());
     }
 }

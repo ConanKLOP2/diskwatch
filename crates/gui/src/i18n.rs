@@ -168,6 +168,8 @@ pub enum Text {
     CopyAllHint,
     AlertTryShort,
     AlertGroupTitle,
+    CacheMostly,
+    CacheDisk,
     AlertsEarlier,
     AlertStarted,
     AlertEnded,
@@ -189,7 +191,7 @@ pub enum Text {
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 136] = [
+    pub const ALL: [Text; 138] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -309,6 +311,8 @@ impl Text {
         Text::CopyAllHint,
         Text::AlertTryShort,
         Text::AlertGroupTitle,
+        Text::CacheMostly,
+        Text::CacheDisk,
         Text::AlertsEarlier,
         Text::AlertStarted,
         Text::AlertEnded,
@@ -487,6 +491,8 @@ fn en(k: Text) -> &'static str {
         CopyAllHint => "Copy every alert and finding as text, ready to paste into a message",
         AlertTryShort => "Try",
         AlertGroupTitle => "{} keeps re-reading {} files",
+        CacheMostly => "Mostly served from the OS cache: the disk itself read only {} of {} in that time",
+        CacheDisk => "May have been read from the disk (the disk itself read at least half as much in that time)",
         AlertsEarlier => "Earlier alerts",
         AlertStarted => "Started",
         AlertEnded => "Ended",
@@ -629,6 +635,8 @@ fn vi(k: Text) -> &'static str {
         CopyAllHint => "Sao chép mọi cảnh báo và phát hiện dưới dạng văn bản, dán thẳng vào tin nhắn",
         AlertTryShort => "Có thể thử",
         AlertGroupTitle => "{} đọc lại liên tục {} tệp",
+        CacheMostly => "Phần lớn được phục vụ từ bộ nhớ đệm của hệ điều hành: chính ổ đĩa chỉ đọc {} trên tổng {} trong thời gian đó",
+        CacheDisk => "Có thể được đọc từ ổ đĩa (chính ổ đĩa đã đọc ít nhất một nửa số đó trong thời gian đó)",
         AlertsEarlier => "Cảnh báo trước đó",
         AlertStarted => "Bắt đầu",
         AlertEnded => "Kết thúc",
@@ -771,6 +779,8 @@ fn zh(k: Text) -> &'static str {
         CopyAllHint => "将所有警报和发现复制为文本，可直接粘贴到消息中",
         AlertTryShort => "可以尝试",
         AlertGroupTitle => "{} 反复读取 {} 个文件",
+        CacheMostly => "大部分由操作系统缓存提供：这段时间内磁盘本身只读取了 {}（总共 {}）",
+        CacheDisk => "可能是从磁盘读取的（这段时间内磁盘本身至少读取了一半的量）",
         AlertsEarlier => "之前的警报",
         AlertStarted => "开始",
         AlertEnded => "结束",
@@ -915,6 +925,8 @@ fn ja(k: Text) -> &'static str {
         CopyAllHint => "すべてのアラートと検出結果をテキストとしてコピーし、メッセージにそのまま貼り付けられます",
         AlertTryShort => "試せること",
         AlertGroupTitle => "{} が {} 個のファイルを繰り返し読み込んでいます",
+        CacheMostly => "大部分は OS キャッシュから提供されました：その間にディスク自体が読み取ったのは {}（全体 {}）のみ",
+        CacheDisk => "ディスクから読み取られた可能性があります（その間にディスク自体が少なくとも半分を読み取りました）",
         AlertsEarlier => "過去のアラート",
         AlertStarted => "開始",
         AlertEnded => "終了",

@@ -123,6 +123,23 @@ fn printable(text: &str, keep_newlines: bool) -> String {
         .collect()
 }
 
+/// The cache flag as one plain line (D49): numbers only.
+pub fn cache_line(c: &diskwatch_core::cache::CacheEvidence) -> String {
+    use diskwatch_core::cache::CacheClass;
+    let (file, disk) = (
+        human_bytes(c.file_read_bytes as f64),
+        human_bytes(c.disk_read_bytes as f64),
+    );
+    match c.class {
+        CacheClass::MostlyCache => format!(
+            "mostly served from the OS cache: the disk itself read only {disk} of {file} in that time"
+        ),
+        CacheClass::DiskBacked => {
+            format!("may have been read from the disk: the disk read {disk} while the file reads were {file}")
+        }
+    }
+}
+
 /// One alert as a readable block that ends with a newline: a header line with the timestamp,
 /// the severity tag and the title, then process, file, detail and suggestion lines indented.
 /// `ts_text` is the already formatted timestamp. Nothing is cut: long texts stay whole.
@@ -147,6 +164,13 @@ pub fn alert_text(a: &Alert, ts_text: &str) -> String {
     }
     for line in printable(&a.detail, true).lines() {
         out.push_str(&format!("    {line}\n"));
+    }
+    if let Some(c) = &a.cache_served {
+        out.push_str(&format!(
+            "    Cache:   {}
+",
+            cache_line(c)
+        ));
     }
     if let Some(s) = &a.suggestion {
         let text = printable(s, true).replace('\n', "\n                ");
@@ -175,6 +199,7 @@ mod tests {
             suggestion: Some("Restart the service".into()),
             first_seen_ms: 0,
             last_seen_ms: 1000,
+            cache_served: None,
         }
     }
 
@@ -183,6 +208,39 @@ mod tests {
         assert_eq!(clock_utc(0), "00:00:00 UTC");
         assert_eq!(clock_utc(86_399_999), "23:59:59 UTC");
         assert_eq!(clock_utc(86_400_000 + 3_723_000), "01:02:03 UTC");
+    }
+
+    #[test]
+    fn alert_text_shows_the_cache_flag_only_when_known() {
+        use diskwatch_core::cache::{CacheClass, CacheEvidence};
+        let mut a = alert(Severity::Warning);
+        assert!(!alert_text(&a, "12:00:00").contains("Cache:"));
+        a.cache_served = Some(CacheEvidence {
+            class: CacheClass::MostlyCache,
+            file_read_bytes: 1024 * 1024 * 1024,
+            disk_read_bytes: 100 * 1024 * 1024,
+        });
+        let t = alert_text(&a, "12:00:00");
+        assert!(
+            t.contains(
+                "    Cache:   mostly served from the OS cache: the disk itself read only 100.0 MiB of 1.0 GiB in that time
+"
+            ),
+            "{t}"
+        );
+        // The header line (timestamp, severity tag, title) is the same as without the flag.
+        assert_eq!(
+            t.lines().next(),
+            alert_text(&alert(Severity::Warning), "12:00:00")
+                .lines()
+                .next()
+        );
+        a.cache_served = Some(CacheEvidence {
+            class: CacheClass::DiskBacked,
+            file_read_bytes: 10,
+            disk_read_bytes: 10,
+        });
+        assert!(alert_text(&a, "t").contains("Cache:   may have been read from the disk"));
     }
 
     #[test]
