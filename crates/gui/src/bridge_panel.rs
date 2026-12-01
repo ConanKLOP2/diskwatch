@@ -9,6 +9,7 @@
 use crate::i18n::{t, Lang, Text};
 use crate::report_build::build_report;
 use crate::source::{EtwState, Snapshot, Source};
+use crate::theme::secondary;
 use diskwatch_core::report::{PathDetail, Report};
 use diskwatch_core::watch::Alert;
 use diskwatch_ipc::{BridgeLimits, BridgeProvider, BridgeServer, PIPE_NAME};
@@ -310,7 +311,7 @@ pub fn bridge_ui(ui: &mut Ui, lang: Lang, st: &mut BridgeState) {
         st.set_enabled(on);
     }
     ui.colored_label(crate::theme::pal(ui).warn, t(lang, Text::BridgeWarning));
-    ui.weak(t(lang, Text::BridgeNotSaved));
+    ui.label(secondary(ui, t(lang, Text::BridgeNotSaved)));
     ui.separator();
 
     let mut changed = false;
@@ -357,7 +358,7 @@ pub fn bridge_ui(ui: &mut Ui, lang: Lang, st: &mut BridgeState) {
                 crate::theme::pal(ui).err,
                 format!("{}: {e}", t(lang, Text::BridgeStatusError)),
             );
-            ui.weak(t(lang, Text::BridgeErrorHint));
+            ui.label(secondary(ui, t(lang, Text::BridgeErrorHint)));
         }
     }
 }

@@ -36,7 +36,7 @@ use crate::settings::{Appearance, Remember, Saved, Store};
 use crate::settings_ui::{self, SheetModel};
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source, HISTORY_SECS};
 use crate::states::{self, table_empty_text, DataState};
-use crate::theme::pal;
+use crate::theme::{pal, secondary};
 use diskwatch::render::human_bytes;
 use diskwatch_core::alert_log::{self, AlertLog};
 use diskwatch_core::profile::ProfileChoice;
@@ -289,6 +289,9 @@ pub(crate) struct PanelState {
     filter_touched: u64,
     /// Section heights the user dragged (memory only unless "Remember settings" is on; D55, D59).
     sizes: SectionHeights,
+    /// The heights the three sections had on screen in the last frame (graph, processes, files):
+    /// what a drag redistributes (D62).
+    shown: [f32; 3],
     /// Selected row, hidden processes, notices and the row menu (D60; memory only).
     pub(crate) rows: RowState,
 }
@@ -317,6 +320,11 @@ impl Default for PanelState {
             filter_id: None,
             filter_touched: 0,
             sizes: SectionHeights::default(),
+            shown: [
+                resize::GRAPH_DEFAULT,
+                resize::PROC_DEFAULT,
+                resize::FILE_DEFAULT_MIN,
+            ],
             rows: RowState::default(),
         }
     }
@@ -931,7 +939,7 @@ impl TabViewer for Viewer<'_> {
                     if copied_visible(*self.copied_until, now_ms()) {
                         ui.colored_label(pal(ui).ok, t(lang, Text::Copied));
                     }
-                    ui.weak(self.profile_line);
+                    ui.label(secondary(ui, self.profile_line));
                     profile_ui::info_button(ui, lang, self.profile_help);
                 });
                 ui.separator();
@@ -941,10 +949,8 @@ impl TabViewer for Viewer<'_> {
                     .show(ui, |ui| {
                         if self.alerts_hidden {
                             ui.add(
-                                egui::Label::new(
-                                    RichText::new(t(lang, Text::AlertsHiddenNote)).weak(),
-                                )
-                                .wrap(),
+                                egui::Label::new(secondary(ui, t(lang, Text::AlertsHiddenNote)))
+                                    .wrap(),
                             );
                             ui.add_space(6.0);
                         }
@@ -1058,7 +1064,7 @@ impl TabViewer for Viewer<'_> {
                 state_notice(ui, lang, &state, self.restart);
                 let empty = table_empty_text(lang, &state, &st.filter, window);
                 let Some(tb) = tables else {
-                    ui.weak(empty);
+                    ui.label(secondary(ui, empty));
                     return;
                 };
                 let rows = visible_procs(&tb.procs, st);
@@ -1084,7 +1090,7 @@ impl TabViewer for Viewer<'_> {
                 state_notice(ui, lang, &state, self.restart);
                 let empty = table_empty_text(lang, &state, &st.filter, window);
                 let Some(tb) = tables else {
-                    ui.weak(empty);
+                    ui.label(secondary(ui, empty));
                     return;
                 };
                 let rows = visible_files(&tb.files, st);
@@ -1280,9 +1286,13 @@ impl eframe::App for App {
                     // underlined like a link, brighter and a hand under the pointer: it is
                     // clickable (copies the full text)
                     let r = ui.add(
-                        egui::Label::new(egui::RichText::new(shown).weak().underline())
-                            .truncate()
-                            .sense(egui::Sense::click()),
+                        egui::Label::new(
+                            egui::RichText::new(shown)
+                                .color(guidance_color(ui))
+                                .underline(),
+                        )
+                        .truncate()
+                        .sense(egui::Sense::click()),
                     );
                     let r = r
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2133,6 +2143,27 @@ fn disk_alert_summary(
     Some((worst, n))
 }
 
+/// The text of a severity mark: `!!`, `!` or `i`.
+fn severity_glyph(sev: diskwatch_core::report::Severity) -> &'static str {
+    match sev {
+        diskwatch_core::report::Severity::Critical => "!!",
+        diskwatch_core::report::Severity::Warning => "!",
+        diskwatch_core::report::Severity::Info => "i",
+    }
+}
+
+/// A small rounded badge with the severity glyph in it, in the severity colour.
+fn severity_mark(ui: &mut Ui, sev: diskwatch_core::report::Severity) -> egui::Response {
+    let fill = crate::findings::severity_color(sev);
+    ui.add(egui::Label::new(
+        RichText::new(severity_glyph(sev))
+            .strong()
+            .small()
+            .color(Color32::BLACK)
+            .background_color(fill),
+    ))
+}
+
 fn storage_table(
     ui: &mut Ui,
     lang: Lang,
@@ -2205,21 +2236,23 @@ fn storage_table(
                             let title = disk_title(lang, d.disk, "");
                             match disk_alert_summary(alerts, d.disk) {
                                 Some((sev, n)) => {
-                                    // a dot in the severity colour and the name in it: this
-                                    // disk has an active alert
+                                    // a mark with the severity as text (`!!` Critical, `!`
+                                    // Warning, `i` Info) and the name in its colour: this disk
+                                    // has an active alert (not told by colour alone, D62)
                                     let color = crate::findings::severity_text_color(ui, sev);
+                                    let sev_name = t(lang, crate::findings::severity_text(sev));
+                                    let tip = format!(
+                                        "{sev_name}: {}",
+                                        states::fill(
+                                            t(lang, Text::StorageAlertTip),
+                                            &[&n.to_string()],
+                                        )
+                                    );
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                        let (dot, _) = ui.allocate_exact_size(
-                                            egui::vec2(10.0, ROW_H),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().circle_filled(dot.center(), 4.0, color);
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        severity_mark(ui, sev).on_hover_text(&tip);
                                         ui.label(RichText::new(title).strong().color(color))
-                                            .on_hover_text(states::fill(
-                                                t(lang, Text::StorageAlertTip),
-                                                &[&n.to_string()],
-                                            ));
+                                            .on_hover_text(&tip);
                                     });
                                 }
                                 None => {
@@ -2369,9 +2402,9 @@ fn disk_body(
         let top = ui.cursor().top();
         let gh = resize::graph_height(st.sizes.graph, viewport);
         graph(ui, lang, disk, gh, scale_max, same_scale);
-        let split = resize::handle(ui, lang, "graph");
-        let (glo, ghi) = resize::graph_limits(viewport);
-        st.sizes.apply(Section::Graph, split, gh, glo, ghi);
+        st.shown[Section::Graph.index()] = gh;
+        let mut splits = [resize::Split::None; 3];
+        splits[Section::Graph.index()] = resize::handle(ui, lang, Section::Graph, gh, false);
         filter_row(ui, lang, st, egui::Id::new(("filter", disk.disk, "panel")));
         row_ui::chips(ui, lang, st);
         row_ui::applied_filter(ui, lang, st);
@@ -2386,6 +2419,14 @@ fn disk_body(
         let empty_msg = table_empty_text(lang, state, &st.filter, window);
         let procs = visible_procs(&tb.procs, st);
         let files = visible_files(&tb.files, st);
+        // One message for the panel when both tables are empty for the same reason (D62); a
+        // table that is empty alone says it itself.
+        let both_empty = procs.is_empty() && files.is_empty();
+        if both_empty {
+            ui.label(secondary(ui, &empty_msg));
+        }
+        let table_msg = if both_empty { "" } else { empty_msg.as_str() };
+        let mut open = [true, false, false];
 
         egui::CollapsingHeader::new(format!(
             "{} ({})",
@@ -2395,9 +2436,10 @@ fn disk_body(
         .id_salt("procs")
         .default_open(true)
         .show(ui, |ui| {
+            open[Section::Procs.index()] = true;
             let over = st.sizes.procs;
             let nominal = resize::proc_height(over, viewport);
-            let (lo, hi) = resize::table_limits(viewport);
+            let (lo, _) = resize::table_limits(viewport);
             let content = procs.len() as f32 * (ROW_H + ui.spacing().item_spacing.y);
             let shown = if over.is_some() {
                 nominal
@@ -2408,25 +2450,27 @@ fn disk_body(
                 ui,
                 lang,
                 &procs,
-                &empty_msg,
+                table_msg,
                 &mut st.proc_sort,
                 w,
                 nominal,
                 over.is_some(),
                 &mut st.rows,
             );
-            let split = resize::handle(ui, lang, "procs");
-            st.sizes.apply(Section::Procs, split, shown, lo, hi);
+            st.shown[Section::Procs.index()] = shown;
+            splits[Section::Procs.index()] =
+                resize::handle(ui, lang, Section::Procs, shown, over.is_some());
         });
         egui::CollapsingHeader::new(format!("{} ({})", t(lang, Text::FilesHeader), files.len()))
             .id_salt("files")
             .default_open(true)
             .show(ui, |ui| {
+                open[Section::Files.index()] = true;
                 let over = st.sizes.files;
                 // The room left in the visible window, as before the body could scroll.
                 let avail = viewport - (ui.cursor().top() - top);
                 let nominal = resize::file_height(over, avail, viewport);
-                let (lo, hi) = resize::table_limits(viewport);
+                let (lo, _) = resize::table_limits(viewport);
                 let content = files.len() as f32 * (ROW_H + ui.spacing().item_spacing.y);
                 let shown = if over.is_some() {
                     nominal
@@ -2437,16 +2481,30 @@ fn disk_body(
                     ui,
                     lang,
                     &files,
-                    &empty_msg,
+                    table_msg,
                     &mut st.file_sort,
                     w,
                     nominal,
                     over.is_some(),
                     &mut st.rows,
                 );
-                let split = resize::handle(ui, lang, "files");
-                st.sizes.apply(Section::Files, split, shown, lo, hi);
+                st.shown[Section::Files.index()] = shown;
+                splits[Section::Files.index()] =
+                    resize::handle(ui, lang, Section::Files, shown, over.is_some());
             });
+        // A handle trades height with the next open section below it (D62).
+        for s in Section::ALL {
+            let split = splits[s.index()];
+            if split == resize::Split::None {
+                continue;
+            }
+            let next = Section::ALL
+                .into_iter()
+                .skip(s.index() + 1)
+                .find(|n| open[n.index()]);
+            st.sizes.apply(s, split, next, st.shown, viewport);
+            ui.ctx().request_repaint();
+        }
         row_ui::menu(ui, lang, st, tables, env);
     }
 }
@@ -2626,7 +2684,7 @@ fn header_cell_tip<C: Copy + PartialEq>(
 const STORAGE_ACTION_MIN: f32 = 60.0;
 /// Starting widths of the nine data columns (Disk .. Total). They fit the header and a typical
 /// value (`465.7 GB`, `62.5 MB/s`) so the table needs no sideways scrolling in a ~860 px pane;
-/// the Vietnamese "Thời gian hoạt động" header needs the wide Active column.
+/// the Vietnamese "Mức hoạt động (%)" header needs the wide Active column.
 fn storage_widths(lang: Lang) -> [f32; 9] {
     let active = match lang {
         Lang::Vi => 125.0,
@@ -2664,11 +2722,7 @@ fn primary(ui: &Ui, text: impl Into<String>) -> RichText {
 
 /// Guidance text that must stay readable but is not the main content (status bar, cues).
 fn guidance_color(ui: &Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        Color32::from_gray(200)
-    } else {
-        Color32::from_gray(60)
-    }
+    pal(ui).muted
 }
 
 /// Height of a table row and of the header; two pixels more than egui's default for hit areas.
@@ -2934,8 +2988,8 @@ fn process_table(
                 });
             });
         });
-        if rows.is_empty() {
-            ui.weak(empty);
+        if rows.is_empty() && !empty.is_empty() {
+            ui.label(secondary(ui, empty));
         }
     });
 }
@@ -3095,8 +3149,8 @@ fn file_table(
                 });
             });
         });
-        if rows.is_empty() {
-            ui.weak(empty);
+        if rows.is_empty() && !empty.is_empty() {
+            ui.label(secondary(ui, empty));
         }
     });
 }

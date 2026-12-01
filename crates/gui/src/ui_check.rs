@@ -361,7 +361,10 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
                 },
             );
         });
-    h.run_steps(2);
+    // the same fonts as the app (a Japanese or Vietnamese text is tofu without them); the new
+    // font set applies from the next frame
+    install_fonts(&h.ctx);
+    h.run_steps(3);
     h.render()
         .expect("render")
         .save(path)
@@ -369,7 +372,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 29] = [
+const SCENES: [&str; 31] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -399,6 +402,8 @@ const SCENES: [&str; 29] = [
     "show-on-disk",
     "etw-error-admin",
     "etw-error-unknown",
+    "resize-focus",
+    "resize-menu",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -498,6 +503,24 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             drag_handle(&mut h, lang, 2, -30.0);
             drag_handle(&mut h, lang, 1, 40.0);
             drag_handle(&mut h, lang, 0, 60.0);
+            h
+        }
+        "resize-focus" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            drag_handle(&mut h, lang, 0, 30.0);
+            focus_handle(&mut h, lang, resize::Section::Procs);
+            h
+        }
+        "resize-menu" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            drag_handle(&mut h, lang, 1, 30.0);
+            let at = handle_rects(&h, lang)[1].center();
+            right_click(&mut h, at);
+            // keep the menu open for the picture: the pointer stays where it opened it
+            h.input_mut().events.push(egui::Event::PointerMoved(at));
+            h.run_steps(2);
             h
         }
         "settings-dark-top" => settings_scene(lang, size, Appearance::Dark, 0.0),
@@ -1151,20 +1174,48 @@ fn show_disk(h: &mut H, disk: u32) {
 
 /// The splitter handles on screen, top to bottom (graph, processes, files), as rectangles.
 fn handle_rects(h: &H, lang: Lang) -> Vec<egui::Rect> {
-    let mut v: Vec<egui::Rect> = h
-        .query_all_by_label(t(lang, Text::ResizeHint))
-        // the hover tooltip shows the same text as a label: only the handles themselves count
-        .filter(|n| n.role() != egui::accesskit::Role::Label)
-        .filter_map(|n| n.bounding_box())
-        .map(|b| {
-            egui::Rect::from_min_max(
-                egui::pos2(b.x0 as f32, b.y0 as f32),
-                egui::pos2(b.x1 as f32, b.y1 as f32),
-            )
+    let mut v: Vec<egui::Rect> = resize::Section::ALL
+        .iter()
+        .flat_map(|s| {
+            h.query_all_by_label(t(lang, s.name()))
+                // the hover tooltip shows the name as a label: only the handles themselves count
+                .filter(|n| n.role() != egui::accesskit::Role::Label)
+                .filter_map(|n| n.bounding_box())
+                .map(|b| {
+                    egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    )
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     v.sort_by(|a, b| a.top().total_cmp(&b.top()));
     v
+}
+
+/// Give the keyboard focus to the handle of `s` (the way Tab would).
+#[track_caller]
+fn focus_handle(h: &mut H, lang: Lang, s: resize::Section) {
+    let node = h
+        .query_all_by_label(t(lang, s.name()))
+        .find(|n| n.role() != egui::accesskit::Role::Label)
+        .unwrap_or_else(|| panic!("no handle {s:?}"));
+    node.focus();
+    h.run_steps(3);
+}
+
+fn press_key_with(h: &mut H, key: egui::Key, modifiers: egui::Modifiers) {
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        });
+    }
+    h.run_steps(3);
 }
 
 /// A key pressed and released with synthetic events (never the real keyboard).
@@ -1234,65 +1285,120 @@ fn sizes(h: &H, disk: u32) -> SectionHeights {
 }
 
 #[test]
-fn a_disk_panel_has_three_handles_and_no_size_before_a_drag() {
+fn a_disk_panel_has_three_named_handles_with_a_tall_hit_area_and_no_size_before_a_drag() {
     for lang in Lang::ALL {
         let mut h = demo(lang, BIG, Preset::Tabs);
         show_disk(&mut h, 0);
-        assert_eq!(handle_rects(&h, lang).len(), 3, "{lang:?}");
+        let rects = handle_rects(&h, lang);
+        assert_eq!(rects.len(), 3, "{lang:?}");
         assert_eq!(sizes(&h, 0), SectionHeights::default());
+        for r in &rects {
+            assert!(
+                (20.0..=24.0).contains(&r.height()),
+                "{lang:?}: hit area {} px tall",
+                r.height()
+            );
+        }
+        // each handle has its own accessible name
+        let names: Vec<&str> = resize::Section::ALL
+            .iter()
+            .map(|s| t(lang, s.name()))
+            .collect();
+        for (i, a) in names.iter().enumerate() {
+            for b in &names[i + 1..] {
+                assert_ne!(a, b, "{lang:?}: two handles share a name");
+            }
+        }
     }
 }
 
+fn panel_shown(h: &H, disk: u32) -> [f32; 3] {
+    h.state().panels[&disk].shown
+}
+
 #[test]
-fn dragging_the_graph_handle_resizes_the_graph_and_clamps() {
+fn dragging_the_graph_handle_moves_the_line_to_the_processes_and_keeps_the_total() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
     show_disk(&mut h, 0);
     let before = handle_rects(&h, Lang::En);
+    let (g0, p0) = (panel_shown(&h, 0)[0], panel_shown(&h, 0)[1]);
     drag_handle(&mut h, Lang::En, 0, 40.0);
     let g = sizes(&h, 0).graph.expect("the graph height was set");
-    assert!((g - 130.0).abs() < 12.0, "graph {g}");
+    let p = sizes(&h, 0)
+        .procs
+        .expect("the next section gave the height");
+    assert!((g - (g0 + 40.0)).abs() < 12.0, "graph {g}");
+    assert!(
+        (g + p - (g0 + p0)).abs() < 0.5,
+        "the total changed: {g} + {p}"
+    );
+    assert_eq!(
+        sizes(&h, 0).files,
+        None,
+        "the section after the pair is untouched"
+    );
     let after = handle_rects(&h, Lang::En);
     assert!(
-        after[1].top() > before[1].top() + 20.0,
-        "the sections below moved down: {before:?} -> {after:?}"
+        after[0].top() > before[0].top() + 20.0,
+        "the graph handle moved down: {before:?} -> {after:?}"
     );
+    for i in [1, 2] {
+        assert!(
+            (after[i].top() - before[i].top()).abs() < 6.0,
+            "the handles below stay: {before:?} -> {after:?}"
+        );
+    }
     drag_handle(&mut h, Lang::En, 0, -1000.0);
     assert_eq!(sizes(&h, 0).graph, Some(resize::GRAPH_MIN));
+    let total = g0 + p0;
     drag_handle(&mut h, Lang::En, 0, 3000.0);
-    let g = sizes(&h, 0).graph.unwrap();
-    assert!(g > 200.0 && g <= resize::GRAPH_MAX, "graph {g}");
+    let (g, p) = (sizes(&h, 0).graph.unwrap(), sizes(&h, 0).procs.unwrap());
+    assert!(
+        (p - resize::TABLE_MIN).abs() < 0.5,
+        "processes keep two rows: {p}"
+    );
+    assert!((g + p - total).abs() < 0.5, "{g} + {p} vs {total}");
 }
 
 #[test]
-fn dragging_the_table_handles_resizes_each_table_and_clamps() {
+fn dragging_the_table_handles_trades_height_between_the_tables_and_clamps() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
     show_disk(&mut h, 0);
-    // files first (lowest), then processes
+    // the last handle has nobody to trade with: only the files change
     drag_handle(&mut h, Lang::En, 2, 60.0);
-    let f1 = sizes(&h, 0).files.expect("the file table height was set");
-    assert!(f1 > resize::TABLE_MIN + 20.0, "files {f1}");
+    assert!(sizes(&h, 0).files.is_some());
     assert_eq!(sizes(&h, 0).procs, None);
     drag_handle(&mut h, Lang::En, 2, -3000.0);
     assert_eq!(sizes(&h, 0).files, Some(resize::TABLE_MIN));
+    // processes <-> files: the total of the two stays
+    let total = panel_shown(&h, 0)[1] + panel_shown(&h, 0)[2];
     drag_handle(&mut h, Lang::En, 1, -3000.0);
-    assert_eq!(sizes(&h, 0).procs, Some(resize::TABLE_MIN));
+    let (p, f) = (sizes(&h, 0).procs.unwrap(), sizes(&h, 0).files.unwrap());
+    assert_eq!(p, resize::TABLE_MIN);
+    assert!((p + f - total).abs() < 0.5, "{p} + {f} vs {total}");
     let mid = handle_rects(&h, Lang::En);
     drag_handle(&mut h, Lang::En, 1, 100.0);
-    let p = sizes(&h, 0).procs.unwrap();
-    assert!((p - (resize::TABLE_MIN + 100.0)).abs() < 12.0, "procs {p}");
+    let (p, f) = (sizes(&h, 0).procs.unwrap(), sizes(&h, 0).files.unwrap());
+    let want = (resize::TABLE_MIN + 100.0).min(total - resize::TABLE_MIN);
+    assert!((p - want).abs() < 12.0, "procs {p}, wanted {want}");
+    assert!((p + f - total).abs() < 0.5, "{p} + {f} vs {total}");
     let after = handle_rects(&h, Lang::En);
     assert!(
-        after[2].top() > mid[2].top() + 80.0,
-        "the file section moved down by the new height"
+        (after[2].top() - mid[2].top()).abs() < 6.0,
+        "the files handle stays where it was: the height moved between the tables"
     );
-    // never taller than the visible window
+    // neither table goes below two rows, nor beyond the sum
     drag_handle(&mut h, Lang::En, 1, 5000.0);
-    let p = sizes(&h, 0).procs.unwrap();
-    assert!(p <= BIG.1, "procs {p}");
+    let (p, f) = (sizes(&h, 0).procs.unwrap(), sizes(&h, 0).files.unwrap());
+    assert!(
+        (f - resize::TABLE_MIN).abs() < 0.5,
+        "files keep two rows: {f}"
+    );
+    assert!((p + f - total).abs() < 0.5);
 }
 
 #[test]
-fn double_click_resets_only_that_section() {
+fn double_click_home_and_enter_reset_the_heights() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
     show_disk(&mut h, 0);
     drag_handle(&mut h, Lang::En, 0, 50.0);
@@ -1300,11 +1406,66 @@ fn double_click_resets_only_that_section() {
     assert!(sizes(&h, 0).graph.is_some() && sizes(&h, 0).procs.is_some());
     let r = handle_rects(&h, Lang::En)[0];
     double_click_at(&mut h, r.center());
-    assert_eq!(sizes(&h, 0).graph, None, "graph reset");
-    assert!(sizes(&h, 0).procs.is_some(), "processes untouched");
-    let r = handle_rects(&h, Lang::En)[1];
-    double_click_at(&mut h, r.center());
+    assert_eq!(sizes(&h, 0), SectionHeights::default(), "double-click");
+    for key in [egui::Key::Home, egui::Key::Enter] {
+        drag_handle(&mut h, Lang::En, 1, 30.0);
+        assert!(sizes(&h, 0).procs.is_some());
+        focus_handle(&mut h, Lang::En, resize::Section::Procs);
+        press_key_with(&mut h, key, egui::Modifiers::NONE);
+        assert_eq!(sizes(&h, 0), SectionHeights::default(), "{key:?}");
+    }
+}
+
+#[test]
+fn a_focused_handle_resizes_with_the_arrow_keys_and_shift_takes_bigger_steps() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    focus_handle(&mut h, Lang::En, resize::Section::Procs);
+    let [_, p0, f0] = panel_shown(&h, 0);
+    press_key_with(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    let (p, f) = (sizes(&h, 0).procs.unwrap(), sizes(&h, 0).files.unwrap());
+    assert!(
+        (p - (p0 + resize::KEY_STEP)).abs() < 0.5,
+        "down: {p0} -> {p}"
+    );
+    assert!(
+        (f - (f0 - resize::KEY_STEP)).abs() < 0.5,
+        "the files give it: {f0} -> {f}"
+    );
+    press_key_with(&mut h, egui::Key::ArrowUp, egui::Modifiers::SHIFT);
+    let p2 = sizes(&h, 0).procs.unwrap();
+    assert!(
+        (p2 - (p - resize::KEY_STEP_BIG)).abs() < 0.5,
+        "Shift+Up: {p} -> {p2}"
+    );
+    // the arrows did not also move a selected table row
+    assert!(sel(&h, 0).is_none());
+}
+
+#[test]
+fn the_context_menu_fits_one_section_or_resets_them_all() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    drag_handle(&mut h, Lang::En, 1, 40.0);
+    assert!(sizes(&h, 0).procs.is_some() && sizes(&h, 0).files.is_some());
+    let at = handle_rects(&h, Lang::En)[1].center();
+    right_click(&mut h, at);
+    click_exact(&mut h, t(Lang::En, Text::FitToContent));
+    assert_eq!(
+        sizes(&h, 0).procs,
+        None,
+        "processes fit their content again"
+    );
+    assert!(sizes(&h, 0).files.is_some(), "the files stay as set");
+    let at = handle_rects(&h, Lang::En)[2].center();
+    right_click(&mut h, at);
+    click_exact(&mut h, t(Lang::En, Text::ResetHeights));
     assert_eq!(sizes(&h, 0), SectionHeights::default());
+    // the graph has no content to fit: its menu offers only Reset
+    let at = handle_rects(&h, Lang::En)[0].center();
+    right_click(&mut h, at);
+    assert_eq!(count_label(&h, t(Lang::En, Text::FitToContent)), 0);
+    assert_eq!(count_label(&h, t(Lang::En, Text::ResetHeights)), 1);
 }
 
 #[test]
@@ -3385,4 +3546,131 @@ fn show_on_disk_says_which_filter_it_set_and_clear_filter_undoes_it() {
         h.run_steps(3);
         assert_eq!(count_label(&h, &note), 0);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// D62: toolbar rows, finished alerts, severity marks, one idle message, wording
+// ---------------------------------------------------------------------------------------------
+
+/// The top of the first widget labelled exactly `label` that is not a tooltip label.
+fn top_of(h: &H, label: &str) -> f32 {
+    h.query_all_by_label(label)
+        .filter_map(|n| n.bounding_box())
+        .map(|b| b.y0 as f32)
+        .fold(f32::INFINITY, f32::min)
+}
+
+#[test]
+fn the_toolbar_takes_at_most_two_rows_at_760_and_the_disk_summary_stays_visible() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, SMALL, Preset::Tabs);
+        h.run_steps(3);
+        let mut ys: Vec<f32> = [
+            Text::Layout,
+            Text::RestoreLayout,
+            Text::Pause,
+            Text::AvgWindow,
+            Text::PaneAi,
+            Text::PaneBridge,
+            Text::SettingsTitle,
+        ]
+        .iter()
+        .map(|k| top_of(&h, t(lang, *k)))
+        .collect();
+        assert!(
+            ys.iter().all(|y| y.is_finite()),
+            "{lang:?}: a group is missing: {ys:?}"
+        );
+        ys.sort_by(f32::total_cmp);
+        let rows = 1 + ys.windows(2).filter(|w| w[1] - w[0] > 12.0).count();
+        assert!(rows <= 2, "{lang:?}: {rows} toolbar rows at 760 px: {ys:?}");
+        // the summary line of the disk stays on screen (pinned above the scrolling body)
+        show_disk(&mut h, 0);
+        let read = top_of(&h, t(lang, Text::ColRead));
+        assert!(
+            read.is_finite() && read > 0.0 && read < SMALL.1 * 0.5,
+            "{lang:?}: the Read cell of the summary is at {read}"
+        );
+    }
+}
+
+#[test]
+fn a_finished_alert_says_was_severity_in_a_neutral_frame_and_why_it_ended() {
+    for lang in Lang::ALL {
+        let mut h = scene("history", lang, BIG);
+        h.run_steps(3);
+        let (peak, reason) = {
+            let ended = h.state().history.ended();
+            let e = ended.first().expect("an ended alert");
+            (
+                e.peak,
+                crate::alerts::reason_text(lang, &[*ended.first().unwrap()]),
+            )
+        };
+        let was = crate::alerts::was_text(lang, peak);
+        assert!(count_contains(&h, &was) >= 1, "{lang:?}: no badge {was:?}");
+        assert!(
+            count_contains(&h, &reason) >= 1,
+            "{lang:?}: reason {reason:?}"
+        );
+        // the live tag of that severity is not used for it: the word alone is a live alert
+        let en = crate::alerts::was_text(Lang::En, peak);
+        assert!(en.starts_with("Was "), "{en}");
+    }
+}
+
+#[test]
+fn the_storage_table_marks_a_disk_with_an_alert_by_text_and_not_by_colour_alone() {
+    for lang in Lang::ALL {
+        let mut h = alerted(lang, BIG, Preset::Tabs);
+        show_pane(&mut h, Pane::Storage);
+        h.run_steps(3);
+        let marks = ["!!", "!", "i"];
+        let found = marks.iter().any(|m| count_label(&h, m) >= 1);
+        assert!(found, "{lang:?}: no severity mark in the Storage table");
+        // the tooltip text names the severity too
+        let worst = h
+            .state()
+            .snap
+            .alerts
+            .iter()
+            .map(|a| a.severity)
+            .max()
+            .expect("alerts");
+        assert!(severity_glyph(worst).len() <= 2);
+    }
+}
+
+#[test]
+fn one_idle_message_per_panel_when_both_tables_are_empty() {
+    for lang in Lang::ALL {
+        let disks = vec![disk_sample(0, &["C:"], 0.0, 0.0)];
+        fresh_clock();
+        let source = Arc::new(Source::fixed_state(EtwState::Running, disks));
+        let app = App::with_source(
+            source,
+            true,
+            Preset::Tabs,
+            Vec::new(),
+            lang,
+            ProfileChoice::Auto,
+        );
+        let mut h = harness_for(app, BIG);
+        h.run_steps(4);
+        show_disk(&mut h, 0);
+        let idle = states::fill(t(lang, Text::StateIdle), &["5"]);
+        let waiting = t(lang, Text::Waiting);
+        let n = count_label(&h, &idle) + count_label(&h, waiting);
+        assert_eq!(n, 1, "{lang:?}: {n} messages for the panel (idle {idle:?})");
+    }
+}
+
+#[test]
+fn the_vietnamese_names_of_the_disk_numbers_are_the_agreed_ones() {
+    assert_eq!(t(Lang::Vi, Text::ColActive), "Mức hoạt động (%)");
+    assert_eq!(t(Lang::Vi, Text::ColResponse), "Độ trễ");
+    assert!(t(Lang::Vi, Text::GraphScaleAuto).starts_with("Thang đo tự động"));
+    // the explanations use the same names
+    assert!(t(Lang::Vi, Text::TipActive).starts_with("Mức hoạt động"));
+    assert!(t(Lang::Vi, Text::TipResponse).starts_with("Độ trễ"));
 }

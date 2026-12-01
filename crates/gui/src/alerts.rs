@@ -402,6 +402,24 @@ pub fn alert_group_text(lang: Lang, members: &[&Alert], disks: &[DiskInfo]) -> S
     s
 }
 
+/// The text of the badge of a finished alert: `Was Critical`.
+pub fn was_text(lang: Lang, s: Severity) -> String {
+    fill(t(lang, Text::AlertWas), &[t(lang, severity_text(s))])
+}
+
+/// `Was Critical` for an alert that is over: no solid severity fill (that is for live alerts),
+/// a neutral outline, the severity in the text.
+fn was_badge(ui: &mut Ui, lang: Lang, s: Severity) {
+    let color = crate::findings::severity_text_color(ui, s);
+    egui::Frame::new()
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(was_text(lang, s)).color(color).strong());
+        });
+}
+
 fn tag(ui: &mut Ui, lang: Lang, s: Severity) {
     ui.label(
         RichText::new(t(lang, severity_text(s)))
@@ -816,6 +834,9 @@ struct Head {
     key: Option<String>,
     files: Option<usize>,
     span: String,
+    /// A finished alert: "Was Critical" in a neutral frame instead of the live severity tag,
+    /// and why it ended in the readable text colour (D62).
+    ended: Option<String>,
 }
 
 /// The header row: severity, process, disk, key number, file count, how long, cache badge.
@@ -829,7 +850,11 @@ fn header_ui(
     let m = pal(ui).muted;
     let mut clicked = false;
     ui.horizontal_wrapped(|ui| {
-        tag(ui, lang, h.sev);
+        if h.ended.is_some() {
+            was_badge(ui, lang, h.sev);
+        } else {
+            tag(ui, lang, h.sev);
+        }
         let name = egui::Label::new(RichText::new(&h.subject).strong().size(15.0))
             .selectable(false)
             .sense(egui::Sense::click());
@@ -849,6 +874,10 @@ fn header_ui(
             ));
         }
         ui.label(muted(m, &h.span));
+        if let Some(reason) = &h.ended {
+            let body = pal(ui).body;
+            ui.label(RichText::new(reason).size(SECONDARY).color(body));
+        }
         if let Some((class, text, full)) = badge {
             badge_ui(ui, class, text, &full);
         }
@@ -943,7 +972,11 @@ pub fn history_section_ui(
     let cards = group_history(ended);
     ui.horizontal(|ui| {
         ui.heading(t(lang, Text::AlertsEarlier));
-        ui.label(RichText::new(cards.len().to_string()).weak().heading());
+        ui.label(
+            RichText::new(cards.len().to_string())
+                .color(pal(ui).muted)
+                .heading(),
+        );
         if ui
             .small_button(t(lang, Text::ClearHistory))
             .on_hover_text(t(lang, Text::ClearHistoryHint))
@@ -974,11 +1007,11 @@ pub fn history_section_ui(
             key: alert_text::group_key_number(&refs),
             files: grouped.then_some(members.len()),
             span: format!(
-                "{} → {}  ·  {}",
+                "{} → {}",
                 local_time(history_start(members)),
                 local_time(history_end(members)),
-                reason_text(lang, members)
             ),
+            ended: Some(reason_text(lang, members)),
         };
         let badge = group_cache_badge(lang, &refs).map(|(class, text)| {
             let full: Vec<String> = refs.iter().filter_map(|a| cache_text(lang, a)).collect();
@@ -990,7 +1023,7 @@ pub fn history_section_ui(
             .map(|x| x.alert.key.clone())
             .collect();
         ui.push_id(("earlier", i, &e.alert.key, e.started_ms), |ui| {
-            card(ui, peak, |ui| {
+            card_neutral(ui, |ui| {
                 let id = ui.make_persistent_id("open");
                 let mut clicked = false;
                 egui::collapsing_header::CollapsingState::load_with_default_open(
@@ -1064,7 +1097,11 @@ pub fn ignored_section_ui(ui: &mut Ui, lang: Lang, ignored: &[String], out: &mut
     let m = pal(ui).muted;
     ui.horizontal(|ui| {
         ui.heading(t(lang, Text::IgnoredSection));
-        ui.label(RichText::new(ignored.len().to_string()).weak().heading());
+        ui.label(
+            RichText::new(ignored.len().to_string())
+                .color(pal(ui).muted)
+                .heading(),
+        );
     });
     ui.add(egui::Label::new(muted(m, t(lang, Text::IgnoredHint))).wrap());
     ui.add_space(4.0);
@@ -1084,9 +1121,23 @@ pub fn ignored_section_ui(ui: &mut Ui, lang: Lang, ignored: &[String], out: &mut
 /// The frame every alert and finding is drawn in: a card with a severity-coloured edge.
 pub fn card(ui: &mut Ui, sev: Severity, add: impl FnOnce(&mut Ui)) {
     let accent = severity_color(sev);
+    card_with(
+        ui,
+        egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.7)),
+        add,
+    );
+}
+
+/// The card of a finished alert: a neutral border, so it cannot be mistaken for a live one.
+fn card_neutral(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    card_with(ui, stroke, add);
+}
+
+fn card_with(ui: &mut Ui, stroke: egui::Stroke, add: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(ui.visuals().faint_bg_color)
-        .stroke(egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.7)))
+        .stroke(stroke)
         .corner_radius(6)
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -1151,6 +1202,7 @@ fn alert_card_ui(
         key: alert_text::group_key_number(members),
         files: grouped.then_some(members.len()),
         span: group_duration_text(lang, members),
+        ended: None,
     };
     let badge = group_cache_badge(lang, members).map(|(class, text)| {
         let full: Vec<String> = members.iter().filter_map(|a| cache_text(lang, a)).collect();
@@ -1226,7 +1278,11 @@ pub fn alerts_section_ui(
     let default_open = open_by_default(view, cards.len());
     ui.horizontal_wrapped(|ui| {
         ui.heading(t(lang, Text::AlertsSection));
-        ui.label(RichText::new(cards.len().to_string()).weak().heading());
+        ui.label(
+            RichText::new(cards.len().to_string())
+                .color(pal(ui).muted)
+                .heading(),
+        );
         // the button offers the other state: "Compact" while the cards open, else "Expand all"
         let label = if default_open {
             Text::AlCompact

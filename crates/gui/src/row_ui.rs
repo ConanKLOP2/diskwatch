@@ -421,7 +421,8 @@ pub fn handle_keys(
     only: Option<u32>,
     skip: &[u32],
 ) {
-    if ctx.wants_keyboard_input() {
+    // a focused splitter handle owns Up / Down (it resizes, D62)
+    if ctx.wants_keyboard_input() || crate::section_resize::has_focus(ctx) {
         return;
     }
     let pass = ctx.cumulative_pass_nr();

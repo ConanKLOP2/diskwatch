@@ -2,7 +2,7 @@
 //! fixed colour goes through `Palette::of(dark)` so it stays readable in both: read/write
 //! colours, status text, the notice frames, the graph, and the colours of the Settings sheet.
 
-use eframe::egui::{Color32, Ui};
+use eframe::egui::{Color32, RichText, Ui};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
@@ -128,6 +128,12 @@ impl Palette {
     }
 }
 
+/// Secondary text (notes, empty-table messages, labels): the `muted` colour, which keeps a
+/// contrast of at least 4.5:1, instead of egui's fainter `weak` colour (D62).
+pub fn secondary(ui: &Ui, text: impl Into<String>) -> RichText {
+    RichText::new(text.into()).color(pal(ui).muted)
+}
+
 /// `Palette` of the theme the context is drawing with now.
 pub fn pal(ui: &Ui) -> Palette {
     Palette::of_ui(ui)
@@ -239,6 +245,73 @@ mod tests {
             for bg in [panel, card_bg] {
                 assert!(contrast(p.muted, bg) >= 4.5, "dark={dark} muted {bg:?}");
                 assert!(contrast(p.body, bg) >= 7.0, "dark={dark} body {bg:?}");
+            }
+        }
+    }
+
+    /// D62: every explanatory text colour reaches 4.5:1 on every background it is drawn on, in
+    /// both themes, with the real egui panel colours.
+    #[test]
+    fn secondary_text_reaches_4_5_to_1_on_every_background_in_both_themes() {
+        for (dark, visuals) in [
+            (true, eframe::egui::Visuals::dark()),
+            (false, eframe::egui::Visuals::light()),
+        ] {
+            let p = Palette::of(dark);
+            let panel = visuals.panel_fill;
+            let stripe = over(visuals.faint_bg_color, panel);
+            let code = over(visuals.extreme_bg_color, panel);
+            let on_panels = [("panel", panel), ("card/stripe", stripe), ("code", code)];
+            let texts = [
+                ("muted", p.muted),
+                ("body", p.body),
+                ("idle", p.idle),
+                ("ok", p.ok),
+                ("warn", p.warn),
+                ("err", p.err),
+                ("notice", p.notice),
+                ("cache", p.cache),
+                ("read", p.read),
+                ("write", p.write),
+            ];
+            for (tn, tc) in texts {
+                for (bn, bg) in on_panels {
+                    let r = contrast(tc, bg);
+                    assert!(r >= 4.5, "dark={dark} {tn} on {bn}: {r:.2}");
+                }
+            }
+            for (tn, tc) in [("caption", p.caption), ("footnote", p.footnote)] {
+                for (bn, bg) in [("sheet", p.sheet_bg), ("card", p.card)] {
+                    let r = contrast(tc, bg);
+                    assert!(r >= 4.5, "dark={dark} {tn} on {bn}: {r:.2}");
+                }
+            }
+            let r = contrast(p.graph_label_dim, p.graph_bg);
+            assert!(r >= 4.5, "dark={dark} graph label: {r:.2}");
+        }
+    }
+
+    /// The faint egui `weak` colour is not used for text any more: the secondary text goes
+    /// through `theme::secondary` / `Palette::muted`.
+    #[test]
+    fn no_text_uses_the_faint_weak_colour() {
+        for (name, src) in [
+            ("app.rs", include_str!("app.rs")),
+            ("alerts.rs", include_str!("alerts.rs")),
+            ("alert_history.rs", include_str!("alert_history.rs")),
+            ("findings.rs", include_str!("findings.rs")),
+            ("bridge_panel.rs", include_str!("bridge_panel.rs")),
+            ("ai_panel.rs", include_str!("ai_panel.rs")),
+            ("profile_ui.rs", include_str!("profile_ui.rs")),
+            ("row_ui.rs", include_str!("row_ui.rs")),
+            ("settings_ui.rs", include_str!("settings_ui.rs")),
+        ] {
+            for needle in [".weak()", "ui.weak(", "weak_text_color"] {
+                let found = src
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .any(|l| l.contains(needle));
+                assert!(!found, "{name} still uses {needle}");
             }
         }
     }

@@ -5,6 +5,7 @@ use crate::i18n::{disk_title, t, Lang, Text};
 use crate::report_build::etw_available;
 use crate::source::{DiskInfo, Snapshot};
 use crate::states::fill;
+use crate::theme::secondary;
 use diskwatch_core::report::{Finding, Severity};
 use eframe::egui::{self, Color32, RichText, Ui};
 
@@ -140,7 +141,7 @@ pub fn findings_ui(
                             .strong(),
                     );
                     ui.label(RichText::new(&f.title).strong().size(15.0));
-                    ui.label(RichText::new(disk_name(lang, f.disk, disks)).weak());
+                    ui.label(secondary(ui, disk_name(lang, f.disk, disks)));
                 });
                 ui.add_space(2.0);
                 ui.add(egui::Label::new(RichText::new(&f.detail).size(14.0)).wrap());
