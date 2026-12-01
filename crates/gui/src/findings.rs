@@ -5,6 +5,7 @@ use crate::i18n::{disk_title, t, Lang, Text};
 use crate::report_build::etw_available;
 use crate::source::{DiskInfo, Snapshot};
 use crate::states::fill;
+use crate::theme::secondary;
 use diskwatch_core::report::{Finding, Severity};
 use eframe::egui::{self, Color32, RichText, Ui};
 
@@ -14,6 +15,19 @@ pub fn severity_color(s: Severity) -> Color32 {
         Severity::Critical => Color32::from_rgb(235, 80, 80),
         Severity::Warning => Color32::from_rgb(230, 160, 40),
         Severity::Info => Color32::from_gray(150),
+    }
+}
+
+/// The severity colour for TEXT and dots on the panel background: the tag colour on a dark
+/// theme, a darker shade of it on a light one (the tag colours are too pale there).
+pub fn severity_text_color(ui: &Ui, s: Severity) -> Color32 {
+    if ui.visuals().dark_mode {
+        return severity_color(s);
+    }
+    match s {
+        Severity::Critical => Color32::from_rgb(190, 30, 30),
+        Severity::Warning => Color32::from_rgb(150, 85, 0),
+        Severity::Info => Color32::from_gray(95),
     }
 }
 
@@ -109,8 +123,8 @@ pub fn findings_ui(
     if findings.is_empty() {
         ui.add_space(6.0);
         let color = match basis.kind {
-            BasisKind::Clean => Color32::from_rgb(60, 200, 90),
-            BasisKind::NoData | BasisKind::Incomplete => Color32::from_rgb(230, 160, 40),
+            BasisKind::Clean => crate::theme::pal(ui).ok,
+            BasisKind::NoData | BasisKind::Incomplete => crate::theme::pal(ui).warn,
         };
         ui.add(egui::Label::new(RichText::new(&basis.text).color(color)).wrap());
         return;
@@ -127,7 +141,7 @@ pub fn findings_ui(
                             .strong(),
                     );
                     ui.label(RichText::new(&f.title).strong().size(15.0));
-                    ui.label(RichText::new(disk_name(lang, f.disk, disks)).weak());
+                    ui.label(secondary(ui, disk_name(lang, f.disk, disks)));
                 });
                 ui.add_space(2.0);
                 ui.add(egui::Label::new(RichText::new(&f.detail).size(14.0)).wrap());

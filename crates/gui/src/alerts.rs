@@ -1,12 +1,15 @@
 //! Watchdog alerts in the GUI: the banner under the top bar and the "Alerts" section of the
-//! Findings pane. Alert titles and details come from `diskwatch_core::watch` in English only;
-//! the surrounding UI text is translated. Suggestions are shown as text and never executed.
+//! Findings pane. Titles, details and advice are phrased in the UI language from the structured
+//! facts of core (`crate::alert_text`, D61); an alert without them keeps its English text.
+//! Suggestions are shown as text and never executed.
 
 use crate::alert_history::{local_time, AlertHistory, EndReason, HistoryEntry};
+use crate::alert_text::{self, Advice};
 use crate::alert_ux::duration_words;
 use crate::findings::{disk_name, severity_color, severity_text};
-use crate::i18n::{t, Lang, Text};
+use crate::i18n::{disk_title, t, Lang, Text};
 use crate::source::DiskInfo;
+use crate::theme::pal;
 use diskwatch_core::cache::{CacheClass, CacheEvidence};
 use diskwatch_core::fmt::human_bytes;
 use diskwatch_core::report::{Finding, Severity};
@@ -128,6 +131,8 @@ pub struct Banner {
     pub more: usize,
     /// The cache evidence of the top alert (D49), shown next to its title.
     pub cache: Option<CacheEvidence>,
+    /// The alert itself: the drawing phrases it in the UI language.
+    pub alert: Alert,
 }
 
 /// `None` when there is nothing to show.
@@ -149,6 +154,7 @@ pub fn banner_model(alerts: &[Alert]) -> Option<Banner> {
         },
         more: v.len().saturating_sub(1),
         cache: top.cache_served,
+        alert: top.clone(),
     })
 }
 
@@ -247,24 +253,6 @@ pub fn group_history<'a>(ended: &[&'a HistoryEntry]) -> Vec<Vec<&'a HistoryEntry
     cards
 }
 
-/// The advice of a group's alerts, each distinct text once, in member order.
-pub fn group_suggestions<'a>(members: &[&'a Alert]) -> Vec<&'a str> {
-    let mut out: Vec<&str> = Vec::new();
-    for a in members {
-        if let Some(s) = a
-            .suggestion
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-    }
-    out
-}
-
 /// Fill the `{}` placeholders of `template` in order, in one pass (so a `{}` inside a value is
 /// never replaced).
 pub(crate) fn fill(template: &str, values: &[&str]) -> String {
@@ -323,16 +311,12 @@ pub fn group_cache_badge(lang: Lang, members: &[&Alert]) -> Option<(CacheClass, 
     }
 }
 
-/// The badge of one alert with its class (for the colour).
-pub fn cache_badge(lang: Lang, a: &Alert) -> Option<(CacheClass, &'static str)> {
-    group_cache_badge(lang, &[a])
-}
-
 /// The cache badge in a header: small, coloured by what it says, the full line on hover.
 fn badge_ui(ui: &mut Ui, class: CacheClass, text: &str, full: &str) {
+    let p = crate::theme::pal(ui);
     let color = match class {
-        CacheClass::MostlyCache => Color32::from_rgb(120, 170, 230),
-        CacheClass::DiskBacked => severity_color(Severity::Warning),
+        CacheClass::MostlyCache => p.cache,
+        CacheClass::DiskBacked => p.warn,
     };
     ui.label(RichText::new(text).small().italics().color(color))
         .on_hover_text(full);
@@ -352,22 +336,26 @@ pub fn group_title(lang: Lang, members: &[&Alert]) -> String {
     out
 }
 
-/// One line per file of a group: `name: 256.0 MB in the last minute (...)`, taken from the
-/// alert's own detail.
-pub fn file_line(a: &Alert) -> String {
+/// One line per file of a group: `name: 256.0 MB read in the last minute (...)`. With params the
+/// sentence is the localised detail; without, the part of core's English detail after the path.
+pub fn file_line(lang: Lang, a: &Alert) -> String {
     let path = a.file.as_deref().unwrap_or("");
     let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    let rest = (!path.is_empty())
-        .then(|| {
-            let marker = format!("read {path} ");
-            a.detail
-                .find(&marker)
-                .map(|i| a.detail[i + marker.len()..].trim())
-        })
-        .flatten()
-        .unwrap_or_else(|| a.detail.lines().next().unwrap_or("").trim());
+    let rest = if a.params().is_some() {
+        alert_text::detail(lang, a)
+    } else {
+        (!path.is_empty())
+            .then(|| {
+                let marker = format!("read {path} ");
+                a.detail
+                    .find(&marker)
+                    .map(|i| a.detail[i + marker.len()..].trim().to_string())
+            })
+            .flatten()
+            .unwrap_or_else(|| a.detail.lines().next().unwrap_or("").trim().to_string())
+    };
     if name.is_empty() {
-        rest.to_string()
+        rest
     } else {
         format!("{name}: {rest}")
     }
@@ -399,15 +387,37 @@ pub fn alert_group_text(lang: Lang, members: &[&Alert], disks: &[DiskInfo]) -> S
         disk_name(lang, Some(first.disk), disks)
     ));
     for a in members {
-        s.push_str(&format!("  - {}\n", file_line(a)));
+        s.push_str(&format!("  - {}\n", file_line(lang, a)));
         if let Some(c) = cache_text(lang, a) {
             s.push_str(&format!("    {c}\n"));
         }
     }
-    for sug in group_suggestions(members) {
-        s.push_str(&format!("  {}: {sug}\n", t(lang, Text::AlertTryShort)));
+    for adv in alert_text::group_advice(lang, members) {
+        s.push_str(&format!(
+            "  {}: {}\n",
+            t(lang, Text::AlertTryShort),
+            adv.flat()
+        ));
     }
     s
+}
+
+/// The text of the badge of a finished alert: `Was Critical`.
+pub fn was_text(lang: Lang, s: Severity) -> String {
+    fill(t(lang, Text::AlertWas), &[t(lang, severity_text(s))])
+}
+
+/// `Was Critical` for an alert that is over: no solid severity fill (that is for live alerts),
+/// a neutral outline, the severity in the text.
+fn was_badge(ui: &mut Ui, lang: Lang, s: Severity) {
+    let color = crate::findings::severity_text_color(ui, s);
+    egui::Frame::new()
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(was_text(lang, s)).color(color).strong());
+        });
 }
 
 fn tag(ui: &mut Ui, lang: Lang, s: Severity) {
@@ -440,13 +450,29 @@ pub fn dismiss_hint(lang: Lang, snooze_secs: u64, count: usize) -> String {
     s
 }
 
-/// `Ignore svchost.exe`.
+/// `svchost.exe` hosts many Windows services: ignoring it silences all of them (D61).
+pub fn is_host_process(process: &str) -> bool {
+    process.eq_ignore_ascii_case("svchost.exe")
+}
+
+/// `Ignore all svchost.exe (every disk)`: the real scope of the button. For the service host
+/// it says so (`Ignore ALL services in svchost.exe (every disk)`).
 pub fn ignore_label(lang: Lang, process: &str) -> String {
-    fill(t(lang, Text::AlertIgnore), &[process])
+    let key = if is_host_process(process) {
+        Text::AlertIgnoreHost
+    } else {
+        Text::AlertIgnore
+    };
+    fill(t(lang, key), &[process])
 }
 
 pub fn ignore_hint(lang: Lang, process: &str) -> String {
-    fill(t(lang, Text::AlertIgnoreHint), &[process])
+    let mut s = fill(t(lang, Text::AlertIgnoreHint), &[process]);
+    if is_host_process(process) {
+        s.push('\n');
+        s.push_str(&fill(t(lang, Text::AlertIgnoreHostNote), &[process]));
+    }
+    s
 }
 
 /// The dismiss button of a banner or card; true when pressed. `count` is the number of alerts
@@ -463,42 +489,66 @@ fn ignore_button(ui: &mut Ui, lang: Lang, process: &str) -> bool {
         .clicked()
 }
 
+/// `Show this process on Disk 1`: it says that it sets a filter and on which disk.
+pub fn show_on_disk_label(lang: Lang, disk: u32) -> String {
+    fill(t(lang, Text::ShowOnDisk), &[&disk_title(lang, disk, "")])
+}
+
 fn show_on_disk_button(ui: &mut Ui, lang: Lang, a: &Alert) -> bool {
-    ui.button(t(lang, Text::ShowOnDisk))
+    ui.button(show_on_disk_label(lang, a.disk))
         .on_hover_text(fill(t(lang, Text::ShowOnDiskHint), &[&a.process]))
         .clicked()
+}
+
+/// True in a window narrower than the Settings sheet's full-width limit: the banner then keeps
+/// only the severity, the subject and Details (the rest is on the cards), D61.
+pub fn is_narrow(ctx: &egui::Context) -> bool {
+    ctx.screen_rect().width() < crate::settings_ui::FULL_WIDTH_BELOW
 }
 
 /// The banner. Returns what the user pressed.
 pub fn banner_ui(ui: &mut Ui, lang: Lang, b: &Banner, snooze_secs: u64) -> Vec<AlertAction> {
     let mut out = Vec::new();
+    let narrow = is_narrow(ui.ctx());
+    let a = &b.alert;
+    // With params: the localised sentences; without: core's English as it was.
+    let (title, summary) = if a.params().is_some() {
+        (alert_text::title(lang, a), alert_text::detail(lang, a))
+    } else {
+        (b.title.clone(), b.summary.clone())
+    };
+    let muted = pal(ui).muted;
     egui::Frame::new()
         .fill(severity_color(b.severity).gamma_multiply(0.22))
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 tag(ui, lang, b.severity);
-                ui.label(RichText::new(&b.title).strong());
-                ui.label(&b.summary);
-                if let Some(c) = &b.cache {
-                    badge_ui(
-                        ui,
-                        c.class,
-                        evidence_badge(lang, c),
-                        &evidence_text(lang, c),
-                    );
+                ui.label(RichText::new(title).strong());
+                if !narrow {
+                    ui.label(summary);
+                    if let Some(c) = &b.cache {
+                        badge_ui(
+                            ui,
+                            c.class,
+                            evidence_badge(lang, c),
+                            &evidence_text(lang, c),
+                        );
+                    }
                 }
                 if b.more > 0 {
-                    ui.weak(more_text(lang, b.more));
+                    ui.label(RichText::new(more_text(lang, b.more)).color(muted));
                 }
                 if ui.button(t(lang, Text::AlertDetails)).clicked() {
                     out.push(AlertAction::ShowDetails);
                 }
-                if dismiss_button(ui, lang, snooze_secs, 1) {
-                    out.push(AlertAction::Dismiss(b.key.clone()));
-                }
-                if ignore_button(ui, lang, &b.process) {
-                    out.push(AlertAction::Ignore(b.process.clone()));
+                if !narrow {
+                    if dismiss_button(ui, lang, snooze_secs, 1) {
+                        out.push(AlertAction::Dismiss(b.key.clone()));
+                    }
+                    if ignore_button(ui, lang, &b.process) {
+                        out.push(AlertAction::Ignore(b.process.clone()));
+                    }
                 }
             });
         });
@@ -510,7 +560,7 @@ pub fn alert_text(lang: Lang, a: &Alert, disks: &[DiskInfo]) -> String {
     let mut s = format!(
         "[{}] {} ({})\n",
         t(lang, severity_text(a.severity)),
-        a.title,
+        alert_text::title(lang, a),
         duration_text(lang, a)
     );
     s.push_str(&format!(
@@ -524,17 +574,27 @@ pub fn alert_text(lang: Lang, a: &Alert, disks: &[DiskInfo]) -> String {
         t(lang, Text::ColDisk),
         disk_name(lang, Some(a.disk), disks)
     ));
-    for line in a.detail.lines().filter(|l| !l.trim().is_empty()) {
+    // The localised sentences leave the path out: it is its own line (never in a redacted copy,
+    // which has no file).
+    if a.params().is_some() {
+        if let Some(f) = a.file.as_deref() {
+            s.push_str(&format!("  {}: {f}\n", t(lang, Text::ColFile)));
+        }
+    }
+    for line in alert_text::detail(lang, a)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+    {
         s.push_str(&format!("  {}\n", line.trim()));
     }
     if let Some(c) = cache_text(lang, a) {
         s.push_str(&format!("  {c}\n"));
     }
-    if let Some(sug) = &a.suggestion {
+    if let Some(adv) = alert_text::advice(lang, a) {
         s.push_str(&format!(
             "  {}: {}\n",
             t(lang, Text::AlertTryShort),
-            sug.trim()
+            adv.flat().trim()
         ));
     }
     s
@@ -685,25 +745,238 @@ fn history_end(members: &[&HistoryEntry]) -> u64 {
         .unwrap_or(0)
 }
 
+/// The text size of card bodies and of the secondary lines (D61: not tiny, not faint).
+const BODY: f32 = 14.0;
+const SECONDARY: f32 = 13.0;
+
+/// Secondary text in the readable `muted` colour.
+fn muted(color: Color32, text: impl Into<String>) -> RichText {
+    RichText::new(text.into()).size(SECONDARY).color(color)
+}
+
+/// Height of the buttons that take something back (Undo, Watch again, Show again): a target
+/// big enough to hit without care.
+pub const RECOVERY_BTN_H: f32 = 26.0;
+
+pub fn recovery_btn(ui: &mut Ui, text: &str) -> egui::Response {
+    crate::app::tall_btn(ui, text, RECOVERY_BTN_H)
+}
+
+/// Compact (one line per card) or expanded cards, and the "all at once" request (D61). In
+/// memory only. With nothing chosen a short list is shown expanded and a long one compact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CardView {
+    /// `Some(true)` = compact, `Some(false)` = expanded, `None` = not chosen yet.
+    compact: Option<bool>,
+    /// Bumped by the toggle: every card applies the new mode once.
+    epoch: u64,
+}
+
+/// More cards than this start compact when the user has not chosen.
+const AUTO_COMPACT_ABOVE: usize = 2;
+
+fn view_id() -> egui::Id {
+    egui::Id::new("alert-card-view")
+}
+
+fn load_view(ctx: &egui::Context) -> CardView {
+    ctx.data(|d| d.get_temp::<CardView>(view_id()))
+        .unwrap_or_default()
+}
+
+/// Whether a card with no state of its own starts open.
+fn open_by_default(v: CardView, cards: usize) -> bool {
+    match v.compact {
+        Some(compact) => !compact,
+        None => cards <= AUTO_COMPACT_ABOVE,
+    }
+}
+
+/// The collapsing state of a card: its own, unless the "all at once" button was pressed since
+/// it last looked.
+fn card_state(
+    ctx: &egui::Context,
+    id: egui::Id,
+    v: CardView,
+    default_open: bool,
+) -> egui::collapsing_header::CollapsingState {
+    let mut st =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, default_open);
+    let seen_id = id.with("seen-epoch");
+    let seen: u64 = ctx.data(|d| d.get_temp(seen_id)).unwrap_or(0);
+    if seen != v.epoch {
+        if let Some(compact) = v.compact {
+            st.set_open(!compact);
+            st.store(ctx);
+        }
+        ctx.data_mut(|d| d.insert_temp(seen_id, v.epoch));
+    }
+    st
+}
+
+/// A click on the header text opens or closes the card (the arrow does too).
+fn toggle_card(ui: &Ui, id: egui::Id, default_open: bool) {
+    let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        default_open,
+    );
+    st.toggle(ui);
+    st.store(ui.ctx());
+}
+
+/// What the one-line form of a card shows.
+struct Head {
+    sev: Severity,
+    subject: String,
+    tip: String,
+    disk: String,
+    key: Option<String>,
+    files: Option<usize>,
+    span: String,
+    /// A finished alert: "Was Critical" in a neutral frame instead of the live severity tag,
+    /// and why it ended in the readable text colour (D62).
+    ended: Option<String>,
+}
+
+/// The header row: severity, process, disk, key number, file count, how long, cache badge.
+/// True when the process name was clicked (it opens or closes the card).
+fn header_ui(
+    ui: &mut Ui,
+    lang: Lang,
+    h: &Head,
+    badge: Option<(CacheClass, &'static str, String)>,
+) -> bool {
+    let m = pal(ui).muted;
+    let mut clicked = false;
+    ui.horizontal_wrapped(|ui| {
+        if h.ended.is_some() {
+            was_badge(ui, lang, h.sev);
+        } else {
+            tag(ui, lang, h.sev);
+        }
+        let name = egui::Label::new(RichText::new(&h.subject).strong().size(15.0))
+            .selectable(false)
+            .sense(egui::Sense::click());
+        clicked = ui
+            .add(name)
+            .on_hover_text(&h.tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked();
+        ui.label(muted(m, &h.disk));
+        if let Some(k) = &h.key {
+            ui.label(RichText::new(k).strong().size(BODY));
+        }
+        if let Some(n) = h.files {
+            ui.label(muted(
+                m,
+                fill(t(lang, Text::AlFilesCount), &[&n.to_string()]),
+            ));
+        }
+        ui.label(muted(m, &h.span));
+        if let Some(reason) = &h.ended {
+            let body = pal(ui).body;
+            ui.label(RichText::new(reason).size(SECONDARY).color(body));
+        }
+        if let Some((class, text, full)) = badge {
+            badge_ui(ui, class, text, &full);
+        }
+    });
+    clicked
+}
+
+/// A body line of secondary information.
+fn muted_wrapped(ui: &mut Ui, text: String) {
+    let m = pal(ui).muted;
+    ui.add(egui::Label::new(muted(m, text)).wrap());
+}
+
+/// What an alert says, once: the kind, the sentences with the numbers, who and where, the file.
+fn alert_body_ui(ui: &mut Ui, lang: Lang, a: &Alert, disks: &[DiskInfo]) {
+    if let Some(k) = alert_text::kind_line(lang, a) {
+        ui.label(RichText::new(k).strong().size(BODY));
+    }
+    let body = pal(ui).body;
+    ui.add(
+        egui::Label::new(
+            RichText::new(alert_text::detail(lang, a))
+                .size(BODY)
+                .color(body),
+        )
+        .wrap(),
+    );
+    muted_wrapped(
+        ui,
+        format!("PID {}  ·  {}", a.pid, disk_name(lang, Some(a.disk), disks)),
+    );
+    if a.params().is_some() {
+        if let Some(f) = a.file.as_deref() {
+            muted_wrapped(ui, format!("{}: {f}", t(lang, Text::ColFile)));
+        }
+    }
+    if let Some(c) = cache_text(lang, a) {
+        cache_ui(ui, &c);
+    }
+}
+
+/// "What you can try": the sentence in normal text, a command (if any) in monospace.
+fn advice_ui(ui: &mut Ui, lang: Lang, advice: &[Advice]) {
+    if advice.is_empty() {
+        return;
+    }
+    let m = pal(ui).muted;
+    ui.add_space(6.0);
+    ui.label(muted(m, t(lang, Text::AlertTry)));
+    let body = pal(ui).body;
+    for adv in advice {
+        ui.add(egui::Label::new(RichText::new(&adv.text).size(BODY).color(body)).wrap());
+        if let Some(cmd) = &adv.command {
+            egui::Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .corner_radius(4)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(cmd).monospace()).wrap());
+                });
+        }
+    }
+}
+
+/// True while a hidden (dismissed) alert is still snoozed: "Show again" can bring it back.
+pub fn still_snoozed(e: &HistoryEntry, snooze_secs: u64, now_ms: u64) -> bool {
+    e.reason == Some(EndReason::Dismissed)
+        && e.ended_ms
+            .is_some_and(|t| now_ms < t.saturating_add(snooze_secs.saturating_mul(1000)))
+}
+
 /// "Ended alerts, this session": the finished ones, most recent first, folded by default to
 /// their header, with why each ended. In memory only; `log_path` is where the alert log on
-/// disk is while logging is on (`None` = nothing is written). Returns true when the clear
-/// button was pressed.
+/// disk is while logging is on (`None` = nothing is written). A hidden alert that is still
+/// snoozed has "Show again". Returns true when the clear button was pressed.
 pub fn history_section_ui(
     ui: &mut Ui,
     lang: Lang,
     ended: &[&HistoryEntry],
     disks: &[DiskInfo],
     log_path: Option<&str>,
+    snooze_secs: u64,
+    out: &mut Vec<AlertAction>,
 ) -> bool {
     if ended.is_empty() {
         return false;
     }
+    let m = pal(ui).muted;
+    let now = crate::clock::now_ms();
     let mut clear = false;
     let cards = group_history(ended);
     ui.horizontal(|ui| {
         ui.heading(t(lang, Text::AlertsEarlier));
-        ui.label(RichText::new(cards.len().to_string()).weak().heading());
+        ui.label(
+            RichText::new(cards.len().to_string())
+                .color(pal(ui).muted)
+                .heading(),
+        );
         if ui
             .small_button(t(lang, Text::ClearHistory))
             .on_hover_text(t(lang, Text::ClearHistoryHint))
@@ -712,15 +985,8 @@ pub fn history_section_ui(
             clear = true;
         }
     });
-    ui.add(
-        egui::Label::new(
-            RichText::new(t(lang, Text::AlertsMemoryHint))
-                .weak()
-                .small(),
-        )
-        .wrap(),
-    );
-    ui.add(egui::Label::new(RichText::new(log_line(lang, log_path)).weak().small()).wrap());
+    ui.add(egui::Label::new(muted(m, t(lang, Text::AlertsMemoryHint))).wrap());
+    ui.add(egui::Label::new(muted(m, log_line(lang, log_path))).wrap());
     ui.add_space(4.0);
     for (i, members) in cards.iter().enumerate() {
         let e = members[0];
@@ -728,60 +994,75 @@ pub fn history_section_ui(
         let refs: Vec<&Alert> = alerts.iter().collect();
         let grouped = members.len() > 1;
         let peak = card_severity(&refs);
-        let title = if grouped {
+        let tip = if grouped {
             group_title(lang, &refs)
         } else {
-            e.alert.title.clone()
+            alert_text::title(lang, &e.alert)
         };
+        let head = Head {
+            sev: peak,
+            subject: who(&e.alert),
+            tip,
+            disk: disk_title(lang, e.alert.disk, ""),
+            key: alert_text::group_key_number(&refs),
+            files: grouped.then_some(members.len()),
+            span: format!(
+                "{} → {}",
+                local_time(history_start(members)),
+                local_time(history_end(members)),
+            ),
+            ended: Some(reason_text(lang, members)),
+        };
+        let badge = group_cache_badge(lang, &refs).map(|(class, text)| {
+            let full: Vec<String> = refs.iter().filter_map(|a| cache_text(lang, a)).collect();
+            (class, text, full.join("\n"))
+        });
+        let again: Vec<String> = members
+            .iter()
+            .filter(|x| still_snoozed(x, snooze_secs, now))
+            .map(|x| x.alert.key.clone())
+            .collect();
         ui.push_id(("earlier", i, &e.alert.key, e.started_ms), |ui| {
-            card(ui, peak, |ui| {
+            card_neutral(ui, |ui| {
                 let id = ui.make_persistent_id("open");
+                let mut clicked = false;
                 egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     id,
                     false,
                 )
-                .show_header(ui, |ui| {
-                    tag(ui, lang, peak);
-                    ui.label(RichText::new(&title).strong());
-                    ui.weak(format!(
-                        "{} → {}  ·  {}",
-                        local_time(history_start(members)),
-                        local_time(history_end(members)),
-                        reason_text(lang, members)
-                    ));
-                    if let Some((class, text)) = group_cache_badge(lang, &refs) {
-                        let full: Vec<String> =
-                            refs.iter().filter_map(|a| cache_text(lang, a)).collect();
-                        badge_ui(ui, class, text, &full.join("\n"));
-                    }
-                })
+                .show_header(ui, |ui| clicked = header_ui(ui, lang, &head, badge))
                 .body(|ui| {
-                    let a = &e.alert;
-                    field(
-                        ui,
-                        t(lang, Text::ColProcess),
-                        RichText::new(format!("{}  ·  PID {}", who(a), a.pid)).strong(),
-                    );
-                    field(
-                        ui,
-                        t(lang, Text::ColDisk),
-                        disk_name(lang, Some(a.disk), disks),
-                    );
-                    ui.add_space(4.0);
                     if grouped {
+                        muted_wrapped(
+                            ui,
+                            format!(
+                                "PID {}  ·  {}",
+                                e.alert.pid,
+                                disk_name(lang, Some(e.alert.disk), disks)
+                            ),
+                        );
                         files_ui(ui, lang, &refs);
                     } else {
-                        ui.add(egui::Label::new(RichText::new(&a.detail).size(14.0)).wrap());
-                        if let Some(c) = cache_text(lang, a) {
-                            cache_ui(ui, &c);
-                        }
+                        alert_body_ui(ui, lang, &e.alert, disks);
                     }
                     ui.add_space(6.0);
-                    if ui.button(t(lang, Text::AlertCopy)).clicked() {
-                        ui.ctx().copy_text(history_group_text(lang, members, disks));
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(t(lang, Text::AlertCopy)).clicked() {
+                            ui.ctx().copy_text(history_group_text(lang, members, disks));
+                        }
+                        if !again.is_empty()
+                            && recovery_btn(ui, t(lang, Text::AlShowAgain))
+                                .on_hover_text(t(lang, Text::AlShowAgainHint))
+                                .clicked()
+                        {
+                            out.extend(again.iter().cloned().map(AlertAction::Undismiss));
+                        }
+                    });
                 });
+                if clicked {
+                    toggle_card(ui, id, false);
+                }
             });
         });
     }
@@ -813,17 +1094,22 @@ pub fn ignored_section_ui(ui: &mut Ui, lang: Lang, ignored: &[String], out: &mut
     if ignored.is_empty() {
         return;
     }
+    let m = pal(ui).muted;
     ui.horizontal(|ui| {
         ui.heading(t(lang, Text::IgnoredSection));
-        ui.label(RichText::new(ignored.len().to_string()).weak().heading());
+        ui.label(
+            RichText::new(ignored.len().to_string())
+                .color(pal(ui).muted)
+                .heading(),
+        );
     });
-    ui.label(RichText::new(t(lang, Text::IgnoredHint)).weak());
+    ui.add(egui::Label::new(muted(m, t(lang, Text::IgnoredHint))).wrap());
     ui.add_space(4.0);
     for image in ignored {
         ui.push_id(("ignored", image), |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(image).strong());
-                if ui.small_button(t(lang, Text::Unignore)).clicked() {
+                if recovery_btn(ui, t(lang, Text::Unignore)).clicked() {
                     out.push(AlertAction::Unignore(image.clone()));
                 }
             });
@@ -835,9 +1121,23 @@ pub fn ignored_section_ui(ui: &mut Ui, lang: Lang, ignored: &[String], out: &mut
 /// The frame every alert and finding is drawn in: a card with a severity-coloured edge.
 pub fn card(ui: &mut Ui, sev: Severity, add: impl FnOnce(&mut Ui)) {
     let accent = severity_color(sev);
+    card_with(
+        ui,
+        egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.7)),
+        add,
+    );
+}
+
+/// The card of a finished alert: a neutral border, so it cannot be mistaken for a live one.
+fn card_neutral(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    card_with(ui, stroke, add);
+}
+
+fn card_with(ui: &mut Ui, stroke: egui::Stroke, add: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(ui.visuals().faint_bg_color)
-        .stroke(egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.7)))
+        .stroke(stroke)
         .corner_radius(6)
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -847,86 +1147,92 @@ pub fn card(ui: &mut Ui, sev: Severity, add: impl FnOnce(&mut Ui)) {
     ui.add_space(6.0);
 }
 
-/// A `label: value` row in a card body.
-fn field(ui: &mut Ui, label: &str, value: impl Into<egui::WidgetText>) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("{label}:")).weak());
-        ui.label(value);
-    });
-}
-
 /// The small cache-flag line of a card.
 fn cache_ui(ui: &mut Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).weak().small()).wrap());
+    let m = pal(ui).muted;
+    ui.add(egui::Label::new(muted(m, text)).wrap());
 }
 
-/// The files of a grouped card, one line each.
+/// The files of a grouped card, one line each (the full path on hover).
 fn files_ui(ui: &mut Ui, lang: Lang, members: &[&Alert]) {
     for a in members {
-        ui.add(egui::Label::new(RichText::new(format!("•  {}", file_line(a))).size(14.0)).wrap());
+        let line = egui::Label::new(
+            RichText::new(format!("•  {}", file_line(lang, a)))
+                .size(BODY)
+                .color(pal(ui).body),
+        )
+        .wrap();
+        let r = ui.add(line);
+        if a.params().is_some() {
+            if let Some(f) = a.file.as_deref() {
+                r.on_hover_text(f);
+            }
+        }
         if let Some(c) = cache_text(lang, a) {
             cache_ui(ui, &c);
         }
     }
 }
 
-/// One card for several `repeated_read` alerts of one process. Dismiss applies to every alert
-/// in it, Ignore to the process.
-fn group_card_ui(
+/// One card for one alert or for several `repeated_read` alerts of one process. Its header is the
+/// compact form; the body opens with the card. Dismiss applies to every alert in it, Ignore to
+/// the process, "Show this process on Disk N" sets a filter there.
+fn alert_card_ui(
     ui: &mut Ui,
     lang: Lang,
     members: &[&Alert],
     disks: &[DiskInfo],
     snooze_secs: u64,
+    view: (CardView, bool),
     out: &mut Vec<AlertAction>,
 ) {
+    let (view, default_open) = view;
     let first = members[0];
-    ui.push_id(("alert-group", &first.key), |ui| {
-        card(ui, card_severity(members), |ui| {
+    let grouped = members.len() > 1;
+    let sev = card_severity(members);
+    let head = Head {
+        sev,
+        subject: who(first),
+        tip: if grouped {
+            group_title(lang, members)
+        } else {
+            alert_text::title(lang, first)
+        },
+        disk: disk_title(lang, first.disk, ""),
+        key: alert_text::group_key_number(members),
+        files: grouped.then_some(members.len()),
+        span: group_duration_text(lang, members),
+        ended: None,
+    };
+    let badge = group_cache_badge(lang, members).map(|(class, text)| {
+        let full: Vec<String> = members.iter().filter_map(|a| cache_text(lang, a)).collect();
+        (class, text, full.join("\n"))
+    });
+    ui.push_id(("alert", &first.key), |ui| {
+        card(ui, sev, |ui| {
             let id = ui.make_persistent_id("open");
-            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
-                .show_header(ui, |ui| {
-                    tag(ui, lang, card_severity(members));
-                    ui.label(
-                        RichText::new(group_title(lang, members))
-                            .strong()
-                            .size(15.0),
-                    );
-                    ui.weak(group_duration_text(lang, members));
-                    if let Some((class, text)) = group_cache_badge(lang, members) {
-                        let full: Vec<String> =
-                            members.iter().filter_map(|a| cache_text(lang, a)).collect();
-                        badge_ui(ui, class, text, &full.join("\n"));
-                    }
-                })
+            let mut clicked = false;
+            card_state(ui.ctx(), id, view, default_open)
+                .show_header(ui, |ui| clicked = header_ui(ui, lang, &head, badge))
                 .body(|ui| {
-                    field(
-                        ui,
-                        t(lang, Text::ColProcess),
-                        RichText::new(format!("{}  ·  PID {}", who(first), first.pid)).strong(),
-                    );
-                    field(
-                        ui,
-                        t(lang, Text::ColDisk),
-                        disk_name(lang, Some(first.disk), disks),
-                    );
-                    ui.add_space(4.0);
-                    files_ui(ui, lang, members);
-                    let advice = group_suggestions(members);
-                    if !advice.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(t(lang, Text::AlertTry)).weak().small());
-                        for sug in advice {
-                            egui::Frame::new()
-                                .fill(ui.visuals().extreme_bg_color)
-                                .corner_radius(4)
-                                .inner_margin(egui::Margin::same(6))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.add(egui::Label::new(RichText::new(sug).monospace()).wrap());
-                                });
+                    if grouped {
+                        if let Some(k) = alert_text::kind_line(lang, first) {
+                            ui.label(RichText::new(k).strong().size(BODY));
                         }
+                        muted_wrapped(
+                            ui,
+                            format!(
+                                "PID {}  ·  {}",
+                                first.pid,
+                                disk_name(lang, Some(first.disk), disks)
+                            ),
+                        );
+                        ui.add_space(2.0);
+                        files_ui(ui, lang, members);
+                    } else {
+                        alert_body_ui(ui, lang, first, disks);
                     }
+                    advice_ui(ui, lang, &alert_text::group_advice(lang, members));
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(t(lang, Text::AlertCopy)).clicked() {
@@ -946,12 +1252,16 @@ fn group_card_ui(
                         }
                     });
                 });
+            if clicked {
+                toggle_card(ui, id, default_open);
+            }
         });
     });
 }
 
-/// The "Alerts" section of the Findings pane: one collapsible card per alert, no height limit
-/// (the pane scrolls). Draws nothing when `alerts` is empty.
+/// The "Alerts" section of the Findings pane: one collapsible card per alert, compact or
+/// expanded (the button switches all of them at once), no height limit (the pane scrolls).
+/// Draws nothing when `alerts` is empty.
 pub fn alerts_section_ui(
     ui: &mut Ui,
     lang: Lang,
@@ -964,84 +1274,44 @@ pub fn alerts_section_ui(
         return;
     }
     let cards = group_alerts(alerts);
-    ui.horizontal(|ui| {
+    let mut view = load_view(ui.ctx());
+    let default_open = open_by_default(view, cards.len());
+    ui.horizontal_wrapped(|ui| {
         ui.heading(t(lang, Text::AlertsSection));
-        ui.label(RichText::new(cards.len().to_string()).weak().heading());
+        ui.label(
+            RichText::new(cards.len().to_string())
+                .color(pal(ui).muted)
+                .heading(),
+        );
+        // the button offers the other state: "Compact" while the cards open, else "Expand all"
+        let label = if default_open {
+            Text::AlCompact
+        } else {
+            Text::AlExpandAll
+        };
+        if recovery_btn(ui, t(lang, label))
+            .on_hover_text(t(lang, Text::AlViewHint))
+            .clicked()
+        {
+            view = CardView {
+                compact: Some(default_open),
+                epoch: view.epoch.wrapping_add(1),
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(view_id(), view));
+        }
     });
     ui.add_space(4.0);
+    let default_open = open_by_default(view, cards.len());
     for members in &cards {
-        if members.len() > 1 {
-            group_card_ui(ui, lang, members, disks, snooze_secs, out);
-            continue;
-        }
-        let a = members[0];
-        ui.push_id(("alert", &a.key), |ui| {
-            card(ui, a.severity, |ui| {
-                let id = ui.make_persistent_id("open");
-                egui::collapsing_header::CollapsingState::load_with_default_open(
-                    ui.ctx(),
-                    id,
-                    true,
-                )
-                .show_header(ui, |ui| {
-                    tag(ui, lang, a.severity);
-                    ui.label(RichText::new(&a.title).strong().size(15.0));
-                    ui.weak(duration_text(lang, a));
-                    if let (Some((class, text)), Some(full)) =
-                        (cache_badge(lang, a), cache_text(lang, a))
-                    {
-                        badge_ui(ui, class, text, &full);
-                    }
-                })
-                .body(|ui| {
-                    field(
-                        ui,
-                        t(lang, Text::ColProcess),
-                        RichText::new(format!("{}  ·  PID {}", who(a), a.pid)).strong(),
-                    );
-                    field(
-                        ui,
-                        t(lang, Text::ColDisk),
-                        disk_name(lang, Some(a.disk), disks),
-                    );
-                    ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(&a.detail).size(14.0)).wrap());
-                    if let Some(c) = cache_text(lang, a) {
-                        cache_ui(ui, &c);
-                    }
-                    if let Some(s) = &a.suggestion {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(t(lang, Text::AlertTry)).weak().small());
-                        egui::Frame::new()
-                            .fill(ui.visuals().extreme_bg_color)
-                            .corner_radius(4)
-                            .inner_margin(egui::Margin::same(6))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.add(egui::Label::new(RichText::new(s).monospace()).wrap());
-                            });
-                    }
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(t(lang, Text::AlertCopy)).clicked() {
-                            ui.ctx().copy_text(alert_text(lang, a, disks));
-                        }
-                        if show_on_disk_button(ui, lang, a) {
-                            out.push(AlertAction::ShowOnDisk {
-                                disk: a.disk,
-                                process: a.process.clone(),
-                            });
-                        }
-                        if dismiss_button(ui, lang, snooze_secs, 1) {
-                            out.push(AlertAction::Dismiss(a.key.clone()));
-                        }
-                        if ignore_button(ui, lang, &a.process) {
-                            out.push(AlertAction::Ignore(a.process.clone()));
-                        }
-                    });
-                });
-            });
-        });
+        alert_card_ui(
+            ui,
+            lang,
+            members,
+            disks,
+            snooze_secs,
+            (view, default_open),
+            out,
+        );
     }
     ui.add_space(8.0);
 }
@@ -1344,7 +1614,7 @@ mod tests {
             [AlertAction::Dismiss("key-a".to_string())]
         );
         assert_eq!(
-            click_nth("Ignore proc-a.exe", 0, draw),
+            click_nth("Ignore all proc-a.exe (every disk)", 0, draw),
             [AlertAction::Ignore("proc-a.exe".to_string())]
         );
         assert_eq!(click_nth("Details", 0, draw), [AlertAction::ShowDetails]);
@@ -1366,7 +1636,7 @@ mod tests {
             [AlertAction::Dismiss("key-b".to_string())]
         );
         assert_eq!(
-            click_nth("Ignore proc-b.exe", 0, draw),
+            click_nth("Ignore all proc-b.exe (every disk)", 0, draw),
             [AlertAction::Ignore("proc-b.exe".to_string())]
         );
         assert_eq!(
@@ -1374,7 +1644,7 @@ mod tests {
             [AlertAction::Dismiss("key-a".to_string())]
         );
         assert_eq!(
-            click_nth("Ignore proc-a.exe", 0, draw),
+            click_nth("Ignore all proc-a.exe (every disk)", 0, draw),
             [AlertAction::Ignore("proc-a.exe".to_string())]
         );
     }
@@ -1533,11 +1803,14 @@ mod tests {
                 "{s}"
             );
         }
-        assert_eq!(file_line(&v[0]), "a.dat: 256.0 MB in the last minute.");
+        assert_eq!(
+            file_line(Lang::En, &v[0]),
+            "a.dat: 256.0 MB in the last minute."
+        );
         let mut odd = v[0].clone();
         odd.file = None;
         odd.detail = "free text\nmore".to_string();
-        assert_eq!(file_line(&odd), "free text");
+        assert_eq!(file_line(Lang::En, &odd), "free text");
     }
 
     #[test]
@@ -1621,9 +1894,15 @@ mod tests {
         a.suggestion = Some("one".into());
         b.suggestion = Some(" two ".into());
         c.suggestion = Some("one".into());
-        assert_eq!(group_suggestions(&[&a, &b, &c]), ["one", "two"]);
+        let flat = |m: &[&Alert]| -> Vec<String> {
+            alert_text::group_advice(Lang::En, m)
+                .iter()
+                .map(Advice::flat)
+                .collect()
+        };
+        assert_eq!(flat(&[&a, &b, &c]), ["one", "two"]);
         c.suggestion = None;
-        assert_eq!(group_suggestions(&[&c]), Vec::<&str>::new());
+        assert!(flat(&[&c]).is_empty());
     }
 
     #[test]
@@ -1644,7 +1923,7 @@ mod tests {
         assert!(dismissed.contains(&AlertAction::Dismiss(v[0].key.clone())));
         assert!(dismissed.contains(&AlertAction::Dismiss(v[1].key.clone())));
         assert_eq!(
-            click_nth("Ignore p.exe", 0, draw),
+            click_nth("Ignore all p.exe (every disk)", 0, draw),
             [AlertAction::Ignore("p.exe".to_string())]
         );
     }
@@ -1733,7 +2012,7 @@ mod tests {
             out
         };
         assert_eq!(
-            click_nth("Show on disk", 0, draw),
+            click_nth("Show this process on Disk 3", 0, draw),
             [AlertAction::ShowOnDisk {
                 disk: 3,
                 process: "x.exe".into()
@@ -1752,7 +2031,7 @@ mod tests {
             out
         };
         assert_eq!(
-            click_nth("Show on disk", 0, draw),
+            click_nth(&show_on_disk_label(Lang::En, g[0].disk), 0, draw),
             [AlertAction::ShowOnDisk {
                 disk: g[0].disk,
                 process: "p.exe".into()
@@ -1769,7 +2048,15 @@ mod tests {
         assert!(!h.contains("covers"), "{h}");
         let g = dismiss_hint(Lang::En, 900, 4);
         assert!(g.contains("15 min") && g.contains("covers 4 alerts"), "{g}");
-        assert_eq!(ignore_label(Lang::En, "svchost.exe"), "Ignore svchost.exe");
+        // the label says the real scope: every disk, and for the service host every service
+        assert_eq!(
+            ignore_label(Lang::En, "svchost.exe"),
+            "Ignore ALL services in svchost.exe (every disk)"
+        );
+        assert_eq!(
+            ignore_label(Lang::En, "chrome.exe"),
+            "Ignore all chrome.exe (every disk)"
+        );
         let i = ignore_hint(Lang::En, "svchost.exe");
         assert!(
             i.contains("svchost.exe")
@@ -1778,7 +2065,10 @@ mod tests {
             "{i}"
         );
         // a name with braces is never treated as a placeholder
-        assert_eq!(ignore_label(Lang::En, "a{}b.exe"), "Ignore a{}b.exe");
+        assert_eq!(
+            ignore_label(Lang::En, "a{}b.exe"),
+            "Ignore all a{}b.exe (every disk)"
+        );
         for lang in Lang::ALL {
             assert!(dismiss_label(lang, 3600).contains(&duration_words(lang, 3600)));
             assert!(dismiss_hint(lang, 3600, 2).contains(&duration_words(lang, 3600)));
@@ -1860,7 +2150,7 @@ mod tests {
         assert_eq!(group_cache_badge(Lang::En, &[&none]), None);
         assert_eq!(group_cache_badge(Lang::En, &[]), None);
         assert_eq!(
-            cache_badge(Lang::En, &m).map(|b| b.0),
+            group_cache_badge(Lang::En, &[&m]).map(|b| b.0),
             Some(CacheClass::MostlyCache)
         );
     }
@@ -1950,7 +2240,15 @@ mod tests {
                     },
                     |c| {
                         egui::CentralPanel::default().show(c, |ui| {
-                            history_section_ui(ui, Lang::En, &[&e], &[], log);
+                            history_section_ui(
+                                ui,
+                                Lang::En,
+                                &[&e],
+                                &[],
+                                log,
+                                3600,
+                                &mut Vec::new(),
+                            );
                         });
                     },
                 ));
@@ -1980,7 +2278,7 @@ mod tests {
         let draw = |c: &egui::Context| {
             let mut cleared = false;
             egui::CentralPanel::default().show(c, |ui| {
-                cleared = history_section_ui(ui, Lang::En, &[&e], &[], None);
+                cleared = history_section_ui(ui, Lang::En, &[&e], &[], None, 3600, &mut Vec::new());
             });
             if cleared {
                 vec![AlertAction::ShowDetails]
@@ -2019,6 +2317,105 @@ mod tests {
         assert!(off.visible.is_empty() && !off.flash);
         // flash option off
         assert!(!alert_view(true, false, &active, &new).flash);
+    }
+
+    fn localised_group() -> Vec<Alert> {
+        let mut a = crate::alert_text::tests::repeated(true, None);
+        a.key = "k-a".into();
+        a.file = Some(r"C:\d\a.bin".into());
+        let mut b = a.clone();
+        b.key = "k-b".into();
+        b.file = Some(r"C:\d\b.bin".into());
+        vec![a, b]
+    }
+
+    #[test]
+    fn grouped_cards_and_their_copies_are_localised() {
+        let v = localised_group();
+        let refs: Vec<&Alert> = v.iter().collect();
+        for lang in Lang::ALL {
+            let line = file_line(lang, &v[0]);
+            assert!(line.starts_with("a.bin: "), "{lang:?} {line}");
+            assert!(line.contains("512.0 MB"), "{lang:?} {line}");
+            assert!(
+                !line.contains("camsvc"),
+                "no process name in a file line: {line}"
+            );
+            let text = alert_group_text(lang, &refs, &[]);
+            assert!(text.contains(&group_title(lang, &refs)), "{lang:?}");
+            assert!(text.contains(&line), "{lang:?}");
+            assert!(
+                lang == Lang::En || !text.contains("keeps re-reading"),
+                "{lang:?}: English left in {text}"
+            );
+            // one card, so the advice is not repeated per file
+            assert!(alert_text::group_advice(lang, &refs).len() <= 1, "{lang:?}");
+        }
+        // the English file line is the sentence of core's detail without the process name
+        assert_eq!(
+            file_line(Lang::En, &v[0]),
+            "a.bin: 512.0 MB read in the last 2 minutes (about 24 times the file size of 21.0 MB)."
+        );
+    }
+
+    #[test]
+    fn single_alert_and_history_copies_are_localised_and_keep_the_path_on_its_own_line() {
+        let a = crate::alert_text::tests::repeated(true, None);
+        for lang in Lang::ALL {
+            let s = alert_text(lang, &a, &[]);
+            assert!(s.contains(&alert_text::title(lang, &a)), "{lang:?}");
+            assert!(s.contains(&alert_text::detail(lang, &a)), "{lang:?}");
+            // the sentence has no path any more: it has a line of its own
+            assert!(
+                s.contains(&format!(
+                    "{}: {}",
+                    t(lang, Text::ColFile),
+                    crate::alert_text::tests::PATH
+                )),
+                "{lang:?}: {s}"
+            );
+            let e = HistoryEntry {
+                alert: a.clone(),
+                peak: Severity::Critical,
+                started_ms: 0,
+                ended_ms: Some(60_000),
+                reason: Some(EndReason::Cleared),
+                pending: None,
+            };
+            let h = history_text(lang, &e, &[]);
+            assert!(h.contains(&alert_text::detail(lang, &a)), "{lang:?}");
+            assert!(h.contains(t(lang, Text::EndCleared)), "{lang:?}");
+        }
+        // a redacted alert has no file: no File line and no path
+        let red = crate::alert_ux::redacted_alerts(std::slice::from_ref(&a));
+        for lang in Lang::ALL {
+            let s = alert_text(lang, &red[0], &[]);
+            assert!(
+                !s.contains("warp-svc") && !s.contains("Program Files"),
+                "{lang:?}"
+            );
+            assert!(
+                !s.contains(t(lang, Text::AlertTryShort)),
+                "no advice when redacted"
+            );
+        }
+    }
+
+    #[test]
+    fn ignore_says_every_disk_and_the_service_host_says_every_service() {
+        for lang in Lang::ALL {
+            let plain = ignore_label(lang, "chrome.exe");
+            let host = ignore_label(lang, "SvcHost.exe");
+            assert!(plain.contains("chrome.exe") && !plain.contains('{'));
+            assert_ne!(
+                plain.replace("chrome.exe", "X"),
+                host.replace("SvcHost.exe", "X")
+            );
+            let hint = ignore_hint(lang, "svchost.exe");
+            assert!(hint.contains(&fill(t(lang, Text::AlertIgnoreHostNote), &["svchost.exe"])));
+            assert!(!ignore_hint(lang, "chrome.exe")
+                .contains(&fill(t(lang, Text::AlertIgnoreHostNote), &["chrome.exe"])));
+        }
     }
 }
 

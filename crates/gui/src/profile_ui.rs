@@ -1,6 +1,7 @@
 //! The threshold profile in the window: which profile is in force (the user's choice resolved
-//! against the detected disk types), the small selector of the top bar and its texts. Chosen at
-//! start-up (`--profile`, default Auto), never remembered, nothing written to disk.
+//! against the detected disk types), its texts and the `?` explanation (the choice itself is a
+//! list in the Settings sheet). Chosen at start-up (`--profile`, default Auto); remembered only
+//! when the user turns on "Remember settings" (D59), otherwise nothing is written to disk.
 
 use crate::i18n::{disk_title, t, Lang, Text};
 use crate::states::fill;
@@ -9,9 +10,6 @@ use diskwatch_core::report::Thresholds;
 use eframe::egui::{self, Ui};
 
 const MIB: f64 = 1024.0 * 1024.0;
-
-/// Width of the closed selector: wide enough for `Auto (Standard)`, narrow for the crowded bar.
-const SELECTOR_WIDTH: f32 = 150.0;
 
 /// The choice, the detection result and the profile the watchdog was last given.
 pub struct ProfileState {
@@ -66,6 +64,11 @@ impl ProfileState {
                     .collect()
             }),
         }
+    }
+
+    /// What Auto picks from the detection result (whatever the current choice is).
+    pub fn auto_resolved(&self) -> Profile {
+        ProfileChoice::Auto.resolve(&self.detected)
     }
 
     /// The profile in force.
@@ -206,46 +209,9 @@ pub fn numbers_text(lang: Lang, p: Profile) -> String {
     s
 }
 
-/// The tooltip of the selector.
-pub fn tooltip_text(lang: Lang) -> String {
-    let mut s = t(lang, Text::ProfileTipAuto).to_string();
-    for p in Profile::ALL {
-        s.push('\n');
-        s.push_str(&numbers_text(lang, p));
-    }
-    s
-}
-
 /// The profile line of the Findings pane: `Threshold profile: Auto (NVMe)`.
 pub fn findings_line(lang: Lang, c: ProfileChoice, resolved: Profile) -> String {
     t(lang, Text::FindingsProfile).replacen("{}", &selected_text(lang, c, resolved), 1)
-}
-
-/// `Profile [Auto (NVMe) v]`, narrow. Returns true when the user picked another choice.
-pub fn selector_ui(ui: &mut Ui, lang: Lang, state: &mut ProfileState) -> bool {
-    let before = state.choice;
-    let shown = selected_text(lang, state.choice, state.resolved());
-    ui.label(t(lang, Text::ProfileLabel));
-    egui::ComboBox::from_id_salt("profile")
-        .selected_text(shown)
-        .width(SELECTOR_WIDTH)
-        .show_ui(ui, |ui| {
-            for c in [
-                ProfileChoice::Auto,
-                ProfileChoice::Fixed(Profile::Standard),
-                ProfileChoice::Fixed(Profile::Nvme),
-            ] {
-                ui.selectable_value(&mut state.choice, c, choice_name(lang, c));
-            }
-        })
-        .response
-        .on_hover_text(tooltip_text(lang));
-    info_button(
-        ui,
-        lang,
-        &explanation(lang, state.choice, &state.detection()),
-    );
-    state.choice != before
 }
 
 /// A small `?` that is always reachable (click, not only hover) and opens the explanation of
@@ -395,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_lists_the_real_numbers_of_every_profile() {
+    fn the_numbers_of_every_profile_are_real_and_translated() {
         assert_eq!(
             numbers_text(Lang::En, Profile::Standard),
             "Standard: queue 4/16, latency 50/200 ms, sustained 2/20 MB/s (warning/critical)"
@@ -404,9 +370,6 @@ mod tests {
             numbers_text(Lang::En, Profile::Nvme),
             "NVMe: queue 8/32, latency 30/100 ms, sustained 20/100 MB/s (warning/critical)"
         );
-        let tip = tooltip_text(Lang::En);
-        assert!(tip.contains("every detected disk"));
-        assert!(tip.contains("queue 4/16") && tip.contains("queue 8/32"));
         for lang in Lang::ALL {
             let n = numbers_text(lang, Profile::Nvme);
             assert!(!n.contains("{}"), "{lang:?}: {n}");
@@ -438,7 +401,7 @@ mod tests {
             "the detected disks are listed: {e}"
         );
         assert!(e.contains("Auto picked NVMe because every disk above is NVMe"));
-        assert!(e.contains("nothing is saved") && e.contains("queue 8/32"));
+        assert!(e.contains("Remember settings") && e.contains("queue 8/32"));
     }
 
     #[test]
@@ -516,95 +479,6 @@ mod tests {
         assert_eq!(
             findings_line(Lang::En, STD, Profile::Standard),
             "Threshold profile: Standard"
-        );
-    }
-
-    /// Every text one headless frame of the selector draws.
-    fn drawn(lang: Lang, s: &mut ProfileState) -> Vec<String> {
-        use eframe::egui::{Pos2, RawInput, Rect, Shape, Vec2};
-        fn walk(s: &Shape, v: &mut Vec<String>) {
-            match s {
-                Shape::Text(t) => v.push(t.galley.text().to_string()),
-                Shape::Vec(inner) => inner.iter().for_each(|x| walk(x, v)),
-                _ => {}
-            }
-        }
-        let ctx = egui::Context::default();
-        let mut out = None;
-        for i in 0..4 {
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
-                time: Some(0.1 * f64::from(i + 1)),
-                ..Default::default()
-            };
-            out = Some(ctx.run(input, |c| {
-                egui::CentralPanel::default().show(c, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        selector_ui(ui, lang, s);
-                    });
-                });
-            }));
-        }
-        let mut v = Vec::new();
-        out.expect("frames ran")
-            .shapes
-            .iter()
-            .for_each(|c| walk(&c.shape, &mut v));
-        v
-    }
-
-    #[test]
-    fn the_selector_draws_its_label_and_the_resolved_choice() {
-        let mut s = ProfileState::new(ProfileChoice::Auto, false);
-        s.refresh(&[0], &all_nvme);
-        let v = drawn(Lang::En, &mut s);
-        assert!(v.iter().any(|x| x == "Alert thresholds"), "{v:?}");
-        assert!(v.iter().any(|x| x == "Auto (NVMe)"), "{v:?}");
-        s.choice = STD;
-        let v = drawn(Lang::En, &mut s);
-        assert!(v.iter().any(|x| x == "Standard"), "{v:?}");
-        let v = drawn(Lang::Vi, &mut s);
-        assert!(
-            v.iter().any(|x| x == "Ngưỡng cảnh báo") && v.iter().any(|x| x == "Chuẩn"),
-            "{v:?}"
-        );
-    }
-
-    #[test]
-    fn the_longest_label_fits_the_closed_selector() {
-        use eframe::egui::{FontId, Pos2, RawInput, Rect, Vec2};
-        let ctx = egui::Context::default();
-        let _ = ctx.run(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
-                ..Default::default()
-            },
-            |c| {
-                let widest = |lang: Lang| {
-                    [
-                        selected_text(lang, ProfileChoice::Auto, Profile::Standard),
-                        selected_text(lang, ProfileChoice::Auto, Profile::Nvme),
-                    ]
-                    .iter()
-                    .map(|s| {
-                        c.fonts(|f| {
-                            f.layout_no_wrap(
-                                s.clone(),
-                                FontId::proportional(14.0),
-                                egui::Color32::WHITE,
-                            )
-                            .size()
-                            .x
-                        })
-                    })
-                    .fold(0.0_f32, f32::max)
-                };
-                // Room taken by the drop-down arrow and the padding.
-                for lang in [Lang::En, Lang::Vi] {
-                    let w = widest(lang);
-                    assert!(w + 28.0 <= SELECTOR_WIDTH, "{lang:?}: {w}");
-                }
-            },
         );
     }
 }

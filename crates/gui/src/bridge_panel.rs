@@ -9,10 +9,11 @@
 use crate::i18n::{t, Lang, Text};
 use crate::report_build::build_report;
 use crate::source::{EtwState, Snapshot, Source};
+use crate::theme::secondary;
 use diskwatch_core::report::{PathDetail, Report};
 use diskwatch_core::watch::Alert;
 use diskwatch_ipc::{BridgeLimits, BridgeProvider, BridgeServer, PIPE_NAME};
-use eframe::egui::{Color32, Ui};
+use eframe::egui::Ui;
 use std::io;
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
@@ -309,11 +310,8 @@ pub fn bridge_ui(ui: &mut Ui, lang: Lang, st: &mut BridgeState) {
     if ui.checkbox(&mut on, t(lang, Text::BridgeAllow)).changed() {
         st.set_enabled(on);
     }
-    ui.colored_label(
-        Color32::from_rgb(230, 160, 40),
-        t(lang, Text::BridgeWarning),
-    );
-    ui.weak(t(lang, Text::BridgeNotSaved));
+    ui.colored_label(crate::theme::pal(ui).warn, t(lang, Text::BridgeWarning));
+    ui.label(secondary(ui, t(lang, Text::BridgeNotSaved)));
     ui.separator();
 
     let mut changed = false;
@@ -328,7 +326,7 @@ pub fn bridge_ui(ui: &mut Ui, lang: Lang, st: &mut BridgeState) {
             .changed();
     }
     if st.settings.paths == PathChoice::Full {
-        ui.colored_label(Color32::LIGHT_RED, t(lang, Text::BridgeFullCaution));
+        ui.colored_label(crate::theme::pal(ui).err, t(lang, Text::BridgeFullCaution));
     }
     changed |= ui
         .checkbox(
@@ -347,7 +345,7 @@ pub fn bridge_ui(ui: &mut Ui, lang: Lang, st: &mut BridgeState) {
         }
         BridgeStatus::Running(n) => {
             ui.colored_label(
-                Color32::from_rgb(60, 200, 90),
+                crate::theme::pal(ui).ok,
                 format!(
                     "{} - {n} {}",
                     t(lang, Text::BridgeStatusRunning),
@@ -357,10 +355,10 @@ pub fn bridge_ui(ui: &mut Ui, lang: Lang, st: &mut BridgeState) {
         }
         BridgeStatus::Error(e) => {
             ui.colored_label(
-                Color32::LIGHT_RED,
+                crate::theme::pal(ui).err,
                 format!("{}: {e}", t(lang, Text::BridgeStatusError)),
             );
-            ui.weak(t(lang, Text::BridgeErrorHint));
+            ui.label(secondary(ui, t(lang, Text::BridgeErrorHint)));
         }
     }
 }

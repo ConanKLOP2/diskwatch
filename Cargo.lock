@@ -1179,6 +1179,7 @@ dependencies = [
  "egui_dock",
  "egui_extras",
  "egui_kittest",
+ "serde_json",
  "windows 0.61.3",
 ]
 

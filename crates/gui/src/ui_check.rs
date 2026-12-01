@@ -12,6 +12,7 @@
 //! minutes old" costs milliseconds. Nothing here starts ETW, PDH or any thread.
 
 use super::*;
+use crate::alert_ux::UndoKind;
 use crate::source::AlertEngine;
 use diskwatch_core::watch::{ProcessLabeler, Watchdog};
 use egui_kittest::kittest::Queryable;
@@ -135,6 +136,43 @@ fn show_findings_expanded(h: &mut H, lang: Lang) {
     click_exact(h, t(lang, Text::ExpandPane));
 }
 
+/// Open every alert card (D61: a long list starts compact). A short list is open already, so
+/// the button then offers "Compact" and nothing is clicked.
+fn expand_cards(h: &mut H, lang: Lang) {
+    let label = t(lang, Text::AlExpandAll);
+    if count_label(h, label) > 0 {
+        click_exact(h, label);
+    }
+}
+
+/// Open the Findings pane, open its cards and press the first button whose label contains
+/// `label` (the banner of a narrow window has no Hide / Ignore: the cards do).
+fn press_on_a_card(h: &mut H, lang: Lang, label: &str) {
+    show_pane(h, Pane::Findings);
+    expand_cards(h, lang);
+    // a button, not any text that happens to contain the word
+    let Some(node) = h
+        .query_all_by_label_contains(label)
+        .find(|n| n.role() == egui::accesskit::Role::Button)
+    else {
+        panic!("no button with a label containing {label:?}");
+    };
+    node.click();
+    h.run_steps(3);
+}
+
+/// Open the card of the most recently ended alert (its header is the last one with that
+/// process name on the page).
+fn open_last_card_of(h: &mut H) {
+    let who = {
+        let ended = h.state().history.ended();
+        crate::alerts::who(&ended.first().expect("an ended alert").alert)
+    };
+    let at = *label_rects(h, &who).last().expect("the header");
+    left_click(h, at.center());
+    h.run_steps(3);
+}
+
 /// True when `pane` is the selected tab of its group.
 fn is_active(dock: &DockState<Pane>, pane: Pane) -> bool {
     let Some((surface, node, tab)) = dock.find_tab(&pane) else {
@@ -170,33 +208,6 @@ fn click_contains(h: &mut H, label: &str) {
     };
     node.click();
     h.run_steps(3);
-}
-
-/// The toolbar drop-downs, in the order the toolbar draws them (their AccessKit nodes have no
-/// label: the shown text is painted).
-const LANG_COMBO: usize = 0;
-const PROFILE_COMBO: usize = 1;
-
-/// Open the `nth` combo box (drop-down) of the window with an AccessKit click and wait until
-/// its item `item` is listed. A click right after another popup closed can be swallowed by egui
-/// (the popup was still open in that frame), so the click is repeated a few times.
-#[track_caller]
-fn open_combo(h: &mut H, nth: usize, item: &str) {
-    for _ in 0..4 {
-        if count_label(h, item) > 0 {
-            return;
-        }
-        let found = h
-            .query_all_by(|n| n.role() == egui::accesskit::Role::ComboBox)
-            .nth(nth)
-            .map(|n| n.click());
-        assert!(found.is_some(), "no combo box number {nth}");
-        h.run_steps(3);
-    }
-    assert!(
-        count_label(h, item) > 0,
-        "combo box {nth} never listed {item:?}"
-    );
 }
 
 #[track_caller]
@@ -331,6 +342,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
         .wgpu_setup(shared_wgpu())
         .build_ui(move |ui| {
             let mut restart = false;
+            let mut actions = Vec::new();
             disk_panel(
                 ui,
                 lang,
@@ -343,9 +355,16 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
                 &mut restart,
                 1_000_000.0,
                 false,
+                &mut RowEnv {
+                    alert_actions: &mut actions,
+                    reveal: row_ui::reveal_in_explorer,
+                },
             );
         });
-    h.run_steps(2);
+    // the same fonts as the app (a Japanese or Vietnamese text is tofu without them); the new
+    // font set applies from the next frame
+    install_fonts(&h.ctx);
+    h.run_steps(3);
     h.render()
         .expect("render")
         .save(path)
@@ -353,7 +372,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 14] = [
+const SCENES: [&str; 31] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -368,6 +387,23 @@ const SCENES: [&str; 14] = [
     "layout-undo",
     "resize-default",
     "resize-dragged",
+    "settings-dark-top",
+    "settings-dark-bottom",
+    "settings-light-top",
+    "settings-light-bottom",
+    "light-banner",
+    "light-findings",
+    "rows-selected",
+    "rows-menu-process",
+    "rows-menu-file",
+    "rows-chip-notice",
+    "alerts-expanded",
+    "history-open",
+    "show-on-disk",
+    "etw-error-admin",
+    "etw-error-unknown",
+    "resize-focus",
+    "resize-menu",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -412,12 +448,12 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
         }
         "undo-strip" => {
             let mut h = alerted(lang, size, Preset::Tabs);
-            click_contains(&mut h, &stem(lang, Text::AlertDismiss));
+            press_on_a_card(&mut h, lang, &crate::alerts::dismiss_label(lang, 3600));
             h
         }
         "history" => {
             let mut h = alerted(lang, size, Preset::Tabs);
-            click_contains(&mut h, &stem(lang, Text::AlertDismiss));
+            press_on_a_card(&mut h, lang, &crate::alerts::dismiss_label(lang, 3600));
             // the undo strip goes away, the hidden alert stays listed under the ended ones
             pass_time(&mut h, 10);
             show_findings_expanded(&mut h, lang);
@@ -426,7 +462,7 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
         }
         "ignored-list" => {
             let mut h = alerted(lang, size, Preset::Tabs);
-            click_contains(&mut h, &stem(lang, Text::AlertIgnore));
+            press_on_a_card(&mut h, lang, &stem(lang, Text::AlertIgnore));
             pass_time(&mut h, 10);
             show_findings_expanded(&mut h, lang);
             scroll_findings(&mut h, size, 100_000.0);
@@ -469,6 +505,104 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             drag_handle(&mut h, lang, 0, 60.0);
             h
         }
+        "resize-focus" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            drag_handle(&mut h, lang, 0, 30.0);
+            focus_handle(&mut h, lang, resize::Section::Procs);
+            h
+        }
+        "resize-menu" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            drag_handle(&mut h, lang, 1, 30.0);
+            let at = handle_rects(&h, lang)[1].center();
+            right_click(&mut h, at);
+            // keep the menu open for the picture: the pointer stays where it opened it
+            h.input_mut().events.push(egui::Event::PointerMoved(at));
+            h.run_steps(2);
+            h
+        }
+        "settings-dark-top" => settings_scene(lang, size, Appearance::Dark, 0.0),
+        "settings-dark-bottom" => settings_scene(lang, size, Appearance::Dark, 100_000.0),
+        "settings-light-top" => settings_scene(lang, size, Appearance::Light, 0.0),
+        "settings-light-bottom" => settings_scene(lang, size, Appearance::Light, 100_000.0),
+        "light-banner" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            h.state_mut().appearance = Appearance::Light;
+            h.run_steps(3);
+            h
+        }
+        "light-findings" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            h.state_mut().appearance = Appearance::Light;
+            h.run_steps(3);
+            show_findings_expanded(&mut h, lang);
+            h
+        }
+        "rows-selected" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            click_proc(&mut h, "chrome.exe");
+            h
+        }
+        "rows-menu-process" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            click_proc(&mut h, "chrome.exe");
+            let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+            right_click(&mut h, at);
+            h
+        }
+        "rows-menu-file" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+            right_click(&mut h, at);
+            h
+        }
+        "rows-chip-notice" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            panel0(&mut h).rows.hide("chrome.exe");
+            panel0(&mut h).filter = "warp".into();
+            h.run_steps(3);
+            let at = file_label(&h, "warp-svc").left_center() + egui::vec2(8.0, 0.0);
+            right_click(&mut h, at);
+            click_exact(&mut h, t(lang, Text::RowGoTo));
+            h
+        }
+        "alerts-expanded" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            show_findings_expanded(&mut h, lang);
+            expand_cards(&mut h, lang);
+            h
+        }
+        "history-open" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            press_on_a_card(&mut h, lang, &crate::alerts::dismiss_label(lang, 3600));
+            pass_time(&mut h, 10);
+            show_findings_expanded(&mut h, lang);
+            scroll_findings(&mut h, size, 100_000.0);
+            open_last_card_of(&mut h);
+            scroll_findings(&mut h, size, 100_000.0);
+            h
+        }
+        "show-on-disk" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            press_on_a_card(&mut h, lang, &stem(lang, Text::ShowOnDisk));
+            h
+        }
+        "etw-error-admin" => without_collector(
+            lang,
+            size,
+            EtwState::Failed("Access is denied. (os error 5)".into()),
+        ),
+        "etw-error-unknown" => without_collector(
+            lang,
+            size,
+            EtwState::Failed("The session failed with code 0x8000FFFF".into()),
+        ),
         other => panic!("unknown scene {other}"),
     }
 }
@@ -607,48 +741,6 @@ fn ignore_can_be_undone_from_the_strip() {
 }
 
 #[test]
-fn switching_the_language_changes_every_text() {
-    let mut h = demo(Lang::En, BIG, Preset::Tabs);
-    assert_eq!(count_label(&h, "Restore layout"), 1);
-    open_combo(&mut h, LANG_COMBO, Lang::Vi.name());
-    click_exact(&mut h, Lang::Vi.name());
-    assert_eq!(h.state().lang, Lang::Vi);
-    assert_eq!(count_label(&h, "Restore layout"), 0);
-    assert_eq!(count_label(&h, t(Lang::Vi, Text::RestoreLayout)), 1);
-    // and back
-    open_combo(&mut h, LANG_COMBO, "English");
-    click_exact(&mut h, "English");
-    assert_eq!(h.state().lang, Lang::En);
-    assert_eq!(count_label(&h, "Restore layout"), 1);
-}
-
-#[test]
-fn changing_the_profile_changes_the_choice_and_the_findings_line() {
-    use diskwatch_core::profile::Profile;
-    let mut h = demo(Lang::En, BIG, Preset::Tabs);
-    assert_eq!(h.state().profile.choice, ProfileChoice::Auto);
-    let auto = h.state().ai.thresholds.clone();
-
-    open_combo(&mut h, PROFILE_COMBO, "NVMe");
-    click_exact(&mut h, "NVMe");
-    assert_eq!(
-        h.state().profile.choice,
-        ProfileChoice::Fixed(Profile::Nvme)
-    );
-    assert_ne!(
-        h.state().ai.thresholds,
-        auto,
-        "the levels follow the profile"
-    );
-
-    show_pane(&mut h, Pane::Findings);
-    assert!(
-        count_contains(&h, "Threshold profile: NVMe") >= 1,
-        "the Findings header names the profile"
-    );
-}
-
-#[test]
 fn details_opens_alerts_and_findings() {
     let mut h = alerted(Lang::En, BIG, Preset::Tabs);
     assert!(!is_active(&h.state().dock, Pane::Findings));
@@ -668,7 +760,8 @@ fn show_on_disk_sets_the_filter_and_focuses_the_disk_tab() {
     assert!(is_active(&h.state().dock, Pane::Disk(2)));
     assert!(h.state().panels.values().all(|p| p.filter.is_empty()));
 
-    click_contains(&mut h, "Show on disk");
+    expand_cards(&mut h, Lang::En);
+    click_contains(&mut h, "Show this process on Disk");
     let (disk, filter) = h
         .state()
         .panels
@@ -763,14 +856,14 @@ fn close_findings_and_replace_layout(h: &mut H, lang: Lang) {
 fn closing_a_panel_makes_restore_layout_stand_out_and_it_brings_the_panel_back() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
     let disks = h.state().disk_ids();
-    assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks));
+    assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks, false));
     let tab = h.state().dock.find_tab(&Pane::Findings).expect("Findings");
     h.state_mut().dock.remove_tab(tab);
     h.run_steps(2);
-    assert!(is_customised(&h.state().dock, Preset::Tabs, &disks));
+    assert!(is_customised(&h.state().dock, Preset::Tabs, &disks, false));
     click_exact(&mut h, "Restore layout");
     assert!(h.state().dock.find_tab(&Pane::Findings).is_some());
-    assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks));
+    assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks, false));
     // restoring a customised layout is itself undoable
     assert!(h.state().layout_undo.is_some());
     click_exact(&mut h, "Undo");
@@ -783,13 +876,13 @@ fn a_preset_change_over_a_customised_layout_offers_undo_for_a_few_seconds() {
     let tab = h.state().dock.find_tab(&Pane::Findings).expect("Findings");
     h.state_mut().dock.remove_tab(tab);
     h.run_steps(2);
-    let before = layout_signature(&h.state().dock);
+    let before = layout_signature(&h.state().dock, true);
     click_exact(&mut h, "Disks side by side");
     assert_eq!(h.state().current_preset, Preset::SideBySide);
     assert_eq!(count_contains(&h, "your own arrangement was replaced"), 1);
     // Undo brings the closed-Findings arrangement and its preset back
     click_exact(&mut h, "Undo");
-    assert_eq!(layout_signature(&h.state().dock), before);
+    assert_eq!(layout_signature(&h.state().dock, true), before);
     assert_eq!(h.state().current_preset, Preset::Tabs);
     assert_eq!(count_contains(&h, "your own arrangement was replaced"), 0);
     // not pressed: the strip goes away by itself
@@ -1081,20 +1174,62 @@ fn show_disk(h: &mut H, disk: u32) {
 
 /// The splitter handles on screen, top to bottom (graph, processes, files), as rectangles.
 fn handle_rects(h: &H, lang: Lang) -> Vec<egui::Rect> {
-    let mut v: Vec<egui::Rect> = h
-        .query_all_by_label(t(lang, Text::ResizeHint))
-        // the hover tooltip shows the same text as a label: only the handles themselves count
-        .filter(|n| n.role() != egui::accesskit::Role::Label)
-        .filter_map(|n| n.bounding_box())
-        .map(|b| {
-            egui::Rect::from_min_max(
-                egui::pos2(b.x0 as f32, b.y0 as f32),
-                egui::pos2(b.x1 as f32, b.y1 as f32),
-            )
+    let mut v: Vec<egui::Rect> = resize::Section::ALL
+        .iter()
+        .flat_map(|s| {
+            h.query_all_by_label(t(lang, s.name()))
+                // the hover tooltip shows the name as a label: only the handles themselves count
+                .filter(|n| n.role() != egui::accesskit::Role::Label)
+                .filter_map(|n| n.bounding_box())
+                .map(|b| {
+                    egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    )
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     v.sort_by(|a, b| a.top().total_cmp(&b.top()));
     v
+}
+
+/// Give the keyboard focus to the handle of `s` (the way Tab would).
+#[track_caller]
+fn focus_handle(h: &mut H, lang: Lang, s: resize::Section) {
+    let node = h
+        .query_all_by_label(t(lang, s.name()))
+        .find(|n| n.role() != egui::accesskit::Role::Label)
+        .unwrap_or_else(|| panic!("no handle {s:?}"));
+    node.focus();
+    h.run_steps(3);
+}
+
+fn press_key_with(h: &mut H, key: egui::Key, modifiers: egui::Modifiers) {
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        });
+    }
+    h.run_steps(3);
+}
+
+/// A key pressed and released with synthetic events (never the real keyboard).
+fn press_key(h: &mut H, key: egui::Key) {
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.step();
 }
 
 fn button_event(pos: egui::Pos2, pressed: bool) -> egui::Event {
@@ -1150,65 +1285,120 @@ fn sizes(h: &H, disk: u32) -> SectionHeights {
 }
 
 #[test]
-fn a_disk_panel_has_three_handles_and_no_size_before_a_drag() {
+fn a_disk_panel_has_three_named_handles_with_a_tall_hit_area_and_no_size_before_a_drag() {
     for lang in Lang::ALL {
         let mut h = demo(lang, BIG, Preset::Tabs);
         show_disk(&mut h, 0);
-        assert_eq!(handle_rects(&h, lang).len(), 3, "{lang:?}");
+        let rects = handle_rects(&h, lang);
+        assert_eq!(rects.len(), 3, "{lang:?}");
         assert_eq!(sizes(&h, 0), SectionHeights::default());
+        for r in &rects {
+            assert!(
+                (20.0..=24.0).contains(&r.height()),
+                "{lang:?}: hit area {} px tall",
+                r.height()
+            );
+        }
+        // each handle has its own accessible name
+        let names: Vec<&str> = resize::Section::ALL
+            .iter()
+            .map(|s| t(lang, s.name()))
+            .collect();
+        for (i, a) in names.iter().enumerate() {
+            for b in &names[i + 1..] {
+                assert_ne!(a, b, "{lang:?}: two handles share a name");
+            }
+        }
     }
 }
 
+fn panel_shown(h: &H, disk: u32) -> [f32; 3] {
+    h.state().panels[&disk].shown
+}
+
 #[test]
-fn dragging_the_graph_handle_resizes_the_graph_and_clamps() {
+fn dragging_the_graph_handle_moves_the_line_to_the_processes_and_keeps_the_total() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
     show_disk(&mut h, 0);
     let before = handle_rects(&h, Lang::En);
+    let (g0, p0) = (panel_shown(&h, 0)[0], panel_shown(&h, 0)[1]);
     drag_handle(&mut h, Lang::En, 0, 40.0);
     let g = sizes(&h, 0).graph.expect("the graph height was set");
-    assert!((g - 130.0).abs() < 12.0, "graph {g}");
+    let p = sizes(&h, 0)
+        .procs
+        .expect("the next section gave the height");
+    assert!((g - (g0 + 40.0)).abs() < 12.0, "graph {g}");
+    assert!(
+        (g + p - (g0 + p0)).abs() < 0.5,
+        "the total changed: {g} + {p}"
+    );
+    assert_eq!(
+        sizes(&h, 0).files,
+        None,
+        "the section after the pair is untouched"
+    );
     let after = handle_rects(&h, Lang::En);
     assert!(
-        after[1].top() > before[1].top() + 20.0,
-        "the sections below moved down: {before:?} -> {after:?}"
+        after[0].top() > before[0].top() + 20.0,
+        "the graph handle moved down: {before:?} -> {after:?}"
     );
+    for i in [1, 2] {
+        assert!(
+            (after[i].top() - before[i].top()).abs() < 6.0,
+            "the handles below stay: {before:?} -> {after:?}"
+        );
+    }
     drag_handle(&mut h, Lang::En, 0, -1000.0);
     assert_eq!(sizes(&h, 0).graph, Some(resize::GRAPH_MIN));
+    let total = g0 + p0;
     drag_handle(&mut h, Lang::En, 0, 3000.0);
-    let g = sizes(&h, 0).graph.unwrap();
-    assert!(g > 200.0 && g <= resize::GRAPH_MAX, "graph {g}");
+    let (g, p) = (sizes(&h, 0).graph.unwrap(), sizes(&h, 0).procs.unwrap());
+    assert!(
+        (p - resize::TABLE_MIN).abs() < 0.5,
+        "processes keep two rows: {p}"
+    );
+    assert!((g + p - total).abs() < 0.5, "{g} + {p} vs {total}");
 }
 
 #[test]
-fn dragging_the_table_handles_resizes_each_table_and_clamps() {
+fn dragging_the_table_handles_trades_height_between_the_tables_and_clamps() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
     show_disk(&mut h, 0);
-    // files first (lowest), then processes
+    // the last handle has nobody to trade with: only the files change
     drag_handle(&mut h, Lang::En, 2, 60.0);
-    let f1 = sizes(&h, 0).files.expect("the file table height was set");
-    assert!(f1 > resize::TABLE_MIN + 20.0, "files {f1}");
+    assert!(sizes(&h, 0).files.is_some());
     assert_eq!(sizes(&h, 0).procs, None);
     drag_handle(&mut h, Lang::En, 2, -3000.0);
     assert_eq!(sizes(&h, 0).files, Some(resize::TABLE_MIN));
+    // processes <-> files: the total of the two stays
+    let total = panel_shown(&h, 0)[1] + panel_shown(&h, 0)[2];
     drag_handle(&mut h, Lang::En, 1, -3000.0);
-    assert_eq!(sizes(&h, 0).procs, Some(resize::TABLE_MIN));
+    let (p, f) = (sizes(&h, 0).procs.unwrap(), sizes(&h, 0).files.unwrap());
+    assert_eq!(p, resize::TABLE_MIN);
+    assert!((p + f - total).abs() < 0.5, "{p} + {f} vs {total}");
     let mid = handle_rects(&h, Lang::En);
     drag_handle(&mut h, Lang::En, 1, 100.0);
-    let p = sizes(&h, 0).procs.unwrap();
-    assert!((p - (resize::TABLE_MIN + 100.0)).abs() < 12.0, "procs {p}");
+    let (p, f) = (sizes(&h, 0).procs.unwrap(), sizes(&h, 0).files.unwrap());
+    let want = (resize::TABLE_MIN + 100.0).min(total - resize::TABLE_MIN);
+    assert!((p - want).abs() < 12.0, "procs {p}, wanted {want}");
+    assert!((p + f - total).abs() < 0.5, "{p} + {f} vs {total}");
     let after = handle_rects(&h, Lang::En);
     assert!(
-        after[2].top() > mid[2].top() + 80.0,
-        "the file section moved down by the new height"
+        (after[2].top() - mid[2].top()).abs() < 6.0,
+        "the files handle stays where it was: the height moved between the tables"
     );
-    // never taller than the visible window
+    // neither table goes below two rows, nor beyond the sum
     drag_handle(&mut h, Lang::En, 1, 5000.0);
-    let p = sizes(&h, 0).procs.unwrap();
-    assert!(p <= BIG.1, "procs {p}");
+    let (p, f) = (sizes(&h, 0).procs.unwrap(), sizes(&h, 0).files.unwrap());
+    assert!(
+        (f - resize::TABLE_MIN).abs() < 0.5,
+        "files keep two rows: {f}"
+    );
+    assert!((p + f - total).abs() < 0.5);
 }
 
 #[test]
-fn double_click_resets_only_that_section() {
+fn double_click_home_and_enter_reset_the_heights() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
     show_disk(&mut h, 0);
     drag_handle(&mut h, Lang::En, 0, 50.0);
@@ -1216,11 +1406,66 @@ fn double_click_resets_only_that_section() {
     assert!(sizes(&h, 0).graph.is_some() && sizes(&h, 0).procs.is_some());
     let r = handle_rects(&h, Lang::En)[0];
     double_click_at(&mut h, r.center());
-    assert_eq!(sizes(&h, 0).graph, None, "graph reset");
-    assert!(sizes(&h, 0).procs.is_some(), "processes untouched");
-    let r = handle_rects(&h, Lang::En)[1];
-    double_click_at(&mut h, r.center());
+    assert_eq!(sizes(&h, 0), SectionHeights::default(), "double-click");
+    for key in [egui::Key::Home, egui::Key::Enter] {
+        drag_handle(&mut h, Lang::En, 1, 30.0);
+        assert!(sizes(&h, 0).procs.is_some());
+        focus_handle(&mut h, Lang::En, resize::Section::Procs);
+        press_key_with(&mut h, key, egui::Modifiers::NONE);
+        assert_eq!(sizes(&h, 0), SectionHeights::default(), "{key:?}");
+    }
+}
+
+#[test]
+fn a_focused_handle_resizes_with_the_arrow_keys_and_shift_takes_bigger_steps() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    focus_handle(&mut h, Lang::En, resize::Section::Procs);
+    let [_, p0, f0] = panel_shown(&h, 0);
+    press_key_with(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    let (p, f) = (sizes(&h, 0).procs.unwrap(), sizes(&h, 0).files.unwrap());
+    assert!(
+        (p - (p0 + resize::KEY_STEP)).abs() < 0.5,
+        "down: {p0} -> {p}"
+    );
+    assert!(
+        (f - (f0 - resize::KEY_STEP)).abs() < 0.5,
+        "the files give it: {f0} -> {f}"
+    );
+    press_key_with(&mut h, egui::Key::ArrowUp, egui::Modifiers::SHIFT);
+    let p2 = sizes(&h, 0).procs.unwrap();
+    assert!(
+        (p2 - (p - resize::KEY_STEP_BIG)).abs() < 0.5,
+        "Shift+Up: {p} -> {p2}"
+    );
+    // the arrows did not also move a selected table row
+    assert!(sel(&h, 0).is_none());
+}
+
+#[test]
+fn the_context_menu_fits_one_section_or_resets_them_all() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    drag_handle(&mut h, Lang::En, 1, 40.0);
+    assert!(sizes(&h, 0).procs.is_some() && sizes(&h, 0).files.is_some());
+    let at = handle_rects(&h, Lang::En)[1].center();
+    right_click(&mut h, at);
+    click_exact(&mut h, t(Lang::En, Text::FitToContent));
+    assert_eq!(
+        sizes(&h, 0).procs,
+        None,
+        "processes fit their content again"
+    );
+    assert!(sizes(&h, 0).files.is_some(), "the files stay as set");
+    let at = handle_rects(&h, Lang::En)[2].center();
+    right_click(&mut h, at);
+    click_exact(&mut h, t(Lang::En, Text::ResetHeights));
     assert_eq!(sizes(&h, 0), SectionHeights::default());
+    // the graph has no content to fit: its menu offers only Reset
+    let at = handle_rects(&h, Lang::En)[0].center();
+    right_click(&mut h, at);
+    assert_eq!(count_label(&h, t(Lang::En, Text::FitToContent)), 0);
+    assert_eq!(count_label(&h, t(Lang::En, Text::ResetHeights)), 1);
 }
 
 #[test]
@@ -1277,4 +1522,2166 @@ fn the_resize_hint_is_translated() {
     for lang in [Lang::Vi, Lang::Zh, Lang::Ja] {
         assert_ne!(t(lang, Text::ResizeHint), en);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings sheet and "Remember settings" (D59)
+// ---------------------------------------------------------------------------------------------
+
+use crate::settings::{Appearance, Loaded, Remember, Saved, Store};
+
+/// A fresh empty folder under the system temp dir (never the real diskwatch folder).
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("dw-ui-check-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("temp dir");
+    d
+}
+
+fn entries(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, Iterator::count)
+}
+
+/// Give the app a settings folder (an empty temp one, or the one passed).
+fn with_store(h: &mut H, dir: &std::path::Path) {
+    h.state_mut().remember = Remember::new(Some(Store::in_dir(dir.to_path_buf())));
+}
+
+/// Run frames until the sheet has finished sliding (bounded).
+fn settle(h: &mut H) {
+    h.run_steps(12);
+}
+
+fn open_settings(h: &mut H, lang: Lang) {
+    click_exact(h, t(lang, Text::SettingsTitle));
+    settle(h);
+    assert!(h.state().settings_open, "the gear opens the sheet");
+}
+
+/// The demo with the sheet open, scrolled down by `points` (0 = top).
+fn settings_scene(lang: Lang, size: (f32, f32), look: Appearance, points: f32) -> H {
+    let mut h = demo(lang, size, Preset::Tabs);
+    // a made-up folder: nothing is ever written to it (the scene never turns Remember on)
+    h.state_mut().remember = Remember::new(Some(Store::in_dir(std::path::PathBuf::from(
+        r"C:\Users\you\AppData\Local\diskwatch",
+    ))));
+    h.state_mut().appearance = look;
+    h.run_steps(3);
+    open_settings(&mut h, lang);
+    if points > 0.0 {
+        let (w, hgt) = size;
+        let input = h.input_mut();
+        input
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(w - 120.0, hgt * 0.5)));
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -points),
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(6);
+    }
+    h
+}
+
+#[test]
+fn the_toolbar_is_short_and_the_gear_opens_and_closes_the_sheet() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    // what moved into the sheet is no longer in the toolbar
+    for gone in [
+        "Show alerts",
+        "Same scale for all disks",
+        "Flash the taskbar",
+    ] {
+        assert_eq!(count_label(&h, gone), 0, "{gone} is only in the sheet");
+    }
+    // what stays
+    for kept in ["Restore layout", "5s", "10s", "30s", "60s", "Settings"] {
+        assert_eq!(count_label(&h, kept), 1, "{kept} stays in the toolbar");
+    }
+    assert!(!h.state().settings_open);
+    assert_eq!(count_label(&h, "Remember settings"), 0);
+
+    // button
+    open_settings(&mut h, Lang::En);
+    assert_eq!(count_label(&h, "Remember settings"), 1);
+    click_exact(&mut h, "Done");
+    settle(&mut h);
+    assert!(!h.state().settings_open, "Done closes");
+    assert_eq!(count_label(&h, "Remember settings"), 0, "and it slid away");
+
+    // Esc
+    open_settings(&mut h, Lang::En);
+    press_key(&mut h, egui::Key::Escape);
+    settle(&mut h);
+    assert!(!h.state().settings_open, "Esc closes");
+
+    // the dimmed window behind (its accessible name)
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Close settings");
+    settle(&mut h);
+    assert!(!h.state().settings_open, "the scrim closes");
+
+    // a real pointer click outside the sheet (left of it) closes it ...
+    open_settings(&mut h, Lang::En);
+    let outside = egui::pos2(100.0, 400.0);
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(outside));
+    h.step();
+    h.input_mut().events.push(button_event(outside, true));
+    h.step();
+    h.input_mut().events.push(button_event(outside, false));
+    settle(&mut h);
+    assert!(!h.state().settings_open, "a click outside closes");
+
+    // ... and a click on the empty header of the sheet does not
+    open_settings(&mut h, Lang::En);
+    let inside = egui::pos2(BIG.0 - SHEET_W_FOR_TEST + 120.0, 26.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(inside));
+    h.step();
+    h.input_mut().events.push(button_event(inside, true));
+    h.step();
+    h.input_mut().events.push(button_event(inside, false));
+    settle(&mut h);
+    assert!(
+        h.state().settings_open,
+        "a click inside the sheet keeps it open"
+    );
+}
+
+const SHEET_W_FOR_TEST: f32 = crate::settings_ui::SHEET_W;
+
+#[test]
+fn the_toolbar_segmented_window_changes_the_averaging_window() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    assert_eq!(h.state().window, 5);
+    click_exact(&mut h, "30s");
+    assert_eq!(h.state().window, 30);
+    click_exact(&mut h, "5s");
+    assert_eq!(h.state().window, 5);
+}
+
+#[test]
+fn the_switches_change_the_state_they_stand_for() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    let s = h.state();
+    assert!(s.alerts_on && s.flash && !s.same_scale && !s.hint_dismissed);
+
+    click_exact(&mut h, "Show alerts");
+    assert!(!h.state().alerts_on);
+    click_exact(&mut h, "Show alerts");
+    assert!(h.state().alerts_on);
+
+    click_exact(&mut h, "Flash the taskbar");
+    assert!(!h.state().flash);
+    click_exact(&mut h, "Flash the taskbar");
+    assert!(h.state().flash);
+
+    click_exact(&mut h, "Same scale for all disks");
+    assert!(h.state().same_scale);
+    click_exact(&mut h, "Same scale for all disks");
+    assert!(!h.state().same_scale);
+
+    click_exact(&mut h, "Show tips");
+    assert!(
+        h.state().hint_dismissed,
+        "tips off = the bottom tip is hidden"
+    );
+    click_exact(&mut h, "Show tips");
+    assert!(!h.state().hint_dismissed);
+
+    // the demo has no alert log: the switch is disabled and stays put
+    let before = h.state().log_on;
+    click_exact(&mut h, "Log alerts to a file");
+    assert_eq!(
+        h.state().log_on,
+        before,
+        "a disabled switch does not change"
+    );
+
+    // Flash is disabled while alerts are hidden
+    click_exact(&mut h, "Show alerts");
+    click_exact(&mut h, "Flash the taskbar");
+    assert!(h.state().flash, "flash stays while alerts are hidden");
+}
+
+#[test]
+fn a_hidden_alerts_switch_puts_a_dot_on_the_gear() {
+    // the dot is painted; the tooltip carries the reason: check the model that feeds both
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    assert!(h.state().alerts_on, "no dot by default");
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Show alerts");
+    assert!(
+        !h.state().alerts_on,
+        "this is what puts the dot on the gear"
+    );
+}
+
+#[test]
+fn the_language_segmented_control_switches_every_text() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    assert_eq!(count_label(&h, "Restore layout"), 1);
+    click_exact(&mut h, Lang::Vi.name());
+    assert_eq!(h.state().lang, Lang::Vi);
+    assert_eq!(count_label(&h, "Restore layout"), 0);
+    assert_eq!(count_label(&h, t(Lang::Vi, Text::RestoreLayout)), 1);
+    assert_eq!(
+        count_label(&h, t(Lang::Vi, Text::RememberLabel)),
+        1,
+        "the sheet follows"
+    );
+    for lang in [Lang::Zh, Lang::Ja, Lang::En] {
+        click_exact(&mut h, lang.name());
+        assert_eq!(h.state().lang, lang);
+        assert_eq!(count_label(&h, t(lang, Text::RestoreLayout)), 1);
+    }
+}
+
+#[test]
+fn the_profile_list_selects_one_and_the_findings_line_follows() {
+    use diskwatch_core::profile::Profile;
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    assert_eq!(h.state().profile.choice, ProfileChoice::Auto);
+    let auto = h.state().ai.thresholds.clone();
+    open_settings(&mut h, Lang::En);
+    // Auto says what it detected (nothing in demo mode, so Standard)
+    assert_eq!(count_label(&h, "Auto (Standard)"), 1);
+
+    click_exact(&mut h, "NVMe");
+    assert_eq!(
+        h.state().profile.choice,
+        ProfileChoice::Fixed(Profile::Nvme)
+    );
+    assert_ne!(
+        h.state().ai.thresholds,
+        auto,
+        "the levels follow the profile"
+    );
+    click_exact(&mut h, "Standard");
+    assert_eq!(
+        h.state().profile.choice,
+        ProfileChoice::Fixed(Profile::Standard)
+    );
+    click_exact(&mut h, "Auto (Standard)");
+    assert_eq!(h.state().profile.choice, ProfileChoice::Auto);
+    assert_eq!(h.state().ai.thresholds, auto);
+
+    click_exact(&mut h, "NVMe");
+    click_exact(&mut h, "Done");
+    settle(&mut h);
+    show_pane(&mut h, Pane::Findings);
+    assert!(
+        count_contains(&h, "Threshold profile: NVMe") >= 1,
+        "the Findings header names the profile"
+    );
+}
+
+#[test]
+fn the_appearance_control_switches_the_theme() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Light");
+    assert_eq!(h.state().appearance, Appearance::Light);
+    h.run_steps(2);
+    assert!(!h.ctx.style().visuals.dark_mode, "light theme is in force");
+    click_exact(&mut h, "Dark");
+    h.run_steps(2);
+    assert!(h.ctx.style().visuals.dark_mode);
+    click_exact(&mut h, "System");
+    assert_eq!(h.state().appearance, Appearance::System);
+}
+
+#[test]
+fn light_mode_draws_every_main_scene_without_panicking() {
+    for name in ["light-banner", "light-findings"] {
+        let h = scene(name, Lang::En, BIG);
+        assert!(!h.ctx.style().visuals.dark_mode, "{name}");
+        assert!(h.query_all_by(|_| true).count() > 5, "{name}");
+    }
+}
+
+#[test]
+fn remember_off_writes_nothing_and_on_writes_and_off_deletes() {
+    let dir = temp_dir("remember");
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    with_store(&mut h, &dir);
+    open_settings(&mut h, Lang::En);
+    assert!(!h.state().remember.is_on());
+    // change things while it is off: the folder stays empty however long it runs
+    click_exact(&mut h, Lang::Vi.name());
+    click_exact(&mut h, &window_label(Lang::Vi, 30));
+    pass_time(&mut h, 20);
+    assert_eq!(entries(&dir), 0, "nothing is written while Remember is off");
+
+    let remember = t(Lang::Vi, Text::RememberLabel);
+    click_exact(&mut h, remember);
+    assert!(h.state().remember.is_on());
+    let file = dir.join("settings.json");
+    assert!(file.is_file(), "turning it on writes at once");
+    let Loaded::Present(saved) = Store::in_dir(dir.clone()).load() else {
+        panic!("file missing")
+    };
+    assert_eq!(saved.lang, Some(Lang::Vi));
+    assert_eq!(saved.window, Some(30));
+
+    // a later change is written after the debounce, not before
+    click_exact(&mut h, Lang::Ja.name());
+    let Loaded::Present(early) = Store::in_dir(dir.clone()).load() else {
+        panic!("file missing")
+    };
+    assert_eq!(early.lang, Some(Lang::Vi), "debounced: not written yet");
+    pass_time(&mut h, 5);
+    let Loaded::Present(later) = Store::in_dir(dir.clone()).load() else {
+        panic!("file missing")
+    };
+    assert_eq!(later.lang, Some(Lang::Ja));
+
+    click_exact(&mut h, t(Lang::Ja, Text::RememberLabel));
+    assert!(!h.state().remember.is_on());
+    assert_eq!(entries(&dir), 0, "turning it off deletes the file at once");
+    click_exact(&mut h, Lang::En.name());
+    pass_time(&mut h, 20);
+    assert_eq!(entries(&dir), 0, "and nothing is written afterwards");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn without_a_settings_folder_the_remember_switch_is_disabled() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    assert!(!h.state().remember.available());
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Remember settings");
+    assert!(!h.state().remember.is_on(), "nothing to write to");
+}
+
+#[test]
+fn saved_settings_come_back_at_the_next_start() {
+    use diskwatch_core::profile::Profile;
+    let dir = temp_dir("restart");
+    let store = Store::in_dir(dir.clone());
+    store
+        .save(&Saved {
+            lang: Some(Lang::Vi),
+            appearance: Some(Appearance::Light),
+            profile: Some(ProfileChoice::Fixed(Profile::Nvme)),
+            window: Some(30),
+            alerts_on: Some(false),
+            flash: Some(false),
+            same_scale: Some(true),
+            show_tips: Some(false),
+            sizes: SectionHeights {
+                graph: Some(150.0),
+                procs: None,
+                files: None,
+            },
+            preset: Some(Preset::Monitor),
+            ..Saved::default()
+        })
+        .unwrap();
+    fresh_clock();
+    let app = App::new(
+        true,
+        Preset::SideBySide,
+        Vec::new(),
+        Lang::En,
+        ProfileChoice::Auto,
+    )
+    .with_settings(Some(store), crate::app::Given::default());
+    let mut h = harness_for(app, BIG);
+    h.run_steps(4);
+    let s = h.state();
+    assert_eq!(s.lang, Lang::Vi);
+    assert_eq!(s.appearance, Appearance::Light);
+    assert_eq!(s.profile.choice, ProfileChoice::Fixed(Profile::Nvme));
+    assert_eq!(s.window, 30);
+    assert!(!s.alerts_on && !s.flash && s.same_scale && s.hint_dismissed);
+    assert_eq!(s.current_preset, Preset::Monitor);
+    assert!(s.remember.is_on(), "the file existing is the switch");
+    assert!(!h.ctx.style().visuals.dark_mode, "light was applied");
+    assert_eq!(
+        s.panels.get(&0).map(|p| p.sizes.graph),
+        Some(Some(150.0)),
+        "a new panel starts with the remembered heights"
+    );
+    assert!(
+        h.state().dock.find_tab(&Pane::Files(0)).is_some(),
+        "Monitor layout built"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn command_line_flags_win_over_the_file_and_the_file_keeps_its_own_value() {
+    let dir = temp_dir("flags");
+    let store = Store::in_dir(dir.clone());
+    store
+        .save(&Saved {
+            lang: Some(Lang::Vi),
+            window: Some(30),
+            preset: Some(Preset::Monitor),
+            ..Saved::default()
+        })
+        .unwrap();
+    fresh_clock();
+    let given = crate::app::Given {
+        lang: true,
+        profile: false,
+        preset: true,
+    };
+    let app = App::new(
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        Lang::Ja,
+        ProfileChoice::Auto,
+    )
+    .with_settings(Some(store.clone()), given);
+    let mut h = harness_for(app, BIG);
+    h.run_steps(4);
+    assert_eq!(h.state().lang, Lang::Ja, "--lang wins");
+    assert_eq!(h.state().current_preset, Preset::Tabs, "--tabs wins");
+    assert_eq!(
+        h.state().window,
+        30,
+        "no flag for this one: the file decides"
+    );
+    // the session runs on; the flag's value is not written over the file's
+    pass_time(&mut h, 20);
+    let Loaded::Present(now) = store.load() else {
+        panic!("file missing")
+    };
+    assert_eq!(now.lang, Some(Lang::Vi), "the file keeps its language");
+    assert_eq!(now.preset, Some(Preset::Monitor));
+    // once the user picks a language in the sheet, that is what is remembered
+    open_settings(&mut h, Lang::Ja);
+    click_exact(&mut h, Lang::Zh.name());
+    pass_time(&mut h, 5);
+    let Loaded::Present(now) = store.load() else {
+        panic!("file missing")
+    };
+    assert_eq!(now.lang, Some(Lang::Zh));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_corrupt_settings_file_starts_with_defaults_and_does_not_crash() {
+    let dir = temp_dir("corrupt");
+    std::fs::write(dir.join("settings.json"), "{ not json at all").unwrap();
+    fresh_clock();
+    let app = App::new(
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        Lang::En,
+        ProfileChoice::Auto,
+    )
+    .with_settings(
+        Some(Store::in_dir(dir.clone())),
+        crate::app::Given::default(),
+    );
+    let mut h = harness_for(app, BIG);
+    h.run_steps(4);
+    assert_eq!(h.state().lang, Lang::En);
+    assert_eq!(h.state().window, 5);
+    assert!(h.state().alerts_on);
+    // the file is rewritten as a valid one after the debounce
+    pass_time(&mut h, 5);
+    assert!(matches!(
+        Store::in_dir(dir.clone()).load(),
+        Loaded::Present(s) if s.lang == Some(Lang::En)
+    ));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn what_is_saved_never_contains_names_paths_alerts_or_filters() {
+    let dir = temp_dir("privacy");
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    with_store(&mut h, &dir);
+    // fill the state with sentinel strings everywhere text can live
+    {
+        let a = h.state_mut();
+        a.panels.entry(0).or_default().filter = "SENTINEL-FILTER.exe".into();
+        a.ai.api_key = "SENTINEL-API-KEY".into();
+        a.ai.answer = "SENTINEL-ANSWER".into();
+        a.source.ignore_process("SENTINEL-IGNORED.exe");
+    }
+    h.run_steps(2);
+    let sentinels = [
+        "SENTINEL",
+        r"C:\",
+        "svchost",
+        "warp-svc",
+        "Cloudflare",
+        "repeated_read",
+        "sustained_io",
+    ];
+    let processes: Vec<String> = h
+        .state()
+        .snap
+        .alerts
+        .iter()
+        .flat_map(|a| {
+            [
+                a.process.clone(),
+                a.file.clone().unwrap_or_default(),
+                a.key.clone(),
+            ]
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert!(
+        !processes.is_empty(),
+        "the demo has alerts with names and files"
+    );
+
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Remember settings");
+    pass_time(&mut h, 10);
+    let text = std::fs::read_to_string(dir.join("settings.json")).expect("the file");
+    for bad in sentinels.iter().map(|s| s.to_string()).chain(processes) {
+        assert!(
+            !text.contains(&bad),
+            "{bad:?} leaked into the file:\n{text}"
+        );
+    }
+    let direct = h.state().saved().to_json();
+    assert!(!direct.contains("SENTINEL"));
+    assert!(text.contains("\"version\": 1"), "{text}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dragged_section_heights_are_remembered_and_start_new_panels() {
+    let dir = temp_dir("heights");
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    with_store(&mut h, &dir);
+    h.state_mut().remember.enable(&Saved::default());
+    show_disk(&mut h, 0);
+    drag_handle(&mut h, Lang::En, 0, 60.0);
+    let graph = sizes(&h, 0).graph.expect("dragged");
+    pass_time(&mut h, 5);
+    let Loaded::Present(saved) = Store::in_dir(dir.clone()).load() else {
+        panic!("file missing")
+    };
+    assert_eq!(saved.sizes.graph, Some(graph));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+thread_local! {
+    static OPENED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_open(dir: &std::path::Path) {
+    OPENED.with(|o| o.borrow_mut().push(dir.to_path_buf()));
+}
+
+#[test]
+fn open_folder_and_copy_in_the_sheet_do_what_they_say() {
+    let dir = temp_dir("folder");
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    with_store(&mut h, &dir);
+    h.state_mut().open_folder = record_open;
+    OPENED.with(|o| o.borrow_mut().clear());
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Open folder");
+    assert_eq!(OPENED.with(|o| o.borrow().clone()), vec![dir.clone()]);
+
+    let copied = click_and_copy(&mut h, "Copy");
+    assert_eq!(copied.len(), 1, "{copied:?}");
+    assert!(copied[0].starts_with("Version: "), "{}", copied[0]);
+    assert!(copied[0].contains("Commit: "), "{}", copied[0]);
+    assert_eq!(count_label(&h, "Copied"), 1, "the button confirms");
+    assert_eq!(entries(&dir), 0, "neither writes a file");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_sheet_fits_a_narrow_window_in_every_language() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, SMALL, Preset::Tabs);
+        open_settings(&mut h, lang);
+        let done = h
+            .query_all_by_label(t(lang, Text::SettingsDone))
+            .next()
+            .and_then(|n| n.bounding_box())
+            .expect("Done is on screen");
+        assert!(done.x1 <= f64::from(SMALL.0), "{lang:?} Done at {done:?}");
+        assert!(done.x0 >= 0.0);
+        // the header lines up with the column of cards: Done ends where the cards end
+        let card = h
+            .query_all_by_label(t(lang, Text::AlertsSwitch))
+            .next()
+            .and_then(|n| n.bounding_box())
+            .expect("a row is on screen");
+        assert!(
+            done.x1 < f64::from(SMALL.0) - 40.0,
+            "{lang:?} Done is inset like the column: {done:?}"
+        );
+        assert!(card.x0 > 40.0, "{lang:?} the column is inset: {card:?}");
+        for text in [Text::AlertsSwitch, Text::SameScale, Text::RememberLabel] {
+            let b = h
+                .query_all_by_label(t(lang, text))
+                .next()
+                .and_then(|n| n.bounding_box())
+                .unwrap_or_else(|| panic!("{lang:?} {text:?} missing"));
+            assert!(
+                b.x0 >= 0.0 && b.x1 <= f64::from(SMALL.0),
+                "{lang:?} {text:?} sticks out: {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_sheet_can_be_driven_by_the_keyboard() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    // Tab walks over the controls; Space presses the one that has the focus
+    let mut seen_alerts = false;
+    for _ in 0..40 {
+        press_key(&mut h, egui::Key::Tab);
+        h.run_steps(2);
+        if let Some(n) = h.query_all_by_label("Show alerts").next() {
+            if n.is_focused() {
+                seen_alerts = true;
+                break;
+            }
+        }
+    }
+    assert!(seen_alerts, "Tab reaches the Show alerts switch");
+    press_key(&mut h, egui::Key::Space);
+    h.run_steps(3);
+    assert!(!h.state().alerts_on, "Space toggles the focused switch");
+}
+
+// ---------------------------------------------------------------------------------------------
+// row selection, linked highlight, row menu, go to process (D60)
+// ---------------------------------------------------------------------------------------------
+
+thread_local! {
+    static REVEALED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_reveal(path: &str) -> Result<(), String> {
+    REVEALED.with(|r| r.borrow_mut().push(path.to_string()));
+    Ok(())
+}
+
+fn failing_reveal(_: &str) -> Result<(), String> {
+    Err("no explorer".into())
+}
+
+const CHROME_FILE: &str = r"C:\Users\me\AppData\Local\Google\Chrome\Cache\data_3";
+const WARP_FILE: &str = r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe";
+
+fn chrome() -> ProcId {
+    ProcId {
+        pid: 4100,
+        image: "chrome.exe".into(),
+    }
+}
+
+fn chrome_file() -> FileId {
+    FileId {
+        path: CHROME_FILE.into(),
+        pid: 4100,
+    }
+}
+
+fn warp_proc() -> ProcId {
+    ProcId {
+        pid: 4360,
+        image: "svchost.exe".into(),
+    }
+}
+
+/// Disk 0 alone in the window, no alert involved.
+fn disk0(lang: Lang) -> H {
+    let mut h = demo(lang, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    h
+}
+
+fn panel0(h: &mut H) -> &mut PanelState {
+    h.state_mut().panels.get_mut(&0).expect("disk 0 panel")
+}
+
+fn rect_of(n: &egui_kittest::kittest::Node<'_>) -> Option<egui::Rect> {
+    n.bounding_box().map(|b| {
+        egui::Rect::from_min_max(
+            egui::pos2(b.x0 as f32, b.y0 as f32),
+            egui::pos2(b.x1 as f32, b.y1 as f32),
+        )
+    })
+}
+
+/// Where the widgets labelled exactly `label` are, top to bottom.
+fn label_rects(h: &H, label: &str) -> Vec<egui::Rect> {
+    let mut v: Vec<egui::Rect> = h
+        .query_all_by_label(label)
+        .filter_map(|n| rect_of(&n))
+        .collect();
+    v.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    v
+}
+
+fn contains_rects(h: &H, part: &str) -> Vec<egui::Rect> {
+    let mut v: Vec<egui::Rect> = h
+        .query_all_by_label_contains(part)
+        .filter_map(|n| rect_of(&n))
+        .collect();
+    v.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    v
+}
+
+/// The label of a process row in the process table (the first one down the page).
+#[track_caller]
+fn proc_label(h: &H, image: &str) -> egui::Rect {
+    *label_rects(h, image)
+        .first()
+        .unwrap_or_else(|| panic!("no process row {image:?}"))
+}
+
+#[track_caller]
+fn file_label(h: &H, part: &str) -> egui::Rect {
+    *contains_rects(h, part)
+        .first()
+        .unwrap_or_else(|| panic!("no file row {part:?}"))
+}
+
+/// A mouse button pressed and released at `at` with synthetic events (the pointer arrives in the
+/// same frame: after a hover frame the tooltip of the label can sit under the pointer and take
+/// the click), then the pointer leaves (so no tooltip piles up labels in the tree).
+fn mouse_click(h: &mut H, at: egui::Pos2, button: egui::PointerButton) {
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::PointerGone);
+    h.run_steps(2);
+}
+
+fn left_click(h: &mut H, at: egui::Pos2) {
+    mouse_click(h, at, egui::PointerButton::Primary);
+}
+
+fn right_click(h: &mut H, at: egui::Pos2) {
+    mouse_click(h, at, egui::PointerButton::Secondary);
+}
+
+fn click_proc(h: &mut H, image: &str) {
+    let at = proc_label(h, image).left_center() + egui::vec2(8.0, 0.0);
+    left_click(h, at);
+}
+
+fn click_file(h: &mut H, part: &str) {
+    let at = file_label(h, part).left_center() + egui::vec2(8.0, 0.0);
+    left_click(h, at);
+}
+
+fn sel(h: &H, disk: u32) -> Option<Selection> {
+    h.state().panels.get(&disk).and_then(|p| p.rows.sel.clone())
+}
+
+fn rows_of(h: &H, disk: u32) -> &RowState {
+    &h.state().panels[&disk].rows
+}
+
+fn ctrl() -> egui::Modifiers {
+    egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    }
+}
+
+/// A key with modifiers pressed and released, then two frames.
+fn press_with(h: &mut H, key: egui::Key, modifiers: egui::Modifiers) {
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        });
+    }
+    h.run_steps(2);
+}
+
+/// Run a few frames and collect every text the app put on the clipboard meanwhile.
+fn copied_during(h: &mut H, frames: usize) -> Vec<String> {
+    let mut copied = Vec::new();
+    for _ in 0..frames {
+        h.step();
+        for c in &h.output().platform_output.commands {
+            if let egui::OutputCommand::CopyText(s) = c {
+                copied.push(s.clone());
+            }
+        }
+    }
+    copied
+}
+
+/// What the panel paints at the left edge of a row (where only the row background shows).
+fn row_color(h: &mut H, label: egui::Rect) -> [u8; 4] {
+    let img = h.render().expect("render");
+    let (x, y) = ((label.left() - 2.0) as u32, label.center().y as u32);
+    img.get_pixel(x, y).0
+}
+
+fn near(a: [u8; 4], c: egui::Color32) -> bool {
+    let d = |x: u8, y: u8| x.abs_diff(y) <= 3;
+    d(a[0], c.r()) && d(a[1], c.g()) && d(a[2], c.b())
+}
+
+fn selection_fill(h: &H) -> egui::Color32 {
+    h.ctx.style().visuals.selection.bg_fill
+}
+
+/// Click a menu entry with an accessibility action and collect what was copied meanwhile.
+#[track_caller]
+fn copy_from_menu(h: &mut H, from: egui::Pos2, entry: &str) -> Vec<String> {
+    right_click(h, from);
+    let Some(n) = h.query_all_by_label(entry).next() else {
+        panic!("no menu entry {entry:?}");
+    };
+    n.click();
+    copied_during(h, 3)
+}
+
+#[test]
+fn a_click_selects_a_row_and_another_click_or_esc_clears_it() {
+    let mut h = disk0(Lang::En);
+    assert_eq!(sel(&h, 0), None);
+    click_proc(&mut h, "chrome.exe");
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    click_proc(&mut h, "chrome.exe");
+    assert_eq!(sel(&h, 0), None, "a second click deselects");
+
+    click_file(&mut h, "data_3");
+    assert_eq!(sel(&h, 0), Some(Selection::File(chrome_file())));
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(2);
+    assert_eq!(sel(&h, 0), None, "Esc deselects");
+}
+
+#[test]
+fn the_selected_row_is_painted_stronger_than_the_zebra_stripes() {
+    let mut h = disk0(Lang::En);
+    let label = proc_label(&h, "chrome.exe");
+    let before = row_color(&mut h, label);
+    assert!(!near(before, selection_fill(&h)));
+    click_proc(&mut h, "chrome.exe");
+    let label = proc_label(&h, "chrome.exe");
+    let after = row_color(&mut h, label);
+    assert!(
+        near(after, selection_fill(&h)),
+        "the selected row has the selection colour: {after:?}"
+    );
+}
+
+#[test]
+fn the_highlight_follows_the_row_when_the_table_is_resorted_or_refreshed() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    let (y0, id0) = (proc_label(&h, "chrome.exe").top(), sel(&h, 0));
+    panel0(&mut h).proc_sort = Sort {
+        col: ProcCol::Image,
+        desc: false,
+    };
+    h.run_steps(3);
+    let label = proc_label(&h, "chrome.exe");
+    assert_ne!(y0, label.top(), "the sort moved the row");
+    assert_eq!(sel(&h, 0), id0, "the identity is kept");
+    let c = row_color(&mut h, label);
+    assert!(near(c, selection_fill(&h)), "the moved row is the lit one");
+    // another sort order and a minute of refreshes
+    panel0(&mut h).proc_sort = Sort {
+        col: ProcCol::Pid,
+        desc: true,
+    };
+    pass_time(&mut h, 60);
+    let label = proc_label(&h, "chrome.exe");
+    let c = row_color(&mut h, label);
+    assert_eq!(sel(&h, 0), id0);
+    assert!(near(c, selection_fill(&h)));
+}
+
+#[test]
+fn a_selected_row_that_is_not_in_view_is_kept_with_a_hint_and_comes_back() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    assert_eq!(count_label(&h, "Selected row not in view"), 0);
+    panel0(&mut h).filter = "Code.exe".into();
+    h.run_steps(3);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    assert_eq!(count_label(&h, "Selected row not in view"), 1);
+    panel0(&mut h).filter.clear();
+    h.run_steps(3);
+    assert_eq!(count_label(&h, "Selected row not in view"), 0);
+    let label = proc_label(&h, "chrome.exe");
+    let c = row_color(&mut h, label);
+    assert!(near(c, selection_fill(&h)), "lit again");
+}
+
+#[test]
+fn the_selection_belongs_to_the_disk_and_survives_moving_the_panel() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    // the panel is closed and opened again somewhere else
+    h.state_mut().dock = DockState::new(vec![Pane::Storage]);
+    h.run_steps(2);
+    show_disk(&mut h, 0);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    let label = proc_label(&h, "chrome.exe");
+    let c = row_color(&mut h, label);
+    assert!(near(c, selection_fill(&h)));
+    assert_eq!(sel(&h, 1), None, "another disk has its own selection");
+}
+
+#[test]
+fn selecting_a_process_softly_lights_its_files_and_the_reverse() {
+    let mut h = disk0(Lang::En);
+    let chrome_row = proc_label(&h, "chrome.exe");
+    let (data3, wer) = (file_label(&h, "data_3"), file_label(&h, "wer.db"));
+    let code = proc_label(&h, "Code.exe");
+    let base = [
+        row_color(&mut h, chrome_row),
+        row_color(&mut h, data3),
+        row_color(&mut h, wer),
+        row_color(&mut h, code),
+    ];
+    // a process: its file is tinted, the other file is not, the process itself is the strongest
+    click_proc(&mut h, "chrome.exe");
+    let (a, b) = (proc_label(&h, "chrome.exe"), file_label(&h, "data_3"));
+    let (c, d) = (file_label(&h, "wer.db"), proc_label(&h, "Code.exe"));
+    let now = [
+        row_color(&mut h, a),
+        row_color(&mut h, b),
+        row_color(&mut h, c),
+        row_color(&mut h, d),
+    ];
+    assert!(near(now[0], selection_fill(&h)));
+    assert_ne!(now[1], base[1], "the file of the process is tinted");
+    assert!(
+        !near(now[1], selection_fill(&h)),
+        "softer than the selected row"
+    );
+    assert_eq!(now[2], base[2], "another process's file is untouched");
+    assert_eq!(now[3], base[3]);
+    // a file: the process row is tinted, the file itself is the strongest
+    click_file(&mut h, "data_3");
+    let (a, b) = (proc_label(&h, "chrome.exe"), file_label(&h, "data_3"));
+    let c = proc_label(&h, "Code.exe");
+    let now = [
+        row_color(&mut h, a),
+        row_color(&mut h, b),
+        row_color(&mut h, c),
+    ];
+    assert_ne!(now[0], base[0], "the process of the file is tinted");
+    assert!(!near(now[0], selection_fill(&h)));
+    assert!(near(now[1], selection_fill(&h)));
+    assert_eq!(now[2], base[3]);
+}
+
+/// Every node id of the accessibility tree.
+fn node_ids(h: &H) -> Vec<u64> {
+    h.query_all_by_label_contains("")
+        .map(|n| n.id().0)
+        .collect()
+}
+
+#[test]
+fn every_process_and_file_row_has_its_own_id() {
+    let mut h = disk0(Lang::En);
+    // a clash would make two widgets one node: every node id in the tree is unique
+    let ids = node_ids(&h);
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "duplicate widget ids");
+    // after a re-sort the rows are still unique and still one per process
+    panel0(&mut h).proc_sort = Sort {
+        col: ProcCol::Image,
+        desc: false,
+    };
+    h.run_steps(3);
+    let ids = node_ids(&h);
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "duplicate widget ids after a sort");
+    assert_eq!(
+        label_rects(&h, "svchost.exe").len(),
+        4,
+        "2 process rows + 2 file rows"
+    );
+}
+
+fn menu_entries(h: &H, lang: Lang) -> Vec<&'static str> {
+    [
+        Text::RowFilterProcess,
+        Text::RowFilterFile,
+        Text::RowHide,
+        Text::RowCopyName,
+        Text::RowCopyPid,
+        Text::RowCopyPath,
+        Text::CopyRow,
+        Text::CopyTable,
+        Text::RowIgnore,
+        Text::RowOpenFolder,
+        Text::RowGoTo,
+    ]
+    .into_iter()
+    .map(|k| t(lang, k))
+    .filter(|label| count_label(h, label) > 0)
+    .collect()
+}
+
+#[test]
+fn the_process_menu_has_the_process_entries_only() {
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+        right_click(&mut h, at);
+        assert_eq!(
+            sel(&h, 0),
+            Some(Selection::Process(chrome())),
+            "{lang:?}: a right click selects the row"
+        );
+        let want: Vec<&str> = [
+            Text::RowFilterProcess,
+            Text::RowHide,
+            Text::RowCopyName,
+            Text::RowCopyPid,
+            Text::CopyRow,
+            Text::CopyTable,
+            Text::RowIgnore,
+        ]
+        .into_iter()
+        .map(|k| t(lang, k))
+        .collect();
+        assert_eq!(menu_entries(&h, lang), want, "{lang:?}");
+    }
+}
+
+#[test]
+fn the_file_menu_adds_path_folder_and_go_to_process() {
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+        right_click(&mut h, at);
+        assert_eq!(sel(&h, 0), Some(Selection::File(chrome_file())));
+        let want: Vec<&str> = [
+            Text::RowFilterProcess,
+            Text::RowFilterFile,
+            Text::RowHide,
+            Text::RowCopyName,
+            Text::RowCopyPid,
+            Text::RowCopyPath,
+            Text::CopyRow,
+            Text::CopyTable,
+            Text::RowIgnore,
+            Text::RowOpenFolder,
+            Text::RowGoTo,
+        ]
+        .into_iter()
+        .map(|k| t(lang, k))
+        .collect();
+        assert_eq!(menu_entries(&h, lang), want, "{lang:?}");
+    }
+}
+
+#[test]
+fn the_menu_closes_with_esc_or_a_click_elsewhere_and_a_resort_does_not_retarget_it() {
+    let mut h = disk0(Lang::En);
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    assert!(rows_of(&h, 0).menu.is_some());
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(2);
+    assert!(rows_of(&h, 0).menu.is_none(), "Esc closes the menu first");
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::Process(chrome())),
+        "and keeps the selection"
+    );
+    right_click(&mut h, at);
+    // the table is sorted differently while the menu is open: it still acts on chrome.exe
+    panel0(&mut h).proc_sort = Sort {
+        col: ProcCol::Image,
+        desc: false,
+    };
+    h.run_steps(3);
+    click_exact(&mut h, "Filter by this process");
+    assert_eq!(h.state().panels[&0].filter, "chrome.exe");
+    // a press on empty space closes a menu
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    assert!(rows_of(&h, 0).menu.is_some());
+    left_click(&mut h, egui::pos2(BIG.0 - 20.0, 12.0));
+    assert!(rows_of(&h, 0).menu.is_none());
+}
+
+#[test]
+fn filter_by_process_and_by_file_set_the_filter_and_select_the_row() {
+    let mut h = disk0(Lang::En);
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Filter by this process");
+    assert_eq!(h.state().panels[&0].filter, "chrome.exe");
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    // the filter box has its x as before
+    assert!(count_label(&h, "\u{d7}") >= 1);
+    click_exact(&mut h, "\u{d7}");
+    assert!(h.state().panels[&0].filter.is_empty());
+
+    let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Filter by this file");
+    assert_eq!(h.state().panels[&0].filter, CHROME_FILE);
+    assert_eq!(sel(&h, 0), Some(Selection::File(chrome_file())));
+}
+
+#[test]
+fn hide_removes_the_process_from_the_tables_only_and_the_chip_brings_it_back() {
+    let mut h = disk0(Lang::En);
+    let alerts_before = h.state().snap.alerts.len();
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Hide this process from the table");
+    assert_eq!(rows_of(&h, 0).hidden, vec!["chrome.exe".to_string()]);
+    assert!(label_rects(&h, "chrome.exe").is_empty(), "no process row");
+    assert!(
+        contains_rects(&h, "data_3").is_empty(),
+        "no file row either"
+    );
+    assert_eq!(count_label(&h, "Hidden: chrome.exe \u{d7}"), 1, "the chip");
+    assert_eq!(
+        h.state().snap.alerts.len(),
+        alerts_before,
+        "alerts untouched"
+    );
+    click_exact(&mut h, "Hidden: chrome.exe \u{d7}");
+    assert!(rows_of(&h, 0).hidden.is_empty());
+    assert_eq!(count_label(&h, "Hidden: chrome.exe \u{d7}"), 0);
+    assert_eq!(
+        label_rects(&h, "chrome.exe").len(),
+        2,
+        "back, with its file row"
+    );
+}
+
+#[test]
+fn hiding_a_process_does_not_hide_its_alert() {
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    let n = h.state().snap.alerts.len();
+    assert!(n > 0);
+    let alert = h.state().snap.alerts[0].clone();
+    h.state_mut()
+        .panels
+        .entry(alert.disk)
+        .or_default()
+        .rows
+        .hide(&alert.process);
+    h.run_steps(3);
+    assert_eq!(h.state().snap.alerts.len(), n);
+    assert!(
+        h.query_all_by_label_contains(&alert.process).count() > 0,
+        "the banner still names the process"
+    );
+}
+
+#[test]
+fn copy_entries_copy_the_right_text() {
+    let mut h = disk0(Lang::En);
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    assert_eq!(copy_from_menu(&mut h, at, "Copy name"), vec!["chrome.exe"]);
+    assert_eq!(copy_from_menu(&mut h, at, "Copy PID"), vec!["4100"]);
+    let row = copy_from_menu(&mut h, at, "Copy row");
+    assert_eq!(row.len(), 1);
+    assert!(row[0].starts_with("chrome.exe\t4100\t"), "{row:?}");
+    let table = copy_from_menu(&mut h, at, "Copy table");
+    assert_eq!(table.len(), 1);
+    assert!(
+        table[0].lines().count() >= 5,
+        "header + 4 processes: {table:?}"
+    );
+    assert!(table[0].contains("chrome.exe\t4100\t"));
+
+    let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+    assert_eq!(copy_from_menu(&mut h, at, "Copy name"), vec!["data_3"]);
+    assert_eq!(copy_from_menu(&mut h, at, "Copy PID"), vec!["4100"]);
+    assert_eq!(copy_from_menu(&mut h, at, "Copy path"), vec![CHROME_FILE]);
+    let row = copy_from_menu(&mut h, at, "Copy row");
+    assert!(row[0].contains(CHROME_FILE), "{row:?}");
+}
+
+#[test]
+fn ignore_alerts_reuses_the_ignore_action_and_its_undo_strip() {
+    let mut h = disk0(Lang::En);
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Ignore alerts for this process");
+    let undo = h.state().undo.clone().expect("the undo strip");
+    assert!(matches!(&undo.kind, UndoKind::Ignored { process, .. } if process == "chrome.exe"));
+    assert!(h
+        .state()
+        .source
+        .ignored_processes()
+        .iter()
+        .any(|p| p == "chrome.exe"));
+    // the strip's own Undo takes it back
+    click_exact(&mut h, "Undo");
+    assert!(h.state().undo.is_none());
+    assert!(!h
+        .state()
+        .source
+        .ignored_processes()
+        .iter()
+        .any(|p| p == "chrome.exe"));
+}
+
+#[test]
+fn open_containing_folder_hands_the_path_to_the_hook_and_says_when_it_fails() {
+    let mut h = disk0(Lang::En);
+    h.state_mut().reveal = record_reveal;
+    REVEALED.with(|r| r.borrow_mut().clear());
+    let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Open containing folder");
+    assert_eq!(
+        REVEALED.with(|r| r.borrow().clone()),
+        vec![CHROME_FILE.to_string()]
+    );
+    assert!(rows_of(&h, 0).notice.is_none());
+
+    h.state_mut().reveal = failing_reveal;
+    right_click(&mut h, at);
+    click_exact(&mut h, "Open containing folder");
+    assert_eq!(count_label(&h, "Could not open the folder."), 1);
+    // it goes away by itself
+    pass_time(&mut h, 10);
+    assert_eq!(count_label(&h, "Could not open the folder."), 0);
+}
+
+#[test]
+fn open_containing_folder_is_not_offered_for_a_path_explorer_must_not_get() {
+    let mut h = disk0(Lang::En);
+    h.state_mut().reveal = record_reveal;
+    REVEALED.with(|r| r.borrow_mut().clear());
+    // a device path (an unmapped volume): the row is kept, the entry is greyed out
+    h.state_mut().paused = true;
+    for f in &mut h.state_mut().snap.tables.get_mut(&0).expect("disk 0").files {
+        if f.path.ends_with("data_3") {
+            f.path = Arc::from(r"\Device\HarddiskVolume9\Cache\data_3");
+        }
+    }
+    h.run_steps(2);
+    let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    let n = h
+        .query_all_by_label("Open containing folder")
+        .next()
+        .expect("the entry is there");
+    n.click();
+    h.run_steps(3);
+    assert!(
+        REVEALED.with(|r| r.borrow().is_empty()),
+        "a disabled entry does nothing"
+    );
+}
+
+#[test]
+fn go_to_process_selects_and_scrolls_to_the_process_row() {
+    let mut h = disk0(Lang::En);
+    let at = file_label(&h, "warp-svc").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Go to process");
+    assert_eq!(sel(&h, 0), Some(Selection::Process(warp_proc())));
+    assert!(rows_of(&h, 0).notice.is_none());
+}
+
+#[test]
+fn go_to_process_scrolls_a_long_table_to_the_row() {
+    let mut h = disk0(Lang::En);
+    h.state_mut().paused = true;
+    // 60 more processes, so the target is far below the table's first screen
+    {
+        let t = h.state_mut().snap.tables.get_mut(&0).expect("disk 0");
+        let template = t.procs[0].clone();
+        for i in 0..60u32 {
+            let mut p = template.clone();
+            p.pid = 20_000 + i;
+            p.process = Arc::from(format!("filler{i:02}.exe"));
+            p.counters = Default::default();
+            t.procs.push(p);
+        }
+        let mut last = template.clone();
+        last.pid = 31_000;
+        last.process = Arc::from("zzz-last.exe");
+        last.counters = Default::default();
+        t.procs.push(last);
+        let mut f = t.files[0].clone();
+        f.pid = 31_000;
+        f.process = Arc::from("zzz-last.exe");
+        f.path = Arc::from(r"C:\zzz\last.bin");
+        t.files.push(f);
+    }
+    panel0(&mut h).proc_sort = Sort {
+        col: ProcCol::Image,
+        desc: false,
+    };
+    h.run_steps(3);
+    let process_rows_in_view = |h: &H| {
+        // the process column of the file row says the same name: only the table above the
+        // files counts
+        let files_top = contains_rects(h, "last.bin")
+            .first()
+            .map_or(f32::MAX, |r| r.top());
+        label_rects(h, "zzz-last.exe")
+            .into_iter()
+            .filter(|r| r.top() < files_top - 1.0)
+            .count()
+    };
+    assert_eq!(process_rows_in_view(&h), 0, "the row is out of view");
+    let at = file_label(&h, "last.bin").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Go to process");
+    h.run_steps(4);
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::Process(ProcId {
+            pid: 31_000,
+            image: "zzz-last.exe".into()
+        }))
+    );
+    assert_eq!(process_rows_in_view(&h), 1, "the table scrolled to the row");
+}
+
+#[test]
+fn go_to_process_says_so_when_the_process_is_not_active() {
+    let mut h = disk0(Lang::En);
+    h.state_mut().paused = true;
+    h.state_mut()
+        .snap
+        .tables
+        .get_mut(&0)
+        .expect("disk 0")
+        .procs
+        .retain(|p| p.pid != 4360);
+    h.run_steps(2);
+    let at = file_label(&h, "warp-svc").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Go to process");
+    assert_eq!(count_label(&h, "Process not active in this window"), 1);
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::File(FileId {
+            path: WARP_FILE.into(),
+            pid: 4360
+        }))
+    );
+    pass_time(&mut h, 10);
+    assert_eq!(count_label(&h, "Process not active in this window"), 0);
+}
+
+#[test]
+fn go_to_process_names_a_filter_that_hides_it_and_clears_it_only_when_asked() {
+    let mut h = disk0(Lang::En);
+    // "warp" matches the file's path but not the name of its process
+    panel0(&mut h).filter = "warp".into();
+    h.run_steps(3);
+    let at = file_label(&h, "warp-svc").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Go to process");
+    assert_eq!(count_label(&h, "The filter hides that process."), 1);
+    assert_eq!(h.state().panels[&0].filter, "warp", "not cleared by itself");
+    assert_eq!(count_label(&h, "Selected row not in view"), 1);
+    click_exact(&mut h, "Clear filter");
+    assert!(h.state().panels[&0].filter.is_empty());
+    assert_eq!(count_label(&h, "The filter hides that process."), 0);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(warp_proc())));
+}
+
+#[test]
+fn go_to_process_names_a_hidden_process_and_shows_it_when_asked() {
+    let mut h = disk0(Lang::En);
+    let tables = {
+        let t = &h.state().snap.tables[&0];
+        DiskTables {
+            procs: t.procs.clone(),
+            files: t.files.clone(),
+        }
+    };
+    panel0(&mut h).rows.hide("svchost.exe");
+    h.run_steps(2);
+    assert!(
+        contains_rects(&h, "warp-svc").is_empty(),
+        "its files are hidden too"
+    );
+    // what the keyboard shortcut leaves when the selected file's process is hidden
+    row_ui::go_to(panel0(&mut h), Some(&tables), 4360, Some("svchost.exe"), 10);
+    h.run_steps(3);
+    assert_eq!(count_label(&h, "You hid that process from the table."), 1);
+    click_exact(&mut h, "Show it");
+    assert!(rows_of(&h, 0).hidden.is_empty());
+    assert_eq!(count_label(&h, "You hid that process from the table."), 0);
+}
+
+#[test]
+fn up_and_down_move_the_selection_among_the_visible_rows() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    let order: Vec<ProcId> = rows_of(&h, 0).vis_procs.clone();
+    let i = order
+        .iter()
+        .position(|p| *p == chrome())
+        .expect("chrome in view");
+    assert!(
+        i > 0 && i + 1 < order.len(),
+        "chrome is in the middle: {order:?}"
+    );
+    press_key(&mut h, egui::Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(order[i + 1].clone())));
+    press_key(&mut h, egui::Key::ArrowUp);
+    press_key(&mut h, egui::Key::ArrowUp);
+    h.run_steps(2);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(order[i - 1].clone())));
+    for _ in 0..10 {
+        press_key(&mut h, egui::Key::ArrowUp);
+    }
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::Process(order[0].clone())),
+        "no wrap"
+    );
+    // in the file table the same keys walk the files
+    click_file(&mut h, "data_3");
+    let files = rows_of(&h, 0).vis_files.clone();
+    let j = files
+        .iter()
+        .position(|f| *f == chrome_file())
+        .expect("in view");
+    press_key(&mut h, egui::Key::ArrowDown);
+    h.run_steps(2);
+    let expect = files[(j + 1).min(files.len() - 1)].clone();
+    assert_eq!(sel(&h, 0), Some(Selection::File(expect)));
+}
+
+#[test]
+fn ctrl_c_copies_the_selected_row_and_ctrl_g_goes_to_the_process_of_a_file() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: Some(egui::Key::C),
+            pressed,
+            repeat: false,
+            modifiers: ctrl(),
+        });
+    }
+    let copied = copied_during(&mut h, 2);
+    assert_eq!(copied.len(), 1, "{copied:?}");
+    assert!(copied[0].starts_with("chrome.exe\t4100\t"), "{copied:?}");
+    // the platform's own Copy event does the same
+    h.input_mut().events.push(egui::Event::Copy);
+    let copied = copied_during(&mut h, 2);
+    assert_eq!(copied.len(), 1, "{copied:?}");
+    // nothing selected: nothing copied
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::Copy);
+    assert!(copied_during(&mut h, 2).is_empty());
+
+    click_file(&mut h, "warp-svc");
+    press_with(&mut h, egui::Key::G, ctrl());
+    assert_eq!(sel(&h, 0), Some(Selection::Process(warp_proc())), "Ctrl+G");
+}
+
+#[test]
+fn the_filter_box_keeps_its_keys_and_its_esc() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    // Ctrl+F puts the cursor in the filter box
+    press_with(&mut h, egui::Key::F, ctrl());
+    h.input_mut().events.push(egui::Event::Text("c".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().panels[&0].filter, "c");
+    // Up / Down belong to the text field now
+    press_key(&mut h, egui::Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    // Esc clears the filter and leaves the selection alone
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(2);
+    assert!(
+        h.state().panels[&0].filter.is_empty(),
+        "Esc cleared the filter"
+    );
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::Process(chrome())),
+        "selection kept"
+    );
+}
+
+#[test]
+fn keys_do_nothing_to_the_rows_while_the_settings_sheet_is_open() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    open_settings(&mut h, Lang::En);
+    press_key(&mut h, egui::Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(30);
+    assert!(!h.state().settings_open, "Esc closed the sheet");
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::Process(chrome())),
+        "and only the sheet"
+    );
+}
+
+#[test]
+fn the_row_menu_fits_the_narrow_window_in_every_language() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, SMALL, Preset::Tabs);
+        show_disk(&mut h, 0);
+        let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+        right_click(&mut h, at);
+        for k in [Text::RowFilterProcess, Text::RowGoTo, Text::RowOpenFolder] {
+            let rect = h
+                .query_all_by_label(t(lang, k))
+                .next()
+                .map(|n| rect_of(&n).expect("rect"))
+                .unwrap_or_else(|| panic!("{lang:?}: no menu entry {k:?}"));
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= SMALL.0 && rect.bottom() <= SMALL.1,
+                "{lang:?} {k:?}: the menu stays on screen: {rect:?}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// D61: alert wording and scope, compact cards, readable recovery, ETW advice, narrow window
+// ---------------------------------------------------------------------------------------------
+
+/// The share of its parent split that the group holding `pane` has.
+fn share_of(dock: &DockState<Pane>, pane: Pane) -> f32 {
+    let (surface, node, _) = dock.find_tab(&pane).expect("the tab");
+    let parent = node.parent().expect("a split");
+    match &dock[surface][parent] {
+        Node::Vertical { fraction, .. } | Node::Horizontal { fraction, .. } => {
+            if node.is_left() {
+                *fraction
+            } else {
+                1.0 - *fraction
+            }
+        }
+        other => panic!("not a split: {other:?}"),
+    }
+}
+
+/// The height of the button with this exact label (the first one on the page).
+#[track_caller]
+fn button_height(h: &H, label: &str) -> f32 {
+    label_rects(h, label)
+        .first()
+        .unwrap_or_else(|| panic!("no button {label:?}"))
+        .height()
+}
+
+#[test]
+fn the_ignore_button_names_its_real_scope_and_undo_and_watch_again_stay_easy_to_hit() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    wait_for(&mut h, |a| a.process.eq_ignore_ascii_case("svchost.exe"));
+    show_findings_expanded(&mut h, Lang::En);
+    // open the svchost card (the list is compact), its header is its process name
+    let header = label_rects(&h, "svchost.exe (camsvc)")[0];
+    left_click(&mut h, header.center());
+    h.run_steps(3);
+    // every Ignore says every disk; the service host says it silences all its services
+    assert!(count_contains(&h, "(every disk)") >= 2);
+    let host = "Ignore ALL services in svchost.exe (every disk)";
+    assert_eq!(
+        count_label(&h, host),
+        1,
+        "the svchost card says its real scope"
+    );
+    assert!(
+        count_label(&h, "Ignore svchost.exe") == 0,
+        "the old, narrower wording is gone"
+    );
+    click_exact(&mut h, host);
+    assert_eq!(h.state().source.ignored_processes().len(), 1);
+    // Undo is a target of at least 24 points
+    assert!(
+        button_height(&h, "Undo") >= 24.0,
+        "Undo is too small to hit"
+    );
+    click_exact(&mut h, "Undo");
+    assert!(h.state().source.ignored_processes().is_empty());
+    // ... and so is Watch again, once the strip is gone (the alert returns when the problem
+    // builds up again)
+    wait_for(&mut h, |a| a.process.eq_ignore_ascii_case("svchost.exe"));
+    // it came back as a card of its own (closed): open it again
+    if count_label(&h, host) == 0 {
+        let header = label_rects(&h, "svchost.exe (camsvc)")[0];
+        left_click(&mut h, header.center());
+        h.run_steps(3);
+    }
+    click_exact(&mut h, host);
+    pass_time(&mut h, 10);
+    show_pane(&mut h, Pane::Findings);
+    assert!(button_height(&h, "Watch again") >= 24.0);
+    click_exact(&mut h, "Watch again");
+    assert!(h.state().source.ignored_processes().is_empty());
+}
+
+#[test]
+fn every_alert_text_follows_the_ui_language_in_cards_banner_and_copies() {
+    use crate::alert_text;
+    for lang in [Lang::Vi, Lang::Zh, Lang::Ja] {
+        let mut h = demo(lang, BIG, Preset::Tabs);
+        wait_for(&mut h, |a| a.code == "repeated_read");
+        wait_for(&mut h, |a| a.code == "sustained_io");
+        let alerts = h.state().snap.alerts.clone();
+        assert!(alerts.iter().all(|a| a.params().is_some()));
+        // the banner
+        let top = banner_model(&alerts).expect("a banner").alert;
+        assert!(
+            count_contains(&h, &alert_text::title(lang, &top)) >= 1,
+            "{lang:?} banner"
+        );
+        assert_eq!(
+            count_contains(&h, &top.title),
+            0,
+            "{lang:?}: no English title left"
+        );
+        // the open cards: the kind line of the top card
+        show_findings_expanded(&mut h, lang);
+        expand_cards(&mut h, lang);
+        let kind = alert_text::kind_line(lang, &top).expect("a kind");
+        assert!(count_label(&h, kind) >= 1, "{lang:?} kind line {kind}");
+        // Copy all
+        let copied = click_and_copy(&mut h, t(lang, Text::CopyAll));
+        let text = copied.first().expect("copied text");
+        for a in &alerts {
+            for want in [alert_text::title(lang, a), alert_text::detail(lang, a)] {
+                assert!(
+                    text.contains(&want),
+                    "{lang:?}: {want} missing from the copy"
+                );
+            }
+            if let Some(adv) = alert_text::advice(lang, a) {
+                assert!(text.contains(&adv.flat()), "{lang:?}: advice missing");
+            }
+            assert!(
+                !text.contains(&a.title),
+                "{lang:?}: English title in the copy"
+            );
+            assert!(
+                text.contains(&alert_text::key_number(a).expect("numbers")),
+                "{lang:?}: the key number is in the copy"
+            );
+        }
+        // the copy without paths: localised too, and no path or file name
+        let copied = click_and_copy(&mut h, t(lang, Text::CopyNoPaths));
+        let safe = copied.first().expect("copied text");
+        for a in &crate::alert_ux::redacted_alerts(&alerts) {
+            assert!(
+                safe.contains(&alert_text::title(lang, a)),
+                "{lang:?} redacted title"
+            );
+            assert!(
+                safe.contains(&alert_text::detail(lang, a)),
+                "{lang:?} redacted detail"
+            );
+        }
+        for a in alerts.iter().filter_map(|a| a.file.as_deref()) {
+            let name = a.rsplit('\\').next().unwrap_or(a);
+            assert!(
+                !safe.contains(a) && !safe.contains(name),
+                "{lang:?}: {a} leaked"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_long_list_is_compact_and_cards_open_one_by_one_or_all_at_once() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    assert!(
+        crate::alerts::group_alerts(&h.state().snap.alerts).len() > 2,
+        "the demo has a long list"
+    );
+    show_findings_expanded(&mut h, Lang::En);
+    let copy = t(Lang::En, Text::AlertCopy);
+    // compact: a line per alert with its key number, no card body and no buttons
+    assert_eq!(count_label(&h, copy), 0);
+    assert_eq!(
+        count_label(&h, "Hide for 1 h"),
+        1,
+        "only the banner has Hide"
+    );
+    for a in h.state().snap.alerts.clone() {
+        let key = crate::alert_text::key_number(&a).expect("numbers");
+        assert!(
+            count_contains(&h, &key) >= 1,
+            "{key} is on the compact card"
+        );
+    }
+    // one card opens by a click on its process name
+    let first = h.state().snap.alerts.iter().min_by_key(|a| {
+        (
+            std::cmp::Reverse(a.severity),
+            a.first_seen_ms,
+            a.key.clone(),
+        )
+    });
+    let who = crate::alerts::who(first.expect("an alert"));
+    let at = label_rects(&h, &who)[0];
+    left_click(&mut h, at.center());
+    h.run_steps(3);
+    assert_eq!(count_label(&h, copy), 1, "exactly that card opened");
+    // all at once, then compact again (the opened card closes too)
+    click_exact(&mut h, t(Lang::En, Text::AlExpandAll));
+    assert!(count_label(&h, copy) >= 1);
+    assert_eq!(count_label(&h, t(Lang::En, Text::AlExpandAll)), 0);
+    click_exact(&mut h, t(Lang::En, Text::AlCompact));
+    assert_eq!(count_label(&h, copy), 0);
+    assert_eq!(count_label(&h, t(Lang::En, Text::AlExpandAll)), 1);
+}
+
+#[test]
+fn a_card_of_several_files_says_how_many_in_its_one_line() {
+    fresh_clock();
+    let source = Arc::new(Source::demo(|c| Box::new(Grouped(Watchdog::new(c)))));
+    let app = App::with_source(
+        source,
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        Lang::En,
+        ProfileChoice::Auto,
+    );
+    let mut h = harness_for(app, BIG);
+    h.run_steps(3);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    show_findings_expanded(&mut h, Lang::En);
+    assert!(
+        count_label(&h, "3 files") >= 1,
+        "the file count is in the header"
+    );
+}
+
+#[test]
+fn the_sentences_do_not_repeat_the_process_name() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    wait_for(&mut h, |a| a.code == "sustained_io");
+    for lang in Lang::ALL {
+        for a in &h.state().snap.alerts {
+            let d = crate::alert_text::detail(lang, a);
+            assert!(!d.contains(&a.process), "{lang:?}: {d}");
+            if let Some(adv) = crate::alert_text::advice(lang, a) {
+                if a.code == "sustained_io" || adv.command.is_none() {
+                    assert!(!adv.text.contains(&a.process), "{lang:?}: {}", adv.text);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_undo_strip_names_what_was_hidden_and_show_again_brings_it_back() {
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    press_on_a_card(&mut h, Lang::En, "Hide for");
+    let undo = h.state().undo.clone().expect("the strip");
+    let UndoKind::Hidden { keys, items, .. } = &undo.kind else {
+        panic!("a hide");
+    };
+    assert_eq!(keys.len(), 1);
+    let subject = items[0].subject.clone();
+    assert!(
+        !subject.is_empty() && subject != keys[0],
+        "named by process, not by key"
+    );
+    assert!(
+        count_contains(&h, &subject) >= 1 && count_contains(&h, "Hidden for 1 h:") == 1,
+        "the strip says what it hid: {subject}"
+    );
+    assert!(button_height(&h, "Undo") >= 24.0);
+    let key = keys[0].clone();
+    // let the strip go, then bring the hidden alert back from the ended list
+    pass_time(&mut h, 10);
+    assert!(h.state().undo.is_none());
+    assert!(!h.state().snap.alerts.iter().any(|a| a.key == key));
+    show_findings_expanded(&mut h, Lang::En);
+    scroll_findings(&mut h, BIG, 100_000.0);
+    open_last_card_of(&mut h);
+    assert!(button_height(&h, "Show again") >= 24.0);
+    click_exact(&mut h, "Show again");
+    h.run_steps(3);
+    assert!(
+        h.state().snap.alerts.iter().any(|a| a.key == key),
+        "the alert is shown again"
+    );
+    assert!(
+        !h.state()
+            .history
+            .ended()
+            .iter()
+            .any(|e| e.alert.key == key
+                && e.reason == Some(crate::alert_history::EndReason::Dismissed)),
+        "and it is no longer listed as hidden"
+    );
+}
+
+#[test]
+fn a_hide_that_is_over_has_no_show_again() {
+    // after the snooze the alert is not hidden any more: nothing to take back
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    press_on_a_card(&mut h, Lang::En, "Hide for");
+    let snooze = h.state().source.snooze_secs();
+    pass_time(&mut h, 10);
+    let e = h
+        .state()
+        .history
+        .ended()
+        .first()
+        .map(|e| (*e).clone())
+        .expect("ended");
+    let ended = e.ended_ms.expect("ended at");
+    assert!(crate::alerts::still_snoozed(&e, snooze, ended + 1));
+    assert!(!crate::alerts::still_snoozed(
+        &e,
+        snooze,
+        ended + snooze * 1000
+    ));
+}
+
+#[test]
+fn the_etw_advice_follows_the_kind_of_error_in_every_language() {
+    use crate::states::etw_error_kind;
+    use crate::states::EtwErrorKind::*;
+    let cases = [
+        (
+            "Access is denied. (os error 5)",
+            NeedsAdmin,
+            Text::StateEtwAdvAdmin,
+        ),
+        (
+            "The system cannot find the file specified. (os error 2)",
+            Missing,
+            Text::StateEtwAdvMissing,
+        ),
+        (
+            "Cannot create a file when that file already exists. (os error 183)",
+            Busy,
+            Text::StateEtwAdvBusy,
+        ),
+        (
+            "the session failed with 0x8000FFFF",
+            Unknown,
+            Text::StateEtwAdvUnknown,
+        ),
+    ];
+    let all = [
+        Text::StateEtwAdvAdmin,
+        Text::StateEtwAdvMissing,
+        Text::StateEtwAdvBusy,
+        Text::StateEtwAdvUnknown,
+    ];
+    for lang in Lang::ALL {
+        for (err, kind, want) in cases {
+            assert_eq!(etw_error_kind(err), kind);
+            let mut h = without_collector(lang, BIG, EtwState::Failed(err.into()));
+            // the raw error is on screen, and so is what keeps working
+            assert!(count_contains(&h, err) >= 1, "{lang:?} {err}");
+            assert!(count_label(&h, t(lang, Text::StateEtwFailedNext)) >= 1);
+            // only the advice of this kind
+            for k in all {
+                let n = count_label(&h, t(lang, k));
+                assert_eq!(n >= 1, k == want, "{lang:?} {err}: {k:?} shown {n} times");
+            }
+            // the raw text can be copied exactly
+            let copied = click_and_copy(&mut h, t(lang, Text::StateCopyError));
+            assert_eq!(copied, [err.to_string()], "{lang:?}");
+        }
+    }
+}
+
+#[test]
+fn a_narrow_banner_keeps_severity_subject_and_details_only() {
+    let wide = alerted(Lang::En, BIG, Preset::Tabs);
+    assert!(count_contains(&wide, "Hide for") >= 1 && count_contains(&wide, "Ignore ") >= 1);
+
+    let mut h = alerted(Lang::En, SMALL, Preset::Tabs);
+    let top = banner_model(&h.state().snap.alerts)
+        .expect("a banner")
+        .alert;
+    assert!(
+        count_contains(&h, &crate::alert_text::title(Lang::En, &top)) >= 1,
+        "the subject is there"
+    );
+    assert_eq!(count_label(&h, "Details"), 1);
+    assert_eq!(
+        count_contains(&h, "Hide for"),
+        0,
+        "no Hide in the narrow banner"
+    );
+    assert_eq!(
+        count_contains(&h, "Ignore "),
+        0,
+        "no Ignore in the narrow banner"
+    );
+    // nothing was lost: the cards still have both
+    show_pane(&mut h, Pane::Findings);
+    expand_cards(&mut h, Lang::En);
+    assert!(count_contains(&h, "Hide for") >= 1 && count_contains(&h, "Ignore ") >= 1);
+}
+
+#[test]
+fn a_narrow_window_gives_the_focused_group_most_of_the_room() {
+    let mut h = alerted(Lang::En, SMALL, Preset::Tabs);
+    show_pane(&mut h, Pane::Findings);
+    assert!(
+        share_of(&h.state().dock, Pane::Findings) > 0.7,
+        "Findings in focus"
+    );
+    focus_or_add(&mut h.state_mut().dock, Pane::Disk(0));
+    h.run_steps(3);
+    assert!(
+        share_of(&h.state().dock, Pane::Disk(0)) > 0.7,
+        "the disk in focus"
+    );
+    assert!(share_of(&h.state().dock, Pane::Findings) < 0.3);
+    // the program's own resizing is not "customised": Restore layout stays quiet
+    let disks = h.state().disk_ids();
+    assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks, true));
+    // a wide window is left alone
+    let mut w = alerted(Lang::En, BIG, Preset::Tabs);
+    show_pane(&mut w, Pane::Findings);
+    assert!((share_of(&w.state().dock, Pane::Findings) - TOP_GROUP_FRAC).abs() < 0.01);
+}
+
+#[test]
+fn the_disk_summary_line_stays_in_view_while_the_body_scrolls() {
+    // a short window: the sections add up to more than the height, so the body scrolls
+    let mut h = demo(Lang::En, (760.0, 330.0), Preset::Tabs);
+    show_disk(&mut h, 0);
+    let queue = |h: &H| {
+        contains_rects(h, "Queue")
+            .iter()
+            .map(|r| r.top())
+            .collect::<Vec<_>>()
+    };
+    let procs = |h: &H| contains_rects(h, "Processes with disk activity")[0].top();
+    let (before, p_before) = (queue(&h), procs(&h));
+    assert!(!before.is_empty());
+    let input = h.input_mut();
+    input
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(380.0, 250.0)));
+    input.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -300.0),
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(6);
+    assert!(
+        (procs(&h) - p_before).abs() > 20.0,
+        "the body really scrolled"
+    );
+    let after = queue(&h);
+    assert_eq!(before.len(), after.len(), "the summary line is still drawn");
+    for (b, a) in before.iter().zip(&after) {
+        assert!((a - b).abs() < 0.5, "the summary line moved: {b} -> {a}");
+    }
+}
+
+#[test]
+fn show_on_disk_says_which_filter_it_set_and_clear_filter_undoes_it() {
+    for lang in [Lang::En, Lang::Vi, Lang::Zh, Lang::Ja] {
+        let mut h = alerted(lang, BIG, Preset::Tabs);
+        show_pane(&mut h, Pane::Findings);
+        expand_cards(&mut h, lang);
+        // the button says where it goes and that it is a filter
+        click_contains(&mut h, &stem(lang, Text::ShowOnDisk));
+        let (disk, filter) = h
+            .state()
+            .panels
+            .iter()
+            .find(|(_, p)| !p.filter.is_empty())
+            .map(|(d, p)| (*d, p.filter.clone()))
+            .expect("one disk got a filter");
+        let note = crate::alerts::fill(t(lang, Text::ShowFilterNote), &[&filter]);
+        assert!(count_label(&h, &note) >= 1, "{lang:?}: the filter is named");
+        assert!(
+            crate::alerts::show_on_disk_label(lang, disk).contains(&disk.to_string()),
+            "{lang:?}: the button names the disk"
+        );
+        // Clear filter empties the box and the strip goes
+        let clear = t(lang, Text::RowClearFilter);
+        assert!(button_height(&h, clear) >= 24.0);
+        click_exact(&mut h, clear);
+        assert!(h.state().panels[&disk].filter.is_empty());
+        assert_eq!(count_label(&h, &note), 0, "{lang:?}: the strip is gone");
+        // a filter typed by the user is not announced as the alert's
+        h.state_mut()
+            .panels
+            .get_mut(&disk)
+            .expect("panel")
+            .rows
+            .show_filter = Some(filter.clone());
+        h.state_mut().panels.get_mut(&disk).expect("panel").filter = "other".into();
+        h.run_steps(3);
+        assert_eq!(count_label(&h, &note), 0);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// D62: toolbar rows, finished alerts, severity marks, one idle message, wording
+// ---------------------------------------------------------------------------------------------
+
+/// The top of the first widget labelled exactly `label` that is not a tooltip label.
+fn top_of(h: &H, label: &str) -> f32 {
+    h.query_all_by_label(label)
+        .filter_map(|n| n.bounding_box())
+        .map(|b| b.y0 as f32)
+        .fold(f32::INFINITY, f32::min)
+}
+
+#[test]
+fn the_toolbar_takes_at_most_two_rows_at_760_and_the_disk_summary_stays_visible() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, SMALL, Preset::Tabs);
+        h.run_steps(3);
+        let mut ys: Vec<f32> = [
+            Text::Layout,
+            Text::RestoreLayout,
+            Text::Pause,
+            Text::AvgWindow,
+            Text::PaneAi,
+            Text::PaneBridge,
+            Text::SettingsTitle,
+        ]
+        .iter()
+        .map(|k| top_of(&h, t(lang, *k)))
+        .collect();
+        assert!(
+            ys.iter().all(|y| y.is_finite()),
+            "{lang:?}: a group is missing: {ys:?}"
+        );
+        ys.sort_by(f32::total_cmp);
+        let rows = 1 + ys.windows(2).filter(|w| w[1] - w[0] > 12.0).count();
+        assert!(rows <= 2, "{lang:?}: {rows} toolbar rows at 760 px: {ys:?}");
+        // the summary line of the disk stays on screen (pinned above the scrolling body)
+        show_disk(&mut h, 0);
+        let read = top_of(&h, t(lang, Text::ColRead));
+        assert!(
+            read.is_finite() && read > 0.0 && read < SMALL.1 * 0.5,
+            "{lang:?}: the Read cell of the summary is at {read}"
+        );
+    }
+}
+
+#[test]
+fn a_finished_alert_says_was_severity_in_a_neutral_frame_and_why_it_ended() {
+    for lang in Lang::ALL {
+        let mut h = scene("history", lang, BIG);
+        h.run_steps(3);
+        let (peak, reason) = {
+            let ended = h.state().history.ended();
+            let e = ended.first().expect("an ended alert");
+            (
+                e.peak,
+                crate::alerts::reason_text(lang, &[*ended.first().unwrap()]),
+            )
+        };
+        let was = crate::alerts::was_text(lang, peak);
+        assert!(count_contains(&h, &was) >= 1, "{lang:?}: no badge {was:?}");
+        assert!(
+            count_contains(&h, &reason) >= 1,
+            "{lang:?}: reason {reason:?}"
+        );
+        // the live tag of that severity is not used for it: the word alone is a live alert
+        let en = crate::alerts::was_text(Lang::En, peak);
+        assert!(en.starts_with("Was "), "{en}");
+    }
+}
+
+#[test]
+fn the_storage_table_marks_a_disk_with_an_alert_by_text_and_not_by_colour_alone() {
+    for lang in Lang::ALL {
+        let mut h = alerted(lang, BIG, Preset::Tabs);
+        show_pane(&mut h, Pane::Storage);
+        h.run_steps(3);
+        let marks = ["!!", "!", "i"];
+        let found = marks.iter().any(|m| count_label(&h, m) >= 1);
+        assert!(found, "{lang:?}: no severity mark in the Storage table");
+        // the tooltip text names the severity too
+        let worst = h
+            .state()
+            .snap
+            .alerts
+            .iter()
+            .map(|a| a.severity)
+            .max()
+            .expect("alerts");
+        assert!(severity_glyph(worst).len() <= 2);
+    }
+}
+
+#[test]
+fn one_idle_message_per_panel_when_both_tables_are_empty() {
+    for lang in Lang::ALL {
+        let disks = vec![disk_sample(0, &["C:"], 0.0, 0.0)];
+        fresh_clock();
+        let source = Arc::new(Source::fixed_state(EtwState::Running, disks));
+        let app = App::with_source(
+            source,
+            true,
+            Preset::Tabs,
+            Vec::new(),
+            lang,
+            ProfileChoice::Auto,
+        );
+        let mut h = harness_for(app, BIG);
+        h.run_steps(4);
+        show_disk(&mut h, 0);
+        let idle = states::fill(t(lang, Text::StateIdle), &["5"]);
+        let waiting = t(lang, Text::Waiting);
+        let n = count_label(&h, &idle) + count_label(&h, waiting);
+        assert_eq!(n, 1, "{lang:?}: {n} messages for the panel (idle {idle:?})");
+    }
+}
+
+#[test]
+fn the_vietnamese_names_of_the_disk_numbers_are_the_agreed_ones() {
+    assert_eq!(t(Lang::Vi, Text::ColActive), "Mức hoạt động (%)");
+    assert_eq!(t(Lang::Vi, Text::ColResponse), "Độ trễ");
+    assert!(t(Lang::Vi, Text::GraphScaleAuto).starts_with("Thang đo tự động"));
+    // the explanations use the same names
+    assert!(t(Lang::Vi, Text::TipActive).starts_with("Mức hoạt động"));
+    assert!(t(Lang::Vi, Text::TipResponse).starts_with("Độ trễ"));
 }

@@ -62,6 +62,76 @@ pub fn for_disk(
     data_state(etw, disks_known, disk_active(disk, tables), age_ms)
 }
 
+/// What the text of an ETW start failure says about the cause (D61): the advice follows the
+/// cause, and an unrecognised error says that the cause is unknown instead of guessing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EtwErrorKind {
+    /// Access denied: Administrator rights are missing.
+    NeedsAdmin,
+    /// The trace session already exists, or Windows ran out of sessions or resources.
+    Busy,
+    /// A file, path or the event provider was not found: not a rights problem.
+    Missing,
+    /// Anything else.
+    Unknown,
+}
+
+/// Classify the error text of the collector (Windows messages and `os error N` codes).
+pub fn etw_error_kind(error: &str) -> EtwErrorKind {
+    let l = error.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| l.contains(w));
+    if has(&[
+        "access is denied",
+        "access denied",
+        "(os error 5)",
+        "0x80070005",
+        "privilege",
+        "administrator",
+        "elevat",
+    ]) {
+        EtwErrorKind::NeedsAdmin
+    } else if has(&[
+        "already exists",
+        "already in use",
+        "(os error 183)",
+        "(os error 1450)",
+        "0x800700b7",
+        "insufficient system resources",
+        "too many",
+        "quota",
+        "maximum number of",
+    ]) {
+        EtwErrorKind::Busy
+    } else if has(&[
+        "cannot find",
+        "can not find",
+        "could not find",
+        "not found",
+        "no such file",
+        "(os error 2)",
+        "(os error 3)",
+        "(os error 1168)",
+        "provider",
+    ]) {
+        EtwErrorKind::Missing
+    } else {
+        EtwErrorKind::Unknown
+    }
+}
+
+/// The cause and what to do about it, chosen by the kind of error.
+pub fn etw_advice(lang: Lang, error: &str) -> &'static str {
+    t(
+        lang,
+        match etw_error_kind(error) {
+            EtwErrorKind::NeedsAdmin => Text::StateEtwAdvAdmin,
+            EtwErrorKind::Busy => Text::StateEtwAdvBusy,
+            EtwErrorKind::Missing => Text::StateEtwAdvMissing,
+            EtwErrorKind::Unknown => Text::StateEtwAdvUnknown,
+        },
+    )
+}
+
 /// Replace the `{}` placeholders of a text, in order.
 pub fn fill(template: &str, args: &[&str]) -> String {
     let mut s = template.to_string();
@@ -191,5 +261,71 @@ mod tests {
     fn fill_replaces_placeholders_in_order() {
         assert_eq!(fill("a {} b {}", &["1", "2"]), "a 1 b 2");
         assert_eq!(fill("a {}", &[]), "a {}");
+    }
+
+    #[test]
+    fn etw_errors_are_classified_so_the_advice_matches_the_cause() {
+        use EtwErrorKind::*;
+        for (text, kind) in [
+            ("Access is denied. (os error 5)", NeedsAdmin),
+            (
+                "StartTrace failed: ERROR_ACCESS_DENIED 0x80070005",
+                NeedsAdmin,
+            ),
+            ("A required privilege is not held by the client", NeedsAdmin),
+            (
+                "Cannot create a file when that file already exists. (os error 183)",
+                Busy,
+            ),
+            (
+                "Insufficient system resources exist to complete the API. (os error 1450)",
+                Busy,
+            ),
+            ("Too many trace sessions are running", Busy),
+            // the case that told the user to run as administrator
+            (
+                "The system cannot find the file specified. (os error 2)",
+                Missing,
+            ),
+            (
+                "The system cannot find the path specified. (os error 3)",
+                Missing,
+            ),
+            ("The provider was not found", Missing),
+            ("something nobody has seen before 0x8000FFFF", Unknown),
+            ("", Unknown),
+        ] {
+            assert_eq!(etw_error_kind(text), kind, "{text}");
+        }
+    }
+
+    #[test]
+    fn each_kind_of_etw_error_has_its_own_advice_in_every_language() {
+        let errors = [
+            "Access is denied. (os error 5)",
+            "already exists (os error 183)",
+            "cannot find the file (os error 2)",
+            "unknown 0x1",
+        ];
+        for lang in Lang::ALL {
+            let texts: Vec<&str> = errors.iter().map(|e| etw_advice(lang, e)).collect();
+            for (i, a) in texts.iter().enumerate() {
+                assert!(!a.is_empty());
+                for b in &texts[i + 1..] {
+                    assert_ne!(a, b, "{lang:?}: two kinds share one advice");
+                }
+            }
+            // a missing file is never answered with "run as Administrator"
+            assert_ne!(
+                etw_advice(lang, "cannot find the file (os error 2)"),
+                t(lang, Text::StateEtwAdvAdmin)
+            );
+            // the unknown case says so and promises nothing
+            assert_eq!(
+                etw_advice(lang, "unknown 0x1"),
+                t(lang, Text::StateEtwAdvUnknown)
+            );
+        }
+        assert!(etw_advice(Lang::En, "unknown 0x1").contains("unknown"));
     }
 }
