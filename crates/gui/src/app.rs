@@ -48,27 +48,37 @@ const READ_COLOR: Color32 = Color32::from_rgb(60, 200, 90);
 const WRITE_COLOR: Color32 = Color32::from_rgb(70, 150, 255);
 const WINDOWS: [u64; 4] = [5, 10, 30, 60];
 
+/// Font files that exist on this machine, read once per process: `(name, bytes)` in priority
+/// order. The real app installs its fonts once at start-up; the UI checks (D53) build one app per
+/// test, and re-reading the same 20 MiB of font files hundreds of times is slow and shows up in
+/// diskwatch itself as "keeps re-reading YuGothM.ttc".
+fn font_files() -> &'static [(&'static str, Vec<u8>)] {
+    static FILES: std::sync::OnceLock<Vec<(&'static str, Vec<u8>)>> = std::sync::OnceLock::new();
+    FILES.get_or_init(|| {
+        // Latin/Vietnamese first, then CJK fallbacks (only the files that exist are used).
+        let candidates = [
+            ("segoe", r"C:\Windows\Fonts\segoeui.ttf"),
+            ("cjk-sc", r"C:\Windows\Fonts\msyh.ttc"),
+            ("cjk-jp", r"C:\Windows\Fonts\YuGothM.ttc"),
+            ("cjk-jp2", r"C:\Windows\Fonts\meiryo.ttc"),
+        ];
+        candidates
+            .into_iter()
+            .filter_map(|(name, path)| Some((name, std::fs::read(path).ok()?)))
+            .collect()
+    })
+}
+
 /// Use Segoe UI when present: egui's built-in font lacks some Vietnamese letters.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    // Latin/Vietnamese first, then CJK fallbacks (only the files that exist are used).
-    let candidates = [
-        ("segoe", r"C:\Windows\Fonts\segoeui.ttf"),
-        ("cjk-sc", r"C:\Windows\Fonts\msyh.ttc"),
-        ("cjk-jp", r"C:\Windows\Fonts\YuGothM.ttc"),
-        ("cjk-jp2", r"C:\Windows\Fonts\meiryo.ttc"),
-    ];
-    let mut order = 0;
-    for (name, path) in candidates {
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        fonts
-            .font_data
-            .insert(name.into(), egui::FontData::from_owned(bytes).into());
+    for (order, (name, bytes)) in font_files().iter().enumerate() {
+        fonts.font_data.insert(
+            (*name).into(),
+            egui::FontData::from_owned(bytes.clone()).into(),
+        );
         if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            list.insert(order, name.into());
-            order += 1;
+            list.insert(order, (*name).into());
         }
     }
     ctx.set_fonts(fonts);

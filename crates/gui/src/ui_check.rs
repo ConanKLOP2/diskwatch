@@ -636,6 +636,9 @@ fn show_on_disk_sets_the_filter_and_focuses_the_disk_tab() {
 #[test]
 fn copy_all_copies_the_full_text_and_the_redacted_copy_has_no_paths() {
     let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    // The file-path alert (repeated_read) is raised a few ticks after the first alert; wait for it
+    // instead of assuming it is there (this test failed on a slow CI runner without the wait).
+    wait_for(&mut h, |a| a.code == "repeated_read");
     show_pane(&mut h, Pane::Findings);
 
     let full = click_and_copy(&mut h, "Copy all");
