@@ -27,6 +27,7 @@ use crate::model::{
 };
 use crate::profile_ui::{self, ProfileState};
 use crate::report_build::build_report;
+use crate::section_resize::{self as resize, Section, SectionHeights};
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source, HISTORY_SECS};
 use crate::states::{self, table_empty_text, DataState};
 use diskwatch::render::human_bytes;
@@ -246,6 +247,8 @@ struct PanelState {
     filter_id: Option<egui::Id>,
     /// Pass number of the last interaction with that box; the highest wins Ctrl+F.
     filter_touched: u64,
+    /// Section heights the user dragged (memory only, never saved; D55).
+    sizes: SectionHeights,
 }
 
 impl Default for PanelState {
@@ -262,6 +265,7 @@ impl Default for PanelState {
             filter: String::new(),
             filter_id: None,
             filter_touched: 0,
+            sizes: SectionHeights::default(),
         }
     }
 }
@@ -770,7 +774,7 @@ impl TabViewer for Viewer<'_> {
                 let mut rows = filter_processes(&tb.procs, &st.filter);
                 sort_processes(&mut rows, st.proc_sort);
                 let h = (ui.available_height() - 6.0).max(80.0);
-                process_table(ui, lang, &rows, &empty, &mut st.proc_sort, w, h);
+                process_table(ui, lang, &rows, &empty, &mut st.proc_sort, w, h, false);
             }
             Pane::Files(_) => {
                 filter_row(ui, lang, st, egui::Id::new(("filter", d, "files")));
@@ -782,7 +786,8 @@ impl TabViewer for Viewer<'_> {
                 };
                 let mut rows = filter_files(&tb.files, &st.filter);
                 sort_files(&mut rows, st.file_sort);
-                file_table(ui, lang, &rows, &empty, &mut st.file_sort, w);
+                let h = resize::file_default(ui.available_height());
+                file_table(ui, lang, &rows, &empty, &mut st.file_sort, w, h, false);
             }
         }
     }
@@ -1795,15 +1800,62 @@ fn disk_panel(
     same_scale: bool,
 ) -> bool {
     let mut detach = false;
+    // The visible height: the sections may add up to more than this (the body then scrolls).
+    let viewport = resize::sane_viewport(ui.available_height());
     ui.push_id(("disk-panel", disk.disk), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("disk-body")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                disk_body(
+                    ui,
+                    lang,
+                    disk,
+                    tables,
+                    st,
+                    window,
+                    state,
+                    can_detach,
+                    restart,
+                    (scale_max, same_scale),
+                    viewport,
+                    &mut detach,
+                )
+            });
+    });
+    detach
+}
+
+/// The content of `disk_panel`, drawn inside its vertical scroll area.
+#[allow(clippy::too_many_arguments)]
+fn disk_body(
+    ui: &mut Ui,
+    lang: Lang,
+    disk: &DiskInfo,
+    tables: Option<&DiskTables>,
+    st: &mut PanelState,
+    window: u64,
+    state: &DataState,
+    can_detach: bool,
+    restart: &mut bool,
+    (scale_max, same_scale): (f64, bool),
+    viewport: f32,
+    detach: &mut bool,
+) {
+    {
+        let top = ui.cursor().top();
         ui.horizontal_wrapped(|ui| {
             ui.heading(disk_title(lang, disk.disk, &disk.label));
             if can_detach && open_window_button(ui, lang) {
-                detach = true;
+                *detach = true;
             }
         });
         status_line(ui, lang, disk);
-        graph(ui, lang, disk, 90.0, scale_max, same_scale);
+        let gh = resize::graph_height(st.sizes.graph, viewport);
+        graph(ui, lang, disk, gh, scale_max, same_scale);
+        let split = resize::handle(ui, lang, "graph");
+        let (glo, ghi) = resize::graph_limits(viewport);
+        st.sizes.apply(Section::Graph, split, gh, glo, ghi);
         filter_row(ui, lang, st, egui::Id::new(("filter", disk.disk, "panel")));
 
         // The sections are always shown (empty when there is no data), so it is clear that
@@ -1826,16 +1878,57 @@ fn disk_panel(
         .id_salt("procs")
         .default_open(true)
         .show(ui, |ui| {
-            process_table(ui, lang, &procs, &empty_msg, &mut st.proc_sort, w, 170.0)
+            let over = st.sizes.procs;
+            let nominal = resize::proc_height(over, viewport);
+            let (lo, hi) = resize::table_limits(viewport);
+            let content = procs.len() as f32 * (ROW_H + ui.spacing().item_spacing.y);
+            let shown = if over.is_some() {
+                nominal
+            } else {
+                resize::shown_height(nominal, content, lo)
+            };
+            process_table(
+                ui,
+                lang,
+                &procs,
+                &empty_msg,
+                &mut st.proc_sort,
+                w,
+                nominal,
+                over.is_some(),
+            );
+            let split = resize::handle(ui, lang, "procs");
+            st.sizes.apply(Section::Procs, split, shown, lo, hi);
         });
         egui::CollapsingHeader::new(format!("{} ({})", t(lang, Text::FilesHeader), files.len()))
             .id_salt("files")
             .default_open(true)
             .show(ui, |ui| {
-                file_table(ui, lang, &files, &empty_msg, &mut st.file_sort, w)
+                let over = st.sizes.files;
+                // The room left in the visible window, as before the body could scroll.
+                let avail = viewport - (ui.cursor().top() - top);
+                let nominal = resize::file_height(over, avail, viewport);
+                let (lo, hi) = resize::table_limits(viewport);
+                let content = files.len() as f32 * (ROW_H + ui.spacing().item_spacing.y);
+                let shown = if over.is_some() {
+                    nominal
+                } else {
+                    resize::shown_height(nominal, content, lo)
+                };
+                file_table(
+                    ui,
+                    lang,
+                    &files,
+                    &empty_msg,
+                    &mut st.file_sort,
+                    w,
+                    nominal,
+                    over.is_some(),
+                );
+                let split = resize::handle(ui, lang, "files");
+                st.sizes.apply(Section::Files, split, shown, lo, hi);
             });
-    });
-    detach
+    }
 }
 
 /// One cell of the per-disk summary: label, value (with its unit) and the tooltip explaining it.
@@ -2152,6 +2245,19 @@ fn columns_cue(ui: &mut Ui, lang: Lang, density: Density) {
     }
 }
 
+/// The body height of a table: at most `height` (it shrinks to its rows) or, once the user
+/// dragged a handle (`fixed`), exactly `height`, with room left under few rows.
+fn fixed_body(tb: TableBuilder<'_>, height: f32, fixed: bool) -> TableBuilder<'_> {
+    if fixed {
+        tb.min_scrolled_height(height)
+            .max_scroll_height(height)
+            .auto_shrink([true, false])
+    } else {
+        tb.max_scroll_height(height)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_table(
     ui: &mut Ui,
     lang: Lang,
@@ -2160,6 +2266,7 @@ fn process_table(
     sort: &mut Sort<ProcCol>,
     w: f64,
     height: f32,
+    fixed: bool,
 ) {
     // Name + Read + Write always; PID, then Total + response + IOPS when there is room.
     let TableLayout { density, name_w } = table_layout(ui.available_width(), PROC_FIXED);
@@ -2170,9 +2277,8 @@ fn process_table(
         let mut tb = TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
-            .sense(egui::Sense::click())
-            .max_scroll_height(height)
-            .column(Column::exact(name_w).clip(true));
+            .sense(egui::Sense::click());
+        tb = fixed_body(tb, height, fixed).column(Column::exact(name_w).clip(true));
         if show_pid {
             tb = tb.column(Column::exact(if full { 46.0 } else { 42.0 }));
         }
@@ -2247,6 +2353,7 @@ fn process_table(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn file_table(
     ui: &mut Ui,
     lang: Lang,
@@ -2254,8 +2361,9 @@ fn file_table(
     empty: &str,
     sort: &mut Sort<FileCol>,
     w: f64,
+    height: f32,
+    fixed: bool,
 ) {
-    let height = (ui.available_height() - 10.0).clamp(140.0, 420.0);
     // Path + Read + Write always; the process and PID, then Total + response + IOPS, with room.
     let TableLayout {
         density,
@@ -2270,9 +2378,8 @@ fn file_table(
         let mut tb = TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
-            .sense(egui::Sense::click())
-            .max_scroll_height(height)
-            .column(Column::exact(path_w).clip(true));
+            .sense(egui::Sense::click());
+        tb = fixed_body(tb, height, fixed).column(Column::exact(path_w).clip(true));
         if show_proc {
             tb = tb.column(Column::exact(proc_w).clip(true));
         }
