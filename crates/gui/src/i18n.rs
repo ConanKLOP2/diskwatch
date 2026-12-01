@@ -254,11 +254,12 @@ pub enum Text {
     RestoreLayout,
     RestoreLayoutHint,
     HintDismiss,
+    ResizeHint,
 }
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 205] = [
+    pub const ALL: [Text; 206] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -464,6 +465,7 @@ impl Text {
         Text::RestoreLayout,
         Text::RestoreLayoutHint,
         Text::HintDismiss,
+        Text::ResizeHint,
     ];
 }
 
@@ -711,6 +713,7 @@ fn en(k: Text) -> &'static str {
         RestoreLayout => "Restore layout",
         RestoreLayoutHint => "Re-applies the current layout ({}): panels you opened, closed or moved go back to the preset. Pop-out windows stay open.",
         HintDismiss => "Hide tip",
+        ResizeHint => "Drag to resize, double-click to reset",
     }
 }
 
@@ -922,6 +925,7 @@ fn vi(k: Text) -> &'static str {
         RestoreLayout => "Khôi phục bố cục",
         RestoreLayoutHint => "Áp lại bố cục hiện tại ({}): các panel đã mở, đóng hoặc di chuyển trở về mẫu. Cửa sổ tách rời vẫn giữ nguyên.",
         HintDismiss => "Ẩn gợi ý",
+        ResizeHint => "Kéo để đổi kích thước, bấm đúp để đặt lại",
     }
 }
 
@@ -1133,6 +1137,7 @@ fn zh(k: Text) -> &'static str {
         RestoreLayout => "恢复布局",
         RestoreLayoutHint => "重新应用当前布局（{}）：你打开、关闭或移动过的面板会回到预设。弹出的窗口保持打开。",
         HintDismiss => "隐藏提示",
+        ResizeHint => "拖动调整大小，双击重置",
     }
 }
 
@@ -1346,6 +1351,7 @@ fn ja(k: Text) -> &'static str {
         RestoreLayout => "レイアウトを元に戻す",
         RestoreLayoutHint => "現在のレイアウト（{}）を再適用します。開く・閉じる・移動したパネルはプリセットに戻ります。ポップアウトしたウィンドウは開いたままです。",
         HintDismiss => "ヒントを隠す",
+        ResizeHint => "ドラッグでサイズ変更、ダブルクリックでリセット",
     }
 }
 

@@ -18,6 +18,7 @@ mod layout;
 mod model;
 mod profile_ui;
 mod report_build;
+mod section_resize;
 mod source;
 mod states;
 
