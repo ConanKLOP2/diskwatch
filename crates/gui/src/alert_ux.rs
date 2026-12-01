@@ -288,6 +288,7 @@ mod tests {
             first_seen_ms: 0,
             last_seen_ms: 60_000,
             cache_served: None,
+            params: None,
         }
     }
 

@@ -1066,6 +1066,7 @@ mod tests {
             first_seen_ms: first,
             last_seen_ms: last,
             cache_served: None,
+            params: None,
         }
     }
 
