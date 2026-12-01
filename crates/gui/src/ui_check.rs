@@ -323,7 +323,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 12] = [
+const SCENES: [&str; 14] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -336,6 +336,8 @@ const SCENES: [&str; 12] = [
     "narrow-tables",
     "filter-narrow",
     "layout-undo",
+    "resize-default",
+    "resize-dragged",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -421,6 +423,19 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
         "layout-undo" => {
             let mut h = alerted(lang, size, Preset::Tabs);
             close_findings_and_replace_layout(&mut h, lang);
+            h
+        }
+        "resize-default" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            h
+        }
+        "resize-dragged" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            drag_handle(&mut h, lang, 2, -30.0);
+            drag_handle(&mut h, lang, 1, 40.0);
+            drag_handle(&mut h, lang, 0, 60.0);
             h
         }
         other => panic!("unknown scene {other}"),
@@ -904,4 +919,215 @@ fn the_wall_clock_can_be_moved_forward() {
     let before = now_ms();
     crate::clock::advance(60_000);
     assert!(now_ms() >= before + 60_000);
+}
+
+// ---------------------------------------------------------------------------------------------
+// resizable sections of a disk panel (D55)
+// ---------------------------------------------------------------------------------------------
+
+/// The disk panel of `disk` in front (the demo's disks are 0 and 1).
+fn show_disk(h: &mut H, disk: u32) {
+    // alone in the window, so the panel has the whole height
+    h.state_mut().dock = DockState::new(vec![Pane::Disk(disk)]);
+    h.run_steps(3);
+}
+
+/// The splitter handles on screen, top to bottom (graph, processes, files), as rectangles.
+fn handle_rects(h: &H, lang: Lang) -> Vec<egui::Rect> {
+    let mut v: Vec<egui::Rect> = h
+        .query_all_by_label(t(lang, Text::ResizeHint))
+        // the hover tooltip shows the same text as a label: only the handles themselves count
+        .filter(|n| n.role() != egui::accesskit::Role::Label)
+        .filter_map(|n| n.bounding_box())
+        .map(|b| {
+            egui::Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            )
+        })
+        .collect();
+    v.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    v
+}
+
+fn button_event(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// Drag with a synthetic pointer: press at `from`, move by `dy` in steps, release.
+fn drag_by(h: &mut H, from: egui::Pos2, dy: f32) {
+    h.input_mut().events.push(egui::Event::PointerMoved(from));
+    h.step();
+    h.input_mut().events.push(button_event(from, true));
+    h.step();
+    let steps = 8;
+    for i in 1..=steps {
+        let to = from + egui::vec2(0.0, dy * i as f32 / steps as f32);
+        h.input_mut().events.push(egui::Event::PointerMoved(to));
+        h.step();
+    }
+    let end = from + egui::vec2(0.0, dy);
+    h.input_mut().events.push(button_event(end, false));
+    h.run_steps(3);
+}
+
+/// Double-click at `at` (both clicks in one frame, so they count as a double click).
+fn double_click_at(h: &mut H, at: egui::Pos2) {
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.step();
+    for pressed in [true, false, true, false] {
+        h.input_mut().events.push(button_event(at, pressed));
+    }
+    h.run_steps(3);
+}
+
+/// Drag handle number `n` (0 graph, 1 processes, 2 files) by `dy`.
+#[track_caller]
+fn drag_handle(h: &mut H, lang: Lang, n: usize, dy: f32) {
+    let rects = handle_rects(h, lang);
+    let r = *rects.get(n).unwrap_or_else(|| panic!("no handle {n}"));
+    drag_by(h, r.center(), dy);
+}
+
+fn sizes(h: &H, disk: u32) -> SectionHeights {
+    h.state()
+        .panels
+        .get(&disk)
+        .map(|p| p.sizes)
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_disk_panel_has_three_handles_and_no_size_before_a_drag() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, BIG, Preset::Tabs);
+        show_disk(&mut h, 0);
+        assert_eq!(handle_rects(&h, lang).len(), 3, "{lang:?}");
+        assert_eq!(sizes(&h, 0), SectionHeights::default());
+    }
+}
+
+#[test]
+fn dragging_the_graph_handle_resizes_the_graph_and_clamps() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    let before = handle_rects(&h, Lang::En);
+    drag_handle(&mut h, Lang::En, 0, 40.0);
+    let g = sizes(&h, 0).graph.expect("the graph height was set");
+    assert!((g - 130.0).abs() < 12.0, "graph {g}");
+    let after = handle_rects(&h, Lang::En);
+    assert!(
+        after[1].top() > before[1].top() + 20.0,
+        "the sections below moved down: {before:?} -> {after:?}"
+    );
+    drag_handle(&mut h, Lang::En, 0, -1000.0);
+    assert_eq!(sizes(&h, 0).graph, Some(resize::GRAPH_MIN));
+    drag_handle(&mut h, Lang::En, 0, 3000.0);
+    let g = sizes(&h, 0).graph.unwrap();
+    assert!(g > 200.0 && g <= resize::GRAPH_MAX, "graph {g}");
+}
+
+#[test]
+fn dragging_the_table_handles_resizes_each_table_and_clamps() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    // files first (lowest), then processes
+    drag_handle(&mut h, Lang::En, 2, 60.0);
+    let f1 = sizes(&h, 0).files.expect("the file table height was set");
+    assert!(f1 > resize::TABLE_MIN + 20.0, "files {f1}");
+    assert_eq!(sizes(&h, 0).procs, None);
+    drag_handle(&mut h, Lang::En, 2, -3000.0);
+    assert_eq!(sizes(&h, 0).files, Some(resize::TABLE_MIN));
+    drag_handle(&mut h, Lang::En, 1, -3000.0);
+    assert_eq!(sizes(&h, 0).procs, Some(resize::TABLE_MIN));
+    let mid = handle_rects(&h, Lang::En);
+    drag_handle(&mut h, Lang::En, 1, 100.0);
+    let p = sizes(&h, 0).procs.unwrap();
+    assert!((p - (resize::TABLE_MIN + 100.0)).abs() < 12.0, "procs {p}");
+    let after = handle_rects(&h, Lang::En);
+    assert!(
+        after[2].top() > mid[2].top() + 80.0,
+        "the file section moved down by the new height"
+    );
+    // never taller than the visible window
+    drag_handle(&mut h, Lang::En, 1, 5000.0);
+    let p = sizes(&h, 0).procs.unwrap();
+    assert!(p <= BIG.1, "procs {p}");
+}
+
+#[test]
+fn double_click_resets_only_that_section() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    drag_handle(&mut h, Lang::En, 0, 50.0);
+    drag_handle(&mut h, Lang::En, 1, 30.0);
+    assert!(sizes(&h, 0).graph.is_some() && sizes(&h, 0).procs.is_some());
+    let r = handle_rects(&h, Lang::En)[0];
+    double_click_at(&mut h, r.center());
+    assert_eq!(sizes(&h, 0).graph, None, "graph reset");
+    assert!(sizes(&h, 0).procs.is_some(), "processes untouched");
+    let r = handle_rects(&h, Lang::En)[1];
+    double_click_at(&mut h, r.center());
+    assert_eq!(sizes(&h, 0), SectionHeights::default());
+}
+
+#[test]
+fn the_sizes_belong_to_one_disk_and_survive_moving_the_panel() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    drag_handle(&mut h, Lang::En, 0, 50.0);
+    let chosen = sizes(&h, 0);
+    assert!(chosen.graph.is_some());
+    show_disk(&mut h, 1);
+    assert_eq!(sizes(&h, 1), SectionHeights::default(), "disk 1 untouched");
+    // closing and re-creating the panel (or showing it in a window) keeps the heights
+    h.state_mut().dock = DockState::new(vec![Pane::Storage]);
+    h.run_steps(2);
+    show_disk(&mut h, 0);
+    assert_eq!(sizes(&h, 0), chosen);
+}
+
+#[test]
+fn a_collapsed_section_has_no_handle() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    assert_eq!(handle_rects(&h, Lang::En).len(), 3);
+    click_contains(&mut h, &stem(Lang::En, Text::ProcessesHeader));
+    assert_eq!(handle_rects(&h, Lang::En).len(), 2, "processes collapsed");
+    click_contains(&mut h, &stem(Lang::En, Text::FilesHeader));
+    assert_eq!(handle_rects(&h, Lang::En).len(), 1, "both collapsed");
+    click_contains(&mut h, &stem(Lang::En, Text::ProcessesHeader));
+    assert_eq!(handle_rects(&h, Lang::En).len(), 2, "processes open again");
+}
+
+#[test]
+fn a_short_window_scrolls_instead_of_overlapping() {
+    let mut h = demo(Lang::En, (760.0, 330.0), Preset::Tabs);
+    show_disk(&mut h, 0);
+    let r = handle_rects(&h, Lang::En);
+    assert_eq!(r.len(), 3);
+    for w in r.windows(2) {
+        assert!(w[1].top() >= w[0].bottom(), "handles overlap: {r:?}");
+    }
+    // dragging everything to the maximum in a short window stays bounded and does not panic
+    let mut h = demo(Lang::En, (760.0, 520.0), Preset::Tabs);
+    show_disk(&mut h, 0);
+    drag_handle(&mut h, Lang::En, 0, 3000.0);
+    let g = sizes(&h, 0).graph.expect("graph size");
+    assert!(g <= 520.0, "graph {g}");
+    let r = handle_rects(&h, Lang::En);
+    assert_eq!(r.len(), 3, "still three handles: {r:?}");
+}
+
+#[test]
+fn the_resize_hint_is_translated() {
+    let en = t(Lang::En, Text::ResizeHint);
+    for lang in [Lang::Vi, Lang::Zh, Lang::Ja] {
+        assert_ne!(t(lang, Text::ResizeHint), en);
+    }
 }
