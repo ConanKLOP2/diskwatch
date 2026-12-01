@@ -202,6 +202,7 @@ mod tests {
             first_seen_ms: first,
             last_seen_ms: first,
             cache_served: None,
+            params: None,
         }
     }
 

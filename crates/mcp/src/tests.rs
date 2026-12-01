@@ -463,7 +463,7 @@ fn schemas_match_what_is_enforced() {
 
 // ------------------------------------------------------------ alerts
 
-use diskwatch_core::watch::Alert;
+use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
 
 struct AlertFake {
     report: Report,
@@ -500,6 +500,7 @@ fn sustained_alert() -> Alert {
         first_seen_ms: 1_000,
         last_seen_ms: 721_000,
         cache_served: None,
+        params: None,
     }
 }
 
@@ -519,6 +520,7 @@ fn repeated_alert() -> Alert {
         first_seen_ms: 5_000,
         last_seen_ms: 65_500,
         cache_served: None,
+        params: None,
     }
 }
 
@@ -1866,4 +1868,110 @@ fn get_alerts_cache_field_is_additive_and_numbers_only() {
         assert_eq!(c["disk_read_bytes"], 7);
         assert_eq!(r["alerts"][0]["severity"], "critical");
     }
+}
+
+// ---- D56: structured alert params ---------------------------------------------------------
+
+fn sustained_with_params() -> Alert {
+    Alert {
+        params: Some(AlertParams::SustainedIo {
+            avg_bps: 5_242_880.0,
+            read_bps: 0.0,
+            write_bps: 5_242_880.0,
+            active_fraction: 1.0,
+            window_secs: 720.0,
+            hosted_services: Some("camsvc, Dhcp".into()),
+            suggestion: Some(SuggestionKind::RestartService {
+                name: "camsvc".into(),
+            }),
+        }),
+        ..sustained_alert()
+    }
+}
+
+fn repeated_with_params() -> Alert {
+    Alert {
+        params: Some(AlertParams::RepeatedRead {
+            read_bytes: 60_000,
+            window_secs: 60.0,
+            file_size: Some(1000),
+            ratio: Some(60.0),
+            suggestion: Some(SuggestionKind::ProgramFileOther {
+                file_name: "holiday.mkv".into(),
+                reader: "svchost.exe".into(),
+            }),
+        }),
+        ..repeated_alert()
+    }
+}
+
+fn alert_result(alert: Alert, options: &ServerOptions) -> Value {
+    let src = alert_src(vec![alert]);
+    let r = tool_json(&call_with(&src, options, "get_alerts", json!({})));
+    r["alerts"][0].clone()
+}
+
+#[test]
+fn get_alerts_without_params_has_no_params_field() {
+    let a = alert_result(sustained_alert(), &opts(false, true));
+    assert!(a.get("params").is_none());
+}
+
+#[test]
+fn get_alerts_params_are_complete_when_the_texts_are_shown() {
+    let a = alert_result(sustained_with_params(), &opts(false, true));
+    let p = &a["params"];
+    assert_eq!(p["kind"], "sustained_io");
+    assert_eq!(p["avg_bps"], 5_242_880.0);
+    assert_eq!(p["active_fraction"], 1.0);
+    assert_eq!(p["window_secs"], 720.0);
+    assert_eq!(p["hosted_services"], "camsvc, Dhcp");
+    assert_eq!(p["suggestion"]["kind"], "restart_service");
+    assert_eq!(p["suggestion"]["name"], "camsvc");
+    // The original strings are untouched.
+    assert_eq!(a["suggestion"], "Check what camsvc is doing");
+    let a = alert_result(repeated_with_params(), &opts(true, true));
+    let p = &a["params"];
+    assert_eq!(p["kind"], "repeated_read");
+    assert_eq!(p["read_bytes"], 60_000);
+    assert_eq!(p["file_size"], 1000);
+    assert_eq!(p["ratio"], 60.0);
+    assert_eq!(p["suggestion"]["file_name"], "holiday.mkv");
+}
+
+#[test]
+fn get_alerts_params_are_numbers_only_where_the_texts_are_generic() {
+    // (full paths, names): every combination where the original text is not used as it is.
+    for (full, names) in [(false, true), (false, false), (true, false)] {
+        for alert in [sustained_with_params(), repeated_with_params()] {
+            // A sustained alert names no file, so with names shown its text is used as it is.
+            if names && alert.file.is_none() {
+                continue;
+            }
+            let a = alert_result(alert, &opts(full, names));
+            let p = &a["params"];
+            let text = p.to_string();
+            for secret in ["holiday", "camsvc", "Dhcp", "svchost", "file_name"] {
+                assert!(
+                    !text.contains(secret),
+                    "{secret} in {text} ({full}/{names})"
+                );
+            }
+            assert_eq!(p["suggestion"], Value::Null, "{full}/{names}");
+            assert!(p["hosted_services"].is_null());
+            assert!(p["file_size"].is_null());
+            assert!(p["ratio"].is_null());
+            assert!(p["window_secs"].as_f64().unwrap() > 0.0);
+        }
+    }
+}
+
+#[test]
+fn get_alerts_params_with_non_finite_numbers_do_not_panic() {
+    let mut a = sustained_with_params();
+    if let Some(AlertParams::SustainedIo { avg_bps, .. }) = a.params.as_mut() {
+        *avg_bps = f64::NAN;
+    }
+    let r = alert_result(a, &opts(false, true));
+    assert_eq!(r["params"]["avg_bps"], Value::Null);
 }

@@ -123,6 +123,197 @@ pub struct Alert {
     /// judged against the disk's physical read bytes. `None` = unknown (no PDH data, or a
     /// write-dominated `sustained_io`). Never changes severity, ordering or whether it alerts.
     pub cache_served: Option<CacheEvidence>,
+    /// The facts behind `detail` and `suggestion` (D56), so a front end can phrase them in
+    /// its own language. `None` for alerts that did not come from `observe` (old peers, tests).
+    /// The English strings are built from these very values, so the two cannot drift.
+    pub params: Option<AlertParams>,
+}
+
+impl Alert {
+    /// The structured facts behind the texts, when known.
+    pub fn params(&self) -> Option<&AlertParams> {
+        self.params.as_ref()
+    }
+}
+
+/// What `suggestion` tells the user to do (D56). Names are the ones already visible in the
+/// English suggestion text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SuggestionKind {
+    /// `Restart-Service <name>` from an elevated PowerShell (`svchost.exe` with one safe name).
+    RestartService { name: String },
+    /// `reader` keeps reading the program file `file_name`, which is not the reader itself.
+    ProgramFileOther { file_name: String, reader: String },
+    /// `image` keeps reading the same file: restart or update it.
+    KeepsReadingSameFile { image: String },
+    /// Look at what `image` is doing in Task Manager / Resource Monitor.
+    CheckProcess { image: String },
+}
+
+/// The numbers (and the few names) the English `detail` and `suggestion` are built from.
+/// Window lengths are seconds; byte counts are bytes; rates are bytes per second.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlertParams {
+    SustainedIo {
+        avg_bps: f64,
+        read_bps: f64,
+        write_bps: f64,
+        /// 0.0..=1.0, the share of the window with any I/O.
+        active_fraction: f64,
+        window_secs: f64,
+        /// Several hosted service names, only when there is more than one.
+        hosted_services: Option<String>,
+        suggestion: Option<SuggestionKind>,
+    },
+    RepeatedRead {
+        read_bytes: u64,
+        window_secs: f64,
+        file_size: Option<u64>,
+        /// `read_bytes / file_size`, when the size is known.
+        ratio: Option<f64>,
+        suggestion: Option<SuggestionKind>,
+    },
+}
+
+impl AlertParams {
+    pub fn suggestion(&self) -> Option<&SuggestionKind> {
+        match self {
+            Self::SustainedIo { suggestion, .. } | Self::RepeatedRead { suggestion, .. } => {
+                suggestion.as_ref()
+            }
+        }
+    }
+
+    /// The reduced form for anything that hides names or file details (the privacy rule of
+    /// D56): numbers that the redacted text of today also keeps stay; everything that names a
+    /// service, a file or a program (hosted services, suggestion) and everything that
+    /// fingerprints a file (its size and the read/size ratio) is dropped.
+    #[must_use]
+    pub fn numbers_only(&self) -> Self {
+        match self {
+            Self::SustainedIo {
+                avg_bps,
+                read_bps,
+                write_bps,
+                active_fraction,
+                window_secs,
+                ..
+            } => Self::SustainedIo {
+                avg_bps: *avg_bps,
+                read_bps: *read_bps,
+                write_bps: *write_bps,
+                active_fraction: *active_fraction,
+                window_secs: *window_secs,
+                hosted_services: None,
+                suggestion: None,
+            },
+            Self::RepeatedRead {
+                read_bytes,
+                window_secs,
+                ..
+            } => Self::RepeatedRead {
+                read_bytes: *read_bytes,
+                window_secs: *window_secs,
+                file_size: None,
+                ratio: None,
+                suggestion: None,
+            },
+        }
+    }
+
+    /// The English `detail` sentence. `image`, `label`, `pid` and `path` are the alert's own
+    /// fields (they are not repeated inside the params).
+    pub fn english_detail(
+        &self,
+        image: &str,
+        label: Option<&str>,
+        pid: u32,
+        path: Option<&str>,
+    ) -> String {
+        match self {
+            Self::SustainedIo {
+                avg_bps,
+                read_bps,
+                write_bps,
+                active_fraction,
+                window_secs,
+                hosted_services,
+                ..
+            } => {
+                let mut detail = format!(
+                    "{} on average over {} ({} read, {} write), active {:.0}% of the time.",
+                    rate_text(*avg_bps),
+                    last_phrase(*window_secs),
+                    rate_text(*read_bps),
+                    rate_text(*write_bps),
+                    active_fraction * 100.0
+                );
+                if let Some(h) = hosted_services {
+                    detail = format!("Hosted services: {h}. {detail}");
+                }
+                detail
+            }
+            Self::RepeatedRead {
+                read_bytes,
+                window_secs,
+                file_size,
+                ratio,
+                ..
+            } => {
+                let mut who_text = match label {
+                    Some(l) => format!("{image} ({l}, pid {pid})"),
+                    None => format!("{image} (pid {pid})"),
+                };
+                if is_multi(label) {
+                    who_text.push_str(", hosting several services");
+                }
+                let mut detail = format!(
+                    "{who_text} read {} {} in {}",
+                    path.unwrap_or_default(),
+                    crate::fmt::human_bytes(*read_bytes as f64),
+                    last_phrase(*window_secs)
+                );
+                if let (Some(sz), Some(r)) = (file_size, ratio) {
+                    detail.push_str(&format!(
+                        " (about {:.0} times the file size of {})",
+                        r,
+                        crate::fmt::human_bytes(*sz as f64)
+                    ));
+                }
+                detail.push('.');
+                detail
+            }
+        }
+    }
+
+    /// The English `suggestion` sentence, `None` when the params carry no advice.
+    pub fn english_suggestion(&self) -> Option<String> {
+        self.suggestion().map(SuggestionKind::english)
+    }
+}
+
+impl SuggestionKind {
+    pub fn english(&self) -> String {
+        match self {
+            Self::ProgramFileOther {
+                file_name: base,
+                reader: image,
+            } => format!(
+                "{base} is a program file read by {image}, not by itself. Often this is a \
+                 one-off check after an install or update; if it keeps repeating for more than \
+                 an hour, stop {base} for a minute: if the reads stop, update or reinstall it."
+            ),
+            Self::RestartService { name } => {
+                format!("Restart the service from an elevated PowerShell: Restart-Service {name}")
+            }
+            Self::KeepsReadingSameFile { image } => format!(
+                "{image} keeps reading the same file; if this continues, restart or update {image}."
+            ),
+            Self::CheckProcess { image } => format!(
+                "Check what {image} is doing (Task Manager / Resource Monitor) and close or update it if it is not needed."
+            ),
+        }
+    }
 }
 
 /// (disk, image lower-case, label or file path)
@@ -672,7 +863,12 @@ fn other_program(image: &str, file: Option<&str>) -> Option<String> {
     (program && !lc.eq_ignore_ascii_case(image)).then(|| base.to_string())
 }
 
-fn suggestion(code: &str, image: &str, label: Option<&str>, file: Option<&str>) -> String {
+fn suggestion_kind(
+    code: &str,
+    image: &str,
+    label: Option<&str>,
+    file: Option<&str>,
+) -> SuggestionKind {
     // A service re-reading another program's executable is either that program calling the
     // service again and again (seen live: camsvc re-reading warp-svc.exe stopped when the WARP
     // service stopped) or the service inspecting a new or updated program (seen live:
@@ -680,29 +876,33 @@ fn suggestion(code: &str, image: &str, label: Option<&str>, file: Option<&str>) 
     // neither case, so say what to look at and how to tell the two apart.
     if code == "repeated_read" {
         if let Some(base) = other_program(image, file) {
-            return format!(
-                "{base} is a program file read by {image}, not by itself. Often this is a \
-                 one-off check after an install or update; if it keeps repeating for more than \
-                 an hour, stop {base} for a minute: if the reads stop, update or reinstall it."
-            );
+            return SuggestionKind::ProgramFileOther {
+                file_name: base,
+                reader: image.to_string(),
+            };
         }
     }
     if image.eq_ignore_ascii_case("svchost.exe") {
         if let Some(name) = label.filter(|l| is_safe_service_name(l)) {
-            return format!(
-                "Restart the service from an elevated PowerShell: Restart-Service {name}"
-            );
+            return SuggestionKind::RestartService {
+                name: name.to_string(),
+            };
         }
     }
     if code == "repeated_read" {
-        format!(
-            "{image} keeps reading the same file; if this continues, restart or update {image}."
-        )
+        SuggestionKind::KeepsReadingSameFile {
+            image: image.to_string(),
+        }
     } else {
-        format!(
-            "Check what {image} is doing (Task Manager / Resource Monitor) and close or update it if it is not needed."
-        )
+        SuggestionKind::CheckProcess {
+            image: image.to_string(),
+        }
     }
+}
+
+#[cfg(test)]
+fn suggestion(code: &str, image: &str, label: Option<&str>, file: Option<&str>) -> String {
+    suggestion_kind(code, image, label, file).english()
 }
 
 fn who(image: &str, label: Option<&str>) -> String {
@@ -771,17 +971,21 @@ fn sustained_verdict(cfg: &WatchConfig, s: &Series, denom: f64, now: u64) -> Ver
     }
     let read = s.read as f64 / denom;
     let write = s.total.saturating_sub(s.read) as f64 / denom;
-    let mut detail = format!(
-        "{} on average over {} ({} read, {} write), active {:.0}% of the time.",
-        rate_text(avg),
-        last_phrase(denom),
-        rate_text(read),
-        rate_text(write),
-        frac * 100.0
-    );
-    if is_multi(label) {
-        detail = format!("Hosted services: {}. {detail}", label.unwrap_or_default());
-    }
+    let params = AlertParams::SustainedIo {
+        avg_bps: avg,
+        read_bps: read,
+        write_bps: write,
+        active_fraction: frac,
+        window_secs: denom,
+        hosted_services: if is_multi(label) {
+            Some(label.unwrap_or_default().to_string())
+        } else {
+            None
+        },
+        suggestion: Some(suggestion_kind("sustained_io", &s.image, label, None)),
+    };
+    let detail = params.english_detail(&s.image, label, s.pid, None);
+    let suggestion = params.english_suggestion();
     Verdict::Hold(Box::new(Alert {
         key,
         severity,
@@ -793,10 +997,11 @@ fn sustained_verdict(cfg: &WatchConfig, s: &Series, denom: f64, now: u64) -> Ver
         file: None,
         title: format!("{} keeps using Disk {}", who(&s.image, label), s.disk),
         detail,
-        suggestion: Some(suggestion("sustained_io", &s.image, label, None)),
+        suggestion,
         first_seen_ms: now,
         last_seen_ms: now,
         cache_served: None,
+        params: Some(params),
     }))
 }
 
@@ -858,26 +1063,20 @@ fn repeated_verdict(
     }
     key.push(':');
     key.push_str(path);
-    let mut who_text = match label {
-        Some(l) => format!("{} ({l}, pid {})", s.image, s.pid),
-        None => format!("{} (pid {})", s.image, s.pid),
+    let params = AlertParams::RepeatedRead {
+        read_bytes: read,
+        window_secs: denom,
+        file_size: size,
+        ratio: size.map(|sz| read as f64 / sz as f64),
+        suggestion: Some(suggestion_kind(
+            "repeated_read",
+            &s.image,
+            label,
+            Some(path),
+        )),
     };
-    if is_multi(label) {
-        who_text.push_str(", hosting several services");
-    }
-    let mut detail = format!(
-        "{who_text} read {path} {} in {}",
-        crate::fmt::human_bytes(read as f64),
-        last_phrase(denom)
-    );
-    if let Some(sz) = size {
-        detail.push_str(&format!(
-            " (about {:.0} times the file size of {})",
-            read as f64 / sz as f64,
-            crate::fmt::human_bytes(sz as f64)
-        ));
-    }
-    detail.push('.');
+    let detail = params.english_detail(&s.image, label, s.pid, Some(path));
+    let suggestion = params.english_suggestion();
     let base = path.rsplit(['\\', '/']).next().unwrap_or(path);
     Verdict::Hold(Box::new(Alert {
         key,
@@ -890,10 +1089,11 @@ fn repeated_verdict(
         file: Some(path.to_string()),
         title: format!("{} keeps re-reading {base}", who(&s.image, label)),
         detail,
-        suggestion: Some(suggestion("repeated_read", &s.image, label, Some(path))),
+        suggestion,
         first_seen_ms: now,
         last_seen_ms: now,
         cache_served: None,
+        params: Some(params),
     }))
 }
 
@@ -1886,6 +2086,7 @@ mod tests {
                 first_seen_ms: t,
                 last_seen_ms: t,
                 cache_served: None,
+                params: None,
             },
             below: 0,
         };
@@ -2421,5 +2622,243 @@ mod tests {
         assert!(run(None).is_empty());
         assert!(run(Some(0)).is_empty());
         assert!(run(Some(u64::MAX)).is_empty());
+    }
+
+    // ---- D56: structured parameters behind the English texts ------------------------------
+
+    /// The English texts of an alert are exactly what its params say.
+    fn assert_texts_come_from_params(a: &Alert) {
+        let p = a.params().expect("params are filled by the watchdog");
+        assert_eq!(
+            p.english_detail(&a.process, a.label.as_deref(), a.pid, a.file.as_deref()),
+            a.detail
+        );
+        assert_eq!(p.english_suggestion(), a.suggestion);
+    }
+
+    #[test]
+    fn sustained_params_equal_the_numbers_in_the_text() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.labels = Labels(vec![(4360, "camsvc")]);
+        r.run(60, &[wr(4360, "svchost.exe", 5 * MIB)]);
+        let a = r.wd.alerts().remove(0);
+        assert_texts_come_from_params(&a);
+        match a.params().unwrap() {
+            AlertParams::SustainedIo {
+                avg_bps,
+                read_bps,
+                write_bps,
+                active_fraction,
+                window_secs,
+                hosted_services,
+                suggestion,
+            } => {
+                assert_eq!(*avg_bps, 5.0 * MIB as f64);
+                assert_eq!(*read_bps, 0.0);
+                assert_eq!(*write_bps, 5.0 * MIB as f64);
+                assert_eq!(*active_fraction, 1.0);
+                assert_eq!(*window_secs, 60.0);
+                assert_eq!(*hosted_services, None);
+                assert_eq!(
+                    *suggestion,
+                    Some(SuggestionKind::RestartService {
+                        name: "camsvc".into()
+                    })
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(a.detail.contains("5.0 MiB/s"));
+    }
+
+    #[test]
+    fn sustained_hosted_services_and_plain_process() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.labels = Labels(vec![(4, "camsvc, Dhcp")]);
+        r.run(60, &[wr(4, "svchost.exe", 5 * MIB)]);
+        let a = r.wd.alerts().remove(0);
+        assert_texts_come_from_params(&a);
+        let Some(AlertParams::SustainedIo {
+            hosted_services,
+            suggestion,
+            ..
+        }) = a.params()
+        else {
+            panic!()
+        };
+        assert_eq!(hosted_services.as_deref(), Some("camsvc, Dhcp"));
+        assert_eq!(
+            *suggestion,
+            Some(SuggestionKind::CheckProcess {
+                image: "svchost.exe".into()
+            })
+        );
+        let mut r = Rig::new(WatchConfig::default());
+        r.run(60, &[wr(10, "a.exe", 5 * MIB)]);
+        let a = r.wd.alerts().remove(0);
+        assert_texts_come_from_params(&a);
+        let Some(AlertParams::SustainedIo {
+            hosted_services, ..
+        }) = a.params()
+        else {
+            panic!()
+        };
+        assert_eq!(*hosted_services, None);
+    }
+
+    #[test]
+    fn repeated_params_with_size_camsvc_warp_case() {
+        let mut r = Rig::new(small_read_cfg());
+        r.labels = Labels(vec![(4360, "camsvc")]);
+        r.size = Some(1000);
+        r.run(
+            60,
+            &[rd(
+                4360,
+                "svchost.exe",
+                r"C:\Program Files\W\warp-svc.exe",
+                1000,
+            )],
+        );
+        let a =
+            r.wd.alerts()
+                .into_iter()
+                .find(|a| a.code == "repeated_read")
+                .unwrap();
+        assert_texts_come_from_params(&a);
+        let Some(AlertParams::RepeatedRead {
+            read_bytes,
+            window_secs,
+            file_size,
+            ratio,
+            suggestion,
+        }) = a.params()
+        else {
+            panic!()
+        };
+        assert_eq!(*read_bytes, 60_000);
+        assert_eq!(*window_secs, 60.0);
+        assert_eq!(*file_size, Some(1000));
+        assert_eq!(*ratio, Some(60.0));
+        assert_eq!(
+            *suggestion,
+            Some(SuggestionKind::ProgramFileOther {
+                file_name: "warp-svc.exe".into(),
+                reader: "svchost.exe".into()
+            })
+        );
+        assert!(a
+            .detail
+            .contains("(about 60 times the file size of 1000 B)"));
+    }
+
+    #[test]
+    fn repeated_params_without_size_and_srudb_style_file() {
+        // Unknown (zero) size: no size, no ratio, and the text has no "times the file size".
+        let a = repeated(4000, Some(0)).unwrap();
+        assert_texts_come_from_params(&a);
+        let Some(AlertParams::RepeatedRead {
+            file_size,
+            ratio,
+            suggestion,
+            ..
+        }) = a.params()
+        else {
+            panic!()
+        };
+        assert_eq!((*file_size, *ratio), (None, None));
+        assert_eq!(
+            *suggestion,
+            Some(SuggestionKind::KeepsReadingSameFile {
+                image: "a.exe".into()
+            })
+        );
+        // A data file read by a service host (SRUDB.dat style) advises restarting the service.
+        let mut r = Rig::new(small_read_cfg());
+        r.labels = Labels(vec![(10, "DPS")]);
+        r.size = Some(1000);
+        r.run(60, &[rd(10, "svchost.exe", r"C:\Win\SRUDB.dat", 1000)]);
+        let a =
+            r.wd.alerts()
+                .into_iter()
+                .find(|a| a.code == "repeated_read")
+                .unwrap();
+        assert_texts_come_from_params(&a);
+        assert_eq!(
+            a.params().and_then(AlertParams::suggestion),
+            Some(&SuggestionKind::RestartService { name: "DPS".into() })
+        );
+    }
+
+    #[test]
+    fn numbers_only_drops_every_name_and_file_fact() {
+        let full = AlertParams::RepeatedRead {
+            read_bytes: 5,
+            window_secs: 60.0,
+            file_size: Some(7),
+            ratio: Some(0.7),
+            suggestion: Some(SuggestionKind::ProgramFileOther {
+                file_name: "x.exe".into(),
+                reader: "y.exe".into(),
+            }),
+        };
+        assert_eq!(
+            full.numbers_only(),
+            AlertParams::RepeatedRead {
+                read_bytes: 5,
+                window_secs: 60.0,
+                file_size: None,
+                ratio: None,
+                suggestion: None
+            }
+        );
+        let s = AlertParams::SustainedIo {
+            avg_bps: 1.0,
+            read_bps: 2.0,
+            write_bps: 3.0,
+            active_fraction: 0.5,
+            window_secs: 60.0,
+            hosted_services: Some("camsvc, Dhcp".into()),
+            suggestion: Some(SuggestionKind::RestartService { name: "n".into() }),
+        };
+        let AlertParams::SustainedIo {
+            avg_bps,
+            hosted_services,
+            suggestion,
+            ..
+        } = s.numbers_only()
+        else {
+            panic!()
+        };
+        assert_eq!((avg_bps, hosted_services, suggestion), (1.0, None, None));
+        // Reducing twice changes nothing.
+        assert_eq!(s.numbers_only().numbers_only(), s.numbers_only());
+    }
+
+    #[test]
+    fn params_with_nan_and_infinite_numbers_never_panic() {
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 1e300];
+        for v in bad {
+            let p = AlertParams::SustainedIo {
+                avg_bps: v,
+                read_bps: v,
+                write_bps: v,
+                active_fraction: v,
+                window_secs: v,
+                hosted_services: Some("a b".into()),
+                suggestion: None,
+            };
+            let _ = p.english_detail("a.exe", None, 1, None);
+            let _ = p.numbers_only();
+            let p = AlertParams::RepeatedRead {
+                read_bytes: u64::MAX,
+                window_secs: v,
+                file_size: Some(u64::MAX),
+                ratio: Some(v),
+                suggestion: None,
+            };
+            let _ = p.english_detail("a.exe", Some("x, y"), u32::MAX, Some("C:\\f"));
+            assert_eq!(p.english_suggestion(), None);
+        }
     }
 }

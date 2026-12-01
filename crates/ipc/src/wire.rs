@@ -6,7 +6,7 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::{CacheClass, CacheEvidence};
 use diskwatch_core::model::Counters;
 use diskwatch_core::report::{DiskReport, Report, Severity};
-use diskwatch_core::watch::Alert;
+use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
@@ -112,6 +112,73 @@ fn severity_str(s: Severity) -> &'static str {
     }
 }
 
+/// `SuggestionKind` -> JSON: a `kind` word plus the names it needs.
+fn suggestion_to_json(k: &SuggestionKind) -> Value {
+    match k {
+        SuggestionKind::RestartService { name } => {
+            serde_json::json!({"kind": "restart_service", "name": name})
+        }
+        SuggestionKind::ProgramFileOther { file_name, reader } => {
+            serde_json::json!({"kind": "program_file_other", "file_name": file_name, "reader": reader})
+        }
+        SuggestionKind::KeepsReadingSameFile { image } => {
+            serde_json::json!({"kind": "keeps_reading_same_file", "image": image})
+        }
+        SuggestionKind::CheckProcess { image } => {
+            serde_json::json!({"kind": "check_process", "image": image})
+        }
+    }
+}
+
+/// `AlertParams` -> JSON (D56). Non-finite numbers become null like everywhere else here.
+pub fn params_to_json(p: &AlertParams) -> Value {
+    let mut m = Map::new();
+    match p {
+        AlertParams::SustainedIo {
+            avg_bps,
+            read_bps,
+            write_bps,
+            active_fraction,
+            window_secs,
+            hosted_services,
+            suggestion,
+        } => {
+            m.insert("kind".into(), Value::from("sustained_io"));
+            m.insert("avg_bps".into(), num(*avg_bps));
+            m.insert("read_bps".into(), num(*read_bps));
+            m.insert("write_bps".into(), num(*write_bps));
+            m.insert("active_fraction".into(), num(*active_fraction));
+            m.insert("window_secs".into(), num(*window_secs));
+            m.insert(
+                "hosted_services".into(),
+                hosted_services.as_deref().map_or(Value::Null, Value::from),
+            );
+            m.insert(
+                "suggestion".into(),
+                suggestion.as_ref().map_or(Value::Null, suggestion_to_json),
+            );
+        }
+        AlertParams::RepeatedRead {
+            read_bytes,
+            window_secs,
+            file_size,
+            ratio,
+            suggestion,
+        } => {
+            m.insert("kind".into(), Value::from("repeated_read"));
+            m.insert("read_bytes".into(), Value::from(*read_bytes));
+            m.insert("window_secs".into(), num(*window_secs));
+            m.insert("file_size".into(), opt_u64(*file_size));
+            m.insert("ratio".into(), opt_num(*ratio));
+            m.insert(
+                "suggestion".into(),
+                suggestion.as_ref().map_or(Value::Null, suggestion_to_json),
+            );
+        }
+    }
+    Value::Object(m)
+}
+
 /// `Alert`s -> a JSON array.
 pub fn alerts_to_json(a: &[Alert]) -> Value {
     Value::Array(
@@ -150,6 +217,10 @@ pub fn alerts_to_json(a: &[Alert]) -> Value {
                             "disk_read_bytes": c.disk_read_bytes,
                         }),
                     );
+                }
+                // Additive (D56): absent when unknown, so older readers see the same JSON.
+                if let Some(p) = &x.params {
+                    m.insert("params".into(), params_to_json(p));
                 }
                 Value::Object(m)
             })
@@ -356,6 +427,78 @@ fn cache_from(o: &Obj) -> Result<Option<CacheEvidence>, String> {
     }))
 }
 
+/// A rate or window: not negative (a non-finite number arrives as null = 0.0).
+fn get_nonneg(o: &Obj, name: &str) -> Result<f64, String> {
+    let v = get_f64(o, name)?;
+    if v < 0.0 {
+        return Err(format!("field {name} must not be negative"));
+    }
+    Ok(v)
+}
+
+fn suggestion_from(o: &Obj) -> Result<Option<SuggestionKind>, String> {
+    let s = match field(o, "suggestion")? {
+        Value::Null => return Ok(None),
+        v => obj(v, "suggestion")?,
+    };
+    let text = |n: &str| get_str(s, n).map(str::to_string);
+    Ok(Some(match get_str(s, "kind")? {
+        "restart_service" => SuggestionKind::RestartService {
+            name: text("name")?,
+        },
+        "program_file_other" => SuggestionKind::ProgramFileOther {
+            file_name: text("file_name")?,
+            reader: text("reader")?,
+        },
+        "keeps_reading_same_file" => SuggestionKind::KeepsReadingSameFile {
+            image: text("image")?,
+        },
+        "check_process" => SuggestionKind::CheckProcess {
+            image: text("image")?,
+        },
+        _ => return Err("field kind has an unknown value".to_string()),
+    }))
+}
+
+/// The optional `params` object; absent or null (an older server) is `None`.
+fn params_from(o: &Obj) -> Result<Option<AlertParams>, String> {
+    let p = match o.get("params") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(p) => obj(p, "params")?,
+    };
+    match get_str(p, "kind")? {
+        "sustained_io" => {
+            let active_fraction = get_nonneg(p, "active_fraction")?;
+            if active_fraction > 1.0 {
+                return Err("field active_fraction must be at most 1".to_string());
+            }
+            Ok(Some(AlertParams::SustainedIo {
+                avg_bps: get_nonneg(p, "avg_bps")?,
+                read_bps: get_nonneg(p, "read_bps")?,
+                write_bps: get_nonneg(p, "write_bps")?,
+                active_fraction,
+                window_secs: get_nonneg(p, "window_secs")?,
+                hosted_services: get_opt_str(p, "hosted_services")?,
+                suggestion: suggestion_from(p)?,
+            }))
+        }
+        "repeated_read" => {
+            let ratio = match get_opt_f64(p, "ratio")? {
+                Some(r) if r < 0.0 => return Err("field ratio must not be negative".to_string()),
+                r => r,
+            };
+            Ok(Some(AlertParams::RepeatedRead {
+                read_bytes: get_u64(p, "read_bytes")?,
+                window_secs: get_nonneg(p, "window_secs")?,
+                file_size: get_opt_u64(p, "file_size")?,
+                ratio,
+                suggestion: suggestion_from(p)?,
+            }))
+        }
+        _ => Err("field kind has an unknown value".to_string()),
+    }
+}
+
 fn alert_from(v: &Value) -> Result<Alert, String> {
     let o = obj(v, "alert")?;
     Ok(Alert {
@@ -373,6 +516,7 @@ fn alert_from(v: &Value) -> Result<Alert, String> {
         first_seen_ms: get_u64(o, "first_seen_ms")?,
         last_seen_ms: get_u64(o, "last_seen_ms")?,
         cache_served: cache_from(o)?,
+        params: params_from(o)?,
     })
 }
 
