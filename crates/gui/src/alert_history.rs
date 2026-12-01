@@ -3,6 +3,7 @@
 //! nobody looked is still visible. In memory only and bounded; the on-disk record is the alert
 //! log (`core::alert_log`, D34).
 
+use diskwatch::localtime::{local_parts, Parts};
 use diskwatch_core::report::Severity;
 use diskwatch_core::watch::Alert;
 
@@ -88,45 +89,14 @@ impl AlertHistory {
 
 /// Local wall-clock time of a Unix ms timestamp: `2026-11-30 23:05:12`.
 pub fn local_time(unix_ms: u64) -> String {
-    match to_local(unix_ms) {
+    match local_parts(unix_ms) {
         Some(p) => format_parts(p),
         None => format!("{unix_ms} ms"),
     }
 }
 
-/// `(year, month, day, hour, minute, second)`.
-type Parts = (u16, u16, u16, u16, u16, u16);
-
 pub fn format_parts((y, mo, d, h, mi, s): Parts) -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
-}
-
-fn to_local(unix_ms: u64) -> Option<Parts> {
-    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    // 100 ns ticks since 1601-01-01.
-    let ticks = unix_ms
-        .checked_mul(10_000)?
-        .checked_add(116_444_736_000_000_000)?;
-    let ft = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    };
-    let mut utc = SYSTEMTIME::default();
-    let mut local = SYSTEMTIME::default();
-    // SAFETY: both pointers refer to live, properly sized locals.
-    unsafe {
-        FileTimeToSystemTime(&ft, &mut utc).ok()?;
-        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
-    }
-    Some((
-        local.wYear,
-        local.wMonth,
-        local.wDay,
-        local.wHour,
-        local.wMinute,
-        local.wSecond,
-    ))
 }
 
 #[cfg(test)]

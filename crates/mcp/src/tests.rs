@@ -1807,3 +1807,26 @@ fn get_status_reports_the_active_profile() {
         assert_eq!(s["profile"], p.name(), "{s}");
     }
 }
+
+#[test]
+fn get_status_reports_the_build() {
+    let s = tool_json(&call_with(
+        &fake(),
+        &ServerOptions::default(),
+        "get_status",
+        json!({}),
+    ));
+    let b = &s["build"];
+    assert_eq!(b["version"], env!("CARGO_PKG_VERSION"), "{s}");
+    // The test binary never calls `buildinfo::init`, so the commit is unknown, not missing.
+    assert_eq!(b["git"], "unknown", "{s}");
+    assert!(
+        b["built_ms"]
+            .as_u64()
+            .is_some_and(|t| t > 1_600_000_000_000),
+        "{s}"
+    );
+    // No path or user name anywhere in it.
+    let text = b.to_string();
+    assert!(!text.contains('\\') && !text.contains('/'), "{text}");
+}

@@ -8,6 +8,7 @@ mod alert_history;
 mod alerts;
 mod app;
 mod bridge_panel;
+mod buildline;
 mod elevate;
 mod findings;
 mod i18n;
@@ -31,6 +32,7 @@ fn parse_profile_arg(args: &[String]) -> Result<ProfileChoice, ()> {
 }
 
 fn main() -> eframe::Result {
+    diskwatch_core::buildinfo::init(env!("DW_GIT"));
     let args: Vec<String> = std::env::args().collect();
     let demo = args.iter().any(|a| a == "--demo");
     // Panics and collector failures go to errors.jsonl (D35): a release build has no console.
@@ -68,7 +70,11 @@ fn main() -> eframe::Result {
     };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("diskwatch")
+            .with_title(format!(
+                "diskwatch {} {}",
+                env!("CARGO_PKG_VERSION"),
+                env!("DW_GIT")
+            ))
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()

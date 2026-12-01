@@ -8,6 +8,7 @@ use crate::alerts::{
     history_section_ui, ignored_section_ui, AlertAction,
 };
 use crate::bridge_panel::{bridge_ui, real_start, BridgeState, BridgeStatus};
+use crate::buildline::build_line;
 use crate::elevate::relaunch_as_admin;
 use crate::findings::findings_ui;
 use crate::i18n::{disk_title, etw_stats, t, Lang, Text};
@@ -271,6 +272,8 @@ pub struct App {
     /// Disks shown in an operating-system window of their own.
     detached: Vec<u32>,
     lang: Lang,
+    /// Which build runs (read once: the executable's file time does not change while it runs).
+    build: diskwatch_core::buildinfo::BuildInfo,
     ai: AiState,
     /// The MCP bridge: off at every start, never remembered.
     bridge: BridgeState,
@@ -316,6 +319,7 @@ impl App {
             panels: HashMap::new(),
             detached,
             lang,
+            build: diskwatch_core::buildinfo::current(),
             ai: AiState::default(),
             bridge,
             alerts_on: true,
@@ -646,7 +650,34 @@ impl eframe::App for App {
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(t(self.lang, Text::DragHint));
+                    // Which build is this (D48): the rightmost, short and weak; hover shows
+                    // the details, a click copies them.
+                    let b = build_line(
+                        self.lang,
+                        &self.build,
+                        diskwatch_core::buildinfo::started_ms(),
+                        now_ms(),
+                        diskwatch::localtime::offset_secs,
+                    );
+                    let r = ui
+                        .add(
+                            egui::Label::new(egui::RichText::new(&b.short).weak())
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(format!(
+                            "{}\n\n{}",
+                            b.full,
+                            t(self.lang, Text::BuildCopyHint)
+                        ));
+                    if r.clicked() {
+                        ctx.copy_text(b.full);
+                    }
+                    ui.separator();
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(t(self.lang, Text::DragHint)).weak())
+                            .truncate(),
+                    );
                 });
             });
         });

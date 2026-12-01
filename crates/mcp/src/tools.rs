@@ -58,8 +58,8 @@ pub(crate) fn definitions() -> Value {
             "description": "Overall state of the diskwatch data source: whether per-process and \
     per-file data (ETW, needs administrator rights) is available, how many disks are seen, counts of \
     events the collector lost or could not attribute, how many watchdog alerts are active \
-    (active_alerts; details in get_alerts), and which privacy options the user granted. \
-    Call this first.",
+    (active_alerts; details in get_alerts), which privacy options the user granted, and which \
+    build answers (build: version, git commit, built_ms). Call this first.",
             "inputSchema": schema(json!({}), &[])
         },
         {
@@ -553,6 +553,13 @@ fn get_status(src: &dyn ReportSource, options: &ServerOptions) -> Value {
                "process_names": options.process_names}),
     );
     m.insert("profile".into(), json!(options.profile.name()));
+    // Which build answers (D48): version, short git commit and the executable's file time as
+    // Unix ms (`null` when unknown). No path, no user name.
+    let build = diskwatch_core::buildinfo::current();
+    m.insert(
+        "build".into(),
+        json!({"version": build.version, "git": build.git, "built_ms": build.built_ms()}),
+    );
     if !report.etw_available {
         m.insert("note".into(), json!(ETW_NOTE));
     }

@@ -55,6 +55,8 @@ Tuỳ chọn của `diskwatch watch`: `--duration <giây>` (0 = chạy đến kh
 - `nvme`: hàng đợi 8/32, độ trễ 30/100 ms, ghi liên tục 20/100 MiB/s, đột biến tối thiểu 50 MiB/s.
 Profile áp cho các phát hiện (Findings) và cho watchdog. Với `diskwatch mcp`, `get_status` và `find_anomalies` trả thêm trường `profile`; khi nối vào app đang chạy bằng quyền Administrator qua cầu nối, watchdog vẫn là của app.
 
+**Biết đang chạy bản nào.** `diskwatch --version` (hoặc `diskwatch version`) in một dòng: phiên bản, mã commit git (thêm `-dirty` nếu lúc build cây thư mục có thay đổi chưa commit, `unknown` nếu build không có git) và giờ build, ví dụ `diskwatch 0.2.0 (7f63581, built 2026-12-01 07:49)`. Giờ build là giờ sửa file của chính file `.exe` đang chạy (giờ máy bạn), nên đổi một crate phụ thuộc cũng cập nhật đúng. Cửa sổ GUI hiện cùng thông tin ở dòng trạng thái dưới cùng (`v0.2.0 · 7f63581 · built 2026-12-01 07:49 · running since 00:31`; rê chuột để xem đầy đủ, bấm để sao chép; nếu cửa sổ chạy từ hôm trước thì giờ chạy có kèm ngày) và trên tiêu đề cửa sổ. `get_status` của MCP trả thêm `build` (`version`, `git`, `built_ms`). Không có đường dẫn hay tên người dùng trong thông tin này.
+
 Log lỗi của ứng dụng (panic, collector lỗi) mặc định ghi vào `%LOCALAPPDATA%\diskwatch\errors.jsonl`; `--no-error-log` (có ở `top`, `watch`, `mcp`) tắt việc này.
 
 ## Cảnh báo khi có chuyện bất thường kéo dài
