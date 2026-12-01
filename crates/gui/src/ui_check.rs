@@ -12,6 +12,7 @@
 //! minutes old" costs milliseconds. Nothing here starts ETW, PDH or any thread.
 
 use super::*;
+use crate::alert_ux::UndoKind;
 use crate::source::AlertEngine;
 use diskwatch_core::watch::{ProcessLabeler, Watchdog};
 use egui_kittest::kittest::Queryable;
@@ -304,6 +305,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
         .wgpu_setup(shared_wgpu())
         .build_ui(move |ui| {
             let mut restart = false;
+            let mut actions = Vec::new();
             disk_panel(
                 ui,
                 lang,
@@ -316,6 +318,10 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
                 &mut restart,
                 1_000_000.0,
                 false,
+                &mut RowEnv {
+                    alert_actions: &mut actions,
+                    reveal: row_ui::reveal_in_explorer,
+                },
             );
         });
     h.run_steps(2);
@@ -326,7 +332,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 20] = [
+const SCENES: [&str; 24] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -347,6 +353,10 @@ const SCENES: [&str; 20] = [
     "settings-light-bottom",
     "light-banner",
     "light-findings",
+    "rows-selected",
+    "rows-menu-process",
+    "rows-menu-file",
+    "rows-chip-notice",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -463,6 +473,38 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             h.state_mut().appearance = Appearance::Light;
             h.run_steps(3);
             show_findings_expanded(&mut h, lang);
+            h
+        }
+        "rows-selected" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            click_proc(&mut h, "chrome.exe");
+            h
+        }
+        "rows-menu-process" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            click_proc(&mut h, "chrome.exe");
+            let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+            right_click(&mut h, at);
+            h
+        }
+        "rows-menu-file" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+            right_click(&mut h, at);
+            h
+        }
+        "rows-chip-notice" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            panel0(&mut h).rows.hide("chrome.exe");
+            panel0(&mut h).filter = "warp".into();
+            h.run_steps(3);
+            let at = file_label(&h, "warp-svc").left_center() + egui::vec2(8.0, 0.0);
+            right_click(&mut h, at);
+            click_exact(&mut h, t(lang, Text::RowGoTo));
             h
         }
         other => panic!("unknown scene {other}"),
@@ -1869,4 +1911,924 @@ fn the_sheet_can_be_driven_by_the_keyboard() {
     press_key(&mut h, egui::Key::Space);
     h.run_steps(3);
     assert!(!h.state().alerts_on, "Space toggles the focused switch");
+}
+
+// ---------------------------------------------------------------------------------------------
+// row selection, linked highlight, row menu, go to process (D60)
+// ---------------------------------------------------------------------------------------------
+
+thread_local! {
+    static REVEALED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_reveal(path: &str) -> Result<(), String> {
+    REVEALED.with(|r| r.borrow_mut().push(path.to_string()));
+    Ok(())
+}
+
+fn failing_reveal(_: &str) -> Result<(), String> {
+    Err("no explorer".into())
+}
+
+const CHROME_FILE: &str = r"C:\Users\me\AppData\Local\Google\Chrome\Cache\data_3";
+const WARP_FILE: &str = r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe";
+
+fn chrome() -> ProcId {
+    ProcId {
+        pid: 4100,
+        image: "chrome.exe".into(),
+    }
+}
+
+fn chrome_file() -> FileId {
+    FileId {
+        path: CHROME_FILE.into(),
+        pid: 4100,
+    }
+}
+
+fn warp_proc() -> ProcId {
+    ProcId {
+        pid: 4360,
+        image: "svchost.exe".into(),
+    }
+}
+
+/// Disk 0 alone in the window, no alert involved.
+fn disk0(lang: Lang) -> H {
+    let mut h = demo(lang, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    h
+}
+
+fn panel0(h: &mut H) -> &mut PanelState {
+    h.state_mut().panels.get_mut(&0).expect("disk 0 panel")
+}
+
+fn rect_of(n: &egui_kittest::kittest::Node<'_>) -> Option<egui::Rect> {
+    n.bounding_box().map(|b| {
+        egui::Rect::from_min_max(
+            egui::pos2(b.x0 as f32, b.y0 as f32),
+            egui::pos2(b.x1 as f32, b.y1 as f32),
+        )
+    })
+}
+
+/// Where the widgets labelled exactly `label` are, top to bottom.
+fn label_rects(h: &H, label: &str) -> Vec<egui::Rect> {
+    let mut v: Vec<egui::Rect> = h
+        .query_all_by_label(label)
+        .filter_map(|n| rect_of(&n))
+        .collect();
+    v.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    v
+}
+
+fn contains_rects(h: &H, part: &str) -> Vec<egui::Rect> {
+    let mut v: Vec<egui::Rect> = h
+        .query_all_by_label_contains(part)
+        .filter_map(|n| rect_of(&n))
+        .collect();
+    v.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    v
+}
+
+/// The label of a process row in the process table (the first one down the page).
+#[track_caller]
+fn proc_label(h: &H, image: &str) -> egui::Rect {
+    *label_rects(h, image)
+        .first()
+        .unwrap_or_else(|| panic!("no process row {image:?}"))
+}
+
+#[track_caller]
+fn file_label(h: &H, part: &str) -> egui::Rect {
+    *contains_rects(h, part)
+        .first()
+        .unwrap_or_else(|| panic!("no file row {part:?}"))
+}
+
+/// A mouse button pressed and released at `at` with synthetic events (the pointer arrives in the
+/// same frame: after a hover frame the tooltip of the label can sit under the pointer and take
+/// the click), then the pointer leaves (so no tooltip piles up labels in the tree).
+fn mouse_click(h: &mut H, at: egui::Pos2, button: egui::PointerButton) {
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::PointerGone);
+    h.run_steps(2);
+}
+
+fn left_click(h: &mut H, at: egui::Pos2) {
+    mouse_click(h, at, egui::PointerButton::Primary);
+}
+
+fn right_click(h: &mut H, at: egui::Pos2) {
+    mouse_click(h, at, egui::PointerButton::Secondary);
+}
+
+fn click_proc(h: &mut H, image: &str) {
+    let at = proc_label(h, image).left_center() + egui::vec2(8.0, 0.0);
+    left_click(h, at);
+}
+
+fn click_file(h: &mut H, part: &str) {
+    let at = file_label(h, part).left_center() + egui::vec2(8.0, 0.0);
+    left_click(h, at);
+}
+
+fn sel(h: &H, disk: u32) -> Option<Selection> {
+    h.state().panels.get(&disk).and_then(|p| p.rows.sel.clone())
+}
+
+fn rows_of(h: &H, disk: u32) -> &RowState {
+    &h.state().panels[&disk].rows
+}
+
+fn ctrl() -> egui::Modifiers {
+    egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    }
+}
+
+/// A key with modifiers pressed and released, then two frames.
+fn press_with(h: &mut H, key: egui::Key, modifiers: egui::Modifiers) {
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        });
+    }
+    h.run_steps(2);
+}
+
+/// Run a few frames and collect every text the app put on the clipboard meanwhile.
+fn copied_during(h: &mut H, frames: usize) -> Vec<String> {
+    let mut copied = Vec::new();
+    for _ in 0..frames {
+        h.step();
+        for c in &h.output().platform_output.commands {
+            if let egui::OutputCommand::CopyText(s) = c {
+                copied.push(s.clone());
+            }
+        }
+    }
+    copied
+}
+
+/// What the panel paints at the left edge of a row (where only the row background shows).
+fn row_color(h: &mut H, label: egui::Rect) -> [u8; 4] {
+    let img = h.render().expect("render");
+    let (x, y) = ((label.left() - 2.0) as u32, label.center().y as u32);
+    img.get_pixel(x, y).0
+}
+
+fn near(a: [u8; 4], c: egui::Color32) -> bool {
+    let d = |x: u8, y: u8| x.abs_diff(y) <= 3;
+    d(a[0], c.r()) && d(a[1], c.g()) && d(a[2], c.b())
+}
+
+fn selection_fill(h: &H) -> egui::Color32 {
+    h.ctx.style().visuals.selection.bg_fill
+}
+
+/// Click a menu entry with an accessibility action and collect what was copied meanwhile.
+#[track_caller]
+fn copy_from_menu(h: &mut H, from: egui::Pos2, entry: &str) -> Vec<String> {
+    right_click(h, from);
+    let Some(n) = h.query_all_by_label(entry).next() else {
+        panic!("no menu entry {entry:?}");
+    };
+    n.click();
+    copied_during(h, 3)
+}
+
+#[test]
+fn a_click_selects_a_row_and_another_click_or_esc_clears_it() {
+    let mut h = disk0(Lang::En);
+    assert_eq!(sel(&h, 0), None);
+    click_proc(&mut h, "chrome.exe");
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    click_proc(&mut h, "chrome.exe");
+    assert_eq!(sel(&h, 0), None, "a second click deselects");
+
+    click_file(&mut h, "data_3");
+    assert_eq!(sel(&h, 0), Some(Selection::File(chrome_file())));
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(2);
+    assert_eq!(sel(&h, 0), None, "Esc deselects");
+}
+
+#[test]
+fn the_selected_row_is_painted_stronger_than_the_zebra_stripes() {
+    let mut h = disk0(Lang::En);
+    let label = proc_label(&h, "chrome.exe");
+    let before = row_color(&mut h, label);
+    assert!(!near(before, selection_fill(&h)));
+    click_proc(&mut h, "chrome.exe");
+    let label = proc_label(&h, "chrome.exe");
+    let after = row_color(&mut h, label);
+    assert!(
+        near(after, selection_fill(&h)),
+        "the selected row has the selection colour: {after:?}"
+    );
+}
+
+#[test]
+fn the_highlight_follows_the_row_when_the_table_is_resorted_or_refreshed() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    let (y0, id0) = (proc_label(&h, "chrome.exe").top(), sel(&h, 0));
+    panel0(&mut h).proc_sort = Sort {
+        col: ProcCol::Image,
+        desc: false,
+    };
+    h.run_steps(3);
+    let label = proc_label(&h, "chrome.exe");
+    assert_ne!(y0, label.top(), "the sort moved the row");
+    assert_eq!(sel(&h, 0), id0, "the identity is kept");
+    let c = row_color(&mut h, label);
+    assert!(near(c, selection_fill(&h)), "the moved row is the lit one");
+    // another sort order and a minute of refreshes
+    panel0(&mut h).proc_sort = Sort {
+        col: ProcCol::Pid,
+        desc: true,
+    };
+    pass_time(&mut h, 60);
+    let label = proc_label(&h, "chrome.exe");
+    let c = row_color(&mut h, label);
+    assert_eq!(sel(&h, 0), id0);
+    assert!(near(c, selection_fill(&h)));
+}
+
+#[test]
+fn a_selected_row_that_is_not_in_view_is_kept_with_a_hint_and_comes_back() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    assert_eq!(count_label(&h, "Selected row not in view"), 0);
+    panel0(&mut h).filter = "Code.exe".into();
+    h.run_steps(3);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    assert_eq!(count_label(&h, "Selected row not in view"), 1);
+    panel0(&mut h).filter.clear();
+    h.run_steps(3);
+    assert_eq!(count_label(&h, "Selected row not in view"), 0);
+    let label = proc_label(&h, "chrome.exe");
+    let c = row_color(&mut h, label);
+    assert!(near(c, selection_fill(&h)), "lit again");
+}
+
+#[test]
+fn the_selection_belongs_to_the_disk_and_survives_moving_the_panel() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    // the panel is closed and opened again somewhere else
+    h.state_mut().dock = DockState::new(vec![Pane::Storage]);
+    h.run_steps(2);
+    show_disk(&mut h, 0);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    let label = proc_label(&h, "chrome.exe");
+    let c = row_color(&mut h, label);
+    assert!(near(c, selection_fill(&h)));
+    assert_eq!(sel(&h, 1), None, "another disk has its own selection");
+}
+
+#[test]
+fn selecting_a_process_softly_lights_its_files_and_the_reverse() {
+    let mut h = disk0(Lang::En);
+    let chrome_row = proc_label(&h, "chrome.exe");
+    let (data3, wer) = (file_label(&h, "data_3"), file_label(&h, "wer.db"));
+    let code = proc_label(&h, "Code.exe");
+    let base = [
+        row_color(&mut h, chrome_row),
+        row_color(&mut h, data3),
+        row_color(&mut h, wer),
+        row_color(&mut h, code),
+    ];
+    // a process: its file is tinted, the other file is not, the process itself is the strongest
+    click_proc(&mut h, "chrome.exe");
+    let (a, b) = (proc_label(&h, "chrome.exe"), file_label(&h, "data_3"));
+    let (c, d) = (file_label(&h, "wer.db"), proc_label(&h, "Code.exe"));
+    let now = [
+        row_color(&mut h, a),
+        row_color(&mut h, b),
+        row_color(&mut h, c),
+        row_color(&mut h, d),
+    ];
+    assert!(near(now[0], selection_fill(&h)));
+    assert_ne!(now[1], base[1], "the file of the process is tinted");
+    assert!(
+        !near(now[1], selection_fill(&h)),
+        "softer than the selected row"
+    );
+    assert_eq!(now[2], base[2], "another process's file is untouched");
+    assert_eq!(now[3], base[3]);
+    // a file: the process row is tinted, the file itself is the strongest
+    click_file(&mut h, "data_3");
+    let (a, b) = (proc_label(&h, "chrome.exe"), file_label(&h, "data_3"));
+    let c = proc_label(&h, "Code.exe");
+    let now = [
+        row_color(&mut h, a),
+        row_color(&mut h, b),
+        row_color(&mut h, c),
+    ];
+    assert_ne!(now[0], base[0], "the process of the file is tinted");
+    assert!(!near(now[0], selection_fill(&h)));
+    assert!(near(now[1], selection_fill(&h)));
+    assert_eq!(now[2], base[3]);
+}
+
+/// Every node id of the accessibility tree.
+fn node_ids(h: &H) -> Vec<u64> {
+    h.query_all_by_label_contains("")
+        .map(|n| n.id().0)
+        .collect()
+}
+
+#[test]
+fn every_process_and_file_row_has_its_own_id() {
+    let mut h = disk0(Lang::En);
+    // a clash would make two widgets one node: every node id in the tree is unique
+    let ids = node_ids(&h);
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "duplicate widget ids");
+    // after a re-sort the rows are still unique and still one per process
+    panel0(&mut h).proc_sort = Sort {
+        col: ProcCol::Image,
+        desc: false,
+    };
+    h.run_steps(3);
+    let ids = node_ids(&h);
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "duplicate widget ids after a sort");
+    assert_eq!(
+        label_rects(&h, "svchost.exe").len(),
+        4,
+        "2 process rows + 2 file rows"
+    );
+}
+
+fn menu_entries(h: &H, lang: Lang) -> Vec<&'static str> {
+    [
+        Text::RowFilterProcess,
+        Text::RowFilterFile,
+        Text::RowHide,
+        Text::RowCopyName,
+        Text::RowCopyPid,
+        Text::RowCopyPath,
+        Text::CopyRow,
+        Text::CopyTable,
+        Text::RowIgnore,
+        Text::RowOpenFolder,
+        Text::RowGoTo,
+    ]
+    .into_iter()
+    .map(|k| t(lang, k))
+    .filter(|label| count_label(h, label) > 0)
+    .collect()
+}
+
+#[test]
+fn the_process_menu_has_the_process_entries_only() {
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+        right_click(&mut h, at);
+        assert_eq!(
+            sel(&h, 0),
+            Some(Selection::Process(chrome())),
+            "{lang:?}: a right click selects the row"
+        );
+        let want: Vec<&str> = [
+            Text::RowFilterProcess,
+            Text::RowHide,
+            Text::RowCopyName,
+            Text::RowCopyPid,
+            Text::CopyRow,
+            Text::CopyTable,
+            Text::RowIgnore,
+        ]
+        .into_iter()
+        .map(|k| t(lang, k))
+        .collect();
+        assert_eq!(menu_entries(&h, lang), want, "{lang:?}");
+    }
+}
+
+#[test]
+fn the_file_menu_adds_path_folder_and_go_to_process() {
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+        right_click(&mut h, at);
+        assert_eq!(sel(&h, 0), Some(Selection::File(chrome_file())));
+        let want: Vec<&str> = [
+            Text::RowFilterProcess,
+            Text::RowFilterFile,
+            Text::RowHide,
+            Text::RowCopyName,
+            Text::RowCopyPid,
+            Text::RowCopyPath,
+            Text::CopyRow,
+            Text::CopyTable,
+            Text::RowIgnore,
+            Text::RowOpenFolder,
+            Text::RowGoTo,
+        ]
+        .into_iter()
+        .map(|k| t(lang, k))
+        .collect();
+        assert_eq!(menu_entries(&h, lang), want, "{lang:?}");
+    }
+}
+
+#[test]
+fn the_menu_closes_with_esc_or_a_click_elsewhere_and_a_resort_does_not_retarget_it() {
+    let mut h = disk0(Lang::En);
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    assert!(rows_of(&h, 0).menu.is_some());
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(2);
+    assert!(rows_of(&h, 0).menu.is_none(), "Esc closes the menu first");
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::Process(chrome())),
+        "and keeps the selection"
+    );
+    right_click(&mut h, at);
+    // the table is sorted differently while the menu is open: it still acts on chrome.exe
+    panel0(&mut h).proc_sort = Sort {
+        col: ProcCol::Image,
+        desc: false,
+    };
+    h.run_steps(3);
+    click_exact(&mut h, "Filter by this process");
+    assert_eq!(h.state().panels[&0].filter, "chrome.exe");
+    // a press on empty space closes a menu
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    assert!(rows_of(&h, 0).menu.is_some());
+    left_click(&mut h, egui::pos2(BIG.0 - 20.0, 12.0));
+    assert!(rows_of(&h, 0).menu.is_none());
+}
+
+#[test]
+fn filter_by_process_and_by_file_set_the_filter_and_select_the_row() {
+    let mut h = disk0(Lang::En);
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Filter by this process");
+    assert_eq!(h.state().panels[&0].filter, "chrome.exe");
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    // the filter box has its x as before
+    assert!(count_label(&h, "\u{d7}") >= 1);
+    click_exact(&mut h, "\u{d7}");
+    assert!(h.state().panels[&0].filter.is_empty());
+
+    let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Filter by this file");
+    assert_eq!(h.state().panels[&0].filter, CHROME_FILE);
+    assert_eq!(sel(&h, 0), Some(Selection::File(chrome_file())));
+}
+
+#[test]
+fn hide_removes_the_process_from_the_tables_only_and_the_chip_brings_it_back() {
+    let mut h = disk0(Lang::En);
+    let alerts_before = h.state().snap.alerts.len();
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Hide this process from the table");
+    assert_eq!(rows_of(&h, 0).hidden, vec!["chrome.exe".to_string()]);
+    assert!(label_rects(&h, "chrome.exe").is_empty(), "no process row");
+    assert!(
+        contains_rects(&h, "data_3").is_empty(),
+        "no file row either"
+    );
+    assert_eq!(count_label(&h, "Hidden: chrome.exe \u{d7}"), 1, "the chip");
+    assert_eq!(
+        h.state().snap.alerts.len(),
+        alerts_before,
+        "alerts untouched"
+    );
+    click_exact(&mut h, "Hidden: chrome.exe \u{d7}");
+    assert!(rows_of(&h, 0).hidden.is_empty());
+    assert_eq!(count_label(&h, "Hidden: chrome.exe \u{d7}"), 0);
+    assert_eq!(
+        label_rects(&h, "chrome.exe").len(),
+        2,
+        "back, with its file row"
+    );
+}
+
+#[test]
+fn hiding_a_process_does_not_hide_its_alert() {
+    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    let n = h.state().snap.alerts.len();
+    assert!(n > 0);
+    let alert = h.state().snap.alerts[0].clone();
+    h.state_mut()
+        .panels
+        .entry(alert.disk)
+        .or_default()
+        .rows
+        .hide(&alert.process);
+    h.run_steps(3);
+    assert_eq!(h.state().snap.alerts.len(), n);
+    assert!(
+        h.query_all_by_label_contains(&alert.process).count() > 0,
+        "the banner still names the process"
+    );
+}
+
+#[test]
+fn copy_entries_copy_the_right_text() {
+    let mut h = disk0(Lang::En);
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    assert_eq!(copy_from_menu(&mut h, at, "Copy name"), vec!["chrome.exe"]);
+    assert_eq!(copy_from_menu(&mut h, at, "Copy PID"), vec!["4100"]);
+    let row = copy_from_menu(&mut h, at, "Copy row");
+    assert_eq!(row.len(), 1);
+    assert!(row[0].starts_with("chrome.exe\t4100\t"), "{row:?}");
+    let table = copy_from_menu(&mut h, at, "Copy table");
+    assert_eq!(table.len(), 1);
+    assert!(
+        table[0].lines().count() >= 5,
+        "header + 4 processes: {table:?}"
+    );
+    assert!(table[0].contains("chrome.exe\t4100\t"));
+
+    let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+    assert_eq!(copy_from_menu(&mut h, at, "Copy name"), vec!["data_3"]);
+    assert_eq!(copy_from_menu(&mut h, at, "Copy PID"), vec!["4100"]);
+    assert_eq!(copy_from_menu(&mut h, at, "Copy path"), vec![CHROME_FILE]);
+    let row = copy_from_menu(&mut h, at, "Copy row");
+    assert!(row[0].contains(CHROME_FILE), "{row:?}");
+}
+
+#[test]
+fn ignore_alerts_reuses_the_ignore_action_and_its_undo_strip() {
+    let mut h = disk0(Lang::En);
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Ignore alerts for this process");
+    let undo = h.state().undo.clone().expect("the undo strip");
+    assert!(matches!(&undo.kind, UndoKind::Ignored { process, .. } if process == "chrome.exe"));
+    assert!(h
+        .state()
+        .source
+        .ignored_processes()
+        .iter()
+        .any(|p| p == "chrome.exe"));
+    // the strip's own Undo takes it back
+    click_exact(&mut h, "Undo");
+    assert!(h.state().undo.is_none());
+    assert!(!h
+        .state()
+        .source
+        .ignored_processes()
+        .iter()
+        .any(|p| p == "chrome.exe"));
+}
+
+#[test]
+fn open_containing_folder_hands_the_path_to_the_hook_and_says_when_it_fails() {
+    let mut h = disk0(Lang::En);
+    h.state_mut().reveal = record_reveal;
+    REVEALED.with(|r| r.borrow_mut().clear());
+    let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Open containing folder");
+    assert_eq!(
+        REVEALED.with(|r| r.borrow().clone()),
+        vec![CHROME_FILE.to_string()]
+    );
+    assert!(rows_of(&h, 0).notice.is_none());
+
+    h.state_mut().reveal = failing_reveal;
+    right_click(&mut h, at);
+    click_exact(&mut h, "Open containing folder");
+    assert_eq!(count_label(&h, "Could not open the folder."), 1);
+    // it goes away by itself
+    pass_time(&mut h, 10);
+    assert_eq!(count_label(&h, "Could not open the folder."), 0);
+}
+
+#[test]
+fn open_containing_folder_is_not_offered_for_a_path_explorer_must_not_get() {
+    let mut h = disk0(Lang::En);
+    h.state_mut().reveal = record_reveal;
+    REVEALED.with(|r| r.borrow_mut().clear());
+    // a device path (an unmapped volume): the row is kept, the entry is greyed out
+    h.state_mut().paused = true;
+    for f in &mut h.state_mut().snap.tables.get_mut(&0).expect("disk 0").files {
+        if f.path.ends_with("data_3") {
+            f.path = Arc::from(r"\Device\HarddiskVolume9\Cache\data_3");
+        }
+    }
+    h.run_steps(2);
+    let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    let n = h
+        .query_all_by_label("Open containing folder")
+        .next()
+        .expect("the entry is there");
+    n.click();
+    h.run_steps(3);
+    assert!(
+        REVEALED.with(|r| r.borrow().is_empty()),
+        "a disabled entry does nothing"
+    );
+}
+
+#[test]
+fn go_to_process_selects_and_scrolls_to_the_process_row() {
+    let mut h = disk0(Lang::En);
+    let at = file_label(&h, "warp-svc").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Go to process");
+    assert_eq!(sel(&h, 0), Some(Selection::Process(warp_proc())));
+    assert!(rows_of(&h, 0).notice.is_none());
+}
+
+#[test]
+fn go_to_process_scrolls_a_long_table_to_the_row() {
+    let mut h = disk0(Lang::En);
+    h.state_mut().paused = true;
+    // 60 more processes, so the target is far below the table's first screen
+    {
+        let t = h.state_mut().snap.tables.get_mut(&0).expect("disk 0");
+        let template = t.procs[0].clone();
+        for i in 0..60u32 {
+            let mut p = template.clone();
+            p.pid = 20_000 + i;
+            p.process = Arc::from(format!("filler{i:02}.exe"));
+            p.counters = Default::default();
+            t.procs.push(p);
+        }
+        let mut last = template.clone();
+        last.pid = 31_000;
+        last.process = Arc::from("zzz-last.exe");
+        last.counters = Default::default();
+        t.procs.push(last);
+        let mut f = t.files[0].clone();
+        f.pid = 31_000;
+        f.process = Arc::from("zzz-last.exe");
+        f.path = Arc::from(r"C:\zzz\last.bin");
+        t.files.push(f);
+    }
+    panel0(&mut h).proc_sort = Sort {
+        col: ProcCol::Image,
+        desc: false,
+    };
+    h.run_steps(3);
+    let process_rows_in_view = |h: &H| {
+        // the process column of the file row says the same name: only the table above the
+        // files counts
+        let files_top = contains_rects(h, "last.bin")
+            .first()
+            .map_or(f32::MAX, |r| r.top());
+        label_rects(h, "zzz-last.exe")
+            .into_iter()
+            .filter(|r| r.top() < files_top - 1.0)
+            .count()
+    };
+    assert_eq!(process_rows_in_view(&h), 0, "the row is out of view");
+    let at = file_label(&h, "last.bin").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Go to process");
+    h.run_steps(4);
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::Process(ProcId {
+            pid: 31_000,
+            image: "zzz-last.exe".into()
+        }))
+    );
+    assert_eq!(process_rows_in_view(&h), 1, "the table scrolled to the row");
+}
+
+#[test]
+fn go_to_process_says_so_when_the_process_is_not_active() {
+    let mut h = disk0(Lang::En);
+    h.state_mut().paused = true;
+    h.state_mut()
+        .snap
+        .tables
+        .get_mut(&0)
+        .expect("disk 0")
+        .procs
+        .retain(|p| p.pid != 4360);
+    h.run_steps(2);
+    let at = file_label(&h, "warp-svc").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Go to process");
+    assert_eq!(count_label(&h, "Process not active in this window"), 1);
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::File(FileId {
+            path: WARP_FILE.into(),
+            pid: 4360
+        }))
+    );
+    pass_time(&mut h, 10);
+    assert_eq!(count_label(&h, "Process not active in this window"), 0);
+}
+
+#[test]
+fn go_to_process_names_a_filter_that_hides_it_and_clears_it_only_when_asked() {
+    let mut h = disk0(Lang::En);
+    // "warp" matches the file's path but not the name of its process
+    panel0(&mut h).filter = "warp".into();
+    h.run_steps(3);
+    let at = file_label(&h, "warp-svc").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Go to process");
+    assert_eq!(count_label(&h, "The filter hides that process."), 1);
+    assert_eq!(h.state().panels[&0].filter, "warp", "not cleared by itself");
+    assert_eq!(count_label(&h, "Selected row not in view"), 1);
+    click_exact(&mut h, "Clear filter");
+    assert!(h.state().panels[&0].filter.is_empty());
+    assert_eq!(count_label(&h, "The filter hides that process."), 0);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(warp_proc())));
+}
+
+#[test]
+fn go_to_process_names_a_hidden_process_and_shows_it_when_asked() {
+    let mut h = disk0(Lang::En);
+    let tables = {
+        let t = &h.state().snap.tables[&0];
+        DiskTables {
+            procs: t.procs.clone(),
+            files: t.files.clone(),
+        }
+    };
+    panel0(&mut h).rows.hide("svchost.exe");
+    h.run_steps(2);
+    assert!(
+        contains_rects(&h, "warp-svc").is_empty(),
+        "its files are hidden too"
+    );
+    // what the keyboard shortcut leaves when the selected file's process is hidden
+    row_ui::go_to(panel0(&mut h), Some(&tables), 4360, Some("svchost.exe"), 10);
+    h.run_steps(3);
+    assert_eq!(count_label(&h, "You hid that process from the table."), 1);
+    click_exact(&mut h, "Show it");
+    assert!(rows_of(&h, 0).hidden.is_empty());
+    assert_eq!(count_label(&h, "You hid that process from the table."), 0);
+}
+
+#[test]
+fn up_and_down_move_the_selection_among_the_visible_rows() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    let order: Vec<ProcId> = rows_of(&h, 0).vis_procs.clone();
+    let i = order
+        .iter()
+        .position(|p| *p == chrome())
+        .expect("chrome in view");
+    assert!(
+        i > 0 && i + 1 < order.len(),
+        "chrome is in the middle: {order:?}"
+    );
+    press_key(&mut h, egui::Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(order[i + 1].clone())));
+    press_key(&mut h, egui::Key::ArrowUp);
+    press_key(&mut h, egui::Key::ArrowUp);
+    h.run_steps(2);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(order[i - 1].clone())));
+    for _ in 0..10 {
+        press_key(&mut h, egui::Key::ArrowUp);
+    }
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::Process(order[0].clone())),
+        "no wrap"
+    );
+    // in the file table the same keys walk the files
+    click_file(&mut h, "data_3");
+    let files = rows_of(&h, 0).vis_files.clone();
+    let j = files
+        .iter()
+        .position(|f| *f == chrome_file())
+        .expect("in view");
+    press_key(&mut h, egui::Key::ArrowDown);
+    h.run_steps(2);
+    let expect = files[(j + 1).min(files.len() - 1)].clone();
+    assert_eq!(sel(&h, 0), Some(Selection::File(expect)));
+}
+
+#[test]
+fn ctrl_c_copies_the_selected_row_and_ctrl_g_goes_to_the_process_of_a_file() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: Some(egui::Key::C),
+            pressed,
+            repeat: false,
+            modifiers: ctrl(),
+        });
+    }
+    let copied = copied_during(&mut h, 2);
+    assert_eq!(copied.len(), 1, "{copied:?}");
+    assert!(copied[0].starts_with("chrome.exe\t4100\t"), "{copied:?}");
+    // the platform's own Copy event does the same
+    h.input_mut().events.push(egui::Event::Copy);
+    let copied = copied_during(&mut h, 2);
+    assert_eq!(copied.len(), 1, "{copied:?}");
+    // nothing selected: nothing copied
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::Copy);
+    assert!(copied_during(&mut h, 2).is_empty());
+
+    click_file(&mut h, "warp-svc");
+    press_with(&mut h, egui::Key::G, ctrl());
+    assert_eq!(sel(&h, 0), Some(Selection::Process(warp_proc())), "Ctrl+G");
+}
+
+#[test]
+fn the_filter_box_keeps_its_keys_and_its_esc() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    // Ctrl+F puts the cursor in the filter box
+    press_with(&mut h, egui::Key::F, ctrl());
+    h.input_mut().events.push(egui::Event::Text("c".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().panels[&0].filter, "c");
+    // Up / Down belong to the text field now
+    press_key(&mut h, egui::Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    // Esc clears the filter and leaves the selection alone
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(2);
+    assert!(
+        h.state().panels[&0].filter.is_empty(),
+        "Esc cleared the filter"
+    );
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::Process(chrome())),
+        "selection kept"
+    );
+}
+
+#[test]
+fn keys_do_nothing_to_the_rows_while_the_settings_sheet_is_open() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    open_settings(&mut h, Lang::En);
+    press_key(&mut h, egui::Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(30);
+    assert!(!h.state().settings_open, "Esc closed the sheet");
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::Process(chrome())),
+        "and only the sheet"
+    );
+}
+
+#[test]
+fn the_row_menu_fits_the_narrow_window_in_every_language() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, SMALL, Preset::Tabs);
+        show_disk(&mut h, 0);
+        let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+        right_click(&mut h, at);
+        for k in [Text::RowFilterProcess, Text::RowGoTo, Text::RowOpenFolder] {
+            let rect = h
+                .query_all_by_label(t(lang, k))
+                .next()
+                .map(|n| rect_of(&n).expect("rect"))
+                .unwrap_or_else(|| panic!("{lang:?}: no menu entry {k:?}"));
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= SMALL.0 && rect.bottom() <= SMALL.1,
+                "{lang:?} {k:?}: the menu stays on screen: {rect:?}"
+            );
+        }
+    }
 }

@@ -18,6 +18,8 @@ mod layout;
 mod model;
 mod profile_ui;
 mod report_build;
+mod row_select;
+mod row_ui;
 mod section_resize;
 mod settings;
 mod settings_ui;

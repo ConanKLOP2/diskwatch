@@ -27,6 +27,10 @@ use crate::model::{
 };
 use crate::profile_ui::{self, ProfileState};
 use crate::report_build::build_report;
+use crate::row_select::{
+    file_link, process_link, FileId, Link, Menu, MenuTarget, ProcId, RowState, Selection,
+};
+use crate::row_ui::{self, RowEnv};
 use crate::section_resize::{self as resize, Section, SectionHeights};
 use crate::settings::{Appearance, Remember, Saved, Store};
 use crate::settings_ui::{self, SheetModel};
@@ -250,16 +254,18 @@ pub fn preset(kind: Preset, disks: &[u32]) -> DockState<Pane> {
 }
 
 /// Per-disk UI state, shared by every panel of that disk.
-struct PanelState {
+pub(crate) struct PanelState {
     proc_sort: Sort<ProcCol>,
     file_sort: Sort<FileCol>,
-    filter: String,
+    pub(crate) filter: String,
     /// Id of the filter box last interacted with (or first drawn) for this disk.
     filter_id: Option<egui::Id>,
     /// Pass number of the last interaction with that box; the highest wins Ctrl+F.
     filter_touched: u64,
     /// Section heights the user dragged (memory only unless "Remember settings" is on; D55, D59).
     sizes: SectionHeights,
+    /// Selected row, hidden processes, notices and the row menu (D60; memory only).
+    pub(crate) rows: RowState,
 }
 
 impl PanelState {
@@ -286,6 +292,7 @@ impl Default for PanelState {
             filter_id: None,
             filter_touched: 0,
             sizes: SectionHeights::default(),
+            rows: RowState::default(),
         }
     }
 }
@@ -356,6 +363,8 @@ pub struct App {
     about_copied_until: Option<u64>,
     /// Opens the settings folder (a hook so the checks never open a real window).
     open_folder: fn(&std::path::Path),
+    /// Shows a file in its folder in Explorer (a hook so the checks never launch one).
+    reveal: fn(&str) -> Result<(), String>,
 }
 
 /// A choice the command line fixed for this run, and the file's own value for it.
@@ -407,6 +416,26 @@ fn findings_for(snap: &Snapshot, window: u64, thresholds: &Thresholds) -> Vec<Fi
 }
 
 impl App {
+    /// "Go to process" asked for the process table of a disk: bring the pane that has it forward,
+    /// or open one when the disk has none on screen (a disk in a window of its own already shows
+    /// its tables).
+    fn reveal_process_panes(&mut self) {
+        let asked: Vec<u32> = self
+            .panels
+            .iter_mut()
+            .filter_map(|(d, p)| std::mem::take(&mut p.rows.reveal_procs).then_some(*d))
+            .collect();
+        for d in asked {
+            if self.detached.contains(&d) {
+                continue;
+            }
+            let shown = [Pane::Disk(d), Pane::Processes(d)]
+                .into_iter()
+                .find(|p| self.dock.find_tab(p).is_some());
+            focus_or_add(&mut self.dock, shown.unwrap_or(Pane::Processes(d)));
+        }
+    }
+
     pub fn new(
         demo: bool,
         preset: Preset,
@@ -478,6 +507,7 @@ impl App {
             pins: Pins::default(),
             about_copied_until: None,
             open_folder: open_in_explorer,
+            reveal: row_ui::reveal_in_explorer,
         }
     }
 
@@ -749,6 +779,8 @@ struct Viewer<'a> {
     restart: &'a mut bool,
     /// Panels picked in a "+" menu, with the group they were picked in.
     added: &'a mut Vec<(SurfaceIndex, NodeIndex, Pane)>,
+    /// Shows a file in its folder (the row menu).
+    reveal: fn(&str) -> Result<(), String>,
 }
 
 impl Viewer<'_> {
@@ -918,6 +950,10 @@ impl TabViewer for Viewer<'_> {
         );
         let tables = self.snap.tables.get(&d);
         let st = self.panels.entry(d).or_default();
+        let mut env = RowEnv {
+            alert_actions: &mut *self.alert_actions,
+            reveal: self.reveal,
+        };
         match *tab {
             Pane::Storage | Pane::Findings | Pane::Ai | Pane::Bridge => {}
             Pane::Disk(_) => {
@@ -933,6 +969,7 @@ impl TabViewer for Viewer<'_> {
                     self.restart,
                     scale_for(&self.snap.disks, &disk, self.same_scale),
                     self.same_scale,
+                    &mut env,
                 ) {
                     *self.detach = Some(d);
                 }
@@ -955,29 +992,53 @@ impl TabViewer for Viewer<'_> {
             }
             Pane::Processes(_) => {
                 filter_row(ui, lang, st, egui::Id::new(("filter", d, "procs")));
+                row_ui::chips(ui, lang, st);
+                row_ui::notice(ui, lang, st);
                 state_notice(ui, lang, &state, self.restart);
                 let empty = table_empty_text(lang, &state, &st.filter, window);
                 let Some(tb) = tables else {
                     ui.weak(empty);
                     return;
                 };
-                let mut rows = filter_processes(&tb.procs, &st.filter);
-                sort_processes(&mut rows, st.proc_sort);
+                let rows = visible_procs(&tb.procs, st);
                 let h = (ui.available_height() - 6.0).max(80.0);
-                process_table(ui, lang, &rows, &empty, &mut st.proc_sort, w, h, false);
+                process_table(
+                    ui,
+                    lang,
+                    &rows,
+                    &empty,
+                    &mut st.proc_sort,
+                    w,
+                    h,
+                    false,
+                    &mut st.rows,
+                );
+                row_ui::menu(ui, lang, st, tables, &mut env);
             }
             Pane::Files(_) => {
                 filter_row(ui, lang, st, egui::Id::new(("filter", d, "files")));
+                row_ui::chips(ui, lang, st);
+                row_ui::notice(ui, lang, st);
                 state_notice(ui, lang, &state, self.restart);
                 let empty = table_empty_text(lang, &state, &st.filter, window);
                 let Some(tb) = tables else {
                     ui.weak(empty);
                     return;
                 };
-                let mut rows = filter_files(&tb.files, &st.filter);
-                sort_files(&mut rows, st.file_sort);
+                let rows = visible_files(&tb.files, st);
                 let h = resize::file_default(ui.available_height());
-                file_table(ui, lang, &rows, &empty, &mut st.file_sort, w, h, false);
+                file_table(
+                    ui,
+                    lang,
+                    &rows,
+                    &empty,
+                    &mut st.file_sort,
+                    w,
+                    h,
+                    false,
+                    &mut st.rows,
+                );
+                row_ui::menu(ui, lang, st, tables, &mut env);
             }
         }
     }
@@ -1238,6 +1299,7 @@ impl eframe::App for App {
                 detach: &mut detach,
                 restart: &mut restart,
                 added: &mut added,
+                reveal: self.reveal,
             };
             DockArea::new(&mut self.dock)
                 .style(Style::from_egui(ctx.style().as_ref()))
@@ -1245,6 +1307,16 @@ impl eframe::App for App {
                 .show_add_popup(true)
                 .show(ctx, &mut viewer);
         }
+        if !self.settings_open {
+            row_ui::handle_keys(
+                ctx,
+                &mut self.panels,
+                &self.snap.tables,
+                None,
+                &self.detached,
+            );
+        }
+        self.reveal_process_panes();
         if clear_history {
             self.history.clear_ended();
         }
@@ -1379,6 +1451,8 @@ impl eframe::App for App {
         // Operating-system windows: one per detached disk.
         let mut closed = Vec::new();
         let mut window_restart = false;
+        let mut win_actions: Vec<AlertAction> = Vec::new();
+        let reveal = self.reveal;
         for d in self.detached.clone() {
             let Some(disk) = self.snap.disks.iter().find(|x| x.disk == d).cloned() else {
                 continue;
@@ -1397,6 +1471,7 @@ impl eframe::App for App {
                     .with_inner_size([760.0, 640.0]),
                 |ctx, _class| {
                     focus_filter(ctx, panels, Some(d));
+                    row_ui::handle_keys(ctx, panels, &snap.tables, Some(d), &[]);
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let st = panels.entry(d).or_default();
                         disk_panel(
@@ -1411,6 +1486,10 @@ impl eframe::App for App {
                             &mut window_restart,
                             scale_for(&snap.disks, &disk, same_scale),
                             same_scale,
+                            &mut RowEnv {
+                                alert_actions: &mut win_actions,
+                                reveal,
+                            },
                         );
                     });
                     if ctx.input(|i| i.viewport().close_requested()) {
@@ -1420,6 +1499,19 @@ impl eframe::App for App {
             );
         }
         self.detached.retain(|d| !closed.contains(d));
+        if !win_actions.is_empty() {
+            // the same effects as the ones from a docked panel (the undo strip included)
+            if let Some(u) = undo_for(&win_actions, &alerts, snooze_secs, now_ms()) {
+                self.undo = Some(u);
+            }
+            apply_alert_actions(
+                win_actions,
+                &mut WatchSink {
+                    source: &self.source,
+                    history: &mut self.history,
+                },
+            );
+        }
         if window_restart {
             self.relaunch(ctx);
         }
@@ -1623,18 +1715,58 @@ fn placeholder_snapshot() -> Snapshot {
     }
 }
 
-/// Right-click menu of a table row: copy that row or the whole (filtered, sorted) table.
-fn copy_menu(response: &egui::Response, lang: Lang, row: &str, table: &dyn Fn() -> String) {
-    response.context_menu(|ui| {
-        if ui.button(t(lang, Text::CopyRow)).clicked() {
-            ui.ctx().copy_text(row.to_string());
-            ui.close_menu();
+/// What the mouse does on a table row (D60): a left click selects it (a second click deselects),
+/// a right click selects it and opens the row menu at the pointer. `build(true)` gives the row
+/// as the menu needs it (its target, the row and the whole table as text); `build(false)` skips
+/// the table text, which only the menu uses.
+fn row_clicks(
+    resp: &egui::Response,
+    rs: &mut RowState,
+    build: impl FnOnce(bool) -> (MenuTarget, String, String),
+) {
+    // the cells' responses reach into the gap below the row: a click there is not this row's
+    if let Some(p) = resp.interact_pointer_pos() {
+        if !row_rect(resp).expand2(egui::vec2(0.0, 2.0)).contains(p) {
+            return;
         }
-        if ui.button(t(lang, Text::CopyTable)).clicked() {
-            ui.ctx().copy_text(table());
-            ui.close_menu();
-        }
-    });
+    }
+    let pass = resp.ctx.cumulative_pass_nr();
+    if resp.secondary_clicked() {
+        let (target, row_text, table_text) = build(true);
+        rs.select(target.selection(), pass);
+        rs.menu = Some(Menu {
+            pos: resp.interact_pointer_pos().unwrap_or(resp.rect.center()),
+            opened_pass: pass,
+            target,
+            row_text,
+            table_text,
+        });
+    } else if resp.clicked() {
+        rs.menu = None;
+        rs.toggle(build(false).0.selection(), pass);
+    }
+}
+
+/// The rectangle of a table row: the cells' responses are taller than the row (they include the
+/// gap to the next one), so the height is the row's own.
+fn row_rect(resp: &egui::Response) -> egui::Rect {
+    egui::Rect::from_min_size(resp.rect.min, egui::vec2(resp.rect.width(), ROW_H))
+}
+
+/// The soft tint of a row related to the selected one, drawn over the finished row (a tint with
+/// alpha keeps the text readable in both themes; see `theme.rs`).
+fn paint_link(ctx: &egui::Context, layer: egui::LayerId, clip: egui::Rect, row: egui::Rect) {
+    let tint = if ctx.style().visuals.dark_mode {
+        crate::theme::Palette::of(true).row_link
+    } else {
+        crate::theme::Palette::of(false).row_link
+    };
+    let rect = row.expand2(egui::vec2(4.0, 1.0)).intersect(clip);
+    if rect.is_positive() {
+        ctx.layer_painter(layer)
+            .with_clip_rect(clip)
+            .rect_filled(rect, 0.0, tint);
+    }
 }
 
 /// Top-bar label of the bridge button: a dot shows that the bridge is serving data.
@@ -1753,6 +1885,7 @@ fn filter_edit(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
     // just lost focus to Esc is the one to clear (and to give the focus back).
     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         st.filter.clear();
+        st.rows.esc_pass = ui.ctx().cumulative_pass_nr();
         resp.request_focus();
     }
     let mut x_clicked = false;
@@ -1778,6 +1911,29 @@ fn filter_edit(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
     } else if st.filter_id.is_none() {
         st.filter_id = Some(id);
     }
+}
+
+/// The process rows a disk's tables show: the filter text, then the processes the user hid
+/// (table only, alerts are untouched), then the sort.
+fn visible_procs(
+    all: &[diskwatch_core::aggregate::ProcessRow],
+    st: &PanelState,
+) -> Vec<diskwatch_core::aggregate::ProcessRow> {
+    let mut rows = filter_processes(all, &st.filter);
+    rows.retain(|r| !crate::row_select::is_hidden(&st.rows.hidden, &r.process));
+    sort_processes(&mut rows, st.proc_sort);
+    rows
+}
+
+/// The file rows: as `visible_procs`; a hidden process takes its files out of the table too.
+fn visible_files(
+    all: &[diskwatch_core::aggregate::FileRow],
+    st: &PanelState,
+) -> Vec<diskwatch_core::aggregate::FileRow> {
+    let mut rows = filter_files(all, &st.filter);
+    rows.retain(|r| !crate::row_select::is_hidden(&st.rows.hidden, &r.process));
+    sort_files(&mut rows, st.file_sort);
+    rows
 }
 
 fn filter_row(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
@@ -2067,6 +2223,7 @@ fn disk_panel(
     restart: &mut bool,
     scale_max: f64,
     same_scale: bool,
+    env: &mut RowEnv<'_>,
 ) -> bool {
     let mut detach = false;
     // The visible height: the sections may add up to more than this (the body then scrolls).
@@ -2089,6 +2246,7 @@ fn disk_panel(
                     (scale_max, same_scale),
                     viewport,
                     &mut detach,
+                    env,
                 )
             });
     });
@@ -2110,6 +2268,7 @@ fn disk_body(
     (scale_max, same_scale): (f64, bool),
     viewport: f32,
     detach: &mut bool,
+    env: &mut RowEnv<'_>,
 ) {
     {
         let top = ui.cursor().top();
@@ -2126,6 +2285,8 @@ fn disk_body(
         let (glo, ghi) = resize::graph_limits(viewport);
         st.sizes.apply(Section::Graph, split, gh, glo, ghi);
         filter_row(ui, lang, st, egui::Id::new(("filter", disk.disk, "panel")));
+        row_ui::chips(ui, lang, st);
+        row_ui::notice(ui, lang, st);
 
         // The sections are always shown (empty when there is no data), so it is clear that
         // process and file tables exist; a notice explains why they are empty.
@@ -2134,10 +2295,8 @@ fn disk_body(
         let tb = tables.unwrap_or(&empty);
         let w = window.max(1) as f64;
         let empty_msg = table_empty_text(lang, state, &st.filter, window);
-        let mut procs = filter_processes(&tb.procs, &st.filter);
-        sort_processes(&mut procs, st.proc_sort);
-        let mut files = filter_files(&tb.files, &st.filter);
-        sort_files(&mut files, st.file_sort);
+        let procs = visible_procs(&tb.procs, st);
+        let files = visible_files(&tb.files, st);
 
         egui::CollapsingHeader::new(format!(
             "{} ({})",
@@ -2165,6 +2324,7 @@ fn disk_body(
                 w,
                 nominal,
                 over.is_some(),
+                &mut st.rows,
             );
             let split = resize::handle(ui, lang, "procs");
             st.sizes.apply(Section::Procs, split, shown, lo, hi);
@@ -2193,10 +2353,12 @@ fn disk_body(
                     w,
                     nominal,
                     over.is_some(),
+                    &mut st.rows,
                 );
                 let split = resize::handle(ui, lang, "files");
                 st.sizes.apply(Section::Files, split, shown, lo, hi);
             });
+        row_ui::menu(ui, lang, st, tables, env);
     }
 }
 
@@ -2468,14 +2630,22 @@ fn ellipsized(ui: &mut Ui, text: &str, hover: &str, main: bool) {
     } else {
         RichText::new(shown)
     };
-    ui.add(egui::Label::new(rich).wrap_mode(egui::TextWrapMode::Extend))
-        .on_hover_text(hover);
+    // not selectable: a selectable label takes the click, and the row under it would never be
+    // selected (D60); the row menu and Ctrl+C copy instead
+    ui.add(
+        egui::Label::new(rich)
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .selectable(false),
+    )
+    .on_hover_text(hover);
 }
 
 /// A number in a table cell: right-aligned so digits line up for comparison.
 fn num(ui: &mut Ui, text: String) {
     let rich = primary(ui, text);
-    ui.with_layout(right_aligned(), |ui| ui.label(rich));
+    ui.with_layout(right_aligned(), |ui| {
+        ui.add(egui::Label::new(rich).selectable(false))
+    });
 }
 
 fn num_colored(ui: &mut Ui, color: Color32, text: String) {
@@ -2522,6 +2692,17 @@ fn columns_cue(ui: &mut Ui, lang: Lang, density: Density) {
     }
 }
 
+/// A subtle line above a table whose selected row is not in it (filtered out, hidden, or gone
+/// for now): the selection is kept and shows again when the row returns.
+fn not_in_view(ui: &mut Ui, lang: Lang) {
+    ui.label(
+        RichText::new(t(lang, Text::RowNotInView))
+            .small()
+            .italics()
+            .color(guidance_color(ui)),
+    );
+}
+
 /// The body height of a table: at most `height` (it shrinks to its rows) or, once the user
 /// dragged a handle (`fixed`), exactly `height`, with room left under few rows.
 fn fixed_body(tb: TableBuilder<'_>, height: f32, fixed: bool) -> TableBuilder<'_> {
@@ -2544,17 +2725,37 @@ fn process_table(
     w: f64,
     height: f32,
     fixed: bool,
+    rs: &mut RowState,
 ) {
     // Name + Read + Write always; PID, then Total + response + IOPS when there is room.
     let TableLayout { density, name_w } = table_layout(ui.available_width(), PROC_FIXED);
     let full = density == Density::Full;
     let show_pid = density != Density::Minimal;
     columns_cue(ui, lang, density);
+    // The rows in view (what Up / Down step through) and where the selection stands (D60).
+    rs.vis_procs = rows.iter().map(ProcId::of).collect();
+    if matches!(&rs.sel, Some(Selection::Process(p)) if !rs.vis_procs.contains(p)) {
+        not_in_view(ui, lang);
+    }
+    let scroll_to = match &rs.scroll_to {
+        Some(Selection::Process(p)) => {
+            let at = rows
+                .iter()
+                .position(|r| r.pid == p.pid && *r.process == *p.image);
+            rs.scroll_to = None;
+            at
+        }
+        _ => None,
+    };
+    let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
     ui.push_id("proc-table", |ui| {
         let mut tb = TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
             .sense(egui::Sense::click());
+        if let Some(i) = scroll_to {
+            tb = tb.scroll_to_row(i, Some(egui::Align::Center));
+        }
         tb = fixed_body(tb, height, fixed).column(Column::exact(name_w).clip(true));
         if show_pid {
             tb = tb.column(Column::exact(if full { 46.0 } else { 42.0 }));
@@ -2590,12 +2791,18 @@ fn process_table(
                 h.col(|ui| header_cell(ui, "IOPS", ProcCol::Iops, sort, false));
             }
         })
-        .body(|body| {
+        .body(|mut body| {
+            let clip = body.ui_mut().clip_rect();
             body.rows(ROW_H, rows.len(), |mut row| {
                 let r = &rows[row.index()];
+                let link = process_link(rs.sel.as_ref(), r.pid, &r.process);
+                row.set_selected(link == Link::Direct);
                 row.col(|ui| {
                     let hover = row_hover(lang, &r.process, None, r.pid, &r.counters, w, density);
-                    ellipsized(ui, &r.process, &hover, true);
+                    // ids follow the process, not the place in the sorted list
+                    ui.push_id(("proc-row", r.pid, &*r.process), |ui| {
+                        ellipsized(ui, &r.process, &hover, true);
+                    });
                 });
                 if show_pid {
                     row.col(|ui| {
@@ -2619,8 +2826,17 @@ fn process_table(
                         num(ui, format!("{:.1}", r.counters.ops() as f64 / w));
                     });
                 }
-                copy_menu(&row.response(), lang, &process_row_tsv(r), &|| {
-                    process_table_tsv(rows)
+                let resp = row.response();
+                if link == Link::Soft {
+                    paint_link(&ctx, layer, clip, row_rect(&resp));
+                }
+                row_clicks(&resp, rs, |menu| {
+                    let (row_text, table_text) = if menu {
+                        (process_row_tsv(r), process_table_tsv(rows))
+                    } else {
+                        Default::default()
+                    };
+                    (MenuTarget::Process(ProcId::of(r)), row_text, table_text)
                 });
             });
         });
@@ -2640,6 +2856,7 @@ fn file_table(
     w: f64,
     height: f32,
     fixed: bool,
+    rs: &mut RowState,
 ) {
     // Path + Read + Write always; the process and PID, then Total + response + IOPS, with room.
     let TableLayout {
@@ -2651,11 +2868,29 @@ fn file_table(
     let show_proc = density != Density::Minimal;
     let proc_w = if full { 100.0_f32 } else { 84.0 };
     columns_cue(ui, lang, density);
+    rs.vis_files = rows.iter().map(FileId::of).collect();
+    if matches!(&rs.sel, Some(Selection::File(f)) if !rs.vis_files.contains(f)) {
+        not_in_view(ui, lang);
+    }
+    let scroll_to = match &rs.scroll_to {
+        Some(Selection::File(f)) => {
+            let at = rows
+                .iter()
+                .position(|r| r.pid == f.pid && *r.path == *f.path);
+            rs.scroll_to = None;
+            at
+        }
+        _ => None,
+    };
+    let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
     ui.push_id("file-table", |ui| {
         let mut tb = TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
             .sense(egui::Sense::click());
+        if let Some(i) = scroll_to {
+            tb = tb.scroll_to_row(i, Some(egui::Align::Center));
+        }
         tb = fixed_body(tb, height, fixed).column(Column::exact(path_w).clip(true));
         if show_proc {
             tb = tb.column(Column::exact(proc_w).clip(true));
@@ -2699,9 +2934,12 @@ fn file_table(
                 h.col(|ui| header_cell(ui, "IOPS", FileCol::Iops, sort, false));
             }
         })
-        .body(|body| {
+        .body(|mut body| {
+            let clip = body.ui_mut().clip_rect();
             body.rows(ROW_H, rows.len(), |mut row| {
                 let r = &rows[row.index()];
+                let link = file_link(rs.sel.as_ref(), &r.path, r.pid, &r.process);
+                row.set_selected(link == Link::Direct);
                 row.col(|ui| {
                     let hover = row_hover(
                         lang,
@@ -2712,7 +2950,10 @@ fn file_table(
                         w,
                         density,
                     );
-                    ellipsized(ui, &r.path, &hover, true);
+                    // ids follow the file and its process, not the place in the sorted list
+                    ui.push_id(("file-row", &*r.path, r.pid), |ui| {
+                        ellipsized(ui, &r.path, &hover, true);
+                    });
                 });
                 if show_proc {
                     row.col(|ui| {
@@ -2742,8 +2983,21 @@ fn file_table(
                         num(ui, format!("{:.1}", r.counters.ops() as f64 / w));
                     });
                 }
-                copy_menu(&row.response(), lang, &file_row_tsv(r), &|| {
-                    file_table_tsv(rows)
+                let resp = row.response();
+                if link == Link::Soft {
+                    paint_link(&ctx, layer, clip, row_rect(&resp));
+                }
+                row_clicks(&resp, rs, |menu| {
+                    let (row_text, table_text) = if menu {
+                        (file_row_tsv(r), file_table_tsv(rows))
+                    } else {
+                        Default::default()
+                    };
+                    let target = MenuTarget::File {
+                        file: FileId::of(r),
+                        process: r.process.to_string(),
+                    };
+                    (target, row_text, table_text)
                 });
             });
         });

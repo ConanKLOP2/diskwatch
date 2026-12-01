@@ -41,6 +41,8 @@ pub struct Palette {
     pub knob: Color32,
     pub switch_off: Color32,
     pub scrim: Color32,
+    /// Soft tint of the rows related to the selected row (D60).
+    pub row_link: Color32,
 }
 
 impl Palette {
@@ -75,6 +77,7 @@ impl Palette {
                 knob: Color32::WHITE,
                 switch_off: Color32::from_rgb(88, 88, 92),
                 scrim: Color32::from_black_alpha(130),
+                row_link: Color32::from_rgba_unmultiplied(90, 160, 230, 46),
             }
         } else {
             Self {
@@ -106,6 +109,7 @@ impl Palette {
                 knob: Color32::WHITE,
                 switch_off: Color32::from_rgb(200, 200, 205),
                 scrim: Color32::from_black_alpha(70),
+                row_link: Color32::from_rgba_unmultiplied(0, 100, 220, 40),
             }
         }
     }
@@ -139,6 +143,40 @@ mod tests {
         }
         let (x, y) = (lum(a), lum(b));
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// `top` (with its alpha) laid over the opaque `under`.
+    fn over(top: Color32, under: Color32) -> Color32 {
+        let a = f32::from(top.a()) / 255.0;
+        let mix = |t: u8, u: u8| (f32::from(t) * a + f32::from(u) * (1.0 - a)).round() as u8;
+        Color32::from_rgb(
+            mix(top.r(), under.r()),
+            mix(top.g(), under.g()),
+            mix(top.b(), under.b()),
+        )
+    }
+
+    #[test]
+    fn selected_and_linked_rows_keep_the_table_text_readable_in_both_themes() {
+        for (dark, visuals) in [
+            (true, eframe::egui::Visuals::dark()),
+            (false, eframe::egui::Visuals::light()),
+        ] {
+            let text = visuals.strong_text_color();
+            // the selected row: egui_extras paints the selection fill under the cells
+            assert!(
+                contrast(text, visuals.selection.bg_fill) >= 4.5,
+                "dark={dark} selected row"
+            );
+            // the related rows: the soft tint over the stripe or the plain panel
+            let p = Palette::of(dark);
+            for under in [visuals.panel_fill, visuals.faint_bg_color] {
+                let under = over(under, visuals.panel_fill);
+                let tinted = over(p.row_link, under);
+                assert!(contrast(text, tinted) >= 4.5, "dark={dark} linked row");
+                assert_ne!(tinted, under, "dark={dark}: the tint must be visible");
+            }
+        }
     }
 
     #[test]
