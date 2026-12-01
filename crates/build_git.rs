@@ -19,6 +19,11 @@ fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// `7f63581` or `7f63581-dirty`; `None` without git or outside a repository.
 fn git_label(dir: &Path) -> Option<String> {
+    // The workspace root (`crates/..`) must itself be a checkout: a source archive unpacked
+    // inside someone else's repository would otherwise report that repository's commit.
+    if !dir.join("../../.git").exists() {
+        return None;
+    }
     let sha = git_out(dir, &["rev-parse", "--short=7", "HEAD"])?;
     if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -44,6 +49,7 @@ fn emit_git_env() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../Cargo.toml");
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
     println!("cargo:rerun-if-changed=..");
     let label = git_label(&dir).unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=DW_GIT={label}");
