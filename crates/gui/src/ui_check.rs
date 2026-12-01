@@ -566,6 +566,10 @@ fn ignore_lists_the_process_and_watch_again_removes_it() {
         .iter()
         .map(|a| a.process.clone())
         .collect();
+    // The clock is deterministic (D58), so the banner shows the top alert of this very set.
+    let banner_process = banner_model(&h.state().snap.alerts)
+        .expect("alerts are present")
+        .process;
 
     click_contains(&mut h, "Ignore ");
     // The banner button ignores the process of the alert it shows. Which alert that is depends on
@@ -577,6 +581,10 @@ fn ignore_lists_the_process_and_watch_again_removes_it() {
     assert!(
         seen.iter().any(|p| p.eq_ignore_ascii_case(&process)),
         "{process} was one of the alerting processes {seen:?}"
+    );
+    assert!(
+        process.eq_ignore_ascii_case(&banner_process),
+        "Ignore must ignore the process the banner shows ({banner_process}), not {process}"
     );
     assert!(h.state().undo.is_some(), "Ignore has its undo strip too");
 
