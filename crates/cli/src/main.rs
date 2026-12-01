@@ -1,6 +1,6 @@
 //! `diskwatch` command line.
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use diskwatch::duration::parse_interval;
 use diskwatch::export::{to_csv, to_json, ExportOptions};
 use diskwatch::render::{file_table, human_bytes, process_table};
@@ -12,7 +12,6 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(
     name = "diskwatch",
-    version,
     about = "Per-disk Resource Monitor: which processes and files use which disk"
 )]
 struct Cli {
@@ -150,6 +149,8 @@ enum Cmd {
     },
     /// Interactive terminal UI with one tab per disk (needs an elevated terminal)
     Tui,
+    /// Print the version, git commit and build time (same as --version)
+    Version,
     /// Collect for a while, then print CSV or JSON (stdout unless --output is given)
     Export {
         #[arg(long, value_enum, default_value = "json")]
@@ -187,8 +188,23 @@ fn filter(f: Filters) -> Filter {
     }
 }
 
+/// `0.2.0 (7f63581, built 2026-12-01 07:49)`: version, git commit and the executable's file time
+/// in local time (D48).
+fn version_line() -> String {
+    let b = diskwatch_core::buildinfo::current();
+    b.cli_line(b.built_text(diskwatch::localtime::offset_secs).as_deref())
+}
+
 fn main() {
-    let cli = Cli::parse();
+    diskwatch_core::buildinfo::init(env!("DW_GIT"));
+    // clap wants a 'static version string; the process runs this once and exits.
+    let version: &'static str = Box::leak(version_line().into_boxed_str());
+    let matches = Cli::command().version(version).get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if matches!(cli.command, Cmd::Version) {
+        println!("diskwatch {version}");
+        std::process::exit(0);
+    }
     if !cli.no_error_log {
         // Panics and collector failures go to errors.jsonl (see D35); `--no-error-log` skips it.
         diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "cli");
@@ -224,6 +240,7 @@ fn run(cmd: Cmd) -> i32 {
     match cmd {
         Cmd::Disks => disks(),
         Cmd::Tui => tui(),
+        Cmd::Version => 0,
         Cmd::Watch {
             duration,
             min_severity,

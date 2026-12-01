@@ -18,3 +18,6 @@ diskwatch-pdh = { path = "../pdh" }
 ratatui = "0.30"
 diskwatch-mcp = { path = "../mcp" }
 diskwatch-ipc = { path = "../ipc" }
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_System_Time"] }

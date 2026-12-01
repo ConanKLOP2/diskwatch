@@ -142,6 +142,39 @@ fn version_and_help_describe_every_command() {
 }
 
 #[test]
+fn version_prints_commit_and_build_time_on_one_line() {
+    let flag = run(&["--version"]);
+    let sub = run(&["version"]);
+    assert_eq!(flag.status.code(), Some(0));
+    assert_eq!(sub.status.code(), Some(0));
+    let (a, b) = (
+        String::from_utf8_lossy(&flag.stdout).trim().to_string(),
+        String::from_utf8_lossy(&sub.stdout).trim().to_string(),
+    );
+    assert_eq!(a, b, "--version and `version` print the same line");
+    assert_eq!(a.lines().count(), 1, "{a}");
+    // `diskwatch 0.2.0 (7f63581-dirty, built 2026-12-01 07:49)`; the commit is `unknown`
+    // without git, the time `time unknown` when the file time cannot be read.
+    let rest = a.strip_prefix("diskwatch ").expect("starts with the name");
+    assert!(rest.starts_with(env!("CARGO_PKG_VERSION")), "{a}");
+    let inner = rest
+        .split_once('(')
+        .and_then(|x| x.1.strip_suffix(')'))
+        .expect("(commit, built time)");
+    let (git, built) = inner.split_once(", built ").expect("commit, built ...");
+    let sha = git.strip_suffix("-dirty").unwrap_or(git);
+    assert!(
+        sha == "unknown" || (sha.len() == 7 && sha.chars().all(|c| c.is_ascii_hexdigit())),
+        "{a}"
+    );
+    let b = built.as_bytes();
+    let dated = built.len() == 16 && b[4] == b'-' && b[7] == b'-' && b[10] == b' ' && b[13] == b':';
+    assert!(dated || built == "time unknown", "{a}");
+    // no path, no user name
+    assert!(!a.contains('\\') && !a.contains('/'), "{a}");
+}
+
+#[test]
 fn bad_arguments_fail_cleanly() {
     let o = run(&["top", "--interval", "0s"]);
     assert!(!o.status.success());

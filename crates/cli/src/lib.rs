@@ -2,6 +2,7 @@
 
 pub mod duration;
 pub mod export;
+pub mod localtime;
 pub mod render;
 pub mod watch_config;
 
