@@ -62,7 +62,7 @@ Log lỗi của ứng dụng (panic, collector lỗi) mặc định ghi vào `%L
 Có những chuyện chỉ thấy khi nhìn theo phút: một dịch vụ cứ đọc đi đọc lại một file, một process ghi liên tục. diskwatch theo dõi 5 phút gần nhất và cảnh báo:
 
 - **Dùng ổ đĩa liên tục** (`sustained_io`): trung bình từ 2 MiB/s (Warning) hoặc 20 MiB/s (Critical), hoạt động ít nhất 80% thời gian.
-- **Đọc lặp lại một file** (`repeated_read`): từ 256 MiB, và khi biết kích thước file thì từ 10 lần kích thước đó.
+- **Đọc lặp lại một file** (`repeated_read`): từ 256 MiB, và khi biết kích thước file thì từ 10 lần kích thước đó; khi chưa biết kích thước (sau 3 giây chờ) thì phải đọc từ 1 GiB (4 lần ngưỡng).
 - `svchost.exe` được gắn tên dịch vụ nó đang chạy, ví dụ `svchost.exe (camsvc)`, nên biết ngay thủ phạm.
 - Không báo trong 1 phút đầu; tự hết khi tình trạng chấm dứt; không báo lặp từng giây; "Dismiss" ẩn 1 giờ; "Ignore process" bỏ qua process đó (chỉ trong phiên chạy).
 - Panel Findings: mỗi cảnh báo là một thẻ gập/mở được (tiến trình, PID, ổ đĩa, chi tiết, gợi ý); nút **Expand** cho panel chiếm 75% chiều cao, **Copy all** chép mọi cảnh báo và phát hiện dưới dạng văn bản để dán vào tin nhắn.
