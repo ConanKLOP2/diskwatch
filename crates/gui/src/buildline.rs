@@ -9,6 +9,8 @@ use diskwatch_core::buildinfo::{format_minute, format_started, BuildInfo};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildLine {
     pub short: String,
+    /// Only version and commit: what the status bar shows when there is no room for `short`.
+    pub compact: String,
     pub full: String,
 }
 
@@ -58,6 +60,7 @@ pub fn build_line(
         lines.push(format!("{}: {s}", capitalize(t(lang, Text::BuildRunning))));
     }
     BuildLine {
+        compact: parts[..2].join(" \u{b7} "),
         short: parts.join(" \u{b7} "),
         full: lines.join("\n"),
     }
@@ -91,6 +94,7 @@ mod tests {
             l.short,
             "v0.2.0 \u{b7} 7f63581 \u{b7} built 2026-12-01 14:49 \u{b7} running since 14:50"
         );
+        assert_eq!(l.compact, "v0.2.0 \u{b7} 7f63581");
         assert_eq!(
             l.full,
             "Version: 0.2.0\nCommit: 7f63581\nBuilt: 2026-12-01 14:49\nRunning since: 14:50"

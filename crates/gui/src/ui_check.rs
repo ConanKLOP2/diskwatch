@@ -323,7 +323,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 10] = [
+const SCENES: [&str; 12] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -334,6 +334,8 @@ const SCENES: [&str; 10] = [
     "etw-error",
     "idle-disk",
     "narrow-tables",
+    "filter-narrow",
+    "layout-undo",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -407,6 +409,18 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             let mut h = demo(lang, size, Preset::Tabs);
             h.state_mut().dock = DockState::new(vec![Pane::Processes(0)]);
             h.run_steps(2);
+            h
+        }
+        "filter-narrow" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            h.state_mut().panels.entry(0).or_default().filter = "svchost.exe".into();
+            focus_or_add(&mut h.state_mut().dock, Pane::Disk(0));
+            h.run_steps(3);
+            h
+        }
+        "layout-undo" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            close_findings_and_replace_layout(&mut h, lang);
             h
         }
         other => panic!("unknown scene {other}"),
@@ -650,6 +664,157 @@ fn a_layout_button_changes_the_arrangement_and_restore_keeps_that_one() {
     click_exact(&mut h, "Restore layout");
     assert_eq!(h.state().current_preset, Preset::SideBySide);
     assert!(h.state().dock.find_tab(&Pane::Disk(2)).is_some());
+}
+
+/// The user closed the Findings panel, then pressed a layout button.
+fn close_findings_and_replace_layout(h: &mut H, lang: Lang) {
+    let tab = h.state().dock.find_tab(&Pane::Findings).expect("Findings");
+    h.state_mut().dock.remove_tab(tab);
+    h.run_steps(2);
+    click_exact(h, t(lang, Text::ModeSide));
+}
+
+#[test]
+fn closing_a_panel_makes_restore_layout_stand_out_and_it_brings_the_panel_back() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    let disks = h.state().disk_ids();
+    assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks));
+    let tab = h.state().dock.find_tab(&Pane::Findings).expect("Findings");
+    h.state_mut().dock.remove_tab(tab);
+    h.run_steps(2);
+    assert!(is_customised(&h.state().dock, Preset::Tabs, &disks));
+    click_exact(&mut h, "Restore layout");
+    assert!(h.state().dock.find_tab(&Pane::Findings).is_some());
+    assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks));
+    // restoring a customised layout is itself undoable
+    assert!(h.state().layout_undo.is_some());
+    click_exact(&mut h, "Undo");
+    assert!(h.state().dock.find_tab(&Pane::Findings).is_none());
+}
+
+#[test]
+fn a_preset_change_over_a_customised_layout_offers_undo_for_a_few_seconds() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    let tab = h.state().dock.find_tab(&Pane::Findings).expect("Findings");
+    h.state_mut().dock.remove_tab(tab);
+    h.run_steps(2);
+    let before = layout_signature(&h.state().dock);
+    click_exact(&mut h, "Disks side by side");
+    assert_eq!(h.state().current_preset, Preset::SideBySide);
+    assert_eq!(count_contains(&h, "your own arrangement was replaced"), 1);
+    // Undo brings the closed-Findings arrangement and its preset back
+    click_exact(&mut h, "Undo");
+    assert_eq!(layout_signature(&h.state().dock), before);
+    assert_eq!(h.state().current_preset, Preset::Tabs);
+    assert_eq!(count_contains(&h, "your own arrangement was replaced"), 0);
+    // not pressed: the strip goes away by itself
+    click_exact(&mut h, "Disks side by side");
+    assert!(h.state().layout_undo.is_some());
+    pass_time(&mut h, 10);
+    assert!(h.state().layout_undo.is_none());
+    assert_eq!(count_contains(&h, "your own arrangement was replaced"), 0);
+}
+
+#[test]
+fn a_preset_change_over_an_untouched_layout_asks_for_nothing() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    click_exact(&mut h, "Disks side by side");
+    assert!(h.state().layout_undo.is_none());
+    assert_eq!(count_contains(&h, "your own arrangement was replaced"), 0);
+}
+
+#[test]
+fn the_filter_x_clears_the_box_and_shows_only_with_text() {
+    let mut h = demo(Lang::En, SMALL, Preset::Tabs);
+    focus_or_add(&mut h.state_mut().dock, Pane::Disk(0));
+    h.run_steps(3);
+    assert_eq!(count_label(&h, "\u{d7}"), 0, "no x while the box is empty");
+    h.state_mut().panels.entry(0).or_default().filter = "svchost".into();
+    h.run_steps(3);
+    assert!(count_label(&h, "\u{d7}") >= 1, "x while there is text");
+    click_exact(&mut h, "\u{d7}");
+    assert!(h.state().panels[&0].filter.is_empty());
+    assert_eq!(count_label(&h, "\u{d7}"), 0);
+    assert_eq!(count_label(&h, "Clear"), 0, "the old Clear button is gone");
+}
+
+#[test]
+fn the_filter_box_shrinks_with_the_room_and_is_never_clipped() {
+    for avail in [30.0_f32, 100.0, 200.0, 400.0, 2000.0] {
+        let w = filter_width(avail);
+        assert!((48.0..=220.0).contains(&w));
+        if avail >= 56.0 {
+            assert!(w <= avail, "{w} fits in {avail}");
+        }
+    }
+    // a 760 px window: the box still sits inside the window
+    let mut h = demo(Lang::En, SMALL, Preset::Tabs);
+    h.state_mut().panels.entry(0).or_default().filter = "x".into();
+    focus_or_add(&mut h.state_mut().dock, Pane::Disk(0));
+    h.run_steps(3);
+    let right = h
+        .query_all_by(|n| n.role() == egui::accesskit::Role::TextInput)
+        .filter_map(|n| n.raw_bounds())
+        .map(|b| b.x1 as f32)
+        .fold(0.0_f32, f32::max);
+    assert!(right > 0.0 && right <= SMALL.0, "text box ends at {right}");
+}
+
+#[test]
+fn the_build_line_is_clickable_and_a_click_copies_the_full_text() {
+    for size in [BIG, SMALL] {
+        let mut h = demo(Lang::En, size, Preset::Tabs);
+        let label = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let node = h
+            .query_all_by_label_contains(&label)
+            .next()
+            .expect("the build line");
+        node.click();
+        let mut copied = Vec::new();
+        for _ in 0..3 {
+            h.step();
+            for c in &h.output().platform_output.commands {
+                if let egui::OutputCommand::CopyText(s) = c {
+                    copied.push(s.clone());
+                }
+            }
+        }
+        assert_eq!(copied.len(), 1, "{size:?}: {copied:?}");
+        assert!(copied[0].contains("Version:") && copied[0].contains("Commit:"));
+    }
+}
+
+#[test]
+fn a_narrow_status_bar_shortens_the_build_line_to_version_and_commit() {
+    let short = "v0.2.0 \u{b7} 7f63581 \u{b7} built 2026-12-01 07:49 \u{b7} running since 00:31";
+    let compact = "v0.2.0 \u{b7} 7f63581";
+    assert_eq!(pick_build_text(300.0, 1000.0, short, compact), short);
+    assert_eq!(pick_build_text(300.0, 400.0, short, compact), compact);
+    // in the real window the narrow text is what the label shows
+    let h = demo(Lang::En, (400.0, 600.0), Preset::Tabs);
+    let label = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let node = h
+        .query_all_by_label_contains(&label)
+        .next()
+        .expect("the build line");
+    let text = node.label().unwrap_or_default();
+    assert!(!text.contains("built"), "short at 400 px: {text}");
+}
+
+#[test]
+fn disks_with_an_active_alert_are_marked_in_the_storage_table() {
+    let h = alerted(Lang::En, BIG, Preset::Tabs);
+    let alerts = h.state().snap.alerts.clone();
+    assert!(!alerts.is_empty());
+    for a in &alerts {
+        let (sev, n) = disk_alert_summary(&alerts, a.disk).expect("marked");
+        assert!(n >= 1 && sev >= a.severity);
+    }
+    let quiet = (0..8)
+        .find(|d| !alerts.iter().any(|a| a.disk == *d))
+        .unwrap();
+    assert_eq!(disk_alert_summary(&alerts, quiet), None);
+    assert_eq!(disk_alert_summary(&[], 0), None);
 }
 
 /// The narrow-table check: in a panel of this width the process table must still show the name,

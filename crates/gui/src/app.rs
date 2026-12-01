@@ -300,6 +300,8 @@ pub struct App {
     history: AlertHistory,
     /// The strip that follows a Dismiss or Ignore for a few seconds, with its Undo.
     undo: Option<Undo>,
+    /// The strip that follows a layout button that replaced a customised layout.
+    layout_undo: Option<LayoutUndo>,
     /// While the display is frozen: since when and how many new alerts arrived.
     freeze: Option<Freeze>,
     /// "Copied" is shown next to the copy buttons until this time (Unix ms).
@@ -375,6 +377,7 @@ impl App {
             },
             history: AlertHistory::default(),
             undo: None,
+            layout_undo: None,
             freeze: None,
             copied_until: None,
             snap_ms: now_ms(),
@@ -402,9 +405,30 @@ impl App {
     /// Lay the dock out as the given preset and remember it for Restore layout. The expanded
     /// Findings group is gone with the old dock, so the Expand button starts over.
     fn apply_preset(&mut self, kind: Preset) {
-        self.dock = preset(kind, &self.disk_ids());
+        let disks = self.disk_ids();
+        // A layout the user arranged (panels closed, moved, resized) is about to be replaced:
+        // keep it for a few seconds so one click brings it back.
+        let customised = is_customised(&self.dock, self.current_preset, &disks);
+        let old = customised.then(|| LayoutUndo {
+            dock: self.dock.clone(),
+            preset: self.current_preset,
+            expanded: self.findings_expanded,
+            to: kind,
+            until_ms: now_ms().saturating_add(crate::alert_ux::UNDO_MS),
+        });
+        self.dock = preset(kind, &disks);
         self.current_preset = kind;
         self.findings_expanded = None;
+        self.layout_undo = old;
+    }
+
+    /// Put back the layout the last preset change replaced.
+    fn undo_layout(&mut self) {
+        if let Some(u) = self.layout_undo.take() {
+            self.dock = u.dock;
+            self.current_preset = u.preset;
+            self.findings_expanded = u.expanded;
+        }
     }
 
     /// Ask Windows for an elevated copy. On success this window closes; otherwise the reason is
@@ -442,6 +466,36 @@ fn note_relaunch(ctx: &egui::Context, outcome: Relaunch, now: u64) {
 fn relaunch_note(ctx: &egui::Context, now: u64) -> Option<Text> {
     let (text, until): (Text, u64) = ctx.data(|d| d.get_temp(relaunch_note_id()))?;
     copied_visible(Some(until), now).then_some(text)
+}
+
+/// The arrangement a layout button replaced, kept for a few seconds for its Undo.
+struct LayoutUndo {
+    dock: DockState<Pane>,
+    preset: Preset,
+    expanded: Option<f32>,
+    /// The preset that replaced it (named in the strip).
+    to: Preset,
+    until_ms: u64,
+}
+
+/// The shape of a dock without screen positions: the tabs of every group in order and the split
+/// fractions (to 1 %), so two docks compare equal exactly when the user would see the same
+/// arrangement.
+fn layout_signature(dock: &DockState<Pane>) -> Vec<String> {
+    dock.iter_all_nodes()
+        .map(|(_, node)| match node {
+            Node::Leaf { tabs, .. } => format!("{tabs:?}"),
+            Node::Vertical { fraction, .. } => format!("v{fraction:.2}"),
+            Node::Horizontal { fraction, .. } => format!("h{fraction:.2}"),
+            Node::Empty => "-".to_string(),
+        })
+        .collect()
+}
+
+/// True when the dock no longer looks like the preset it was last given (a panel was closed,
+/// added, moved or resized): what "Restore layout" would change.
+fn is_customised(dock: &DockState<Pane>, kind: Preset, disks: &[u32]) -> bool {
+    layout_signature(dock) != layout_signature(&preset(kind, disks))
 }
 
 /// The text of a layout preset (its toolbar button).
@@ -652,7 +706,7 @@ impl TabViewer for Viewer<'_> {
             Pane::Disk(d) | Pane::Graph(d) | Pane::Processes(d) | Pane::Files(d) => Some(d),
         }) else {
             scrolled(ui, "storage", |ui| {
-                storage_table(ui, lang, &self.snap.disks, self.detach)
+                storage_table(ui, lang, &self.snap.disks, self.alerts, self.detach)
             });
             return;
         };
@@ -786,6 +840,13 @@ impl eframe::App for App {
         if self.undo.as_ref().is_some_and(|u| u.expired(now_ms())) {
             self.undo = None;
         }
+        if self
+            .layout_undo
+            .as_ref()
+            .is_some_and(|u| now_ms() >= u.until_ms)
+        {
+            self.layout_undo = None;
+        }
         let snooze_secs = self.source.snooze_secs();
         ctx.request_repaint_after(Duration::from_millis(500));
         self.sync_profile();
@@ -829,6 +890,25 @@ impl eframe::App for App {
                 alert_actions.extend(banner_ui(ui, self.lang, &b, snooze_secs));
             });
         }
+        let mut layout_undo_pressed = false;
+        if let Some(u) = &self.layout_undo {
+            egui::TopBottomPanel::top("layout_undo").show(ctx, |ui| {
+                let text = states::fill(
+                    t(self.lang, Text::LayoutReplaced),
+                    &[t(self.lang, preset_text(u.to))],
+                );
+                egui::Frame::new()
+                    .fill(ui.visuals().faint_bg_color)
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(text);
+                            layout_undo_pressed =
+                                ui.small_button(t(self.lang, Text::UndoButton)).clicked();
+                        });
+                    });
+            });
+        }
         let mut undo_pressed = false;
         if let Some(u) = &self.undo {
             egui::TopBottomPanel::top("alert_undo").show(ctx, |ui| {
@@ -869,12 +949,16 @@ impl eframe::App for App {
                     // Which build is this (D48): the rightmost, short and weak; hover shows
                     // the details, a click copies them.
                     let b = &bline;
-                    let r = ui
-                        .add(
-                            egui::Label::new(egui::RichText::new(&b.short).weak())
-                                .truncate()
-                                .sense(egui::Sense::click()),
-                        )
+                    let shown = build_text_for(ui, &b.short, &b.compact);
+                    // underlined like a link, brighter and a hand under the pointer: it is
+                    // clickable (copies the full text)
+                    let r = ui.add(
+                        egui::Label::new(egui::RichText::new(shown).weak().underline())
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    );
+                    let r = r
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(format!(
                             "{}\n\n{}",
                             b.full,
@@ -973,6 +1057,9 @@ impl eframe::App for App {
         }
         if restart {
             self.relaunch(ctx);
+        }
+        if layout_undo_pressed {
+            self.undo_layout();
         }
         if undo_pressed {
             if let Some(u) = self.undo.take() {
@@ -1125,14 +1212,19 @@ impl App {
                     }
                 }
                 let current = t(self.lang, preset_text(self.current_preset));
-                if ui
-                    .button(t(self.lang, Text::RestoreLayout))
-                    .on_hover_text(states::fill(
-                        t(self.lang, Text::RestoreLayoutHint),
-                        &[current],
-                    ))
-                    .clicked()
-                {
+                let differs = is_customised(&self.dock, self.current_preset, &self.disk_ids());
+                let mut label = RichText::new(t(self.lang, Text::RestoreLayout));
+                let mut tip = states::fill(t(self.lang, Text::RestoreLayoutHint), &[current]);
+                if differs {
+                    // a panel was closed or moved: make the way back stand out
+                    label = label.color(ui.visuals().hyperlink_color);
+                    tip = format!(
+                        "{}\n\n{}",
+                        states::fill(t(self.lang, Text::RestoreLayoutDiffers), &[current]),
+                        tip
+                    );
+                }
+                if ui.button(label).on_hover_text(tip).clicked() {
                     self.apply_preset(self.current_preset);
                     self.hint_dismissed = false;
                 }
@@ -1336,24 +1428,79 @@ fn state_notice(ui: &mut Ui, lang: Lang, state: &DataState, restart: &mut bool) 
     }
 }
 
-/// The filter box: Esc clears it while it has focus, Ctrl+F (see `focus_filter`) focuses it.
+/// Room the status bar keeps for its other items before the build line gives up its tail.
+const BUILD_LINE_RESERVE: f32 = 260.0;
+
+/// The build text that fits the room left in the status bar: the full short line, else just
+/// version and commit (the details stay in the tooltip and in the copy).
+fn build_text_for<'a>(ui: &Ui, short: &'a str, compact: &'a str) -> &'a str {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = ui.fonts(|f| {
+        f.layout_no_wrap(short.to_string(), font, Color32::WHITE)
+            .size()
+            .x
+    });
+    pick_build_text(width, ui.available_width(), short, compact)
+}
+
+/// `short` when it fits `available` (leaving `BUILD_LINE_RESERVE` for the rest), else `compact`.
+fn pick_build_text<'a>(width: f32, available: f32, short: &'a str, compact: &'a str) -> &'a str {
+    if width + BUILD_LINE_RESERVE <= available {
+        short
+    } else {
+        compact
+    }
+}
+
+/// Width of the clear button drawn inside the right end of the filter box.
+const FILTER_X_W: f32 = 18.0;
+
+/// Width of the filter box for the room left in the row: it shrinks with the panel (never
+/// clipped) and stops growing at a comfortable size.
+fn filter_width(available: f32) -> f32 {
+    (available - 8.0).clamp(48.0, 220.0)
+}
+
+/// The filter box: Esc clears it while it has focus, Ctrl+F (see `focus_filter`) focuses it, and
+/// a small x inside the box (shown while there is text) clears it with the mouse.
 fn filter_edit(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
-    let resp = ui
-        .add(
-            egui::TextEdit::singleline(&mut st.filter)
-                .id(id)
-                .hint_text(t(lang, Text::FilterHint))
-                // Leave room for the Clear button so a narrow panel does not clip it.
-                .desired_width((ui.available_width() - 76.0).clamp(60.0, 180.0)),
-        )
-        .on_hover_text(t(lang, Text::FilterShortcut));
+    let out = egui::TextEdit::singleline(&mut st.filter)
+        .id(id)
+        .hint_text(t(lang, Text::FilterHint))
+        // keep the typed text clear of the x
+        .margin(egui::Margin {
+            left: 4,
+            right: FILTER_X_W as i8,
+            top: 2,
+            bottom: 2,
+        })
+        .desired_width(filter_width(ui.available_width()))
+        .show(ui);
+    let resp = out.response.on_hover_text(t(lang, Text::FilterShortcut));
     // egui drops the focus at the start of the pass in which Esc is pressed, so the box that
     // just lost focus to Esc is the one to clear (and to give the focus back).
     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         st.filter.clear();
         resp.request_focus();
     }
-    if resp.has_focus() || resp.clicked() {
+    let mut x_clicked = false;
+    if !st.filter.is_empty() {
+        let r = resp.rect;
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(r.right() - FILTER_X_W, r.top() + 1.0),
+            egui::pos2(r.right() - 1.0, r.bottom() - 1.0),
+        );
+        let x = ui
+            .put(rect, egui::Button::new("\u{d7}").frame(false).small())
+            .on_hover_text(t(lang, Text::Clear))
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        x_clicked = x.clicked();
+    }
+    if x_clicked {
+        st.filter.clear();
+        resp.request_focus();
+    }
+    if resp.has_focus() || resp.clicked() || x_clicked {
         st.filter_id = Some(id);
         st.filter_touched = ui.ctx().cumulative_pass_nr();
     } else if st.filter_id.is_none() {
@@ -1365,9 +1512,6 @@ fn filter_row(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
     ui.horizontal(|ui| {
         ui.label(t(lang, Text::Filter));
         filter_edit(ui, lang, st, id);
-        if small_btn(ui, t(lang, Text::Clear)).clicked() {
-            st.filter.clear();
-        }
     });
 }
 
@@ -1451,7 +1595,28 @@ fn scrolled(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 /// Every disk in one table; the button asks for a window of its own.
-fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Option<u32>) {
+/// The worst severity among the visible alerts of `disk` and how many there are (`None` when
+/// the disk has none).
+fn disk_alert_summary(
+    alerts: &[Alert],
+    disk: u32,
+) -> Option<(diskwatch_core::report::Severity, usize)> {
+    let mut on_disk = alerts.iter().filter(|a| a.disk == disk).peekable();
+    on_disk.peek()?;
+    let (worst, n) = on_disk.fold(
+        (diskwatch_core::report::Severity::Info, 0usize),
+        |(w, n), a| (w.max(a.severity), n.saturating_add(1)),
+    );
+    Some((worst, n))
+}
+
+fn storage_table(
+    ui: &mut Ui,
+    lang: Lang,
+    disks: &[DiskInfo],
+    alerts: &[Alert],
+    detach: &mut Option<u32>,
+) {
     let widths = storage_widths(lang);
     ui.push_id("storage", |ui| {
         // A cell never wraps: in a squeezed last column the button text would break
@@ -1514,7 +1679,30 @@ fn storage_table(ui: &mut Ui, lang: Lang, disks: &[DiskInfo], detach: &mut Optio
                 for d in disks {
                     body.row(ROW_H + 2.0, |mut row| {
                         row.col(|ui| {
-                            ui.label(primary(ui, disk_title(lang, d.disk, "")));
+                            let title = disk_title(lang, d.disk, "");
+                            match disk_alert_summary(alerts, d.disk) {
+                                Some((sev, n)) => {
+                                    // a dot in the severity colour and the name in it: this
+                                    // disk has an active alert
+                                    let color = crate::findings::severity_color(sev);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let (dot, _) = ui.allocate_exact_size(
+                                            egui::vec2(10.0, ROW_H),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dot.center(), 4.0, color);
+                                        ui.label(RichText::new(title).strong().color(color))
+                                            .on_hover_text(states::fill(
+                                                t(lang, Text::StorageAlertTip),
+                                                &[&n.to_string()],
+                                            ));
+                                    });
+                                }
+                                None => {
+                                    ui.label(primary(ui, title));
+                                }
+                            }
                         });
                         row.col(|ui| {
                             ui.label(primary(ui, d.label.clone()));
@@ -1815,8 +2003,12 @@ const STORAGE_ACTION_MIN: f32 = 60.0;
 /// value (`465.7 GiB`, `62.5 MiB/s`) so the table needs no sideways scrolling in a ~860 px pane;
 /// the Vietnamese "Thời gian hoạt động" header needs the wide Active column.
 fn storage_widths(lang: Lang) -> [f32; 9] {
-    let active = if lang == Lang::Vi { 125.0 } else { 88.0 };
-    [60.0, 45.0, 72.0, 72.0, 52.0, 60.0, active, 66.0, 62.0]
+    let active = match lang {
+        Lang::Vi => 125.0,
+        Lang::En => 76.0,
+        _ => 88.0,
+    };
+    [72.0, 45.0, 72.0, 72.0, 52.0, 60.0, active, 66.0, 62.0]
 }
 /// Space egui puts between two table columns.
 #[cfg(test)]
@@ -2336,7 +2528,7 @@ mod tests {
             let out = ctx.run(input, |c| {
                 egui::CentralPanel::default().show(c, |ui| {
                     scrolled(ui, "storage", |ui| {
-                        storage_table(ui, Lang::En, &disks, &mut None)
+                        storage_table(ui, Lang::En, &disks, &[], &mut None)
                     })
                 });
             });
