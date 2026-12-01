@@ -1543,7 +1543,10 @@ mod cache_tests {
     #[test]
     fn disk_backed_says_read_from_the_disk() {
         let a = flagged(CacheClass::DiskBacked, MIB, 2 * MIB);
-        assert_eq!(cache_text(Lang::En, &a).unwrap(), "Read from the disk");
+        assert_eq!(
+            cache_text(Lang::En, &a).unwrap(),
+            "May have been read from the disk (the disk itself read at least half as much in that time)"
+        );
         for lang in Lang::ALL {
             assert!(!cache_text(lang, &a).unwrap().trim().is_empty());
         }
@@ -1576,6 +1579,10 @@ mod cache_tests {
             .iter()
             .position(|l| l.starts_with("  - b.dat"))
             .unwrap();
-        assert_eq!(lines[ib + 1].trim(), "Read from the disk", "{text}");
+        assert_eq!(
+            lines[ib + 1].trim(),
+            cache_text(Lang::En, &second).unwrap(),
+            "{text}"
+        );
     }
 }

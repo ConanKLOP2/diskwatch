@@ -135,7 +135,7 @@ pub fn cache_line(c: &diskwatch_core::cache::CacheEvidence) -> String {
             "mostly served from the OS cache: the disk itself read only {disk} of {file} in that time"
         ),
         CacheClass::DiskBacked => {
-            format!("read from the disk: the disk read {disk} while the file reads were {file}")
+            format!("may have been read from the disk: the disk read {disk} while the file reads were {file}")
         }
     }
 }
@@ -240,7 +240,7 @@ mod tests {
             file_read_bytes: 10,
             disk_read_bytes: 10,
         });
-        assert!(alert_text(&a, "t").contains("Cache:   read from the disk"));
+        assert!(alert_text(&a, "t").contains("Cache:   may have been read from the disk"));
     }
 
     #[test]
