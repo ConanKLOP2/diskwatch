@@ -128,6 +128,26 @@ impl AlertHistory {
         }
     }
 
+    /// The user took back an ignore (or pressed "Watch again") for this process image: entries
+    /// that the ignore closed at or after `since_ms` are forgotten (the alerts come back as
+    /// fresh entries), and a pending mark on active ones is cleared. Older `Ignored` entries stay.
+    pub fn undo_ignored(&mut self, process: &str, since_ms: u64) {
+        self.entries.retain(|e| {
+            !(e.reason == Some(EndReason::Ignored)
+                && e.alert.process.eq_ignore_ascii_case(process)
+                && e.ended_ms.is_some_and(|t| t >= since_ms))
+        });
+        for e in self
+            .entries
+            .iter_mut()
+            .filter(|e| e.ended_ms.is_none() && e.alert.process.eq_ignore_ascii_case(process))
+        {
+            if e.pending == Some(EndReason::Ignored) {
+                e.pending = None;
+            }
+        }
+    }
+
     /// Finished entries, most recently ended first.
     pub fn ended(&self) -> Vec<&HistoryEntry> {
         let mut v: Vec<&HistoryEntry> = self
@@ -329,6 +349,27 @@ mod tests {
         h.note_dismissed("a");
         h.undo_dismissed("a");
         h.update(&[], 4);
+        assert_eq!(h.ended()[0].reason, Some(EndReason::Cleared));
+    }
+
+    #[test]
+    fn undoing_an_ignore_forgets_the_entries_it_closed_but_not_older_ones() {
+        let mut h = AlertHistory::default();
+        h.update(&[alert("old", Severity::Warning, 0)], 1);
+        h.note_ignored("system");
+        h.update(&[], 2); // closed as ignored long ago
+        h.update(&[alert("a", Severity::Warning, 100)], 100);
+        h.note_ignored("system");
+        h.update(&[], 101);
+        assert_eq!(h.ended().len(), 2);
+        h.undo_ignored("SYSTEM", 100);
+        let left: Vec<&str> = h.ended().iter().map(|e| e.alert.key.as_str()).collect();
+        assert_eq!(left, ["old"]);
+        // undo before the next frame: the mark goes
+        h.update(&[alert("b", Severity::Warning, 200)], 200);
+        h.note_ignored("system");
+        h.undo_ignored("system", 200);
+        h.update(&[], 201);
         assert_eq!(h.ended()[0].reason, Some(EndReason::Cleared));
     }
 }

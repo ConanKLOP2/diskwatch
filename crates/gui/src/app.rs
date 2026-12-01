@@ -1558,6 +1558,10 @@ impl AlertSink for WatchSink<'_> {
         self.source.ignore_process(image);
     }
     fn unignore(&mut self, image: &str) {
+        self.history.undo_ignored(
+            image,
+            crate::clock::now_ms().saturating_sub(crate::alert_ux::UNDO_MS),
+        );
         self.source.unignore_process(image);
     }
 }
