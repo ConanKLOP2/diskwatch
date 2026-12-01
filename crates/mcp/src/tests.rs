@@ -499,6 +499,7 @@ fn sustained_alert() -> Alert {
         suggestion: Some("Check what camsvc is doing".into()),
         first_seen_ms: 1_000,
         last_seen_ms: 721_000,
+        cache_served: None,
     }
 }
 
@@ -517,6 +518,7 @@ fn repeated_alert() -> Alert {
         suggestion: Some(format!("Look at {ALERT_FILE}")),
         first_seen_ms: 5_000,
         last_seen_ms: 65_500,
+        cache_served: None,
     }
 }
 
@@ -1829,4 +1831,39 @@ fn get_status_reports_the_build() {
     // No path or user name anywhere in it.
     let text = b.to_string();
     assert!(!text.contains('\\') && !text.contains('/'), "{text}");
+}
+
+#[test]
+fn get_alerts_cache_field_is_additive_and_numbers_only() {
+    use diskwatch_core::cache::{CacheClass, CacheEvidence};
+    // Unknown: no `cache` key at all, the output is as before.
+    let plain = alert_src(vec![repeated_alert()]);
+    let r = tool_json(&call_with(
+        &plain,
+        &opts(false, true),
+        "get_alerts",
+        json!({}),
+    ));
+    assert!(r["alerts"][0].get("cache").is_none());
+    // Known: a small object, also when names and paths are hidden.
+    let mut a = repeated_alert();
+    a.cache_served = Some(CacheEvidence {
+        class: CacheClass::MostlyCache,
+        file_read_bytes: 1000,
+        disk_read_bytes: 7,
+    });
+    let src = alert_src(vec![a]);
+    for (full, names) in [(true, true), (false, true), (false, false)] {
+        let r = tool_json(&call_with(
+            &src,
+            &opts(full, names),
+            "get_alerts",
+            json!({}),
+        ));
+        let c = &r["alerts"][0]["cache"];
+        assert_eq!(c["state"], "mostly_cache");
+        assert_eq!(c["file_read_bytes"], 1000);
+        assert_eq!(c["disk_read_bytes"], 7);
+        assert_eq!(r["alerts"][0]["severity"], "critical");
+    }
 }

@@ -118,6 +118,7 @@ mod tests {
             suggestion: None,
             first_seen_ms: first,
             last_seen_ms: first,
+            cache_served: None,
         }
     }
 

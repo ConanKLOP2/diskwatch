@@ -6,6 +6,8 @@ use crate::alert_history::{local_time, HistoryEntry};
 use crate::findings::{disk_name, severity_color, severity_text};
 use crate::i18n::{t, Lang, Text};
 use crate::source::DiskInfo;
+use diskwatch_core::cache::CacheClass;
+use diskwatch_core::fmt::human_bytes;
 use diskwatch_core::report::{Finding, Severity};
 use diskwatch_core::watch::Alert;
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -237,6 +239,34 @@ pub fn group_suggestions<'a>(members: &[&'a Alert]) -> Vec<&'a str> {
     out
 }
 
+/// Fill the `{}` placeholders of `template` in order, in one pass (so a `{}` inside a value is
+/// never replaced).
+fn fill(template: &str, values: &[&str]) -> String {
+    let mut parts = template.split("{}");
+    let mut out = parts.next().unwrap_or("").to_string();
+    for (i, rest) in parts.enumerate() {
+        out.push_str(values.get(i).copied().unwrap_or(""));
+        out.push_str(rest);
+    }
+    out
+}
+
+/// The cache flag of an alert as one line (D49): where the reads probably came from, with the
+/// numbers. `None` when unknown. Extra information only; nothing else depends on it.
+pub fn cache_text(lang: Lang, a: &Alert) -> Option<String> {
+    let c = a.cache_served.as_ref()?;
+    Some(match c.class {
+        CacheClass::MostlyCache => fill(
+            t(lang, Text::CacheMostly),
+            &[
+                &human_bytes(c.disk_read_bytes as f64),
+                &human_bytes(c.file_read_bytes as f64),
+            ],
+        ),
+        CacheClass::DiskBacked => t(lang, Text::CacheDisk).to_string(),
+    })
+}
+
 /// `svchost.exe keeps re-reading 3 files`.
 pub fn group_title(lang: Lang, members: &[&Alert]) -> String {
     let who_text = members.first().map(|a| who(a)).unwrap_or_default();
@@ -299,6 +329,9 @@ pub fn alert_group_text(lang: Lang, members: &[&Alert], disks: &[DiskInfo]) -> S
     ));
     for a in members {
         s.push_str(&format!("  - {}\n", file_line(a)));
+        if let Some(c) = cache_text(lang, a) {
+            s.push_str(&format!("    {c}\n"));
+        }
     }
     for sug in group_suggestions(members) {
         s.push_str(&format!("  {}: {sug}\n", t(lang, Text::AlertTryShort)));
@@ -368,6 +401,9 @@ pub fn alert_text(lang: Lang, a: &Alert, disks: &[DiskInfo]) -> String {
     ));
     for line in a.detail.lines().filter(|l| !l.trim().is_empty()) {
         s.push_str(&format!("  {}\n", line.trim()));
+    }
+    if let Some(c) = cache_text(lang, a) {
+        s.push_str(&format!("  {c}\n"));
     }
     if let Some(sug) = &a.suggestion {
         s.push_str(&format!(
@@ -561,9 +597,12 @@ pub fn history_section_ui(
                     );
                     ui.add_space(4.0);
                     if grouped {
-                        files_ui(ui, &refs);
+                        files_ui(ui, lang, &refs);
                     } else {
                         ui.add(egui::Label::new(RichText::new(&a.detail).size(14.0)).wrap());
+                        if let Some(c) = cache_text(lang, a) {
+                            cache_ui(ui, &c);
+                        }
                     }
                     ui.add_space(6.0);
                     if ui.button(t(lang, Text::AlertCopy)).clicked() {
@@ -625,10 +664,18 @@ fn field(ui: &mut Ui, label: &str, value: impl Into<egui::WidgetText>) {
     });
 }
 
+/// The small cache-flag line of a card.
+fn cache_ui(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).weak().small()).wrap());
+}
+
 /// The files of a grouped card, one line each.
-fn files_ui(ui: &mut Ui, members: &[&Alert]) {
+fn files_ui(ui: &mut Ui, lang: Lang, members: &[&Alert]) {
     for a in members {
         ui.add(egui::Label::new(RichText::new(format!("•  {}", file_line(a))).size(14.0)).wrap());
+        if let Some(c) = cache_text(lang, a) {
+            cache_ui(ui, &c);
+        }
     }
 }
 
@@ -667,7 +714,7 @@ fn group_card_ui(
                         disk_name(lang, Some(first.disk), disks),
                     );
                     ui.add_space(4.0);
-                    files_ui(ui, members);
+                    files_ui(ui, lang, members);
                     let advice = group_suggestions(members);
                     if !advice.is_empty() {
                         ui.add_space(6.0);
@@ -754,6 +801,9 @@ pub fn alerts_section_ui(
                     );
                     ui.add_space(4.0);
                     ui.add(egui::Label::new(RichText::new(&a.detail).size(14.0)).wrap());
+                    if let Some(c) = cache_text(lang, a) {
+                        cache_ui(ui, &c);
+                    }
                     if let Some(s) = &a.suggestion {
                         ui.add_space(6.0);
                         ui.label(RichText::new(t(lang, Text::AlertTry)).weak().small());
@@ -808,6 +858,7 @@ mod tests {
             suggestion: Some("sc stop camsvc".to_string()),
             first_seen_ms: first,
             last_seen_ms: last,
+            cache_served: None,
         }
     }
 
@@ -1434,5 +1485,97 @@ mod tests {
         assert!(off.visible.is_empty() && !off.flash);
         // flash option off
         assert!(!alert_view(true, false, &active, &new).flash);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::tests::alert;
+    use super::*;
+    use diskwatch_core::cache::CacheEvidence;
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn flagged(class: CacheClass, file: u64, disk: u64) -> Alert {
+        let mut a = alert("k", Severity::Warning, 0, 5);
+        a.cache_served = Some(CacheEvidence {
+            class,
+            file_read_bytes: file,
+            disk_read_bytes: disk,
+        });
+        a
+    }
+
+    fn as_file(mut a: Alert, key: &str, name: &str) -> Alert {
+        let path = format!("C:\\Data\\{name}");
+        a.key = key.to_string();
+        a.code = "repeated_read";
+        a.process = "p.exe".to_string();
+        a.file = Some(path.clone());
+        a.detail = format!("p.exe (pid 4360) read {path} 5 MiB in the last minute.");
+        a
+    }
+
+    #[test]
+    fn unknown_has_no_line_and_text_is_unchanged() {
+        let a = alert("k", Severity::Warning, 0, 5);
+        assert_eq!(cache_text(Lang::En, &a), None);
+        assert!(!alert_text(Lang::En, &a, &[]).contains("cache"));
+    }
+
+    #[test]
+    fn mostly_cache_line_has_both_numbers_in_every_language() {
+        let a = flagged(CacheClass::MostlyCache, 1024 * MIB, 100 * MIB);
+        assert_eq!(
+            cache_text(Lang::En, &a).unwrap(),
+            "Mostly served from the OS cache: the disk itself read only 100.0 MiB of 1.0 GiB in that time"
+        );
+        for lang in Lang::ALL {
+            let s = cache_text(lang, &a).unwrap();
+            assert!(
+                s.contains("100.0 MiB") && s.contains("1.0 GiB"),
+                "{lang:?} {s}"
+            );
+            assert!(!s.contains("{}"), "{lang:?} {s}");
+        }
+    }
+
+    #[test]
+    fn disk_backed_says_read_from_the_disk() {
+        let a = flagged(CacheClass::DiskBacked, MIB, 2 * MIB);
+        assert_eq!(cache_text(Lang::En, &a).unwrap(), "Read from the disk");
+        for lang in Lang::ALL {
+            assert!(!cache_text(lang, &a).unwrap().trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn copy_text_history_and_group_carry_the_line() {
+        let a = flagged(CacheClass::MostlyCache, 1024 * MIB, 100 * MIB);
+        let line = cache_text(Lang::En, &a).unwrap();
+        assert!(alert_text(Lang::En, &a, &[]).contains(&format!("  {line}\n")));
+        assert!(copy_all_text(Lang::En, std::slice::from_ref(&a), &[], &[], &[]).contains(&line));
+        let e = HistoryEntry {
+            peak: a.severity,
+            alert: a.clone(),
+            started_ms: 0,
+            ended_ms: Some(1),
+        };
+        assert!(history_text(Lang::En, &e, &[]).contains(&line));
+        // grouped card: the line sits under its own file
+        let first = as_file(a, "k1", "a.dat");
+        let second = as_file(flagged(CacheClass::DiskBacked, MIB, 2 * MIB), "k2", "b.dat");
+        let text = alert_group_text(Lang::En, &[&first, &second], &[]);
+        let lines: Vec<&str> = text.lines().collect();
+        let ia = lines
+            .iter()
+            .position(|l| l.starts_with("  - a.dat"))
+            .unwrap();
+        assert_eq!(lines[ia + 1].trim(), line, "{text}");
+        let ib = lines
+            .iter()
+            .position(|l| l.starts_with("  - b.dat"))
+            .unwrap();
+        assert_eq!(lines[ib + 1].trim(), "Read from the disk", "{text}");
     }
 }

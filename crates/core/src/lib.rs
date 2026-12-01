@@ -3,6 +3,7 @@
 pub mod aggregate;
 pub mod alert_log;
 pub mod buildinfo;
+pub mod cache;
 pub mod clock;
 pub mod error_log;
 pub mod fmt;

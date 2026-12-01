@@ -3,6 +3,7 @@
 //! capped, integers must be integers (no negatives, no floats), nothing panics.
 
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::cache::{CacheClass, CacheEvidence};
 use diskwatch_core::model::Counters;
 use diskwatch_core::report::{DiskReport, Report, Severity};
 use diskwatch_core::watch::Alert;
@@ -139,6 +140,17 @@ pub fn alerts_to_json(a: &[Alert]) -> Value {
                 );
                 m.insert("first_seen_ms".into(), Value::from(x.first_seen_ms));
                 m.insert("last_seen_ms".into(), Value::from(x.last_seen_ms));
+                // Additive (D49): absent when unknown, so older readers see the same JSON.
+                if let Some(c) = &x.cache_served {
+                    m.insert(
+                        "cache".into(),
+                        serde_json::json!({
+                            "state": c.class.as_str(),
+                            "file_read_bytes": c.file_read_bytes,
+                            "disk_read_bytes": c.disk_read_bytes,
+                        }),
+                    );
+                }
                 Value::Object(m)
             })
             .collect(),
@@ -329,6 +341,21 @@ fn code_from(s: &str) -> Result<&'static str, String> {
     }
 }
 
+/// The optional `cache` object; absent or null (an older server) is `None`.
+fn cache_from(o: &Obj) -> Result<Option<CacheEvidence>, String> {
+    let c = match o.get("cache") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(c) => obj(c, "cache")?,
+    };
+    let class = CacheClass::parse(get_str(c, "state")?)
+        .ok_or_else(|| "field state has an unknown value".to_string())?;
+    Ok(Some(CacheEvidence {
+        class,
+        file_read_bytes: get_u64(c, "file_read_bytes")?,
+        disk_read_bytes: get_u64(c, "disk_read_bytes")?,
+    }))
+}
+
 fn alert_from(v: &Value) -> Result<Alert, String> {
     let o = obj(v, "alert")?;
     Ok(Alert {
@@ -345,6 +372,7 @@ fn alert_from(v: &Value) -> Result<Alert, String> {
         suggestion: get_opt_str(o, "suggestion")?,
         first_seen_ms: get_u64(o, "first_seen_ms")?,
         last_seen_ms: get_u64(o, "last_seen_ms")?,
+        cache_served: cache_from(o)?,
     })
 }
 

@@ -184,6 +184,15 @@ pub fn format_line(a: &Alert, include_files: bool) -> String {
             push_json_str(&mut s, f);
         }
     }
+    // Extra information only (D49): numbers and a fixed word, nothing that names a file.
+    if let Some(c) = &a.cache_served {
+        s.push_str(",\"cache\":");
+        push_json_str(&mut s, c.class.as_str());
+        s.push_str(",\"file_read_bytes\":");
+        s.push_str(&c.file_read_bytes.to_string());
+        s.push_str(",\"disk_read_bytes\":");
+        s.push_str(&c.disk_read_bytes.to_string());
+    }
     s.push_str("}\n");
     s
 }
@@ -226,6 +235,7 @@ mod tests {
             suggestion: None,
             first_seen_ms: 1_700_000_000_000,
             last_seen_ms: 1_700_000_000_000,
+            cache_served: None,
         }
     }
 
@@ -290,6 +300,28 @@ mod tests {
         let text = fs::read_to_string(log.path()).unwrap();
         assert_eq!(text.lines().count(), 3);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_flag_is_an_extra_field_with_numbers_only() {
+        use crate::cache::{CacheClass, CacheEvidence};
+        let mut a = alert("repeated_read", Some(r"C:\Users\me\secret.docx"));
+        let plain = format_line(&a, false);
+        assert!(!plain.contains("cache"), "{plain}");
+        a.cache_served = Some(CacheEvidence {
+            class: CacheClass::MostlyCache,
+            file_read_bytes: 1000,
+            disk_read_bytes: 7,
+        });
+        let line = format_line(&a, false);
+        assert!(
+            line.starts_with(plain.trim_end().trim_end_matches('}')),
+            "{line}"
+        );
+        assert!(line.ends_with(
+            ",\"cache\":\"mostly_cache\",\"file_read_bytes\":1000,\"disk_read_bytes\":7}\n"
+        ));
+        assert!(!line.contains("secret"));
     }
 
     #[test]

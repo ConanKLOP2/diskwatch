@@ -132,6 +132,8 @@ pub fn limit_alerts(alerts: &[Alert], limits: BridgeLimits) -> Vec<Alert> {
             suggestion: None,
             first_seen_ms: a.first_seen_ms,
             last_seen_ms: a.last_seen_ms,
+            // Numbers only: nothing in it names a process or a file.
+            cache_served: a.cache_served,
         });
     }
     out

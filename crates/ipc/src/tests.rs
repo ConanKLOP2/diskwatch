@@ -95,6 +95,7 @@ fn alert(code: &'static str, process: &str, file: Option<&str>, disk: u32) -> Al
         suggestion: Some(format!("Stop {process} touching {}", file.unwrap_or("it"))),
         first_seen_ms: 1_000,
         last_seen_ms: 1_000 + 12 * 60_000,
+        cache_served: None,
     }
 }
 
@@ -2012,4 +2013,36 @@ fn alerts_response_truncates_and_halves_exactly() {
     let v: Value = serde_json::from_slice(&alerts_response(vec![one])).unwrap();
     assert_eq!(v["ok"], true);
     assert_eq!(v["data"], json!([]));
+}
+
+#[test]
+fn cache_flag_roundtrips_and_is_absent_when_unknown() {
+    use diskwatch_core::cache::{CacheClass, CacheEvidence};
+    let mut list = sample_alerts();
+    // Unknown: not even a key, so an older reader sees the same JSON as before.
+    let v = alerts_to_json(&list);
+    assert!(v[0].get("cache").is_none());
+    list[0].cache_served = Some(CacheEvidence {
+        class: CacheClass::DiskBacked,
+        file_read_bytes: u64::MAX,
+        disk_read_bytes: 5,
+    });
+    list[1].cache_served = Some(CacheEvidence {
+        class: CacheClass::MostlyCache,
+        file_read_bytes: 9,
+        disk_read_bytes: 0,
+    });
+    let v = alerts_to_json(&list);
+    assert_eq!(v[0]["cache"]["state"], "disk_backed");
+    assert_eq!(alerts_from_json(&v).unwrap(), list);
+    // The ceiling keeps the numbers (they name nothing).
+    let limited = limit_alerts(&list, limits(PathDetail::None, false));
+    assert_eq!(limited[0].cache_served, list[0].cache_served);
+    // An older server never sent the key; a bad value is refused.
+    let mut old = alerts_to_json(&sample_alerts());
+    old[0].as_object_mut().unwrap().remove("cache");
+    assert!(alerts_from_json(&old).is_ok());
+    let mut bad = alerts_to_json(&list);
+    bad[0]["cache"]["state"] = json!("maybe");
+    assert!(alerts_from_json(&bad).is_err());
 }
