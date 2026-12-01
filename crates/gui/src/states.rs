@@ -1,0 +1,195 @@
+//! Which state the data is in, so an empty table says why it is empty instead of one "Waiting":
+//! starting up, no Administrator rights, ETW failed to start, display frozen (stale), connected
+//! but idle, or busy without attributable rows. Pure decisions plus the texts; the drawing is
+//! in `app.rs`.
+
+use crate::i18n::{t, Lang, Text};
+use crate::source::{DiskInfo, DiskTables, EtwState};
+
+/// A shown snapshot older than this (the display is frozen) is called stale.
+pub const STALE_MS: u64 = 5_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataState {
+    /// No disk is known yet.
+    Starting,
+    /// Not elevated: per-disk totals only.
+    NoAdmin,
+    /// The ETW session could not start (the error text of the collector).
+    EtwFailed(String),
+    /// The shown data is this many seconds old (display frozen).
+    Stale(u64),
+    /// Connected, but this disk had no activity in the window.
+    Idle,
+    /// Connected and the disk is busy (or has rows).
+    Active,
+}
+
+/// Pick the state. The two administrator problems come first because they are the ones the user
+/// can act on; then "no disks yet", then stale, then idle or active.
+pub fn data_state(etw: &EtwState, disks_known: bool, active: bool, age_ms: u64) -> DataState {
+    match etw {
+        EtwState::NeedsAdmin => return DataState::NoAdmin,
+        EtwState::Failed(e) => return DataState::EtwFailed(e.clone()),
+        EtwState::Running | EtwState::Demo => {}
+    }
+    if !disks_known {
+        DataState::Starting
+    } else if age_ms > STALE_MS {
+        DataState::Stale(age_ms / 1000)
+    } else if active {
+        DataState::Active
+    } else {
+        DataState::Idle
+    }
+}
+
+/// True when the disk moves bytes or has any process or file row in the window.
+pub fn disk_active(disk: &DiskInfo, tables: Option<&DiskTables>) -> bool {
+    disk.read_bps > 0.0
+        || disk.write_bps > 0.0
+        || tables.is_some_and(|t| !t.procs.is_empty() || !t.files.is_empty())
+}
+
+/// The state of one disk's panel.
+pub fn for_disk(
+    etw: &EtwState,
+    disks_known: bool,
+    disk: &DiskInfo,
+    tables: Option<&DiskTables>,
+    age_ms: u64,
+) -> DataState {
+    data_state(etw, disks_known, disk_active(disk, tables), age_ms)
+}
+
+/// Replace the `{}` placeholders of a text, in order.
+pub fn fill(template: &str, args: &[&str]) -> String {
+    let mut s = template.to_string();
+    for a in args {
+        s = s.replacen("{}", a, 1);
+    }
+    s
+}
+
+/// What an empty process or file table says. The state wins over the filter while there is no
+/// data at all (the filter is not why the table is empty then).
+pub fn table_empty_text(lang: Lang, state: &DataState, filter: &str, window: u64) -> String {
+    let secs = window.to_string();
+    match state {
+        DataState::Starting => t(lang, Text::Waiting).to_string(),
+        DataState::NoAdmin => t(lang, Text::StateNoAdminRows).to_string(),
+        DataState::EtwFailed(_) => t(lang, Text::StateEtwFailedRows).to_string(),
+        _ if !filter.is_empty() => t(lang, Text::NoRows).to_string(),
+        DataState::Stale(age) => fill(t(lang, Text::StateStale), &[&age.to_string()]),
+        DataState::Idle => fill(t(lang, Text::StateIdle), &[&secs]),
+        DataState::Active => fill(t(lang, Text::StateBusyNoRows), &[&secs]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk(read: f64, write: f64) -> DiskInfo {
+        DiskInfo {
+            disk: 0,
+            label: String::new(),
+            read_bps: read,
+            write_bps: write,
+            queue: 0.0,
+            latency_ms: 0.0,
+            active_percent: None,
+            space: None,
+            history: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn administrator_problems_win_over_everything() {
+        let failed = EtwState::Failed("boom".into());
+        assert_eq!(
+            data_state(&EtwState::NeedsAdmin, false, true, 99_999),
+            DataState::NoAdmin
+        );
+        assert_eq!(
+            data_state(&failed, true, true, 0),
+            DataState::EtwFailed("boom".into())
+        );
+    }
+
+    #[test]
+    fn running_data_is_starting_stale_idle_or_active_in_that_order() {
+        let run = EtwState::Running;
+        assert_eq!(data_state(&run, false, true, 99_999), DataState::Starting);
+        assert_eq!(data_state(&run, true, true, 12_000), DataState::Stale(12));
+        assert_eq!(data_state(&run, true, false, 0), DataState::Idle);
+        assert_eq!(data_state(&run, true, true, 0), DataState::Active);
+        assert_eq!(data_state(&run, true, true, STALE_MS), DataState::Active);
+        assert_eq!(data_state(&EtwState::Demo, true, false, 0), DataState::Idle);
+    }
+
+    #[test]
+    fn a_disk_is_active_with_bytes_or_with_rows() {
+        assert!(!disk_active(&disk(0.0, 0.0), None));
+        assert!(disk_active(&disk(1.0, 0.0), None));
+        assert!(disk_active(&disk(0.0, 1.0), Some(&DiskTables::default())));
+        assert!(!disk_active(&disk(0.0, 0.0), Some(&DiskTables::default())));
+    }
+
+    #[test]
+    fn every_state_has_its_own_empty_text_in_every_language() {
+        for lang in Lang::ALL {
+            let texts: Vec<String> = [
+                DataState::Starting,
+                DataState::NoAdmin,
+                DataState::EtwFailed("x".into()),
+                DataState::Stale(8),
+                DataState::Idle,
+                DataState::Active,
+            ]
+            .iter()
+            .map(|s| table_empty_text(lang, s, "", 30))
+            .collect();
+            for (i, a) in texts.iter().enumerate() {
+                assert!(!a.contains("{}"), "{lang:?}: {a}");
+                for b in &texts[i + 1..] {
+                    assert_ne!(a, b, "{lang:?}: two states share a text");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_text_names_the_window_and_the_age() {
+        let idle = table_empty_text(Lang::En, &DataState::Idle, "", 30);
+        assert!(idle.contains("30 seconds") && idle.contains("no disk activity"));
+        let stale = table_empty_text(Lang::En, &DataState::Stale(12), "", 30);
+        assert!(stale.contains("12 s ago"));
+    }
+
+    #[test]
+    fn a_filter_only_explains_the_empty_table_when_there_is_data() {
+        let no_rows = t(Lang::En, Text::NoRows);
+        assert_eq!(
+            table_empty_text(Lang::En, &DataState::Idle, "abc", 5),
+            no_rows
+        );
+        assert_eq!(
+            table_empty_text(Lang::En, &DataState::Active, "abc", 5),
+            no_rows
+        );
+        for s in [
+            DataState::Starting,
+            DataState::NoAdmin,
+            DataState::EtwFailed("e".into()),
+        ] {
+            assert_ne!(table_empty_text(Lang::En, &s, "abc", 5), no_rows);
+        }
+    }
+
+    #[test]
+    fn fill_replaces_placeholders_in_order() {
+        assert_eq!(fill("a {} b {}", &["1", "2"]), "a 1 b 2");
+        assert_eq!(fill("a {}", &[]), "a {}");
+    }
+}

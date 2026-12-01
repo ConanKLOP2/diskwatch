@@ -1,7 +1,8 @@
 //! Data source of the GUI: PDH sampling thread (per-disk graphs and Storage table, no admin),
 //! the ETW collector (process and file tables, admin) or a synthetic demo.
 
-use diskwatch::live::{disk_labels, now_ms, Live};
+use crate::clock::now_ms;
+use diskwatch::live::{disk_labels, Live};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
@@ -91,6 +92,12 @@ pub trait AlertEngine {
     fn alerts(&self) -> Vec<Alert>;
     fn take_new(&mut self) -> Vec<Alert>;
     fn dismiss(&mut self, key: &str, now_ms: u64);
+    /// Undo `dismiss` (fakes may leave it a no-op).
+    fn undismiss(&mut self, _key: &str) {}
+    /// How long a dismissed alert stays hidden, in seconds.
+    fn snooze_secs(&self) -> u64 {
+        WatchConfig::default().snooze_secs
+    }
     fn ignore_process(&mut self, image: &str);
     /// Undo `ignore_process` (fakes may leave it a no-op).
     fn unignore_process(&mut self, _image: &str) {}
@@ -133,6 +140,12 @@ impl AlertEngine for Watchdog {
     }
     fn dismiss(&mut self, key: &str, now_ms: u64) {
         Watchdog::dismiss(self, key, now_ms);
+    }
+    fn undismiss(&mut self, key: &str) {
+        Watchdog::undismiss(self, key);
+    }
+    fn snooze_secs(&self) -> u64 {
+        self.config().snooze_secs
     }
     fn ignore_process(&mut self, image: &str) {
         Watchdog::ignore_process(self, image);
@@ -406,7 +419,7 @@ impl Source {
 
     /// The demo source: synthetic data, the demo's short watchdog thresholds and the demo
     /// labeler. `make` builds the engine from those thresholds.
-    fn demo(make: impl FnOnce(WatchConfig) -> Box<dyn AlertEngine + Send>) -> Self {
+    pub(crate) fn demo(make: impl FnOnce(WatchConfig) -> Box<dyn AlertEngine + Send>) -> Self {
         Self {
             pdh: Arc::new(Mutex::new(PdhShared::default())),
             reads: Arc::new(Mutex::new(DiskReadHistory::new())),
@@ -415,6 +428,31 @@ impl Source {
             labels: HashMap::new(),
             mode: Mode::Demo(Mutex::new(Demo::new())),
             watch: Mutex::new(make(demo_watch_config())),
+            sizes: Arc::new(Mutex::new(SizeBook::default())),
+            labeler: Box::new(DemoLabeler),
+        }
+    }
+
+    /// A source that never collects anything and reports `state` (UI checks only): the states
+    /// without Administrator rights or with a failed ETW start, with `disks` known from PDH.
+    #[cfg(test)]
+    pub(crate) fn fixed_state(state: EtwState, disks: Vec<diskwatch_pdh::DiskSample>) -> Self {
+        let pdh = PdhShared {
+            space: disks
+                .iter()
+                .map(|d| (d.disk, Some((200_000_000_000, 500_000_000_000))))
+                .collect(),
+            latest: disks,
+            ..PdhShared::default()
+        };
+        Self {
+            pdh: Arc::new(Mutex::new(pdh)),
+            reads: Arc::new(Mutex::new(DiskReadHistory::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            labels: HashMap::new(),
+            mode: Mode::Real(Box::new(Err(state))),
+            watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
         }
@@ -582,6 +620,21 @@ impl Source {
         if let Ok(mut wd) = self.watch.lock() {
             wd.dismiss(key, now_ms());
         }
+    }
+
+    /// Take back a dismissal: the alert shows again.
+    pub fn undismiss_alert(&self, key: &str) {
+        if let Ok(mut wd) = self.watch.lock() {
+            wd.undismiss(key);
+        }
+    }
+
+    /// How long a dismissed alert stays hidden (the watchdog's configured snooze, seconds).
+    pub fn snooze_secs(&self) -> u64 {
+        self.watch
+            .lock()
+            .map(|wd| wd.snooze_secs())
+            .unwrap_or_else(|_| WatchConfig::default().snooze_secs)
     }
 
     /// Never alert about this process image again (memory only).

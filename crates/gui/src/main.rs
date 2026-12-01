@@ -5,17 +5,21 @@ use diskwatch_core::profile::ProfileChoice;
 
 mod ai_panel;
 mod alert_history;
+mod alert_ux;
 mod alerts;
 mod app;
 mod bridge_panel;
 mod buildline;
+mod clock;
 mod elevate;
 mod findings;
 mod i18n;
+mod layout;
 mod model;
 mod profile_ui;
 mod report_build;
 mod source;
+mod states;
 
 const USAGE: &str = "usage: diskwatch-gui [--demo] [--tabs|--monitor] [--open-window N] \
 [--lang en|vi|zh|ja] [--profile auto|standard|nvme] [--no-error-log]";

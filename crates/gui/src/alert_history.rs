@@ -1,7 +1,7 @@
-//! Alerts that are over: a Warning or Critical alert that cleared (or was dismissed) stays listed
-//! under "Earlier alerts" with its start and end time, so a problem that came and went while
-//! nobody looked is still visible. In memory only and bounded; the on-disk record is the alert
-//! log (`core::alert_log`, D34).
+//! Alerts that are over: a Warning or Critical alert that cleared (or was dismissed or ignored)
+//! stays listed under "Ended alerts" with its start, end time and why it ended, so a problem
+//! that came and went while nobody looked is still visible. In memory only (this session) and
+//! bounded; the on-disk record is the alert log (`core::alert_log`, D34).
 
 use diskwatch::localtime::{local_parts, Parts};
 use diskwatch_core::report::Severity;
@@ -9,6 +9,17 @@ use diskwatch_core::watch::Alert;
 
 /// At most this many entries are kept; the oldest finished ones go first.
 pub const HISTORY_CAP: usize = 200;
+
+/// Why an alert is no longer active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndReason {
+    /// The watchdog saw the problem go away.
+    Cleared,
+    /// The user hid it (`Dismiss`).
+    Dismissed,
+    /// The user ignored its process.
+    Ignored,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryEntry {
@@ -19,6 +30,10 @@ pub struct HistoryEntry {
     /// When it was first seen and when it went away (Unix ms); `None` while active.
     pub started_ms: u64,
     pub ended_ms: Option<u64>,
+    /// Why it ended; `None` while active.
+    pub reason: Option<EndReason>,
+    /// What the user did to this entry while it was active (applied when it ends).
+    pub(crate) pending: Option<EndReason>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -46,12 +61,15 @@ impl AlertHistory {
                     peak: a.severity,
                     started_ms: a.first_seen_ms.min(now_ms),
                     ended_ms: None,
+                    reason: None,
+                    pending: None,
                 }),
             }
         }
         for e in self.entries.iter_mut().filter(|e| e.ended_ms.is_none()) {
             if !active.iter().any(|a| a.key == e.alert.key) {
                 e.ended_ms = Some(now_ms.max(e.started_ms));
+                e.reason = Some(e.pending.unwrap_or(EndReason::Cleared));
             }
         }
         while self.entries.len() > HISTORY_CAP {
@@ -62,6 +80,71 @@ impl AlertHistory {
                 .position(|e| e.ended_ms.is_some())
                 .unwrap_or(0);
             self.entries.remove(i);
+        }
+    }
+
+    /// The user dismissed the alert with this key: when it ends, the reason is `Dismissed`.
+    pub fn note_dismissed(&mut self, key: &str) {
+        for e in self
+            .entries
+            .iter_mut()
+            .filter(|e| e.ended_ms.is_none() && e.alert.key == key)
+        {
+            e.pending = Some(EndReason::Dismissed);
+        }
+    }
+
+    /// The user ignored this process image (case-insensitive): its active alerts end as
+    /// `Ignored`.
+    pub fn note_ignored(&mut self, process: &str) {
+        for e in self
+            .entries
+            .iter_mut()
+            .filter(|e| e.ended_ms.is_none() && e.alert.process.eq_ignore_ascii_case(process))
+        {
+            e.pending = Some(EndReason::Ignored);
+        }
+    }
+
+    /// The user undid a dismissal: the entry that the dismissal closed (or is about to close)
+    /// goes away, the alert will open a fresh one when it is shown again.
+    pub fn undo_dismissed(&mut self, key: &str) {
+        let last = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.alert.key == key && e.reason == Some(EndReason::Dismissed))
+            .max_by_key(|(_, e)| e.ended_ms)
+            .map(|(i, _)| i);
+        if let Some(i) = last {
+            self.entries.remove(i);
+        }
+        for e in self
+            .entries
+            .iter_mut()
+            .filter(|e| e.ended_ms.is_none() && e.alert.key == key)
+        {
+            e.pending = None;
+        }
+    }
+
+    /// The user took back an ignore (or pressed "Watch again") for this process image: entries
+    /// that the ignore closed at or after `since_ms` are forgotten (the alerts come back as
+    /// fresh entries), and a pending mark on active ones is cleared. Older `Ignored` entries stay.
+    pub fn undo_ignored(&mut self, process: &str, since_ms: u64) {
+        self.entries.retain(|e| {
+            !(e.reason == Some(EndReason::Ignored)
+                && e.alert.process.eq_ignore_ascii_case(process)
+                && e.ended_ms.is_some_and(|t| t >= since_ms))
+        });
+        for e in self
+            .entries
+            .iter_mut()
+            .filter(|e| e.ended_ms.is_none() && e.alert.process.eq_ignore_ascii_case(process))
+        {
+            if e.pending == Some(EndReason::Ignored) {
+                e.pending = None;
+            }
         }
     }
 
@@ -207,5 +290,86 @@ mod tests {
                 || s.starts_with("2025-12-01"),
             "{s}"
         );
+    }
+
+    #[test]
+    fn the_reason_an_alert_ended_is_recorded() {
+        let mut h = AlertHistory::default();
+        let live = [
+            alert("a", Severity::Warning, 0),
+            alert("b", Severity::Warning, 0),
+            alert("c", Severity::Warning, 0),
+        ];
+        h.update(&live, 1);
+        h.note_dismissed("a");
+        let mut ignored = alert("b", Severity::Warning, 0);
+        ignored.process = "Backup.EXE".into();
+        h.update(&[ignored, alert("c", Severity::Warning, 0)], 2);
+        h.note_ignored("backup.exe");
+        h.update(&[], 3);
+        let reasons: Vec<(String, Option<EndReason>)> = h
+            .ended()
+            .iter()
+            .map(|e| (e.alert.key.clone(), e.reason))
+            .collect();
+        let of = |k: &str| reasons.iter().find(|r| r.0 == k).unwrap().1;
+        assert_eq!(of("a"), Some(EndReason::Dismissed));
+        assert_eq!(of("b"), Some(EndReason::Ignored));
+        assert_eq!(of("c"), Some(EndReason::Cleared), "nobody touched it");
+    }
+
+    #[test]
+    fn a_note_on_an_ended_or_unknown_alert_changes_nothing() {
+        let mut h = AlertHistory::default();
+        h.update(&[alert("a", Severity::Warning, 0)], 1);
+        h.update(&[], 2);
+        h.note_dismissed("a");
+        h.note_ignored("System");
+        h.note_dismissed("nope");
+        assert_eq!(h.ended()[0].reason, Some(EndReason::Cleared));
+        // the mark of an active alert does not leak to a later entry of the same key
+        h.update(&[alert("a", Severity::Warning, 5)], 5);
+        h.update(&[], 6);
+        assert!(h
+            .ended()
+            .iter()
+            .all(|e| e.reason == Some(EndReason::Cleared)));
+    }
+
+    #[test]
+    fn undoing_a_dismissal_forgets_only_the_latest_dismissed_entry() {
+        let mut h = AlertHistory::default();
+        h.update(&[alert("a", Severity::Warning, 0)], 1);
+        h.note_dismissed("a");
+        h.update(&[], 2); // ended: dismissed
+        h.undo_dismissed("a");
+        assert!(h.ended().is_empty());
+        // undo before the next frame: the mark goes, so the alert is not closed as dismissed
+        h.update(&[alert("a", Severity::Warning, 3)], 3);
+        h.note_dismissed("a");
+        h.undo_dismissed("a");
+        h.update(&[], 4);
+        assert_eq!(h.ended()[0].reason, Some(EndReason::Cleared));
+    }
+
+    #[test]
+    fn undoing_an_ignore_forgets_the_entries_it_closed_but_not_older_ones() {
+        let mut h = AlertHistory::default();
+        h.update(&[alert("old", Severity::Warning, 0)], 1);
+        h.note_ignored("system");
+        h.update(&[], 2); // closed as ignored long ago
+        h.update(&[alert("a", Severity::Warning, 100)], 100);
+        h.note_ignored("system");
+        h.update(&[], 101);
+        assert_eq!(h.ended().len(), 2);
+        h.undo_ignored("SYSTEM", 100);
+        let left: Vec<&str> = h.ended().iter().map(|e| e.alert.key.as_str()).collect();
+        assert_eq!(left, ["old"]);
+        // undo before the next frame: the mark goes
+        h.update(&[alert("b", Severity::Warning, 200)], 200);
+        h.note_ignored("system");
+        h.undo_ignored("system", 200);
+        h.update(&[], 201);
+        assert_eq!(h.ended()[0].reason, Some(EndReason::Cleared));
     }
 }
