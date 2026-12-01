@@ -6,7 +6,7 @@ use diskwatch_core::model::Counters;
 use diskwatch_core::report::{
     analyze_with, redact, DiskReport, PathDetail, Redaction, Report, Severity,
 };
-use diskwatch_core::watch::Alert;
+use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
@@ -132,7 +132,7 @@ pub(crate) fn definitions() -> Value {
     `repeated_read`), disk, title, detail, suggestion (advice text, null when none), process, pid, \
     label (the Windows services a shared host such as svchost.exe runs, null when unknown), file \
     (for repeated_read), first_seen_ms / last_seen_ms (milliseconds timestamps) and duration_secs. \
-    `watching` tells whether the watchdog is running (it needs ETW, i.e. administrator rights). \
+    `params` (when known) holds the numbers behind detail and suggestion, so a client can phrase \n    them in its own language. `watching` tells whether the watchdog is running (it needs ETW, i.e. administrator rights). \
     Process names, labels and file names follow the user's privacy options; with hidden process \
     names the text fields are generic. An empty list means nothing suspicious right now.",
             "inputSchema": schema(json!({}), &[])
@@ -781,6 +781,57 @@ impl Aliases {
     }
 }
 
+fn suggestion_params_json(k: &SuggestionKind) -> Value {
+    match k {
+        SuggestionKind::RestartService { name } => json!({"kind": "restart_service", "name": name}),
+        SuggestionKind::ProgramFileOther { file_name, reader } => {
+            json!({"kind": "program_file_other", "file_name": file_name, "reader": reader})
+        }
+        SuggestionKind::KeepsReadingSameFile { image } => {
+            json!({"kind": "keeps_reading_same_file", "image": image})
+        }
+        SuggestionKind::CheckProcess { image } => json!({"kind": "check_process", "image": image}),
+    }
+}
+
+/// The structured facts behind the texts (D56). Non-finite numbers become null.
+fn alert_params_json(p: &AlertParams) -> Value {
+    match p {
+        AlertParams::SustainedIo {
+            avg_bps,
+            read_bps,
+            write_bps,
+            active_fraction,
+            window_secs,
+            hosted_services,
+            suggestion,
+        } => json!({
+            "kind": "sustained_io",
+            "avg_bps": avg_bps,
+            "read_bps": read_bps,
+            "write_bps": write_bps,
+            "active_fraction": active_fraction,
+            "window_secs": window_secs,
+            "hosted_services": hosted_services,
+            "suggestion": suggestion.as_ref().map(suggestion_params_json),
+        }),
+        AlertParams::RepeatedRead {
+            read_bytes,
+            window_secs,
+            file_size,
+            ratio,
+            suggestion,
+        } => json!({
+            "kind": "repeated_read",
+            "read_bytes": read_bytes,
+            "window_secs": window_secs,
+            "file_size": file_size,
+            "ratio": ratio,
+            "suggestion": suggestion.as_ref().map(suggestion_params_json),
+        }),
+    }
+}
+
 fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Value {
     let names_visible = options.process_names;
     let file = a.file.as_deref().map(|f| {
@@ -845,6 +896,17 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
         "last_seen_ms": a.last_seen_ms,
         "duration_secs": duration_secs,
     });
+    // Additive (D56): the numbers behind the texts. Names (hosted services, the advice) only
+    // when the original texts are shown; otherwise the numbers-only form, the same rule as the
+    // bridge's `limit_alerts`.
+    if let (Some(p), Some(m)) = (&a.params, v.as_object_mut()) {
+        let shown = if text_is_safe {
+            p.clone()
+        } else {
+            p.numbers_only()
+        };
+        m.insert("params".into(), alert_params_json(&shown));
+    }
     // Additive (D49): present only when known; numbers and a fixed word, never a name.
     if let (Some(c), Some(m)) = (&a.cache_served, v.as_object_mut()) {
         m.insert(

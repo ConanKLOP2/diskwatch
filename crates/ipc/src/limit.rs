@@ -5,7 +5,7 @@ use crate::BridgeLimits;
 use diskwatch_core::aggregate::FileRow;
 use diskwatch_core::model::Counters;
 use diskwatch_core::report::{redact, DiskReport, PathDetail, Redaction, Report, Severity};
-use diskwatch_core::watch::Alert;
+use diskwatch_core::watch::{Alert, AlertParams};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -134,6 +134,9 @@ pub fn limit_alerts(alerts: &[Alert], limits: BridgeLimits) -> Vec<Alert> {
             last_seen_ms: a.last_seen_ms,
             // Numbers only: nothing in it names a process or a file.
             cache_served: a.cache_served,
+            // D56 rule: the same hiding as the text above. Names, the file size and the advice
+            // go; the numbers the redacted detail would not have shown stay as numbers only.
+            params: a.params.as_ref().map(AlertParams::numbers_only),
         });
     }
     out

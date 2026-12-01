@@ -7,6 +7,7 @@ use crate::*;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
 use diskwatch_core::report::{DiskReport, Severity};
+use diskwatch_core::watch::{AlertParams, SuggestionKind};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -96,6 +97,7 @@ fn alert(code: &'static str, process: &str, file: Option<&str>, disk: u32) -> Al
         first_seen_ms: 1_000,
         last_seen_ms: 1_000 + 12 * 60_000,
         cache_served: None,
+        params: None,
     }
 }
 
@@ -2045,4 +2047,198 @@ fn cache_flag_roundtrips_and_is_absent_when_unknown() {
     let mut bad = alerts_to_json(&list);
     bad[0]["cache"]["state"] = json!("maybe");
     assert!(alerts_from_json(&bad).is_err());
+}
+
+// ---- D56: structured alert params ---------------------------------------------------------
+
+fn sustained_params() -> AlertParams {
+    AlertParams::SustainedIo {
+        avg_bps: 5_242_880.0,
+        read_bps: 1_048_576.0,
+        write_bps: 4_194_304.0,
+        active_fraction: 0.75,
+        window_secs: 720.0,
+        hosted_services: Some("secretsvc, Dhcp".to_string()),
+        suggestion: Some(SuggestionKind::CheckProcess {
+            image: SECRET_PROC.to_string(),
+        }),
+    }
+}
+
+fn repeated_params() -> AlertParams {
+    AlertParams::RepeatedRead {
+        read_bytes: 60_000,
+        window_secs: 60.0,
+        file_size: Some(1000),
+        ratio: Some(60.0),
+        suggestion: Some(SuggestionKind::ProgramFileOther {
+            file_name: "secretfile.exe".to_string(),
+            reader: SECRET_PROC.to_string(),
+        }),
+    }
+}
+
+fn alerts_with_params() -> Vec<Alert> {
+    let mut a = sample_alerts();
+    a[0].params = Some(sustained_params());
+    a[1].params = Some(repeated_params());
+    a
+}
+
+#[test]
+fn alert_params_round_trip_every_suggestion_kind() {
+    let kinds = [
+        SuggestionKind::RestartService {
+            name: "camsvc".into(),
+        },
+        SuggestionKind::ProgramFileOther {
+            file_name: "x.exe".into(),
+            reader: "y.exe".into(),
+        },
+        SuggestionKind::KeepsReadingSameFile {
+            image: "a.exe".into(),
+        },
+        SuggestionKind::CheckProcess {
+            image: "a.exe".into(),
+        },
+    ];
+    for k in kinds {
+        let mut a = sample_alerts();
+        a.truncate(1);
+        a[0].params = Some(AlertParams::RepeatedRead {
+            read_bytes: u64::MAX,
+            window_secs: 1.5,
+            file_size: None,
+            ratio: None,
+            suggestion: Some(k),
+        });
+        let text = alerts_to_json(&a).to_string();
+        let back = alerts_from_json(&serde_json::from_str(&text).unwrap()).unwrap();
+        assert_eq!(back, a);
+    }
+    let a = alerts_with_params();
+    let back = alerts_from_json(&alerts_to_json(&a)).unwrap();
+    assert_eq!(back, a);
+}
+
+#[test]
+fn alert_without_params_omits_the_field_and_old_peers_parse() {
+    let v = alerts_to_json(&sample_alerts());
+    assert!(v[0].get("params").is_none());
+    // Absent and null both mean "unknown".
+    assert!(alerts_from_json(&v).unwrap()[0].params.is_none());
+    let mut with_null = v.clone();
+    with_null[0]["params"] = Value::Null;
+    assert!(alerts_from_json(&with_null).unwrap()[0].params.is_none());
+    // A reader that predates params still finds every old field.
+    let new = alerts_to_json(&alerts_with_params());
+    assert!(new[0]["params"].is_object());
+    assert_eq!(new[0]["key"], v[0]["key"]);
+}
+
+#[test]
+fn bad_alert_params_are_refused() {
+    let base = alerts_to_json(&alerts_with_params());
+    type Edit = (&'static str, fn(&mut Value));
+    let edits: Vec<Edit> = vec![
+        ("not an object", |v| v[0]["params"] = json!(5)),
+        ("unknown kind", |v| v[0]["params"]["kind"] = json!("x")),
+        ("negative rate", |v| v[0]["params"]["avg_bps"] = json!(-1.0)),
+        ("fraction over one", |v| {
+            v[0]["params"]["active_fraction"] = json!(1.5)
+        }),
+        ("string window", |v| {
+            v[0]["params"]["window_secs"] = json!("60")
+        }),
+        ("missing field", |v| {
+            v[0]["params"].as_object_mut().unwrap().remove("read_bps");
+        }),
+        ("unknown suggestion", |v| {
+            v[0]["params"]["suggestion"]["kind"] = json!("rm_rf")
+        }),
+        ("suggestion name not a string", |v| {
+            v[0]["params"]["suggestion"]["image"] = json!(3)
+        }),
+        ("negative ratio", |v| v[1]["params"]["ratio"] = json!(-2.0)),
+        ("float byte count", |v| {
+            v[1]["params"]["read_bytes"] = json!(1.5)
+        }),
+    ];
+    for (name, edit) in edits {
+        let mut v = base.clone();
+        edit(&mut v);
+        assert!(alerts_from_json(&v).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn non_finite_alert_params_do_not_break_the_wire() {
+    let mut a = alerts_with_params();
+    if let Some(AlertParams::SustainedIo { avg_bps, .. }) = a[0].params.as_mut() {
+        *avg_bps = f64::NAN;
+    }
+    if let Some(AlertParams::RepeatedRead { ratio, .. }) = a[1].params.as_mut() {
+        *ratio = Some(f64::INFINITY);
+    }
+    let back = alerts_from_json(&alerts_to_json(&a)).unwrap();
+    assert!(matches!(
+        back[0].params,
+        Some(AlertParams::SustainedIo { avg_bps, .. }) if avg_bps == 0.0
+    ));
+}
+
+#[test]
+fn limit_alerts_params_follow_the_same_hiding_as_the_texts() {
+    use diskwatch_core::report::PathDetail;
+    let list = alerts_with_params();
+    // Full paths and names: nothing is hidden, params pass untouched.
+    let open = limit_alerts(
+        &list,
+        BridgeLimits {
+            paths: PathDetail::Full,
+            process_names: true,
+        },
+    );
+    assert_eq!(open, list);
+    for (paths, names) in [
+        (PathDetail::Full, false),
+        (PathDetail::Extension, true),
+        (PathDetail::Extension, false),
+        (PathDetail::None, true),
+        (PathDetail::None, false),
+    ] {
+        let out = limit_alerts(
+            &list,
+            BridgeLimits {
+                paths,
+                process_names: names,
+            },
+        );
+        for (o, original) in out.iter().zip(&list) {
+            let want = original.params.as_ref().map(AlertParams::numbers_only);
+            assert_eq!(o.params, want, "{paths:?} names={names}");
+            // Where the advice text is dropped, the advice kind is dropped too.
+            assert!(o.suggestion.is_none());
+            assert!(o
+                .params
+                .as_ref()
+                .and_then(AlertParams::suggestion)
+                .is_none());
+        }
+        // The alert's own `label` keeps today's behaviour; only the params are judged here.
+        let wire: String = out
+            .iter()
+            .filter_map(|a| a.params.as_ref())
+            .map(|p| crate::wire::params_to_json(p).to_string())
+            .collect();
+        for secret in ["secretfile.exe", "secretsvc"] {
+            assert!(
+                !wire.contains(secret),
+                "{secret} leaked at {paths:?}/{names}"
+            );
+        }
+        // The numbers survive, the file size does not.
+        assert!(wire.contains("60000"));
+        assert!(!wire.contains("\"file_size\":1000"));
+    }
 }
