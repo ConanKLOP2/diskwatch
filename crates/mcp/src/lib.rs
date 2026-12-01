@@ -216,7 +216,7 @@ fn handle_batch(
             &Value::Null,
             SERVER_BUSY,
             &format!(
-                "batch response too large (limit is 64 KiB); {unanswered} request(s) not answered"
+                "batch response too large (limit is 64 KB); {unanswered} request(s) not answered"
             ),
         ));
     }
@@ -288,7 +288,7 @@ fn oversized_response() -> String {
     error_response(
         &Value::Null,
         INVALID_REQUEST,
-        "line too long (limit is 1 MiB)",
+        "line too long (limit is 1 MB)",
     )
 }
 

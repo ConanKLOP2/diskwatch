@@ -195,7 +195,7 @@ mod tests {
             label: Some("camsvc".into()),
             file: Some("C:\\Program Files\\X\\x.exe".into()),
             title: "svchost.exe keeps reading x.exe".into(),
-            detail: "Read 640 MiB in 5 minutes".into(),
+            detail: "Read 640 MB in 5 minutes".into(),
             suggestion: Some("Restart the service".into()),
             first_seen_ms: 0,
             last_seen_ms: 1000,
@@ -224,7 +224,7 @@ mod tests {
         let t = alert_text(&a, "12:00:00");
         assert!(
             t.contains(
-                "    Cache:   mostly served from the OS cache: the disk itself read only 100.0 MiB of 1.0 GiB in that time
+                "    Cache:   mostly served from the OS cache: the disk itself read only 100.0 MB of 1.0 GB in that time
 "
             ),
             "{t}"
@@ -277,7 +277,7 @@ mod tests {
             "[t] WARNING  svchost.exe keeps reading x.exe",
             "    Process: svchost.exe (camsvc), pid 1234, disk 2",
             "    File:    C:\\Program Files\\X\\x.exe",
-            "    Read 640 MiB in 5 minutes",
+            "    Read 640 MB in 5 minutes",
             "    Suggestion: Restart the service",
             "",
         ]
@@ -354,7 +354,7 @@ mod tests {
             },
         }];
         let t = file_table(&rows, 2, 20);
-        assert!(t.contains("1.0 KiB/s"), "{t}");
+        assert!(t.contains("1.0 KB/s"), "{t}");
         assert!(t.contains("C:\\a.bin"));
         assert!(t.contains("1.0"), "iops: {t}");
         assert!(

@@ -281,8 +281,8 @@ fn spike(
             "throughput_spike",
             format!("{}: {what} throughput spike", disk_name(d)),
             format!(
-                "The {what} rate averaged {:.1} MiB/s over the last {SPIKE_RECENT_SECS} seconds, \
-                 versus a median of {:.1} MiB/s over the {} seconds before (spike factor \
+                "The {what} rate averaged {:.1} MB/s over the last {SPIKE_RECENT_SECS} seconds, \
+                 versus a median of {:.1} MB/s over the {} seconds before (spike factor \
                  {}).",
                 mean / MIB,
                 med / MIB,
@@ -323,7 +323,7 @@ fn dominant(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
             "dominant_process",
             format!("{}: {} dominates the traffic", disk_name(d), top.process),
             format!(
-                "{} (pid {}) caused {share}% of the {:.1} MiB/s this disk moved over the last \
+                "{} (pid {}) caused {share}% of the {:.1} MB/s this disk moved over the last \
                  {window} seconds.",
                 top.process,
                 top.pid,
@@ -849,12 +849,12 @@ mod tests {
         let mut h = vec![(2.0 * MIB, 0.0); 30];
         h.extend(vec![(20.0 * MIB, 0.0); SPIKE_RECENT_SECS]);
         d.history = h;
-        // 20 MiB/s vs a 2 MiB/s median: a spike by default (>= 10 MiB/s, factor 4) ...
+        // 20 MB/s vs a 2 MB/s median: a spike by default (>= 10 MB/s, factor 4) ...
         assert_eq!(
             codes(&report(d.clone())),
             [("throughput_spike", Severity::Warning)]
         );
-        // ... not when the minimum is 50 MiB/s (the NVMe profile) ...
+        // ... not when the minimum is 50 MB/s (the NVMe profile) ...
         assert!(finding_codes(&Profile::Nvme.thresholds(), d.clone()).is_empty());
         // ... and a higher factor also silences it
         let strict = Thresholds {
@@ -955,7 +955,7 @@ mod tests {
     #[test]
     fn spike_factor_boundary() {
         let base = 5.0 * M;
-        // recent mean 20 MiB/s = exactly 4x
+        // recent mean 20 MB/s = exactly 4x
         assert_eq!(spikes(history(20, base, 4.0 * base)).len(), 1);
         // just below 4x
         assert!(spikes(history(20, base, 4.0 * base - 1.0)).is_empty());
@@ -965,7 +965,7 @@ mod tests {
 
     #[test]
     fn spike_minimum_rate_boundary() {
-        // 4x of a tiny baseline but under 10 MiB/s
+        // 4x of a tiny baseline but under 10 MB/s
         assert!(spikes(history(20, M, 10.0 * M - 1.0)).is_empty());
         assert_eq!(spikes(history(20, M, 10.0 * M)).len(), 1);
         assert_eq!(spikes(history(20, M, 10.0 * M + 1.0)).len(), 1);
@@ -992,7 +992,7 @@ mod tests {
         // a burst of only 4 recent seconds is averaged with an older idle second
         let mut h = vec![(0.0, 0.0); 21];
         h.extend(vec![(12.0 * M, 0.0); 4]);
-        assert!(spikes(h).is_empty(), "mean 9.6 MiB/s");
+        assert!(spikes(h).is_empty(), "mean 9.6 MB/s");
     }
 
     #[test]
@@ -1000,14 +1000,14 @@ mod tests {
         let mut d = disk(0);
         // earlier 20 values, median of (a, b) = mean of the two middle values
         let mut h: Vec<(f64, f64)> = vec![(0.0, 0.0); 10];
-        h.extend(vec![(10.0 * M, 0.0); 10]); // median = 5 MiB/s
+        h.extend(vec![(10.0 * M, 0.0); 10]); // median = 5 MB/s
         h.extend(vec![(19.0 * M, 30.0 * M); 5]);
         d.history = h;
         let f: Vec<_> = analyze(&report(d))
             .into_iter()
             .filter(|f| f.code == "throughput_spike")
             .collect();
-        // read 19 < 4 * 5 = 20 -> no; write 30 MiB/s vs idle -> yes
+        // read 19 < 4 * 5 = 20 -> no; write 30 MB/s vs idle -> yes
         assert_eq!(f.len(), 1);
         assert!(f[0].detail.contains("write"), "{}", f[0].detail);
         assert!(f[0].detail.contains("30.0"), "{}", f[0].detail);
@@ -1047,7 +1047,7 @@ mod tests {
     #[test]
     fn dominant_share_boundary() {
         let mib = 1024 * 1024;
-        // total 100 MiB over 10 s = 10 MiB/s; 80 of 100 is exactly 80%
+        // total 100 MB over 10 s = 10 MB/s; 80 of 100 is exactly 80%
         let f = dom(
             10,
             vec![prow(1, "a.exe", 80 * mib), prow(2, "b.exe", 20 * mib)],
@@ -1081,7 +1081,7 @@ mod tests {
     #[test]
     fn dominant_rate_boundary_and_skips() {
         let mib = 1024 * 1024;
-        // exactly 1 MiB/s over 10 s
+        // exactly 1 MB/s over 10 s
         assert_eq!(dom(10, vec![prow(1, "a.exe", 10 * mib)]).len(), 1);
         assert!(dom(10, vec![prow(1, "a.exe", 10 * mib - 1)]).is_empty());
         assert!(dom(10, vec![]).is_empty());
@@ -1318,7 +1318,7 @@ mod tests {
     fn negative_samples_count_as_zero() {
         let n = 20.0 * M;
         // Earlier half: 10 negative and 10 large samples. Floored to zero the median is
-        // n / 2 = 10 MiB/s, so a 30 MiB/s burst is below 4x and is no spike; left negative the
+        // n / 2 = 10 MB/s, so a 30 MB/s burst is below 4x and is no spike; left negative the
         // median would be far below zero and the burst would be flagged.
         let mut d = disk(0);
         let mut h = vec![(-100.0 * M, 0.0); 10];
@@ -1327,7 +1327,7 @@ mod tests {
         d.history = h;
         assert!(codes(&report(d)).is_empty(), "negative earlier samples");
         // Recent half: one hugely negative sample must not cancel the burst of the others,
-        // 4 x 20 MiB/s / 5 = 16 MiB/s against a 1 MiB/s median.
+        // 4 x 20 MB/s / 5 = 16 MB/s against a 1 MB/s median.
         let mut d = disk(0);
         let mut h = vec![(M, 0.0); 20];
         h.extend(vec![(-1000.0 * M, 0.0)]);
@@ -1828,7 +1828,7 @@ mod tests {
         let earlier: Vec<f64> = (1..=21).rev().map(|k| f64::from(k) * M).collect();
         let detail = spike_detail(&earlier, 100.0 * M);
         assert!(
-            detail.contains("median of 11.0 MiB/s over the 21 seconds"),
+            detail.contains("median of 11.0 MB/s over the 21 seconds"),
             "{detail}"
         );
     }
@@ -1838,7 +1838,7 @@ mod tests {
         let earlier: Vec<f64> = (1..=22).rev().map(|k| f64::from(k) * M).collect();
         let detail = spike_detail(&earlier, 100.0 * M);
         assert!(
-            detail.contains("median of 11.5 MiB/s over the 22 seconds"),
+            detail.contains("median of 11.5 MB/s over the 22 seconds"),
             "{detail}"
         );
     }
@@ -1847,14 +1847,14 @@ mod tests {
     fn spike_negative_zero_samples_count_as_plain_zero() {
         let earlier = vec![-0.0_f64; 20];
         let detail = spike_detail(&earlier, 100.0 * M);
-        assert!(detail.contains("median of 0.0 MiB/s"), "{detail}");
+        assert!(detail.contains("median of 0.0 MB/s"), "{detail}");
         assert!(!detail.contains("-0.0"), "{detail}");
     }
 
     #[test]
     fn dominant_share_is_the_integer_percentage_of_the_top_process() {
         let mut d = disk(0);
-        // 17 MiB over a 10 s window = 1.7 MiB/s, top process 15 of 17 MiB = 88%.
+        // 17 MB over a 10 s window = 1.7 MB/s, top process 15 of 17 MB = 88%.
         d.top_processes = vec![
             prow(1, "big.exe", 15 * M as u64),
             prow(2, "small.exe", 2 * M as u64),

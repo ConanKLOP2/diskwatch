@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Size cap of the live file in bytes (one rotated generation is kept: about 1 MiB in total).
+/// Size cap of the live file in bytes (one rotated generation is kept: about 1 MB in total).
 pub const MAX_BYTES: u64 = 512 * 1024;
 /// Longest message stored, in characters.
 pub const MAX_MESSAGE_CHARS: usize = 1000;
@@ -62,7 +62,7 @@ impl ErrorLog {
         }
     }
 
-    /// Override the size cap (at least 1 KiB).
+    /// Override the size cap (at least 1 KB).
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = max_bytes.max(1024);
         self

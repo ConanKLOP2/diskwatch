@@ -43,12 +43,12 @@ const PROCESS_CACHE_CAP: usize = 8192;
 const PROCESS_NAME_TTL_MS: u64 = 30_000;
 /// A fallback name (`pid N`, process not openable yet or gone) is retried after this.
 const PROCESS_FALLBACK_TTL_MS: u64 = 2_000;
-/// ETW buffer size in KiB. ferrisetw's default (32 KiB, system-chosen buffer counts) dropped
+/// ETW buffer size in KB. ferrisetw's default (32 KB, system-chosen buffer counts) dropped
 /// tens of thousands of events per minute under a busy disk (a test run, a build).
 const BUFFER_KIB: u32 = 256;
-/// Buffers kept allocated from the start (4 MiB of non-paged pool).
+/// Buffers kept allocated from the start (4 MB of non-paged pool).
 const MIN_BUFFERS: u32 = 16;
-/// Upper bound the kernel may grow to under load (32 MiB); it shrinks back when idle.
+/// Upper bound the kernel may grow to under load (32 MB); it shrinks back when idle.
 const MAX_BUFFERS: u32 = 128;
 
 /// Session properties: larger buffers than the ferrisetw default, same logging mode and flush.
@@ -561,7 +561,7 @@ mod tests {
         let d = TraceProperties::default();
         assert_eq!((p.buffer_size, p.min_buffer, p.max_buffer), (256, 16, 128));
         assert!(p.buffer_size > d.buffer_size);
-        // At most 32 MiB of non-paged pool, and the kernel accepts min <= max.
+        // At most 32 MB of non-paged pool, and the kernel accepts min <= max.
         assert!(p.min_buffer <= p.max_buffer);
         assert!(u64::from(p.buffer_size) * u64::from(p.max_buffer) <= 32 * 1024);
         // Real-time mode and the flush interval are unchanged.

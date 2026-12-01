@@ -21,7 +21,7 @@
 //!   "busy" to further clients. The name never lapses while the server runs.
 //!   (`GetNamedPipeInfo` does not report the remote-clients flag, so that flag is covered by a
 //!   test of the mode constant only; the SDDL is read back from the live pipe in tests.)
-//! - Request lines are capped at 64 KiB, response lines at `MAX_LINE_BYTES` (rows are dropped
+//! - Request lines are capped at 64 KB, response lines at `MAX_LINE_BYTES` (rows are dropped
 //!   and `"truncated": true` set inside `data` rather than sending broken JSON). Every pipe wait
 //!   has a deadline (idle 30 s per request) and is cancelled with `CancelIoEx`, so a silent
 //!   client cannot hold a thread. The client has a 10 s deadline per exchange.

@@ -51,7 +51,7 @@ impl Profile {
         }
     }
 
-    /// Watchdog thresholds: only the sustained-rate levels differ (a build writing 15 MiB/s to
+    /// Watchdog thresholds: only the sustained-rate levels differ (a build writing 15 MB/s to
     /// an NVMe drive is not an incident); the repeated-read rule keeps its meaning.
     pub fn watch_config(self) -> WatchConfig {
         match self {

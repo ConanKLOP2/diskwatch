@@ -283,7 +283,7 @@ mod tests {
             label: None,
             file: Some(r"C:\Users\bob\Secret Plans.docx".to_string()),
             title: r"p.exe keeps re-reading C:\Users\bob\Secret Plans.docx".to_string(),
-            detail: r"read C:\Users\bob\Secret Plans.docx 256.0 MiB in the last minute".to_string(),
+            detail: r"read C:\Users\bob\Secret Plans.docx 256.0 MB in the last minute".to_string(),
             suggestion: Some(r"exclude C:\Users\bob in your scanner".to_string()),
             first_seen_ms: 0,
             last_seen_ms: 60_000,

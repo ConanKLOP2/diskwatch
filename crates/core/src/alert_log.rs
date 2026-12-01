@@ -29,7 +29,7 @@ impl AlertLog {
         }
     }
 
-    /// Override the size cap (at least 1 KiB).
+    /// Override the size cap (at least 1 KB).
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = max_bytes.max(1024);
         self
@@ -231,7 +231,7 @@ mod tests {
             label: Some("camsvc".into()),
             file: file.map(String::from),
             title: "a.exe keeps re-reading secret.docx".into(),
-            detail: "a.exe read C:\\Users\\me\\secret.docx 300 MiB".into(),
+            detail: "a.exe read C:\\Users\\me\\secret.docx 300 MB".into(),
             suggestion: None,
             first_seen_ms: 1_700_000_000_000,
             last_seen_ms: 1_700_000_000_000,

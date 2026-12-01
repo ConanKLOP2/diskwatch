@@ -10,12 +10,12 @@ somewhere, and the user decides how much.**
   memory-only session: no `.etl` file is written. Each collector has its own session name
   (`diskwatch-kernel-file-<pid>-<n>`); a session is stopped on exit, and at start only sessions of
   **dead** owners are cleaned (D32).
-- Everything is kept in memory. Nothing is written to disk unless the user asks (`--output`), with ONE default-on exception (D34): the alert log `%LOCALAPPDATA%\diskwatch\alerts.jsonl` (new watchdog alerts only, no file names unless `--log-paths`, capped at about 2 MiB), and the error log `errors.jsonl` in the same folder (D35: panics and collector failures, capped at about 1 MiB). Turn them off with `diskwatch watch --no-log` / `--no-error-log` or the GUI checkbox / `--no-error-log`; delete the files any time.
+- Everything is kept in memory. Nothing is written to disk unless the user asks (`--output`), with ONE default-on exception (D34): the alert log `%LOCALAPPDATA%\diskwatch\alerts.jsonl` (new watchdog alerts only, no file names unless `--log-paths`, capped at about 2 MB), and the error log `errors.jsonl` in the same folder (D35: panics and collector failures, capped at about 1 MB). Turn them off with `diskwatch watch --no-log` / `--no-error-log` or the GUI checkbox / `--no-error-log`; delete the files any time.
 
 ## What can leave the process
 | Channel | Default | Who decides | What is enforced |
 |---|---|---|---|
-| `diskwatch mcp` (stdio) | on when an agent starts it | the agent's operator | file names hidden by default (drive + extension only); `--allow-full-paths`, `--hide-process-names`; 1 MiB input / 64 KiB output caps; local only, no sockets |
+| `diskwatch mcp` (stdio) | on when an agent starts it | the agent's operator | file names hidden by default (drive + extension only); `--allow-full-paths`, `--hide-process-names`; 1 MB input / 64 KB output caps; local only, no sockets |
 | MCP bridge (named pipe) | **off at every start**, never remembered | the user, in the elevated app | the user's ceiling (paths None/Extension/Full, process names) is applied by the **server** on every response with `redact` / `limit_alerts`; DACL: current user (+ Administrators for the elevated server's own instances); remote clients rejected; first-instance flag; ≤ 4 instances; 30 s idle timeout; size caps |
 | AI analysis (Anthropic API) | **off**, per use | the user (consent checkbox + key) | redacted report only (no file names by default), exact preview before sending, https only, 30 s minimum between requests, auto mode off and never faster than 5 min, key in memory only and scrubbed from every error |
 | Alerts | on (can be switched off) | the user | text only; diskwatch never runs a command; a `Restart-Service <name>` suggestion is only built from a validated service name |
