@@ -20,6 +20,13 @@ pub const CLEAR_SECS: u32 = 60;
 pub const CLEAR_FRACTION: f64 = 0.7;
 /// `repeated_read` becomes Critical at this multiple of `repeat_read_bytes`.
 pub const CRITICAL_READ_MULTIPLE: u64 = 4;
+/// A file series over `repeat_read_bytes` whose size is unknown waits this many evaluated ticks
+/// (seconds) for the caller to resolve the size (the GUI does it asynchronously) before it is
+/// judged without one. During the wait it neither raises nor clears anything.
+pub const SIZE_GRACE_SECS: u32 = 3;
+/// When the size stays unknown after the grace period (file deleted, access denied), only a read
+/// of at least this multiple of `repeat_read_bytes` raises `repeated_read`.
+pub const UNKNOWN_SIZE_MULTIPLE: u64 = CRITICAL_READ_MULTIPLE;
 /// `observe` catches up at most this many missed seconds.
 pub const MAX_CATCHUP_SECS: u64 = 60;
 /// Rows read from the aggregator per disk and second.
@@ -58,7 +65,8 @@ pub struct WatchConfig {
     /// repeated-read candidate (default 256 MiB).
     pub repeat_read_bytes: u64,
     /// When the file size is known, flag a repeated read once the bytes read are at least this
-    /// many times the file size (default 10.0). Without a size, `repeat_read_bytes` alone decides.
+    /// many times the file size (default 10.0). Without a size (after `SIZE_GRACE_SECS`), the
+    /// read must reach `UNKNOWN_SIZE_MULTIPLE` times `repeat_read_bytes`.
     pub repeat_read_ratio: f64,
     /// An alert that was dismissed stays quiet for this many seconds (default 3600).
     pub snooze_secs: u64,
@@ -183,6 +191,9 @@ pub struct Watchdog {
     now_ms: u64,
     procs: HashMap<SeriesKey, Series>,
     files: HashMap<SeriesKey, Series>,
+    /// Consecutive evaluated ticks a file series was over `repeat_read_bytes` while its size
+    /// was still unknown (see `SIZE_GRACE_SECS`). Absent means 0.
+    unknown_ticks: HashMap<SeriesKey, u32>,
     alerts: HashMap<AlertId, AlertState>,
     pending: BTreeSet<String>,
     snoozed: HashMap<String, u64>,
@@ -198,6 +209,7 @@ impl Watchdog {
             now_ms: 0,
             procs: HashMap::new(),
             files: HashMap::new(),
+            unknown_ticks: HashMap::new(),
             alerts: HashMap::new(),
             pending: BTreeSet::new(),
             snoozed: HashMap::new(),
@@ -382,11 +394,17 @@ impl Watchdog {
             ));
         }
         for (key, s) in &self.files {
-            verdicts.push((
-                AlertId::Repeated(key.clone()),
-                repeated_verdict(&self.cfg, s, denom, now, file_size),
-            ));
+            let mut n = self.unknown_ticks.get(key).copied().unwrap_or(0);
+            let v = repeated_verdict(&self.cfg, s, denom, now, file_size, &mut n);
+            if n == 0 {
+                self.unknown_ticks.remove(key);
+            } else {
+                self.unknown_ticks.insert(key.clone(), n);
+            }
+            verdicts.push((AlertId::Repeated(key.clone()), v));
         }
+        let files = &self.files;
+        self.unknown_ticks.retain(|k, _| files.contains_key(k));
         let seen: HashSet<AlertId> = verdicts.iter().map(|(id, _)| id.clone()).collect();
         for id in self.alerts.keys() {
             if !seen.contains(id) {
@@ -723,16 +741,43 @@ fn repeated_verdict(
     denom: f64,
     now: u64,
     file_size: &dyn Fn(&str) -> Option<u64>,
+    unknown_ticks: &mut u32,
 ) -> Verdict {
     let read = u64::try_from(s.read).unwrap_or(u64::MAX);
     let below = (s.read as f64) < CLEAR_FRACTION * cfg.repeat_read_bytes as f64;
     let (Some(path), true) = (s.path.as_deref(), read >= cfg.repeat_read_bytes) else {
+        *unknown_ticks = 0;
         return if below { Verdict::Below } else { Verdict::Zone };
     };
     let size = file_size(path).filter(|sz| *sz > 0);
-    let ratio_ok = size.is_none_or(|sz| read as f64 >= cfg.repeat_read_ratio * sz as f64);
-    if !ratio_ok {
-        return Verdict::Zone;
+    match size {
+        Some(sz) => {
+            *unknown_ticks = 0;
+            // Known size: the read must be at least `ratio` times the file. Below that it is a
+            // normal read of a big file, so an existing alert may clear (after `CLEAR_SECS`).
+            // The band between `CLEAR_FRACTION * limit` and `limit` is the hysteresis zone: it
+            // keeps an alert alive and resets the clear counter, so a series hovering at the
+            // boundary does not flap.
+            let limit = cfg.repeat_read_ratio * sz as f64;
+            if (read as f64) < limit {
+                return if (read as f64) < CLEAR_FRACTION * limit {
+                    Verdict::Below
+                } else {
+                    Verdict::Zone
+                };
+            }
+        }
+        None => {
+            *unknown_ticks = unknown_ticks.saturating_add(1);
+            // The size is usually resolved by a worker a moment later: wait before judging.
+            if *unknown_ticks < SIZE_GRACE_SECS {
+                return Verdict::Zone;
+            }
+            // Unknown for good (deleted, access denied): only a clearly huge read is reported.
+            if read < cfg.repeat_read_bytes.saturating_mul(UNKNOWN_SIZE_MULTIPLE) {
+                return Verdict::Zone;
+            }
+        }
     }
     let severity = if read >= cfg.repeat_read_bytes.saturating_mul(CRITICAL_READ_MULTIPLE) {
         Severity::Critical
@@ -849,7 +894,9 @@ mod tests {
                 wd: Watchdog::new(cfg),
                 sec: START_SEC,
                 labels: Labels(Vec::new()),
-                size: None,
+                // A small file by default (every read is many times its size); tests about an
+                // unknown size set `None` explicitly.
+                size: Some(1000),
             }
         }
 
@@ -959,9 +1006,16 @@ mod tests {
     }
 
     fn repeated(per_sec: u64, size: Option<u64>) -> Option<Alert> {
-        let mut r = Rig::new(small_read_cfg());
+        // 60 s window; the extra ticks let a series with an unknown size pass the grace period.
+        let mut r = Rig::new(WatchConfig {
+            window_secs: 60,
+            ..small_read_cfg()
+        });
         r.size = size;
-        r.run(60, &[rd(10, "a.exe", "C:\\x\\f.dat", per_sec)]);
+        r.run(
+            60 + u64::from(SIZE_GRACE_SECS) - 1,
+            &[rd(10, "a.exe", "C:\\x\\f.dat", per_sec)],
+        );
         r.wd.alerts()
             .into_iter()
             .find(|a| a.code == "repeated_read")
@@ -969,9 +1023,15 @@ mod tests {
 
     #[test]
     fn repeated_read_threshold_and_severity() {
-        assert!(repeated(999, None).is_none());
-        assert_eq!(repeated(1000, None).unwrap().severity, Severity::Warning);
-        assert_eq!(repeated(3999, None).unwrap().severity, Severity::Warning);
+        // Known (small) file: the byte threshold and the Critical multiple decide.
+        let small = Some(1000);
+        assert!(repeated(999, small).is_none());
+        assert_eq!(repeated(1000, small).unwrap().severity, Severity::Warning);
+        assert_eq!(repeated(3999, small).unwrap().severity, Severity::Warning);
+        assert_eq!(repeated(4000, small).unwrap().severity, Severity::Critical);
+        // Unknown size: the old test expected an alert from 1x, which was the bug (it raised
+        // false alarms before the size was resolved). Now only from 4x.
+        assert!(repeated(3999, None).is_none());
         assert_eq!(repeated(4000, None).unwrap().severity, Severity::Critical);
     }
 
@@ -980,8 +1040,10 @@ mod tests {
         // 60_000 bytes read; ratio 10 => alert only when the file is at most 6_000 bytes.
         assert!(repeated(1000, Some(6001)).is_none());
         assert!(repeated(1000, Some(6000)).is_some());
-        // A zero size counts as unknown.
-        assert!(repeated(1000, Some(0)).is_some());
+        // A zero size counts as unknown: 1x the threshold is not enough (old behaviour was the
+        // bug), 4x is.
+        assert!(repeated(1000, Some(0)).is_none());
+        assert!(repeated(4000, Some(0)).is_some());
     }
 
     #[test]
@@ -1994,14 +2056,102 @@ mod tests {
 
     #[test]
     fn repeated_read_zero_size_is_unknown_in_the_detail_too() {
-        let a = repeated(1000, Some(0)).unwrap();
+        let a = repeated(4000, Some(0)).unwrap();
         assert_eq!(
             a.detail,
-            r"a.exe (pid 10) read C:\x\f.dat 58.6 KiB in the last minute."
+            r"a.exe (pid 10) read C:\x\f.dat 234.4 KiB in the last minute."
         );
         let a = repeated(1000, Some(1000)).unwrap();
         assert!(a
             .detail
             .ends_with(" (about 60 times the file size of 1000 B)."));
+    }
+
+    const FILE: &str = r"C:\x\f.dat";
+
+    /// Tick `ticks` seconds reading `per_sec` bytes of `FILE`, the size answering `size`.
+    fn size_run(r: &mut Rig, ticks: u64, per_sec: u64, size: Option<u64>) -> Vec<Alert> {
+        for _ in 0..ticks {
+            r.size = size;
+            r.tick(&[rd(10, "a.exe", FILE, per_sec)]);
+        }
+        r.wd.alerts()
+            .into_iter()
+            .filter(|a| a.code == "repeated_read")
+            .collect()
+    }
+
+    #[test]
+    fn size_unknown_for_the_first_ticks_then_low_ratio_never_alerts() {
+        // 60_000 B read of an 85_714 B file (0.7x). The series crosses the byte threshold at
+        // the first evaluated tick; the size is unknown for the grace period, then known.
+        let mut r = Rig::new(small_read_cfg());
+        r.run(59, &[rd(10, "a.exe", FILE, 1000)]);
+        r.size = None;
+        for _ in 0..SIZE_GRACE_SECS - 1 {
+            r.tick(&[rd(10, "a.exe", FILE, 1000)]);
+            assert!(r.wd.alerts().is_empty(), "no alert during the grace");
+        }
+        for _ in 0..200 {
+            r.size = Some(85_714);
+            r.tick(&[rd(10, "a.exe", FILE, 1000)]);
+            assert!(r.wd.alerts().is_empty());
+            assert!(r.wd.take_new().is_empty());
+        }
+    }
+
+    #[test]
+    fn size_unknown_forever_needs_four_times_the_threshold() {
+        let cfg = WatchConfig {
+            window_secs: 60,
+            ..WatchConfig::default()
+        };
+        // 300 MiB over the window is 1.2x the 256 MiB threshold: not enough without a size.
+        let mut r = Rig::new(cfg.clone());
+        assert!(size_run(&mut r, 90, 5 * MIB, None).is_empty());
+        // 1 GiB (4x the threshold) does alert.
+        let mut r = Rig::new(cfg);
+        let a = size_run(&mut r, 90, 18 * MIB, None);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].severity, Severity::Critical);
+    }
+
+    #[test]
+    fn size_known_and_far_over_the_ratio_alerts() {
+        let mut r = Rig::new(small_read_cfg());
+        let a = size_run(&mut r, 60, 1000, Some(361));
+        assert_eq!(a.len(), 1);
+        assert!(a[0].detail.contains("(about 166 times the file size"));
+    }
+
+    #[test]
+    fn alert_clears_after_clear_secs_once_the_size_shows_a_low_ratio() {
+        let mut r = Rig::new(small_read_cfg());
+        assert_eq!(size_run(&mut r, 60, 1000, Some(1000)).len(), 1);
+        // The size is really 100_000 B: 60_000 B read is far below 70 % of the 1_000_000 B
+        // limit, so the alert clears after CLEAR_SECS (it was Zone before, and never cleared).
+        let n = u64::from(CLEAR_SECS);
+        assert_eq!(size_run(&mut r, n - 1, 1000, Some(100_000)).len(), 1);
+        assert!(size_run(&mut r, 1, 1000, Some(100_000)).is_empty());
+        r.wd.take_new();
+        assert!(r.wd.alerts().is_empty());
+    }
+
+    #[test]
+    fn ratio_boundary_band_keeps_the_alert_without_flapping() {
+        // Size 7_000: limit 70_000, 70 % of it is 49_000. 60_000 B read is in the band.
+        let mut r = Rig::new(small_read_cfg());
+        assert_eq!(size_run(&mut r, 60, 1000, Some(1000)).len(), 1);
+        assert_eq!(size_run(&mut r, 300, 1000, Some(7000)).len(), 1);
+    }
+
+    #[test]
+    fn unknown_tick_counters_go_away_with_the_series() {
+        let mut r = Rig::new(repeated_cfg60());
+        size_run(&mut r, 61, 1000, None);
+        assert!(!r.wd.unknown_ticks.is_empty());
+        r.size = None;
+        r.run(70, &[]);
+        assert!(r.wd.unknown_ticks.is_empty());
     }
 }
