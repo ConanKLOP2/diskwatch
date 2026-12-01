@@ -468,7 +468,17 @@ fn the_demo_watchdog_raises_alerts_and_the_banner_shows_them() {
 #[test]
 fn dismiss_shows_the_undo_strip_and_undo_restores_the_alert() {
     let mut h = alerted(Lang::En, BIG, Preset::Tabs);
-    let before = h.state().snap.alerts.len();
+    // Compare by alert key, not by count: the demo watchdog keeps running on the real clock, so on
+    // a slow machine another alert can appear between two steps and a count would be flaky.
+    let keys = |h: &H| -> std::collections::HashSet<String> {
+        h.state()
+            .snap
+            .alerts
+            .iter()
+            .map(|a| a.key.clone())
+            .collect()
+    };
+    let before = keys(&h);
     assert!(h.state().undo.is_none());
     assert_eq!(count_label(&h, "Undo"), 0);
 
@@ -476,14 +486,17 @@ fn dismiss_shows_the_undo_strip_and_undo_restores_the_alert() {
     assert!(h.state().undo.is_some(), "the strip appears");
     assert_eq!(count_label(&h, "Undo"), 1);
     assert!(
-        h.state().snap.alerts.len() < before,
-        "the alert is hidden for now"
+        before.iter().any(|k| !keys(&h).contains(k)),
+        "an alert is hidden for now"
     );
 
     click_exact(&mut h, "Undo");
     assert!(h.state().undo.is_none(), "the strip is gone");
     assert_eq!(count_label(&h, "Undo"), 0);
-    assert_eq!(h.state().snap.alerts.len(), before, "the alert is back");
+    assert!(
+        before.is_subset(&keys(&h)),
+        "the hidden alert is back (new alerts may have appeared)"
+    );
 }
 
 #[test]
