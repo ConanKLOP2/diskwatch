@@ -30,8 +30,11 @@ pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
     let arg = explorer_select_arg(path).ok_or_else(|| "not a path on a local drive".to_string())?;
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let exe = std::path::Path::new(&root).join("explorer.exe");
+    use std::os::windows::process::CommandExt;
     std::process::Command::new(exe)
-        .arg(arg)
+        // raw: the quotes in `/select,"path"` are exactly the ones explorer.exe wants; the path
+        // cannot hold a quote, so it cannot end the quoting early
+        .raw_arg(arg)
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())

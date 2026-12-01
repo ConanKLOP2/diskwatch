@@ -110,13 +110,12 @@ pub fn explorer_select_arg(path: &str) -> Option<String> {
         return None;
     }
     // no parent-directory tricks, no empty components (`C:\a\\b`), no trailing separator
-    if path[3..]
-        .split('\\')
-        .any(|part| part.is_empty() || part == ".." || part == ".")
-    {
+    if path[3..].split('\\').any(|part| {
+        part.is_empty() || part == ".." || part == "." || part.ends_with('.') || part.ends_with(' ')
+    }) {
         return None;
     }
-    Some(format!("/select,{path}"))
+    Some(format!("/select,\"{path}\""))
 }
 
 /// The file name of a path (what "Copy name" copies from a file row).
@@ -457,7 +456,7 @@ mod tests {
     fn explorer_gets_only_absolute_local_drive_paths() {
         assert_eq!(
             explorer_select_arg("C:\\Windows\\System32\\a.dll").as_deref(),
-            Some("/select,C:\\Windows\\System32\\a.dll")
+            Some("/select,\"C:\\Windows\\System32\\a.dll\"")
         );
         assert!(explorer_select_arg("d:\\a b\\c, d.txt").is_some());
         for bad in [
@@ -483,6 +482,9 @@ mod tests {
             "C:\\a\\..\\b",
             "C:\\a\\\\b",
             "C:\\a\\",
+            "C:\\a.",
+            "C:\\a \\b.txt",
+            "C:\\a\\b.",
             "1:\\a",
             "C:\\a /e,/root",
         ] {

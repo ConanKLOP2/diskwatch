@@ -234,7 +234,7 @@ mod tests {
                 ("cache", p.cache),
             ] {
                 assert!(
-                    contrast(c, panel) >= 3.5,
+                    contrast(c, panel) >= 4.5,
                     "dark={dark} {name}: {}",
                     contrast(c, panel)
                 );
@@ -251,11 +251,11 @@ mod tests {
                 assert!(contrast(c, p.graph_bg) >= 3.0, "dark={dark} graph {name}");
             }
             assert!(
-                contrast(p.caption, p.sheet_bg) >= 3.5,
+                contrast(p.caption, p.sheet_bg) >= 4.5,
                 "dark={dark} caption"
             );
             assert!(
-                contrast(p.footnote, p.sheet_bg) >= 3.5,
+                contrast(p.footnote, p.sheet_bg) >= 4.5,
                 "dark={dark} footnote"
             );
             // the secondary text of the alert cards: on the panel and on a card
