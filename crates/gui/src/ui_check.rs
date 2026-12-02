@@ -4843,6 +4843,13 @@ fn the_export_path_box_takes_typed_text_and_stays_inside_the_card() {
         "{rect:?} sticks out of the sheet"
     );
     assert!(rect.width() > 100.0, "{rect:?}");
+    // it stops short of the card's right edge (a gap, not touching and not crossing it)
+    let row = rect_of(&h.get_by_label(t(Lang::En, Text::ExportPathsLabel))).expect("the row");
+    let gap = row.right() - rect.right();
+    assert!(
+        (4.0..12.0).contains(&gap),
+        "the box ends {gap} before the card edge: {rect:?} in {row:?}"
+    );
     // typing reaches the state, and a message about an earlier attempt goes away
     h.state_mut().export.last = Some(crate::export_ui::Outcome::Failed("old".into()));
     let typed = export_path_in(&dir, "typed.csv");
