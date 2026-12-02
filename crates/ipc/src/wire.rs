@@ -5,6 +5,7 @@
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::{CacheClass, CacheEvidence};
 use diskwatch_core::model::Counters;
+use diskwatch_core::reconcile::{DiskGap, Gap, PhysicalSource};
 use diskwatch_core::report::{
     DiskReport, Finding, FindingParams, Report, Severity, SlowKind, SpikeKind, VolumeReport,
 };
@@ -82,6 +83,19 @@ fn volume_to_json(v: &VolumeReport) -> Value {
     Value::Object(m)
 }
 
+/// The raw numbers of a reconciliation (D67). The derived gap and percentage are not sent: the
+/// reader recomputes them, so a peer cannot make them disagree with the bytes.
+fn gap_to_json(g: &DiskGap) -> Value {
+    let dir = |x: &Gap| serde_json::json!({"file_bytes": x.file_bytes, "physical_bytes": x.physical_bytes});
+    serde_json::json!({
+        "window_secs": g.window_secs,
+        "source": g.source.as_str(),
+        "read": dir(&g.read),
+        "write": dir(&g.write),
+        "no_file_bytes": g.no_file_bytes,
+    })
+}
+
 fn disk_to_json(d: &DiskReport) -> Value {
     let mut m = Map::new();
     m.insert("disk".into(), Value::from(d.disk));
@@ -114,6 +128,10 @@ fn disk_to_json(d: &DiskReport) -> Value {
         "volumes".into(),
         Value::Array(d.volumes.iter().map(volume_to_json).collect()),
     );
+    // Additive (D67): absent when unknown, so older readers see the same JSON.
+    if let Some(g) = &d.reconcile {
+        m.insert("reconcile".into(), gap_to_json(g));
+    }
     Value::Object(m)
 }
 
@@ -435,10 +453,40 @@ fn volumes_from(o: &Obj) -> Result<Vec<VolumeReport>, String> {
     Ok(volumes)
 }
 
+fn gap_dir_from(o: &Obj, name: &str) -> Result<Gap, String> {
+    let d = obj(field(o, name)?, name)?;
+    Ok(Gap::new(
+        get_u64(d, "file_bytes")?,
+        get_u64(d, "physical_bytes")?,
+    ))
+}
+
+/// The optional reconciliation of a disk. Only the raw numbers are read; the gap is recomputed.
+fn reconcile_from(o: &Obj) -> Result<Option<DiskGap>, String> {
+    let g = match o.get("reconcile") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => obj(v, "reconcile")?,
+    };
+    let source = PhysicalSource::parse(get_str(g, "source")?)
+        .ok_or_else(|| "field source must be diskio or pdh".to_string())?;
+    let no_file_bytes = get_opt_u64(g, "no_file_bytes")?;
+    if source == PhysicalSource::Pdh && no_file_bytes.is_some() {
+        return Err("field no_file_bytes needs source diskio".to_string());
+    }
+    Ok(Some(DiskGap {
+        window_secs: get_u64(g, "window_secs")?,
+        source,
+        read: gap_dir_from(g, "read")?,
+        write: gap_dir_from(g, "write")?,
+        no_file_bytes,
+    }))
+}
+
 fn disk_from(v: &Value) -> Result<DiskReport, String> {
     let o = obj(v, "disk")?;
     Ok(DiskReport {
         volumes: volumes_from(o)?,
+        reconcile: reconcile_from(o)?,
         disk: get_u32(o, "disk")?,
         label: get_str(o, "label")?.to_string(),
         read_bps: get_f64(o, "read_bps")?,

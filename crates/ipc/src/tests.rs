@@ -43,6 +43,7 @@ fn frow(path: &str, pid: u32, name: &str, bytes: u64) -> FileRow {
 
 fn disk(n: u32) -> DiskReport {
     DiskReport {
+        reconcile: None,
         volumes: Vec::new(),
         disk: n,
         label: "C: D:".into(),
@@ -2444,6 +2445,7 @@ fn non_finite_finding_params_become_null_and_read_back_as_zero() {
 fn analysed_findings_survive_the_wire_at_every_privacy_level() {
     use diskwatch_core::report::{analyze_redacted, PathDetail, Redaction};
     let d = DiskReport {
+        reconcile: None,
         volumes: Vec::new(),
         disk: 0,
         label: "C:".into(),
@@ -2781,4 +2783,141 @@ fn shrink_halves_volume_files_then_volume_processes_before_the_disk_tables() {
     assert_eq!(r.disks[0].top_files.len(), 9);
     assert!(shrink(&mut r));
     assert_eq!(r.disks[0].top_files.len(), 4);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reconcile (D67)
+// ---------------------------------------------------------------------------------------------
+
+fn gap_report(source: diskwatch_core::reconcile::PhysicalSource, no_file: Option<u64>) -> Report {
+    use diskwatch_core::reconcile::{DiskGap, Gap};
+    let mut d = disk(0);
+    d.reconcile = Some(DiskGap {
+        window_secs: 30,
+        source,
+        read: Gap::new(1000, 250),
+        write: Gap::new(10, 500),
+        no_file_bytes: no_file,
+    });
+    Report {
+        disks: vec![d],
+        ..Report::default()
+    }
+}
+
+#[test]
+fn reconcile_round_trips_and_is_absent_when_unknown() {
+    use diskwatch_core::reconcile::PhysicalSource;
+    for (source, no_file) in [
+        (PhysicalSource::Pdh, None),
+        (PhysicalSource::DiskIo, Some(77)),
+        (PhysicalSource::DiskIo, None),
+    ] {
+        let r = gap_report(source, no_file);
+        assert_eq!(roundtrip(&r), r);
+    }
+    // an unknown reconcile adds no key at all, so older readers see the same JSON
+    let plain = Report {
+        disks: vec![disk(0)],
+        ..Report::default()
+    };
+    assert!(report_to_json(&plain)["disks"][0]
+        .get("reconcile")
+        .is_none());
+    assert_eq!(roundtrip(&plain).disks[0].reconcile, None);
+    // a peer that predates the field, or sends null, has none
+    let mut v = report_to_json(&gap_report(PhysicalSource::Pdh, None));
+    v["disks"][0]["reconcile"] = Value::Null;
+    assert_eq!(report_from_json(&v).unwrap().disks[0].reconcile, None);
+}
+
+#[test]
+fn reconcile_sends_raw_numbers_only_and_recomputes_the_gap() {
+    use diskwatch_core::reconcile::PhysicalSource;
+    let v = report_to_json(&gap_report(PhysicalSource::Pdh, None));
+    let g = &v["disks"][0]["reconcile"];
+    assert_eq!(g["source"], "pdh");
+    assert_eq!(g["window_secs"], 30);
+    assert_eq!(
+        g["read"],
+        json!({"file_bytes": 1000, "physical_bytes": 250})
+    );
+    assert_eq!(g["write"], json!({"file_bytes": 10, "physical_bytes": 500}));
+    assert!(g["no_file_bytes"].is_null());
+    // extra (derived) fields from a peer are ignored, never trusted
+    let mut v2 = v.clone();
+    v2["disks"][0]["reconcile"]["read"]["gap_bytes"] = json!(123456);
+    let back = report_from_json(&v2).unwrap();
+    let g = back.disks[0].reconcile.unwrap();
+    assert_eq!(g.read.gap_bytes, -750);
+    assert_eq!(g.write.unattributed_bytes, 490);
+}
+
+#[test]
+fn reconcile_from_a_hostile_peer_is_an_error_naming_the_field() {
+    use diskwatch_core::reconcile::PhysicalSource;
+    let base = report_to_json(&gap_report(PhysicalSource::DiskIo, Some(5)));
+    let cases: Vec<Case> = vec![
+        ("source", Box::new(|v| v["source"] = json!("magic"))),
+        ("source", Box::new(|v| v["source"] = json!(1))),
+        ("window_secs", Box::new(|v| v["window_secs"] = json!(-1))),
+        ("window_secs", Box::new(|v| v["window_secs"] = json!(1.5))),
+        (
+            "window_secs",
+            Box::new(|v| {
+                v.as_object_mut().unwrap().remove("window_secs");
+            }),
+        ),
+        ("read", Box::new(|v| v["read"] = json!(5))),
+        (
+            "read",
+            Box::new(|v| {
+                v.as_object_mut().unwrap().remove("read");
+            }),
+        ),
+        (
+            "file_bytes",
+            Box::new(|v| v["read"]["file_bytes"] = json!("1")),
+        ),
+        (
+            "physical_bytes",
+            Box::new(|v| v["write"]["physical_bytes"] = json!(-4)),
+        ),
+        (
+            "physical_bytes",
+            Box::new(|v| {
+                v["write"].as_object_mut().unwrap().remove("physical_bytes");
+            }),
+        ),
+        (
+            "no_file_bytes",
+            Box::new(|v| v["no_file_bytes"] = json!("x")),
+        ),
+        (
+            "no_file_bytes",
+            Box::new(|v| v["no_file_bytes"] = json!(-1)),
+        ),
+        (
+            "no_file_bytes",
+            Box::new(|v| {
+                v.as_object_mut().unwrap().remove("no_file_bytes");
+            }),
+        ),
+        ("reconcile", Box::new(|_| {})),
+    ];
+    for (name, mutate) in cases {
+        let mut v = base.clone();
+        if name == "reconcile" {
+            v["disks"][0]["reconcile"] = json!([1, 2]);
+        } else {
+            mutate(&mut v["disks"][0]["reconcile"]);
+        }
+        let e = report_from_json(&v).unwrap_err();
+        assert!(e.contains(name), "{name}: {e}");
+    }
+    // a PDH number cannot claim a measured no-file figure
+    let mut v = report_to_json(&gap_report(PhysicalSource::Pdh, None));
+    v["disks"][0]["reconcile"]["no_file_bytes"] = json!(9);
+    let e = report_from_json(&v).unwrap_err();
+    assert!(e.contains("no_file_bytes"), "{e}");
 }

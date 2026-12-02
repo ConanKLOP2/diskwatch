@@ -32,6 +32,9 @@ pub struct DiskReport {
     /// The drive letters on this disk with their own numbers (empty when unknown). Their rows
     /// are a subset of the disk's rows; redaction treats them exactly like the disk's.
     pub volumes: Vec<VolumeReport>,
+    /// File-level against physical bytes over the window (D67); `None` when ETW is not running
+    /// or nothing is known. Numbers only.
+    pub reconcile: Option<crate::reconcile::DiskGap>,
 }
 
 /// What one volume (drive letter) of a disk is doing over the report window.
@@ -943,6 +946,7 @@ mod tests {
 
     fn disk(n: u32) -> DiskReport {
         DiskReport {
+            reconcile: None,
             volumes: vec![],
             disk: n,
             label: "C:".into(),
@@ -2576,5 +2580,66 @@ mod tests {
             &*out.disks[0].volumes[0].top_processes[0].process,
             "process-2"
         );
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+    use crate::reconcile::{DiskGap, Gap, PhysicalSource};
+
+    #[test]
+    fn redaction_keeps_the_reconcile_numbers_and_never_adds_names() {
+        let gap = DiskGap {
+            window_secs: 9,
+            source: PhysicalSource::DiskIo,
+            read: Gap::new(100, 50),
+            write: Gap::new(7, 70),
+            no_file_bytes: Some(3),
+        };
+        let mut d = DiskReport {
+            reconcile: Some(gap),
+            volumes: vec![],
+            disk: 0,
+            label: "C:".into(),
+            read_bps: 0.0,
+            write_bps: 0.0,
+            queue: 0.0,
+            latency_ms: 0.0,
+            active_percent: None,
+            free_bytes: None,
+            total_bytes: None,
+            history: vec![],
+            top_processes: vec![],
+            top_files: vec![],
+        };
+        for paths in [PathDetail::None, PathDetail::Extension, PathDetail::Full] {
+            for process_names in [false, true] {
+                let r = Report {
+                    disks: vec![d.clone()],
+                    ..Report::default()
+                };
+                let out = redact(
+                    &r,
+                    Redaction {
+                        paths,
+                        process_names,
+                    },
+                );
+                assert_eq!(out.disks[0].reconcile, Some(gap));
+            }
+        }
+        d.reconcile = None;
+        let out = redact(
+            &Report {
+                disks: vec![d],
+                ..Report::default()
+            },
+            Redaction {
+                paths: PathDetail::None,
+                process_names: false,
+            },
+        );
+        assert_eq!(out.disks[0].reconcile, None);
     }
 }

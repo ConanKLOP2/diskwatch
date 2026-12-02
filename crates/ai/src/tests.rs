@@ -79,6 +79,7 @@ fn file_row(n: usize) -> FileRow {
 
 fn disk(n: u32, rows: usize, hist: usize) -> DiskReport {
     DiskReport {
+        reconcile: None,
         volumes: Vec::new(),
         disk: n,
         label: "C: D:".to_string(),

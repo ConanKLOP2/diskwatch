@@ -53,6 +53,7 @@ fn file_row(path: &str, pid: u32, name: &str, c: Counters) -> FileRow {
 
 fn disk(n: u32, label: &str) -> DiskReport {
     DiskReport {
+        reconcile: None,
         volumes: Vec::new(),
         disk: n,
         label: label.to_string(),
@@ -2330,4 +2331,134 @@ fn the_defence_in_depth_anonymiser_covers_volume_rows() {
         .map(|p| p.process.clone())
         .unwrap();
     assert_eq!(r.disks[0].volumes[0].top_processes[0].process, disk_alias);
+}
+
+// ---------------------------------------------------------------- reconcile (D67)
+
+fn gap(source: diskwatch_core::reconcile::PhysicalSource) -> diskwatch_core::reconcile::DiskGap {
+    use diskwatch_core::reconcile::{DiskGap, Gap};
+    DiskGap {
+        window_secs: 30,
+        source,
+        read: Gap::new(1000, 250),
+        write: Gap::new(0, 500),
+        no_file_bytes: matches!(source, diskwatch_core::reconcile::PhysicalSource::DiskIo)
+            .then_some(40),
+    }
+}
+
+fn with_gaps(gaps: [Option<diskwatch_core::reconcile::DiskGap>; 2]) -> Fake {
+    let mut r = report();
+    r.disks[0].reconcile = gaps[0];
+    r.disks[1].reconcile = gaps[1];
+    Fake { report: r }
+}
+
+#[test]
+fn list_disks_has_a_reconcile_object_only_for_disks_that_have_one() {
+    use diskwatch_core::reconcile::PhysicalSource;
+    let src = with_gaps([Some(gap(PhysicalSource::Pdh)), None]);
+    let v = tool_json(&call_with(
+        &src,
+        &ServerOptions::default(),
+        "list_disks",
+        json!({}),
+    ));
+    let g = &v["disks"][0]["reconcile"];
+    assert_eq!(g["source"], "pdh");
+    assert_eq!(g["window_secs"], 30);
+    assert_eq!(g["read"]["file_bytes"], 1000);
+    assert_eq!(g["read"]["physical_bytes"], 250);
+    assert_eq!(g["read"]["gap_bytes"], -750);
+    assert_eq!(g["read"]["gap_percent"], -75.0);
+    assert_eq!(g["read"]["not_attributable_bytes"], 0);
+    // no file-level bytes in the write direction: a number, no percentage
+    assert_eq!(g["write"]["gap_bytes"], 500);
+    assert!(g["write"]["gap_percent"].is_null());
+    assert_eq!(g["write"]["not_attributable_bytes"], 500);
+    assert_eq!(g["total"]["file_bytes"], 1000);
+    assert_eq!(g["total"]["physical_bytes"], 750);
+    assert_eq!(g["total"]["gap_bytes"], -250);
+    assert_eq!(g["total"]["not_attributable_bytes"], 500);
+    assert!(g["no_file_bytes"].is_null());
+    // the other disk has none: the key is absent, not null
+    assert!(v["disks"][1].get("reconcile").is_none());
+    // numbers and the source label only: no names anywhere in the object
+    let text = g.to_string();
+    assert!(!text.contains("exe") && !text.contains('\\'), "{text}");
+}
+
+#[test]
+fn diskio_source_adds_the_measured_no_file_bytes() {
+    use diskwatch_core::reconcile::PhysicalSource;
+    let src = with_gaps([Some(gap(PhysicalSource::DiskIo)), None]);
+    let v = tool_json(&call_with(
+        &src,
+        &ServerOptions::default(),
+        "list_disks",
+        json!({}),
+    ));
+    assert_eq!(v["disks"][0]["reconcile"]["source"], "diskio");
+    assert_eq!(v["disks"][0]["reconcile"]["no_file_bytes"], 40);
+}
+
+#[test]
+fn get_status_counts_reconcile_disks_and_lists_the_sources() {
+    use diskwatch_core::reconcile::PhysicalSource;
+    let none = with_gaps([None, None]);
+    let s = tool_json(&call_with(
+        &none,
+        &ServerOptions::default(),
+        "get_status",
+        json!({}),
+    ));
+    assert!(s.get("reconcile").is_none(), "{s}");
+    let one = with_gaps([None, Some(gap(PhysicalSource::Pdh))]);
+    let s = tool_json(&call_with(
+        &one,
+        &ServerOptions::default(),
+        "get_status",
+        json!({}),
+    ));
+    assert_eq!(s["reconcile"], json!({"disks": 1, "sources": ["pdh"]}));
+    let mixed = with_gaps([
+        Some(gap(PhysicalSource::DiskIo)),
+        Some(gap(PhysicalSource::Pdh)),
+    ]);
+    let s = tool_json(&call_with(
+        &mixed,
+        &ServerOptions::default(),
+        "get_status",
+        json!({}),
+    ));
+    assert_eq!(
+        s["reconcile"],
+        json!({"disks": 2, "sources": ["diskio", "pdh"]})
+    );
+    let twice = with_gaps([
+        Some(gap(PhysicalSource::Pdh)),
+        Some(gap(PhysicalSource::Pdh)),
+    ]);
+    let s = tool_json(&call_with(
+        &twice,
+        &ServerOptions::default(),
+        "get_status",
+        json!({}),
+    ));
+    assert_eq!(s["reconcile"], json!({"disks": 2, "sources": ["pdh"]}));
+}
+
+#[test]
+fn the_reconcile_numbers_survive_every_privacy_ceiling() {
+    use diskwatch_core::reconcile::PhysicalSource;
+    let src = with_gaps([Some(gap(PhysicalSource::Pdh)), None]);
+    for (full, names) in [(false, false), (false, true), (true, true)] {
+        let v = tool_json(&call_with(
+            &src,
+            &opts(full, names),
+            "list_disks",
+            json!({}),
+        ));
+        assert_eq!(v["disks"][0]["reconcile"]["read"]["file_bytes"], 1000);
+    }
 }

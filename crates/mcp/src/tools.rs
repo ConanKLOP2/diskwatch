@@ -3,6 +3,7 @@
 use crate::{ReportSource, RpcError, ServerOptions, MAX_TOOL_OUTPUT_BYTES};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
+use diskwatch_core::reconcile::{DiskGap, Gap};
 use diskwatch_core::report::{
     analyze_with, limit_finding_params, redact, DiskReport, FindingParams, PathDetail, Redaction,
     Report, Severity, VolumeReport,
@@ -66,7 +67,7 @@ pub(crate) fn definitions() -> Value {
     per-file data (ETW, needs administrator rights) is available, how many disks are seen, counts of \
     events the collector lost or could not attribute, how many watchdog alerts are active \
     (active_alerts; details in get_alerts), which privacy options the user granted, and which \
-    build answers (build: version, git commit, built_ms). Call this first.",
+    build answers (build: version, git commit, built_ms), and `reconcile` (only when known): how     many disks have a file-level versus physical byte comparison and from which sources. Call     this first.",
             "inputSchema": schema(json!({}), &[])
         },
         {
@@ -77,7 +78,7 @@ pub(crate) fn definitions() -> Value {
     counters), active_percent (percentage of time busy, null if unknown), free_bytes and total_bytes \
     (null if unknown), and `volumes`: the drive letters on that disk, each with its own read_bps / \
     write_bps / total_bps, queue and latency_ms (LogicalDisk counters, null when unavailable) and \
-    free_bytes / total_bytes. Works without administrator rights.",
+    free_bytes / total_bytes. Works without administrator rights. When ETW runs, each disk may     also carry `reconcile`: over `window_secs` the bytes the FILE SYSTEM was asked to move     (file_bytes, ETW, includes reads the OS cache answered) against the bytes the PHYSICAL disk     moved (physical_bytes), for read, write and total: gap_bytes = physical - file (negative:     the cache or a different window; positive: metadata, paging or other callers), gap_percent     (of file_bytes, null when there are none) and not_attributable_bytes (physical bytes no file     event explains). `source` says where physical_bytes came from: `diskio` (measured,     Kernel-Disk events, opt-in) or `pdh` (sampled once a second); with `diskio`, no_file_bytes     counts disk transfers that name no file. Numbers only.",
             "inputSchema": schema(json!({"window_secs": window_prop("the rates")}), &[])
         },
         {
@@ -324,8 +325,30 @@ fn unknown_volume(d: &DiskReport, volume: &str) -> Value {
     ))
 }
 
-fn disk_json(d: &DiskReport) -> Value {
+fn gap_json(g: &Gap) -> Value {
     json!({
+        "file_bytes": g.file_bytes,
+        "physical_bytes": g.physical_bytes,
+        "gap_bytes": g.gap_bytes,
+        "gap_percent": g.gap_percent.map_or(Value::Null, num),
+        "not_attributable_bytes": g.unattributed_bytes,
+    })
+}
+
+/// The reconciliation of a disk (D67): numbers and a source label, nothing else.
+fn reconcile_json(g: &DiskGap) -> Value {
+    json!({
+        "window_secs": g.window_secs,
+        "source": g.source.as_str(),
+        "read": gap_json(&g.read),
+        "write": gap_json(&g.write),
+        "total": gap_json(&g.total()),
+        "no_file_bytes": g.no_file_bytes,
+    })
+}
+
+fn disk_json(d: &DiskReport) -> Value {
+    let mut v = json!({
         "volumes": d.volumes.iter().map(volume_json).collect::<Vec<_>>(),
         "disk": d.disk,
         "label": d.label,
@@ -337,7 +360,12 @@ fn disk_json(d: &DiskReport) -> Value {
         "active_percent": d.active_percent.map_or(Value::Null, num),
         "free_bytes": d.free_bytes,
         "total_bytes": d.total_bytes,
-    })
+    });
+    // Optional (D67): absent unless both sides are known.
+    if let (Some(g), Some(m)) = (&d.reconcile, v.as_object_mut()) {
+        m.insert("reconcile".into(), reconcile_json(g));
+    }
+    v
 }
 
 fn unknown_disk(report: &Report, disk: u32) -> Value {
@@ -644,6 +672,22 @@ fn get_status(src: &dyn ReportSource, options: &ServerOptions) -> Value {
                "process_names": options.process_names}),
     );
     m.insert("profile".into(), json!(options.profile.name()));
+    // Optional (D67): how many disks have a file-level versus physical comparison, and from
+    // which sources. Absent when none has.
+    let mut sources: Vec<&str> = report
+        .disks
+        .iter()
+        .filter_map(|d| d.reconcile.as_ref().map(|g| g.source.as_str()))
+        .collect();
+    let with_data = sources.len();
+    sources.sort_unstable();
+    sources.dedup();
+    if with_data > 0 {
+        m.insert(
+            "reconcile".into(),
+            json!({"disks": with_data, "sources": sources}),
+        );
+    }
     // Which build answers (D48): version, short git commit and the executable's file time as
     // Unix ms (`null` when unknown). No path, no user name.
     let build = diskwatch_core::buildinfo::current();

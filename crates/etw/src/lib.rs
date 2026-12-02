@@ -2,6 +2,7 @@
 //! `unsafe` Windows glue lives in `volumes`, `elevation` and `session`.
 
 pub mod decode;
+pub mod diskio;
 pub mod names;
 
 #[cfg(windows)]
