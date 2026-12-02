@@ -43,6 +43,8 @@ pub struct DiskInfo {
     pub space: Option<(u64, u64)>,
     /// `(read, write)` bytes per second, oldest first.
     pub history: Vec<(f64, f64)>,
+    /// The drive letters on this disk with their own rates (`crate::volumes`).
+    pub volumes: Vec<crate::volumes::VolumeInfo>,
 }
 
 /// Process and file rows of one disk (unfiltered; the UI filters and sorts).
@@ -351,6 +353,10 @@ struct PdhShared {
     space: BTreeMap<u32, Option<(u64, u64)>>,
     /// Drive letters per disk, for the space thread.
     volumes: BTreeMap<u32, Vec<String>>,
+    /// Latest `LogicalDisk` samples (one per drive letter); empty when the counters are missing.
+    vol_latest: Vec<diskwatch_pdh::VolumeSample>,
+    /// Free and total bytes per drive letter (`C:`), from the space thread.
+    vol_space: BTreeMap<String, Option<(u64, u64)>>,
     error: Option<String>,
 }
 
@@ -673,6 +679,7 @@ impl Source {
         g.latest
             .iter()
             .map(|s| DiskInfo {
+                volumes: crate::volumes::infos(&s.volumes, &g.vol_latest, &g.vol_space),
                 disk: s.disk,
                 label: if s.volumes.is_empty() {
                     self.labels.get(&s.disk).cloned().unwrap_or_default()
@@ -801,6 +808,8 @@ impl PdhShared {
         self.hist.clear();
         self.space.clear();
         self.volumes.clear();
+        self.vol_latest.clear();
+        self.vol_space.clear();
     }
 }
 
@@ -810,6 +819,7 @@ fn pdh_loop(
     reads: Arc<Mutex<DiskReadHistory>>,
 ) {
     let mut sampler: Option<Sampler> = None;
+    let mut vol_sampler: Option<diskwatch_pdh::VolumeSampler> = None;
     let mut recovery = PdhRecovery::default();
     while !stop.load(Ordering::Relaxed) {
         if sampler.is_none() {
@@ -875,12 +885,47 @@ fn pdh_loop(
                 }
             }
         }
+        sample_volumes(&shared, &mut vol_sampler);
         // Sleep in small steps so Drop does not wait a whole second.
         for _ in 0..10 {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// One `LogicalDisk` sample per drive letter, stored for the Storage table. The counters are
+/// optional: a machine without them just shows no volume rows (the error is logged once).
+fn sample_volumes(shared: &Mutex<PdhShared>, sampler: &mut Option<diskwatch_pdh::VolumeSampler>) {
+    if sampler.is_none() {
+        match diskwatch_pdh::VolumeSampler::new() {
+            Ok(s) => *sampler = Some(s),
+            Err(e) => {
+                diskwatch_core::error_log::log_error("gui-pdh-volume", &e.to_string());
+                return;
+            }
+        }
+    }
+    let Some(sm) = sampler.as_mut() else {
+        return;
+    };
+    match sm.sample() {
+        Ok(rows) => {
+            if !rows.is_empty() {
+                if let Ok(mut g) = shared.lock() {
+                    g.vol_latest = rows;
+                }
+            }
+        }
+        Err(e) => {
+            diskwatch_core::error_log::log_error("gui-pdh-volume", &e.to_string());
+            // Re-create it next second (sleep/wake can invalidate the counters).
+            *sampler = None;
+            if let Ok(mut g) = shared.lock() {
+                g.vol_latest.clear();
+            }
         }
     }
 }
@@ -901,6 +946,11 @@ fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
             let sum = diskwatch_pdh::sum_space(&each);
             if let Ok(mut g) = shared.lock() {
                 g.space.insert(disk, sum);
+                for (letter, space) in vols.iter().zip(&each) {
+                    if let Some(key) = diskwatch_core::parse_volume_arg(letter) {
+                        g.vol_space.insert(key, *space);
+                    }
+                }
             }
         }
         // Sleep in small steps so the thread notices `stop` promptly.
@@ -1035,6 +1085,10 @@ impl Demo {
                 // 0.3 ms .. 12 ms, slower on the disks that are busier
                 let latency = 300 + self.next() % (4_000 + u64::from(disk) * 4_000);
                 self.agg.record(&IoEvent {
+                    // the drive letter of the path, as the real collector reports it
+                    volume: diskwatch_core::split_volume(file)
+                        .filter(|(k, _)| !k.starts_with('\\'))
+                        .map(|(k, _)| Arc::from(k.as_str())),
                     latency_us: Some(latency),
                     ts_ms: sec * 1000 + 500,
                     disk,
@@ -1060,6 +1114,7 @@ impl Demo {
                     .collect();
                 let last = hist.last().copied().unwrap_or((0.0, 0.0));
                 DiskInfo {
+                    volumes: crate::volumes::from_aggregator(&self.agg, *d, now_ms),
                     disk: *d,
                     label: (*label).to_string(),
                     read_bps: last.0,

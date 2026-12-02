@@ -2345,9 +2345,43 @@ fn storage_table(
                             }
                         });
                     });
+                    if crate::volumes::show_rows(&d.volumes) {
+                        for v in &d.volumes {
+                            body.row(ROW_H, |mut row| volume_row(&mut row, v));
+                        }
+                    }
                 }
             });
     });
+}
+
+/// A drive letter of a disk, in the same columns as the disk row (letter under `Volumes`).
+fn volume_row(row: &mut egui_extras::TableRow<'_, '_>, v: &crate::volumes::VolumeInfo) {
+    row.col(|_| {});
+    row.col(|ui| {
+        let muted = guidance_color(ui);
+        ui.label(RichText::new(format!("  {}", v.letter)).color(muted));
+    });
+    row.col(|ui| {
+        let c = pal(ui).read;
+        num_colored(ui, c, rate(v.read_bps));
+    });
+    row.col(|ui| {
+        let c = pal(ui).write;
+        num_colored(ui, c, rate(v.write_bps));
+    });
+    row.col(|ui| num(ui, v.queue.map_or("-".to_string(), |q| format!("{q:.2}"))));
+    row.col(|ui| {
+        num(
+            ui,
+            v.latency_ms
+                .map_or("-".to_string(), |l| format!("{l:.1} ms")),
+        )
+    });
+    row.col(|_| {});
+    row.col(|ui| num(ui, space_text(v.space.map(|s| s.0))));
+    row.col(|ui| num(ui, space_text(v.space.map(|s| s.1))));
+    row.col(|_| {});
 }
 
 /// `62.4` -> `62 %` (halves round to even, as Rust formats them). Out-of-range values are
@@ -3291,6 +3325,7 @@ mod tests {
     fn snap_with_queue(queue: f64) -> Snapshot {
         let mut snap = placeholder_snapshot();
         snap.disks.push(DiskInfo {
+            volumes: Vec::new(),
             disk: 0,
             label: "C:".into(),
             read_bps: 1.0,
@@ -3354,6 +3389,7 @@ mod tests {
         }
         let disks: Vec<DiskInfo> = (0..3)
             .map(|n| DiskInfo {
+                volumes: Vec::new(),
                 disk: n,
                 label: "C:".into(),
                 read_bps: 1.0,
@@ -3641,6 +3677,7 @@ mod tests {
 
     fn sample_disk() -> DiskInfo {
         DiskInfo {
+            volumes: Vec::new(),
             disk: 0,
             label: "C:".into(),
             read_bps: 5.0e6,

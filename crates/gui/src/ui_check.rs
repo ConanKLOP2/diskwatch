@@ -326,6 +326,7 @@ fn without_collector(lang: Lang, size: (f32, f32), state: EtwState) -> H {
 /// Save the picture of the idle disk panel (no `App`: the panel is drawn on its own).
 fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
     let disk = DiskInfo {
+        volumes: Vec::new(),
         disk: 3,
         label: "G:".into(),
         read_bps: 0.0,
@@ -1018,6 +1019,34 @@ fn disks_with_an_active_alert_are_marked_in_the_storage_table() {
         .unwrap();
     assert_eq!(disk_alert_summary(&alerts, quiet), None);
     assert_eq!(disk_alert_summary(&[], 0), None);
+}
+
+#[test]
+fn the_storage_table_lists_the_drive_letters_of_a_multi_volume_disk_only() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    pass_time(&mut h, 10);
+    let disks = h.state().snap.disks.clone();
+    let letters = |d: u32| -> Vec<String> {
+        disks
+            .iter()
+            .find(|x| x.disk == d)
+            .map(|x| x.volumes.iter().map(|v| v.letter.clone()).collect())
+            .unwrap_or_default()
+    };
+    // the demo's disk 1 has two drive letters, the others one each
+    assert_eq!(letters(1), ["D:", "E:"]);
+    assert_eq!(letters(0), ["C:"]);
+    assert_eq!(letters(2), ["F:"]);
+    // the volume rows show up under the disk with two letters, and only there
+    assert_eq!(count_label(&h, "  D:"), 1);
+    assert_eq!(count_label(&h, "  E:"), 1);
+    assert_eq!(count_label(&h, "  C:"), 0);
+    assert_eq!(count_label(&h, "  F:"), 0);
+    // their rates come from the volumes' own events: E: reads, D: writes in the demo
+    let d1 = disks.iter().find(|x| x.disk == 1).unwrap();
+    let (d, e) = (&d1.volumes[0], &d1.volumes[1]);
+    assert!(d.write_bps > 0.0 && e.read_bps > 0.0, "{d:?} {e:?}");
+    assert!(d.write_bps + e.write_bps <= d1.write_bps + 1.0);
 }
 
 /// The narrow-table check: in a panel of this width the process table must still show the name,

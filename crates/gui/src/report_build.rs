@@ -2,7 +2,7 @@
 //! preview and the AI analysis. Pure: no I/O, no clock.
 
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot};
-use diskwatch_core::report::{DiskReport, Report};
+use diskwatch_core::report::{DiskReport, Report, VolumeReport};
 
 /// Rows kept per disk, for processes and for files.
 pub const TOP_ROWS: usize = 20;
@@ -49,6 +49,7 @@ fn disk_report(d: &DiskInfo, tables: Option<&DiskTables>) -> DiskReport {
     });
     files.truncate(TOP_ROWS);
     DiskReport {
+        volumes: d.volumes.iter().map(volume_report).collect(),
         disk: d.disk,
         label: d.label.clone(),
         read_bps: d.read_bps,
@@ -64,6 +65,22 @@ fn disk_report(d: &DiskInfo, tables: Option<&DiskTables>) -> DiskReport {
     }
 }
 
+/// A volume's rates and space; the process and file tables stay empty (the GUI keeps those
+/// per disk).
+fn volume_report(v: &crate::volumes::VolumeInfo) -> VolumeReport {
+    VolumeReport {
+        volume: v.letter.clone(),
+        read_bps: v.read_bps,
+        write_bps: v.write_bps,
+        queue: v.queue,
+        latency_ms: v.latency_ms,
+        free_bytes: v.space.map(|(free, _)| free),
+        total_bytes: v.space.map(|(_, total)| total),
+        top_processes: Vec::new(),
+        top_files: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,6 +91,7 @@ mod tests {
 
     fn disk(n: u32) -> DiskInfo {
         DiskInfo {
+            volumes: Vec::new(),
             disk: n,
             label: format!("{}:", (b'C' + n as u8) as char),
             read_bps: 1.5,
@@ -259,5 +277,43 @@ mod tests {
         );
         let r = build_report(&snap(EtwState::Running, tables), 5);
         assert_eq!(r.disks[0].top_processes[0].pid, 1);
+    }
+
+    #[test]
+    fn volumes_become_volume_reports_with_rates_and_space_only() {
+        let mut d = disk(0);
+        d.volumes = vec![
+            crate::volumes::VolumeInfo {
+                letter: "C:".into(),
+                read_bps: 1.0,
+                write_bps: 2.0,
+                queue: Some(0.5),
+                latency_ms: None,
+                space: Some((10, 40)),
+            },
+            crate::volumes::VolumeInfo {
+                letter: "D:".into(),
+                read_bps: 0.0,
+                write_bps: 0.0,
+                queue: None,
+                latency_ms: Some(3.0),
+                space: None,
+            },
+        ];
+        let mut snap = snap(EtwState::Running, HashMap::new());
+        snap.disks = vec![d];
+        let r = build_report(&snap, 5);
+        let v = &r.disks[0].volumes;
+        assert_eq!(v.len(), 2);
+        assert_eq!(
+            (v[0].volume.as_str(), v[0].read_bps, v[0].write_bps),
+            ("C:", 1.0, 2.0)
+        );
+        assert_eq!((v[0].free_bytes, v[0].total_bytes), (Some(10), Some(40)));
+        assert_eq!(v[0].queue, Some(0.5));
+        assert_eq!((v[1].free_bytes, v[1].latency_ms), (None, Some(3.0)));
+        assert!(v
+            .iter()
+            .all(|x| x.top_files.is_empty() && x.top_processes.is_empty()));
     }
 }
