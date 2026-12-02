@@ -93,7 +93,8 @@ enum Scope<'a> {
     Volume(&'a str),
 }
 
-/// History of one volume plus the disk its events were first attributed to.
+/// History of one volume plus the disk its events are attributed to (it follows the volume
+/// when its events move to another disk).
 struct VolRing {
     disk: u32,
     ring: VecDeque<Bucket>,
@@ -116,6 +117,9 @@ pub struct Aggregator {
     vols: HashMap<Arc<str>, VolRing>,
     lost: u64,
     late: u64,
+    /// Events a volume ring could not keep although the disk ring took them (older than the
+    /// volume's own history, or from a disk the volume has since left). Never in `late`.
+    vol_late: u64,
     /// Newest second seen on any disk, and the second the rings were last pruned at.
     latest_sec: u64,
     pruned_sec: u64,
@@ -129,6 +133,7 @@ impl Aggregator {
             vols: HashMap::new(),
             lost: 0,
             late: 0,
+            vol_late: 0,
             latest_sec: 0,
             pruned_sec: 0,
         }
@@ -154,22 +159,35 @@ impl Aggregator {
             return;
         }
         let ring = self.disks.entry(ev.disk).or_default();
-        if put(ring, ev, sec, cap, history, latest) == Put::Late {
+        if put(ring, ev, sec, cap, history, latest, false) == Put::Late {
             self.late = self.late.saturating_add(1);
             return;
         }
         // The disk accepted the event, so the volume ring (if any) sees the same event. A late
-        // volume event is not counted again: `late_dropped` counts events, not rings.
+        // volume event is not counted again in `late_dropped`: it counts events, not rings.
         if let Some(vol) = &ev.volume {
             let key = canonical_arc(vol);
+            // A volume lives on one disk at a time (D66): when its events show up on another
+            // disk the ring starts over there, so the volume rings of a disk never sum to more
+            // than the disk itself. An older event of the disk it left is not mixed in.
+            let moved_from = self.vols.get(&key).filter(|v| v.disk != ev.disk);
+            if let Some(v) = moved_from {
+                if v.ring.back().is_some_and(|b| sec < b.sec) {
+                    self.vol_late = self.vol_late.saturating_add(1);
+                    return;
+                }
+                self.vols.remove(&key);
+            }
             if let Some(v) = self.vols.get_mut(&key) {
-                put(&mut v.ring, ev, sec, cap, history, latest);
+                if put(&mut v.ring, ev, sec, cap, history, latest, true) == Put::Late {
+                    self.vol_late = self.vol_late.saturating_add(1);
+                }
             } else {
                 let mut v = VolRing {
                     disk: ev.disk,
                     ring: VecDeque::new(),
                 };
-                put(&mut v.ring, ev, sec, cap, history, latest);
+                put(&mut v.ring, ev, sec, cap, history, latest, true);
                 // The disk took the event, so it is inside the history and the ring is not
                 // empty; the check keeps a volume with nothing in it from ever being listed.
                 if !v.ring.is_empty() {
@@ -220,6 +238,11 @@ impl Aggregator {
         self.late
     }
 
+    /// Events the disk kept but a volume ring could not (see `vol_late`).
+    pub fn volume_late_dropped(&self) -> u64 {
+        self.vol_late
+    }
+
     /// Disk numbers seen so far, sorted.
     pub fn disks(&self) -> Vec<u32> {
         let mut v: Vec<u32> = self.disks.keys().copied().collect();
@@ -254,7 +277,8 @@ impl Aggregator {
         v
     }
 
-    /// The disk a volume was attributed to (the first one seen), case-insensitive on the name.
+    /// The disk a volume is attributed to (the latest one its events came from),
+    /// case-insensitive on the name.
     pub fn volume_disk(&self, volume: &str) -> Option<u32> {
         self.vols
             .get(canonical_volume(volume).as_str())
@@ -470,6 +494,7 @@ fn put(
     cap: usize,
     history: u64,
     latest: u64,
+    insert_missing: bool,
 ) -> Put {
     match ring.back().map(|b| b.sec) {
         None if sec.saturating_add(history) <= latest => {
@@ -477,14 +502,27 @@ fn put(
             return Put::Late;
         }
         Some(n) if sec < n => {
-            // Late event: find its bucket, or drop it.
-            return match ring.iter_mut().rev().find(|b| b.sec == sec) {
-                Some(b) => {
+            // Late event: find its bucket. A volume ring is sparser than its disk ring, so with
+            // `insert_missing` the bucket is created in sorted position when still in history.
+            if let Some(b) = ring.iter_mut().rev().find(|b| b.sec == sec) {
+                add_to_bucket(b, ev, cap);
+                return Put::Stored;
+            }
+            if insert_missing && sec.saturating_add(history) > latest {
+                let pos = ring.partition_point(|b| b.sec < sec);
+                ring.insert(
+                    pos,
+                    Bucket {
+                        sec,
+                        ..Bucket::default()
+                    },
+                );
+                if let Some(b) = ring.get_mut(pos) {
                     add_to_bucket(b, ev, cap);
-                    Put::Stored
                 }
-                None => Put::Late,
-            };
+                return Put::Stored;
+            }
+            return Put::Late;
         }
         Some(n) if sec == n => {}
         _ => ring.push_back(Bucket {
@@ -1140,17 +1178,14 @@ mod tests {
         let mut a = Aggregator::new(Config::default());
         a.record(&vev(1000, 0, Some("C:"), 1, "x", IoKind::Read, u64::MAX));
         a.record(&vev(1000, 0, Some("C:"), 1, "x", IoKind::Read, 10));
-        assert_eq!(
-            a.volume_totals("C:", 1500, 10).counters.read_bytes,
-            u64::MAX
-        );
+        let c = a.volume_totals("C:", 1500, 10).counters;
+        assert_eq!((c.read_bytes, c.read_ops), (u64::MAX, 2));
+        let d = a.disk_totals(0, 1500, 10).counters;
+        assert_eq!((d.read_bytes, d.read_ops), (u64::MAX, 2));
+        // a far-future event evicts the old bucket and is the only thing left in the window
         a.record(&vev(u64::MAX, 0, Some("C:"), 1, "x", IoKind::Read, 1));
-        assert!(
-            a.volume_totals("C:", u64::MAX, u64::MAX)
-                .counters
-                .read_bytes
-                >= 1
-        );
+        let c = a.volume_totals("C:", u64::MAX, u64::MAX).counters;
+        assert_eq!((c.read_bytes, c.read_ops), (1, 1));
     }
 
     #[test]
@@ -1169,12 +1204,108 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_keeps_the_first_disk_it_was_seen_on() {
+    fn a_volume_follows_its_events_to_another_disk_and_never_exceeds_its_disk() {
         let mut a = Aggregator::new(Config::default());
         a.record(&vev(1000, 2, Some("C:"), 1, "x", IoKind::Read, 1));
-        a.record(&vev(1000, 5, Some("C:"), 1, "x", IoKind::Read, 1));
-        assert_eq!(a.volume_disk("C:"), Some(2));
-        assert_eq!(a.volume_totals("C:", 1500, 10).counters.read_bytes, 2);
+        a.record(&vev(2000, 5, Some("C:"), 1, "x", IoKind::Read, 10));
+        assert_eq!(a.volume_disk("C:"), Some(5));
+        assert!(a.volumes_of_disk(2).is_empty());
+        assert_eq!(a.volumes_of_disk(5), vec![Arc::from("C:")]);
+        // the ring started over on disk 5: only what disk 5 saw
+        assert_eq!(a.volume_totals("C:", 2500, 10).counters.read_bytes, 10);
+        assert_eq!(a.disk_totals(5, 2500, 10).counters.read_bytes, 10);
+        // an older event of the disk it left is not mixed in, and is counted separately
+        a.record(&vev(1500, 2, Some("C:"), 1, "x", IoKind::Read, 100));
+        assert_eq!(a.volume_disk("C:"), Some(5));
+        assert_eq!(a.volume_totals("C:", 2500, 10).counters.read_bytes, 10);
+        assert_eq!(a.volume_late_dropped(), 1);
+        assert_eq!(a.late_dropped(), 0);
+        for d in [2u32, 5] {
+            let sum: u64 = a
+                .volumes_of_disk(d)
+                .iter()
+                .map(|v| a.volume_totals(v, 2500, 10).counters.read_bytes)
+                .sum();
+            assert!(sum <= a.disk_totals(d, 2500, 10).counters.read_bytes);
+        }
+    }
+
+    #[test]
+    fn a_late_event_the_disk_keeps_reaches_a_sparser_volume_ring() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(8_000, 0, Some("D:"), 1, "x", IoKind::Read, 8));
+        a.record(&vev(9_000, 0, Some("D:"), 1, "x", IoKind::Read, 2));
+        a.record(&vev(10_000, 0, Some("C:"), 1, "x", IoKind::Read, 1));
+        // disk has seconds 8, 9 and 10; C: only has 10. The late C: event for second 9 must count.
+        a.record(&vev(9_500, 0, Some("C:"), 1, "x", IoKind::Read, 4));
+        assert_eq!(a.volume_totals("C:", 10_500, 100).counters.read_bytes, 5);
+        let h = a.volume_history("C:", 10_500, 3);
+        assert_eq!(
+            h.iter().map(|(s, c)| (*s, c.read_bytes)).collect::<Vec<_>>(),
+            vec![(8, 0), (9, 4), (10, 1)]
+        );
+        assert_eq!(a.disk_totals(0, 10_500, 100).counters.read_bytes, 15);
+        assert_eq!(a.volume_late_dropped(), 0);
+        assert_eq!(a.late_dropped(), 0);
+        // a bucket older than the first one is inserted at the front, order stays sorted
+        a.record(&vev(8_100, 0, Some("C:"), 1, "x", IoKind::Read, 16));
+        let h = a.volume_history("C:", 10_500, 3);
+        assert_eq!(
+            h.iter().map(|(s, c)| (*s, c.read_bytes)).collect::<Vec<_>>(),
+            vec![(8, 16), (9, 4), (10, 1)]
+        );
+    }
+
+    #[test]
+    fn volume_totals_of_a_disk_sum_exactly_when_every_event_has_a_volume() {
+        // deterministic xorshift, no clock
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let vols = ["C:", "D:", "E:"];
+        let mut a = Aggregator::new(Config {
+            history_secs: 20,
+            max_keys_per_bucket: 4,
+        });
+        for _ in 0..600 {
+            let r = next();
+            let sec = 100 + (r % 15);
+            let vi = usize::try_from((r >> 16) % 3).unwrap_or(0);
+            // each volume sticks to one disk so the sum is exact
+            let disk = u32::from(vi == 2);
+            let kind = if (r >> 24) % 2 == 0 {
+                IoKind::Read
+            } else {
+                IoKind::Write
+            };
+            let pid = u32::try_from((r >> 32) % 7).unwrap_or(0);
+            a.record(&vev(
+                sec * 1000 + (r >> 40) % 1000,
+                disk,
+                Some(vols[vi]),
+                pid,
+                "p",
+                kind,
+                (r >> 48) % 4096,
+            ));
+        }
+        let now = 115_000;
+        for d in a.disks() {
+            let disk = a.disk_totals(d, now, 20).counters;
+            assert!(disk.bytes() > 0);
+            let mut sum = Counters::default();
+            for v in a.volumes_of_disk(d) {
+                sum.merge(&a.volume_totals(&v, now, 20).counters);
+            }
+            assert_eq!(sum, disk, "disk {d}");
+        }
+        // the disk ring may refuse an event with no bucket; the volume never refuses one the
+        // disk took
+        assert_eq!(a.volume_late_dropped(), 0);
     }
 
     #[test]
