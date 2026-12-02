@@ -41,7 +41,8 @@ exclude_re = [
   # Live::physical / gap / gap_in: one-line adapters over the live collector to `gap_at`.
   'live\.rs:\d+:\d+: replace Live::(physical|gap|gap_in) ->',
   # The aggregator history of the live MCP source: only observable through a real session.
-  'monitor\.rs:\d+:\d+: delete field history_secs from struct Config expression in LiveSource::start_with',
+  'monitor\.rs:\d+:\d+: delete field history_secs from struct Config expression',
+  'main\.rs:\d+:\d+: delete field history_secs from struct Config expression',
 
   # --- watchdog (core/src/watch.rs) ---
   # observe(): the guard `target <= last` -> false: the fall-through arm yields an empty range.
