@@ -648,9 +648,12 @@ pub fn copy_all_text(
             "[{}] {} — {}\n",
             t(lang, severity_text(f.severity)),
             disk_name(lang, f.disk, disks),
-            f.title
+            crate::finding_text::title(lang, f, disks)
         ));
-        for line in f.detail.lines().filter(|l| !l.trim().is_empty()) {
+        for line in crate::finding_text::detail(lang, f)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+        {
             s.push_str(&format!("  {}\n", line.trim()));
         }
         s.push('\n');

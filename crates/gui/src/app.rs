@@ -1879,8 +1879,14 @@ fn paint_link(ctx: &egui::Context, layer: egui::LayerId, clip: egui::Rect, row: 
 /// bar, the related rows only by the soft tint, so the two never look alike.
 fn paint_mark(ctx: &egui::Context, layer: egui::LayerId, clip: egui::Rect, row: egui::Rect) {
     let color = crate::theme::Palette::of(ctx.style().visuals.dark_mode).accent;
-    let bar = egui::Rect::from_min_size(row.left_top(), egui::vec2(SELECT_BAR_W, row.height()))
-        .intersect(clip);
+    // the bar stands in the margin just left of the row, so it never covers the first letter;
+    // the clip only keeps it inside the table vertically (a scrolled-out row has no bar)
+    let clip = clip.expand2(egui::vec2(SELECT_BAR_W + 2.0, 0.0));
+    let bar = egui::Rect::from_min_size(
+        row.left_top() - egui::vec2(SELECT_BAR_W + 1.0, 0.0),
+        egui::vec2(SELECT_BAR_W, row.height()),
+    )
+    .intersect(clip);
     if bar.is_positive() {
         ctx.layer_painter(layer)
             .with_clip_rect(clip)

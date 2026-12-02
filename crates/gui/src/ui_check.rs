@@ -372,7 +372,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 31] = [
+const SCENES: [&str; 34] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -404,6 +404,9 @@ const SCENES: [&str; 31] = [
     "etw-error-unknown",
     "resize-focus",
     "resize-menu",
+    "findings-local",
+    "rows-menu-key",
+    "settings-details",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -603,6 +606,28 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             size,
             EtwState::Failed("The session failed with code 0x8000FFFF".into()),
         ),
+        "findings-local" => {
+            let mut h = with_findings(lang, size);
+            show_findings_expanded(&mut h, lang);
+            scroll_findings(&mut h, size, 100_000.0);
+            h
+        }
+        "rows-menu-key" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            click_proc(&mut h, "chrome.exe");
+            press_with(&mut h, egui::Key::F10, shift());
+            press_key(&mut h, egui::Key::ArrowDown);
+            h.run_steps(2);
+            h
+        }
+        "settings-details" => {
+            let mut h = settings_scene(lang, size, Appearance::Light, 0.0);
+            // the Details row of the profile card, opened and scrolled into view
+            click_exact(&mut h, t(lang, Text::ProfDetailsRow));
+            scroll_sheet(&mut h, size, 420.0);
+            h
+        }
         other => panic!("unknown scene {other}"),
     }
 }
@@ -1556,6 +1581,20 @@ fn open_settings(h: &mut H, lang: Lang) {
     click_exact(h, t(lang, Text::SettingsTitle));
     settle(h);
     assert!(h.state().settings_open, "the gear opens the sheet");
+}
+
+/// Scroll the open Settings sheet down by `points` with a synthetic wheel event over it.
+fn scroll_sheet(h: &mut H, (w, hgt): (f32, f32), points: f32) {
+    let input = h.input_mut();
+    input
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(w - 120.0, hgt * 0.5)));
+    input.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -points),
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(6);
 }
 
 /// The demo with the sheet open, scrolled down by `points` (0 = top).
@@ -2699,10 +2738,11 @@ fn copied_during(h: &mut H, frames: usize) -> Vec<String> {
     copied
 }
 
-/// What the panel paints at the left edge of a row (where only the row background shows).
+/// What the panel paints just after the name of a row (where only the row background shows).
 fn row_color(h: &mut H, label: egui::Rect) -> [u8; 4] {
     let img = h.render().expect("render");
-    let (x, y) = ((label.left() - 2.0) as u32, label.center().y as u32);
+    // just after the text: the bar that marks the selected row stands before it (D64)
+    let (x, y) = ((label.right() + 3.0) as u32, label.center().y as u32);
     img.get_pixel(x, y).0
 }
 
@@ -3929,6 +3969,87 @@ fn a_click_anywhere_on_a_card_header_opens_and_closes_it() {
         0,
         "and the same click closes it again"
     );
+}
+
+/// The demo app with thresholds so low that the local rules find something on every disk.
+fn with_findings(lang: Lang, size: (f32, f32)) -> H {
+    let mut h = demo(lang, size, Preset::Tabs);
+    {
+        let th = &mut h.state_mut().ai.thresholds;
+        th.active_warn_percent = 1.0;
+        th.active_crit_percent = 2.0;
+        th.queue_warn = 0.01;
+        th.queue_crit = 0.02;
+        th.latency_warn_ms = 0.1;
+        th.latency_crit_ms = 0.2;
+        th.free_warn_percent = 99;
+        th.free_crit_percent = 98;
+        th.slow_response_ms = 0.001;
+    }
+    h.run_steps(3);
+    h
+}
+
+/// The findings the pane is showing now.
+fn findings_now(h: &H) -> Vec<Finding> {
+    let a = h.state();
+    findings_for(&a.snap, a.window, &a.ai.thresholds)
+}
+
+/// D64: the Findings pane, its Copy all text and the redacted copy follow the UI language, with
+/// the numbers of the English text, and the copy without file paths never carries one.
+#[test]
+fn the_findings_follow_the_ui_language_in_the_pane_and_in_both_copies() {
+    for lang in Lang::ALL {
+        let mut h = with_findings(lang, BIG);
+        let findings = findings_now(&h);
+        assert!(
+            findings.len() >= 3,
+            "{lang:?}: the demo has findings: {findings:?}"
+        );
+        assert!(
+            findings.iter().all(|f| f.params.is_some()),
+            "{lang:?}: every local finding has its params"
+        );
+        show_pane(&mut h, Pane::Findings);
+        let disks = h.state().snap.disks.clone();
+        for f in &findings {
+            let title = crate::finding_text::title(lang, f, &disks);
+            let detail = crate::finding_text::detail(lang, f);
+            assert!(
+                count_label(&h, &title) >= 1,
+                "{lang:?}: {title:?} is not on screen"
+            );
+            assert!(
+                count_label(&h, &detail) >= 1,
+                "{lang:?}: {detail:?} is not on screen"
+            );
+            if lang == Lang::En {
+                assert_eq!(detail, f.detail, "English is the core text");
+            } else {
+                assert_ne!(detail, f.detail, "{lang:?} is translated: {detail}");
+                assert_ne!(title, f.title, "{lang:?} is translated: {title}");
+            }
+        }
+        // Copy all: the same sentences
+        let full = click_and_copy(&mut h, t(lang, Text::CopyAll));
+        assert_eq!(full.len(), 1, "{lang:?}: one text copied");
+        for f in &findings {
+            let detail = crate::finding_text::detail(lang, f);
+            assert!(
+                full[0].contains(&detail),
+                "{lang:?}: Copy all misses {detail:?}"
+            );
+        }
+        // and the copy without paths: localised too, and path-free
+        let safe = click_and_copy(&mut h, t(lang, Text::CopyNoPaths));
+        assert_eq!(safe.len(), 1);
+        assert!(
+            !safe[0].contains(r":\"),
+            "{lang:?}: a path in the redacted copy: {}",
+            safe[0]
+        );
+    }
 }
 
 #[test]
