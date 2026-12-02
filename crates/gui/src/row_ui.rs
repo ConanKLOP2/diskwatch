@@ -341,7 +341,7 @@ pub fn step_cursor(enabled: &[bool], cur: Option<usize>, delta: i32) -> Option<u
 /// One quiet line under the filter box (D64): what the bar and the tint on a row mean and how
 /// to open the row menu from the keyboard; the tooltip has the whole key list.
 pub fn hint(ui: &mut Ui, lang: Lang) {
-    ui.add(egui::Label::new(secondary(ui, t(lang, Text::RowHint)).small()).truncate())
+    ui.add(egui::Label::new(secondary(ui, t(lang, Text::RowHint)).size(11.0)).wrap())
         .on_hover_text(t(lang, Text::RowHintTip));
 }
 
@@ -410,7 +410,8 @@ pub fn menu(
                     }
                     ui.separator();
                     ui.add(
-                        egui::Label::new(secondary(ui, t(lang, Text::RowMenuKeys)).small()).wrap(),
+                        egui::Label::new(secondary(ui, t(lang, Text::RowMenuKeys)).size(11.0))
+                            .wrap(),
                     );
                 })
             });
