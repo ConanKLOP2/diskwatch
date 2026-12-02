@@ -1330,6 +1330,14 @@ impl eframe::App for App {
         let mut added = Vec::new();
         let mut clear_history = false;
         let ignored = self.source.ignored_processes();
+        if self.settings_open {
+            // the sheet owns the keyboard: a row menu left open behind it would take its Enter
+            // and arrow keys and run an entry on a row the user cannot see
+            for st in self.panels.values_mut() {
+                st.rows.menu = None;
+                st.rows.open_menu = None;
+            }
+        }
         let mut toggle_findings = false;
         // The selector in the top bar may have changed the choice this frame.
         self.sync_profile();

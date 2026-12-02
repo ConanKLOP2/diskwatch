@@ -3636,6 +3636,30 @@ fn shift_f10_opens_the_menu_of_the_selected_row_and_the_arrows_enter_and_esc_dri
     );
 }
 
+/// An open row menu does not outlive the opening of the Settings sheet: its Enter and arrow
+/// keys must not act on a row while the sheet owns the keyboard.
+#[test]
+fn an_open_row_menu_closes_when_the_sheet_opens_and_enter_then_acts_on_the_sheet_only() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    press_with(&mut h, egui::Key::F10, shift());
+    h.run_steps(2);
+    assert!(rows_of(&h, 0).menu.is_some(), "the menu is open");
+    // the sheet opens by the keyboard (the gear), which leaves the menu open
+    h.state_mut().settings_open = true;
+    h.run_steps(3);
+    assert!(
+        rows_of(&h, 0).menu.is_none(),
+        "the menu closed with the sheet"
+    );
+    press_key(&mut h, egui::Key::Enter);
+    h.run_steps(2);
+    assert!(
+        rows_of(&h, 0).hidden.is_empty(),
+        "Enter on the sheet did not run a menu entry"
+    );
+}
+
 #[test]
 fn shift_f10_on_a_file_row_offers_the_file_entries_and_enter_on_copy_path_copies_it() {
     let mut h = disk0(Lang::En);
