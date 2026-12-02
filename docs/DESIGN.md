@@ -8,19 +8,56 @@
 `ferrisetw` is a safe wrapper and keeps our `unsafe` tiny, but adds a dependency that must be audited and can lag behind Windows changes. The `windows` crate gives full control (`StartTraceW`, `OpenTraceW`, `ProcessTrace`) at the cost of more `unsafe`. Decision (D2): start with `ferrisetw` behind the `etw` crate boundary; because `core` only sees `IoEvent`, the choice is reversible.
 
 ## Privilege split
-First version (D3): the whole tool runs elevated for ETW; without admin it prints a clear error and offers PDH-only totals. Later: a small elevated collector plus a normal-user UI over a named pipe with a restrictive DACL (current user SID only). No TCP.
+D3: the whole tool runs elevated for ETW; without admin it prints a clear error and serves PDH totals only. D33 adds the first half of the split: the elevated GUI can serve its data on a named pipe (`diskwatch-ipc`) to an unprivileged `diskwatch mcp`. A full elevated collector service is still open (see the status section). No TCP, ever.
 
 ## Architecture
-`core` (pure) <- `etw`, `pdh` (producers of `IoEvent` / disk samples) <- `cli` / TUI. `core` has no Windows dependency, so it is unit-tested everywhere.
+`core` (pure) <- `etw`, `pdh` (producers of `IoEvent` / disk samples) <- `cli` / TUI, `gui`. `core` has no Windows dependency, so it is unit-tested everywhere.
 
-core pieces: `IoEvent`; `Aggregator` = per-disk ring buffer of one-second buckets (default 300 s), each bucket holding per-process and per-file counters with a key cap (overflow folds into an "other" entry, so memory is bounded under load); `top_*` queries over a window; `VolumeMap` (drive letter / `\Device\HarddiskVolumeN` -> disk numbers); lost-event counter.
+| Crate | Role |
+|---|---|
+| `core` | `IoEvent`; `Aggregator` = per-disk ring buffer of one-second buckets (default 300 s) with per-process and per-file counters and a key cap (overflow folds into an "other" entry, D5); `top_*` queries; `VolumeMap` (drive letter / `\Device\HarddiskVolumeN` -> disk numbers); lost/unnamed/unmapped counters; `report`, `watch`, `cache`, `profile`, `alert_log`, `error_log`, `fmt`, `buildinfo` |
+| `etw` | Kernel-File collector (`ferrisetw`), response time from OperationEnd (D23), rundown request (D15), volume map refresh (D41), service labels for `svchost.exe` (D30); `unsafe` stays here and in `pdh` |
+| `pdh` | per-disk PDH counters (bytes/s, queue, latency, idle time), no admin |
+| `cli` | `disks`, `top`, `export`, `tui`, `watch`, `mcp` and the end-to-end tests that run the real binary |
+| `ipc` | named-pipe bridge: DACL for the current user, one first instance, size caps, opt-in; the server enforces the privacy ceiling (D33) |
+| `mcp` | stdio JSON-RPC server, read-only tools (`get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`); uses the bridge when it is on, otherwise collects locally (D27, D33) |
+| `ai` | opt-in Anthropic Messages client: exact request preview, redacted report, key in memory only, rate limit (D28) |
+| `gui` | `diskwatch-gui` (egui + `egui_dock`): one panel per disk, dock layout, Findings pane, Settings sheet; texts in `i18n.rs` (en, vi, zh, ja) |
+
+### Watchdog (`core::watch`, D29, D37, D46)
+Long-term rules over the aggregator: `sustained_io` (average over 5 minutes, active in most seconds) and `repeated_read` (one process re-reading one file; it waits until the file size is known). Warm-up, clearing at a lower level, de-duplication by disk, image and service label (not pid), snooze, per-session ignore list and a series cap keep it bounded. Suggestions are text only; diskwatch never runs commands. New alerts are appended to the alert log (D34, no file names unless asked).
+
+### Report and redaction layer (`core::report`, D26, D45)
+One `Report` structure feeds the local anomaly rules (`analyze`, named `Thresholds`, per-hardware profiles), the MCP server, the bridge and the AI panel. `redact` is the one place where privacy is enforced: default is no file names, process names kept; `Extension` keeps `C:\*.ext`; full paths only on explicit opt-in. `limit_alerts` does the same for alerts. Nothing raw leaves the process.
+
+### Structured params (D56, D63)
+Alerts and findings carry an optional `params` enum with the numbers and the few names behind the text. The English `detail`/`title` are built from the params in one place, so text and numbers cannot drift, and front ends can localise (the GUI does for findings and alert cards). Wherever redaction drops a name or text, the params shrink to numbers only (`numbers_only`, `limit_finding_params`). The wire format is additive: an old peer reads `None`.
+
+### Cache flag (D49)
+Kernel-File reports file-system reads, including cache hits. `core::cache::classify` compares the disk's physical read bytes (PDH) with the series' file-level read bytes and sets `Alert::cache_served` (`MostlyCache` below 0.5, back to `DiskBacked` at 0.7). It is only a flag: nothing is filtered, hidden or downgraded; with no PDH data there is no flag.
+
+### Settings persistence (D59)
+Off by default, nothing written. When the user turns on "Remember settings", `%LOCALAPPDATA%\diskwatch\settings.json` holds a closed whitelist of UI choices (language, appearance, profile, window, switches, graph scale, section heights, layout preset). Never names, paths, alerts or filters. Writes are atomic and debounced; turning it off deletes the file. The other files on disk are the alert log (D34) and the error log (D35).
+
+### Headless UI harness (D53)
+`crates/gui/src/ui_check.rs` runs the real `App` in `egui_kittest` on the demo source with an injected clock (`clock::advance`), driven by synthetic input and rendered by a software wgpu adapter. No window, no OS input. It is part of `cargo test`; screenshots are an opt-in ignored test writing outside the repo.
 
 ## Honest limits
-- File-level I/O includes cache hits; physical I/O does not. Per-file numbers can exceed per-disk numbers.
-- Short-lived handles may have no name: use rundown events, else show `<unknown>`.
-- Network, virtual disks, VHD, Storage Spaces: a volume can span several disks; bytes are attributed to the first extent's disk and flagged (D4).
-- ETW can drop events under load: count and display them.
-- File paths of other users need admin; data stays in memory only.
+- File-level I/O includes cache hits; physical I/O does not. Per-file numbers can exceed per-disk numbers. The cache flag (D49) is a hint, not proof; "Disk N" for a file is only its volume's disk.
+- Files opened before the trace started have no name. A rundown is requested (D15) but was not verified on a live machine; what stays unnamed is counted (`unnamed`) and never hidden.
+- A volume spanning several disks (VHD, Storage Spaces, dynamic RAID) is attributed to the disk of its first extent (D4); the extent-0 mapping is a known approximation.
+- Network and virtual disks that cannot be mapped to a physical disk are counted as `unmapped`, not attributed.
+- ETW can drop events under load: the lost count is shown, but the missing bytes are not recoverable.
+- Process names are looked up by PID at first sight; a reused PID can show the old name.
+- File paths of other users need admin; data stays in memory except the opt-in files above.
+
+## Honest limits and status against docs/BRIEF.md
+Done: per-disk totals, process and file tables with a history ring, CSV/JSON export, filter, TUI and GUI, MCP, packaging. Still open:
+- Per-volume statistics (drive letter within a disk): in progress in a parallel branch.
+- Reconciliation of physical I/O (PDH/DiskIo) with file I/O: only the cache flag exists; no per-file physical attribution.
+- Elevated collector split: only the GUI bridge (D33) exists; a separate elevated collector with an unprivileged UI is not built.
+- Export of the running buffer from the GUI (CLI `export` exists).
+- A unified filter syntax across CLI, TUI and GUI (each has its own simple text filter today).
 
 ## Milestones
 M0 this doc + skeleton + CI. M1 core aggregation. M2 PDH. M3 ETW + mapping. M4 CLI. M5 TUI. M6 packaging.

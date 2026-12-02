@@ -3169,7 +3169,7 @@ fn ignore_alerts_reuses_the_ignore_action_and_its_undo_strip() {
     let mut h = disk0(Lang::En);
     let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
     right_click(&mut h, at);
-    click_exact(&mut h, "Ignore all chrome.exe (every disk)");
+    click_exact(&mut h, "Ignore alerts for all chrome.exe (every disk)");
     let undo = h.state().undo.clone().expect("the undo strip");
     assert!(matches!(&undo.kind, UndoKind::Ignored { process, .. } if process == "chrome.exe"));
     assert!(h
@@ -3575,7 +3575,10 @@ fn the_menu_names_the_real_scope_of_hide_and_ignore_in_every_language() {
         count_label(&h, "Hide all chrome.exe from both tables of this disk"),
         1
     );
-    assert_eq!(count_label(&h, "Ignore all chrome.exe (every disk)"), 1);
+    assert_eq!(
+        count_label(&h, "Ignore alerts for all chrome.exe (every disk)"),
+        1
+    );
 }
 
 #[test]
@@ -3833,7 +3836,7 @@ fn the_ignore_button_names_its_real_scope_and_undo_and_watch_again_stay_easy_to_
     h.run_steps(3);
     // every Ignore says every disk; the service host says it silences all its services
     assert!(count_contains(&h, "(every disk)") >= 2);
-    let host = "Ignore ALL services in svchost.exe (every disk)";
+    let host = "Ignore alerts for ALL services in svchost.exe (every disk)";
     assert_eq!(
         count_label(&h, host),
         1,
@@ -4524,4 +4527,85 @@ fn the_vietnamese_names_of_the_disk_numbers_are_the_agreed_ones() {
     // the explanations use the same names
     assert!(t(Lang::Vi, Text::TipActive).starts_with("Mức hoạt động"));
     assert!(t(Lang::Vi, Text::TipResponse).starts_with("Độ trễ"));
+}
+
+#[test]
+fn the_ignore_entry_says_alerts_and_its_hint_shows_in_the_menu_while_the_cursor_is_on_it() {
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        click_proc(&mut h, "chrome.exe");
+        press_with(&mut h, egui::Key::F10, shift());
+        h.run_steps(2);
+        let short = t(lang, Text::AlertIgnoreShort);
+        assert_eq!(
+            count_label(&h, short),
+            0,
+            "{lang:?}: the cursor is on the first entry, no Ignore help yet"
+        );
+        // Up from the first entry wraps to the last one: Ignore
+        press_key(&mut h, egui::Key::ArrowUp);
+        h.run_steps(2);
+        assert_eq!(
+            count_label(&h, short),
+            1,
+            "{lang:?}: the Ignore help is in the menu itself, not only a tooltip"
+        );
+        let label = crate::alerts::ignore_label(lang, "chrome.exe");
+        assert_eq!(count_label(&h, &label), 1, "{lang:?}: {label}");
+        // moving off Ignore takes the help away again
+        press_key(&mut h, egui::Key::ArrowDown);
+        h.run_steps(2);
+        assert_eq!(
+            count_label(&h, short),
+            0,
+            "{lang:?}: help follows the cursor"
+        );
+    }
+    assert_eq!(
+        crate::alerts::ignore_label(Lang::En, "chrome.exe"),
+        "Ignore alerts for all chrome.exe (every disk)"
+    );
+    assert_eq!(
+        t(Lang::En, Text::AlertIgnoreShort),
+        "Until restart; undo in Ignored processes"
+    );
+}
+
+#[test]
+fn a_scrolled_settings_sheet_never_paints_over_its_header() {
+    use egui::{pos2, Rect};
+    for look in [Appearance::Dark, Appearance::Light] {
+        let size = BIG;
+        let still = {
+            let mut h = settings_scene(Lang::En, size, look, 0.0);
+            click_exact(&mut h, t(Lang::En, Text::ProfDetailsRow));
+            h.run_steps(3);
+            h.render().expect("render")
+        };
+        let moved = {
+            let mut h = settings_scene(Lang::En, size, look, 0.0);
+            click_exact(&mut h, t(Lang::En, Text::ProfDetailsRow));
+            h.run_steps(3);
+            scroll_sheet(&mut h, size, 420.0);
+            h.render().expect("render")
+        };
+        // the header strip of the sheet (56 points, plus its hairline), the same in both
+        let w = crate::settings_ui::sheet_width(size.0);
+        let strip = Rect::from_min_max(pos2(size.0 - w, 0.0), pos2(size.0, 56.0));
+        let scale = still.width() as f32 / size.0;
+        let (x0, x1) = (
+            (strip.left() * scale) as u32,
+            (strip.right() * scale) as u32,
+        );
+        let y1 = (strip.bottom() * scale) as u32;
+        let mut differing = 0;
+        for y in 0..y1 {
+            for x in x0..x1 {
+                if still.get_pixel(x, y) != moved.get_pixel(x, y) {
+                    differing += 1;
+                }
+            }
+        }
+        assert_eq!(differing, 0, "{look:?}: scrolled rows touched the header");
+    }
 }
