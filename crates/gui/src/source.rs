@@ -2,6 +2,7 @@
 //! the ETW collector (process and file tables, admin) or a synthetic demo.
 
 use crate::clock::now_ms;
+use diskwatch::export::{self, ExportFormat};
 use diskwatch::live::{disk_labels, Live};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
@@ -371,6 +372,25 @@ fn live_config() -> Config {
     }
 }
 
+/// Rows per disk and kind in the history export (D68).
+const EXPORT_TOP: usize = 200;
+
+/// What "Export history..." asks of the export code: all disks, the whole kept history, the
+/// largest rows by bytes, no filter, and the paths only when the user switched them on.
+fn history_export_options(now_ms: u64, include_paths: bool) -> export::ExportOptions {
+    export::ExportOptions {
+        now_ms,
+        secs: HISTORY_SECS as u64,
+        top: EXPORT_TOP,
+        by: SortBy::Bytes,
+        filter: Filter::default(),
+        disk: None,
+        volume: None,
+        include_paths,
+        summary: false,
+    }
+}
+
 /// What the live source collects beyond the default (D67). Everything is off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SourceOptions {
@@ -537,6 +557,42 @@ impl Source {
                 Err(state) => state.clone(),
             },
         }
+    }
+
+    /// Run `f` on the aggregator and the current time, read-only: the history export (D68) must
+    /// not tick the watchdog or step the demo. `None` without a collector (no Administrator
+    /// rights, a failed ETW start).
+    fn with_aggregator<R>(&self, f: impl FnOnce(&Aggregator, u64) -> R) -> Option<R> {
+        match &self.mode {
+            Mode::Demo(d) => {
+                let d = d.lock().ok()?;
+                Some(f(&d.agg, now_ms()))
+            }
+            Mode::Real(live) => live.as_ref().as_ref().ok()?.with(f),
+        }
+    }
+
+    /// True when the history holds anything to export.
+    pub fn has_history(&self) -> bool {
+        self.with_aggregator(|agg, _| !agg.disks().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// The whole in-memory history as text for "Export history..." (D68): every disk, the
+    /// last `HISTORY_SECS` seconds. File rows are included only with `include_paths`. `None`
+    /// when there is nothing to export. Writes nothing: the caller owns the file.
+    pub fn export_history(&self, format: ExportFormat, include_paths: bool) -> Option<String> {
+        self.with_aggregator(|agg, now| {
+            if agg.disks().is_empty() {
+                return None;
+            }
+            Some(export::render(
+                agg,
+                &history_export_options(now, include_paths),
+                format,
+            ))
+        })
+        .flatten()
     }
 
     /// `snapshot` with an injected clock (the demo and the watchdog follow it).
@@ -1795,6 +1851,49 @@ mod tests {
         assert_eq!(s.local_size, Some(None), "metadata was read on the tick");
         let b = src.sizes.lock().unwrap();
         assert_eq!(b.pending, [p], "the miss is queued for the worker");
+    }
+
+    #[test]
+    fn history_export_is_empty_until_there_is_data_and_never_writes_paths_by_default() {
+        let src = Source::demo(|c| Box::new(Watchdog::new(c)));
+        // nothing collected yet: no history, nothing to export
+        assert!(!src.has_history());
+        assert!(src.export_history(ExportFormat::Csv, true).is_none());
+        let _ = src.snapshot(60); // the demo steps and fills its aggregator
+        assert!(src.has_history());
+        let off = src.export_history(ExportFormat::Csv, false).unwrap();
+        assert!(off.starts_with("disk,kind,name,"), "{off}");
+        assert!(!off.contains(",file,"), "{off}");
+        assert!(
+            off.contains(",history,"),
+            "history rows are part of the export"
+        );
+        let on = src.export_history(ExportFormat::Csv, true).unwrap();
+        assert!(on.contains(",file,"), "{on}");
+        let json = src.export_history(ExportFormat::Json, false).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["paths_included"], false);
+        assert_eq!(v["window_secs"], HISTORY_SECS as u64);
+        assert_eq!(v["disks"].as_array().unwrap().len(), DEMO_DISKS.len());
+        assert!(v["disks"][0]["files"].as_array().unwrap().is_empty());
+        assert!(!v["disks"][0]["history"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_source_without_a_collector_has_nothing_to_export() {
+        let src = Source::fixed_state(EtwState::NeedsAdmin, Vec::new());
+        assert!(!src.has_history());
+        assert!(src.export_history(ExportFormat::Json, true).is_none());
+    }
+
+    #[test]
+    fn history_export_options_cover_everything_and_nothing_else() {
+        let o = history_export_options(5000, true);
+        assert_eq!((o.now_ms, o.secs, o.top), (5000, 120, EXPORT_TOP));
+        assert!(o.include_paths && !o.summary);
+        assert!(o.disk.is_none() && o.volume.is_none());
+        assert_eq!(o.by, SortBy::Bytes);
+        assert!(!history_export_options(0, false).include_paths);
     }
 
     #[test]

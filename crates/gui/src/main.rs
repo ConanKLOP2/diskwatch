@@ -13,6 +13,7 @@ mod bridge_panel;
 mod buildline;
 mod clock;
 mod elevate;
+mod export_ui;
 mod finding_text;
 mod findings;
 mod i18n;

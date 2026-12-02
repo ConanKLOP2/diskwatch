@@ -39,6 +39,9 @@ Kernel-File reports file-system reads, including cache hits. `core::cache::class
 ### Settings persistence (D59)
 Off by default, nothing written. When the user turns on "Remember settings", `%LOCALAPPDATA%\diskwatch\settings.json` holds a closed whitelist of UI choices (language, appearance, profile, window, switches, graph scale, section heights, layout preset). Never names, paths, alerts or filters. Writes are atomic and debounced; turning it off deletes the file. The other files on disk are the alert log (D34) and the error log (D35).
 
+### Export (D68)
+`diskwatch::export` (the pure library half of `cli`, which the GUI already links) renders an `Aggregator` as CSV or JSON: all disks or one `--disk`, optionally one `--volume`, with a stable column order and the old columns in their old places. File paths are dropped by default (the file rows are left out; process names stay, as in `redact`); `include_paths` brings them back. `summary` leaves out the per-second history. CSV cells starting with `=`, `+`, `-` or `@` get a leading apostrophe. Two callers: `diskwatch export [--include-paths] [--summary]` (collects N seconds, then prints or writes `--output`) and the GUI's "Export history..." in the Settings sheet (the in-memory history, written only when the user presses the button, to a path typed and validated in `gui/src/export_ui.rs`, never over an existing file without an explicit per-path confirmation). The bridge was not extended: its history is a redacted list of rates, a different and lossy format, so `--from-app` would have been a second format.
+
 ### Headless UI harness (D53)
 `crates/gui/src/ui_check.rs` runs the real `App` in `egui_kittest` on the demo source with an injected clock (`clock::advance`), driven by synthetic input and rendered by a software wgpu adapter. No window, no OS input. It is part of `cargo test`; screenshots are an opt-in ignored test writing outside the repo.
 
@@ -52,11 +55,10 @@ Off by default, nothing written. When the user turns on "Remember settings", `%L
 - File paths of other users need admin; data stays in memory except the opt-in files above.
 
 ## Honest limits and status against docs/BRIEF.md
-Done: per-disk totals, process and file tables with a history ring, CSV/JSON export, filter, TUI and GUI, MCP, packaging. Still open:
+Done: per-disk totals, process and file tables with a history ring, CSV/JSON export (also of the running GUI buffer, D68), filter, TUI and GUI, MCP, packaging. Still open:
 - Per-volume statistics (drive letter within a disk): in progress in a parallel branch.
 - Reconciliation of physical I/O (PDH/DiskIo) with file I/O: only the cache flag exists; no per-file physical attribution.
 - Elevated collector split: only the GUI bridge (D33) exists; a separate elevated collector with an unprivileged UI is not built.
-- Export of the running buffer from the GUI (CLI `export` exists).
 - A unified filter syntax across CLI, TUI and GUI (each has its own simple text filter today).
 
 ## Milestones

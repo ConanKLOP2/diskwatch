@@ -400,6 +400,8 @@ pub struct App {
     pins: Pins,
     /// "Copied" on the About card until this time (Unix ms).
     about_copied_until: Option<u64>,
+    /// The "Export history..." action of the Settings sheet (D68).
+    export: crate::export_ui::ExportState,
     /// Opens the settings folder (a hook so the checks never open a real window).
     open_folder: fn(&std::path::Path),
     /// Shows a file in its folder in Explorer (a hook so the checks never launch one).
@@ -568,6 +570,7 @@ impl App {
             sizes_seen: HashMap::new(),
             pins: Pins::default(),
             about_copied_until: None,
+            export: crate::export_ui::ExportState::default(),
             open_folder: open_in_explorer,
             reveal: row_ui::reveal_in_explorer,
         }
@@ -636,6 +639,16 @@ impl App {
             self.hint_dismissed = !b;
         }
         self.size_pref = s.sizes;
+    }
+
+    /// The user pressed "Export history..." and the gate approved `path` (D68): render the
+    /// in-memory history, with file paths only when switched on, and write it there. Nothing is
+    /// written when there is no history any more.
+    fn export_history_to(&mut self, path: &std::path::Path) {
+        let (format, paths) = (self.export.format, self.export.include_paths);
+        if let Some(text) = self.source.export_history(format, paths) {
+            self.export.save(path, &text);
+        }
     }
 
     /// The choices "Remember settings" keeps: nothing but enums, numbers and switches.
@@ -1508,6 +1521,8 @@ impl eframe::App for App {
                 .store()
                 .map(|s| s.path().to_string_lossy().into_owned());
             let mut tips = !self.hint_dismissed;
+            // The history is only asked about while the sheet is open (one short lock).
+            let export_has_data = self.settings_open && self.source.has_history();
             let about_copied = copied_visible(self.about_copied_until, now_ms());
             let mut model = SheetModel {
                 lang: &mut self.lang,
@@ -1525,6 +1540,8 @@ impl eframe::App for App {
                 remember_path,
                 about: &bline,
                 copied: about_copied,
+                export: &mut self.export,
+                export_has_data,
             };
             let out = settings_ui::sheet(ctx, self.settings_open, &mut model);
             self.hint_dismissed = !tips;
@@ -1544,6 +1561,9 @@ impl eframe::App for App {
                 if let Some(store) = self.remember.store() {
                     (self.open_folder)(store.dir());
                 }
+            }
+            if let Some(path) = out.export_path {
+                self.export_history_to(&path);
             }
             if out.copy_about {
                 ctx.copy_text(bline.full.clone());

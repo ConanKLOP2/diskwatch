@@ -2298,10 +2298,14 @@ fn sheet_control_labels(lang: Lang) -> Vec<String> {
         Text::Copied,
         Text::SettingsDone,
         Text::SettingsClose,
+        Text::ExportPathsLabel,
+        Text::ExportPathField,
+        Text::ExportReplaceLabel,
+        Text::ExportButton,
     ] {
         v.push(t(lang, k).to_string());
     }
-    for c in ["Auto (Standard)", "Standard", "NVMe"] {
+    for c in ["Auto (Standard)", "Standard", "NVMe", "CSV", "JSON"] {
         v.push(c.to_string());
     }
     v
@@ -4627,5 +4631,184 @@ fn a_scrolled_settings_sheet_never_paints_over_its_header() {
             }
         }
         assert_eq!(differing, 0, "{look:?}: scrolled rows touched the header");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// "Export history..." in the Settings sheet (D68)
+// ---------------------------------------------------------------------------------------------
+
+fn export_button(h: &H) -> egui_kittest::kittest::Node<'_> {
+    h.get_by_label(t(Lang::En, Text::ExportButton))
+}
+
+fn export_path_in(dir: &std::path::Path, name: &str) -> String {
+    dir.join(name).to_string_lossy().into_owned()
+}
+
+/// The demo with the sheet open and `path` typed in the Export card.
+fn export_scene(dir: &std::path::Path, name: &str) -> H {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    h.state_mut().export.path = export_path_in(dir, name);
+    h.run_steps(3);
+    h
+}
+
+#[test]
+fn export_history_is_disabled_without_data_says_why_and_writes_nothing() {
+    let dir = temp_dir("export-nodata");
+    let mut h = without_collector(Lang::En, BIG, EtwState::NeedsAdmin);
+    open_settings(&mut h, Lang::En);
+    h.state_mut().export.path = export_path_in(&dir, "none.csv");
+    h.run_steps(3);
+    assert!(
+        export_button(&h).is_disabled(),
+        "no data: the button is off"
+    );
+    assert_eq!(count_contains(&h, "nothing to export"), 1);
+    // even a click on the (disabled) button writes nothing
+    export_button(&h).click();
+    h.run_steps(3);
+    assert_eq!(entries(&dir), 0, "no file without data");
+    assert!(h.state().export.last.is_none());
+}
+
+#[test]
+fn export_history_writes_only_when_pressed_and_drops_paths_by_default() {
+    let dir = temp_dir("export-write");
+    let mut h = export_scene(&dir, "history.csv");
+    // typing a valid path and opening the sheet writes nothing
+    assert_eq!(entries(&dir), 0, "never auto-writes");
+    assert!(!export_button(&h).is_disabled());
+    assert_eq!(count_contains(&h, "nothing to export"), 0);
+    assert!(!h.state().export.include_paths, "paths are off by default");
+    export_button(&h).click();
+    h.run_steps(3);
+    let text = std::fs::read_to_string(dir.join("history.csv")).expect("the file");
+    assert!(text.starts_with("disk,kind,name,pid,process,"), "{text}");
+    assert!(text.contains(",history,"), "the history is in the file");
+    assert!(text.contains(",process,"), "process names stay");
+    assert!(!text.contains(",file,"), "no file rows without the switch");
+    assert_eq!(entries(&dir), 1);
+    // the result is told, and the file now exists: pressing again needs Replace
+    assert_eq!(count_contains(&h, "Saved "), 1);
+    assert!(export_button(&h).is_disabled());
+    assert_eq!(count_label(&h, "Replace the existing file"), 1);
+}
+
+#[test]
+fn export_history_with_paths_switched_on_and_json_format() {
+    let dir = temp_dir("export-json");
+    let mut h = export_scene(&dir, "history.csv");
+    click_exact(&mut h, "Include file paths");
+    assert!(h.state().export.include_paths);
+    click_exact(&mut h, "JSON");
+    // the typed extension follows the format
+    assert_eq!(h.state().export.path, export_path_in(&dir, "history.json"));
+    export_button(&h).click();
+    h.run_steps(3);
+    let text = std::fs::read_to_string(dir.join("history.json")).expect("the file");
+    let v: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(v["paths_included"], true);
+    assert!(
+        !v["disks"][0]["files"].as_array().unwrap().is_empty(),
+        "file rows are there when asked for"
+    );
+    // and off again: a second export carries none
+    click_exact(&mut h, "Include file paths");
+    h.state_mut().export.path = export_path_in(&dir, "again.json");
+    h.run_steps(3);
+    export_button(&h).click();
+    h.run_steps(3);
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("again.json")).unwrap()).unwrap();
+    assert_eq!(v["paths_included"], false);
+    assert!(v["disks"][0]["files"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn export_history_never_replaces_a_file_unless_confirmed() {
+    let dir = temp_dir("export-replace");
+    let file = dir.join("keep.csv");
+    std::fs::write(&file, "precious").unwrap();
+    let mut h = export_scene(&dir, "keep.csv");
+    assert!(export_button(&h).is_disabled(), "an existing file blocks");
+    assert_eq!(count_contains(&h, "already exists"), 1);
+    export_button(&h).click();
+    h.run_steps(3);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "precious");
+    // confirm: the button opens
+    click_exact(&mut h, "Replace the existing file");
+    assert!(!export_button(&h).is_disabled());
+    // changing the path withdraws the confirmation
+    let other = dir.join("other.csv");
+    std::fs::write(&other, "also precious").unwrap();
+    h.state_mut().export.path = export_path_in(&dir, "other.csv");
+    h.run_steps(3);
+    assert!(export_button(&h).is_disabled());
+    h.state_mut().export.path = export_path_in(&dir, "keep.csv");
+    h.run_steps(3);
+    // the same text again is the same agreement; press it
+    export_button(&h).click();
+    h.run_steps(3);
+    let now = std::fs::read_to_string(&file).unwrap();
+    assert!(now.starts_with("disk,kind,"), "replaced: {now}");
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "also precious");
+    // the agreement is spent
+    assert!(export_button(&h).is_disabled());
+}
+
+#[test]
+fn export_history_validates_the_typed_path_and_names_the_problem() {
+    let dir = temp_dir("export-invalid");
+    let mut h = export_scene(&dir, "x.csv");
+    for (typed, shown) in [
+        ("history.csv".to_string(), "Type the full path"),
+        (export_path_in(&dir, "x.txt"), "must end with .csv"),
+        (
+            export_path_in(&dir, r"no\such\x.csv"),
+            "folder does not exist",
+        ),
+        (
+            export_path_in(&dir, "a|b.csv"),
+            "characters Windows does not allow",
+        ),
+        (dir.to_string_lossy().into_owned() + r"\dir.csv", ""),
+    ] {
+        if shown.is_empty() {
+            std::fs::create_dir(dir.join("dir.csv")).unwrap();
+        }
+        h.state_mut().export.path = typed.clone();
+        h.run_steps(3);
+        assert!(export_button(&h).is_disabled(), "{typed}");
+        let want = if shown.is_empty() {
+            "is a folder"
+        } else {
+            shown
+        };
+        assert_eq!(count_contains(&h, want), 1, "{typed}: {want}");
+    }
+    assert_eq!(entries(&dir), 1, "only the folder made for the test");
+    // an empty box is silent and disabled
+    h.state_mut().export.path.clear();
+    h.run_steps(3);
+    assert!(export_button(&h).is_disabled());
+}
+
+#[test]
+fn the_export_card_is_translated_in_every_language() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, BIG, Preset::Tabs);
+        open_settings(&mut h, lang);
+        for key in [Text::SecExport, Text::ExportButton, Text::ExportPathsLabel] {
+            let label = t(lang, key);
+            let found = match key {
+                // the caption is drawn in upper case
+                Text::SecExport => count_contains(&h, &label.to_uppercase()),
+                _ => count_label(&h, label),
+            };
+            assert!(found >= 1, "{lang:?}: {label:?} not in the sheet");
+        }
     }
 }
