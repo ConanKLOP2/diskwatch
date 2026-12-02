@@ -4,6 +4,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use diskwatch::duration::parse_interval;
 use diskwatch::export::{to_csv, to_json, ExportOptions};
 
+use diskwatch::filter_args::{combine, parse_filter, parse_path, parse_process};
 use diskwatch::volume::parse_volume;
 use diskwatch::watch_config::parse_profile_choice;
 use diskwatch_core::profile::ProfileChoice;
@@ -62,12 +63,18 @@ impl MinSeverity {
 
 #[derive(clap::Args)]
 struct Filters {
-    /// Only processes whose name contains this text (case-insensitive)
-    #[arg(long)]
-    process: Option<String>,
-    /// Only files whose path contains this text (case-insensitive)
-    #[arg(long)]
-    path: Option<String>,
+    /// Filter in one small language: `pid=1234`, `pname=chrome.exe` (exact), `pname~chrome` or
+    /// `path~cache` (substring), all case-insensitive; different keys must all match, repeat a
+    /// key to allow either value, plain words match the process name or the path; quote text
+    /// with spaces ("program files")
+    #[arg(long, value_name = "EXPR", value_parser = parse_filter)]
+    filter: Option<Filter>,
+    /// Only processes whose name contains this text (case-insensitive; same as `pname~`)
+    #[arg(long, value_parser = parse_process)]
+    process: Option<Filter>,
+    /// Only files whose path contains this text (case-insensitive; same as `path~`)
+    #[arg(long, value_parser = parse_path)]
+    path: Option<Filter>,
 }
 
 #[derive(clap::Args)]
@@ -225,10 +232,7 @@ fn sort_by(s: Sort) -> SortBy {
 }
 
 fn filter(f: Filters) -> Filter {
-    Filter {
-        process: f.process,
-        path: f.path,
-    }
+    combine(f.filter, f.process, f.path)
 }
 
 /// `0.2.0 (7f63581, built 2026-12-01 07:49)`: version, git commit and the executable's file time
@@ -875,16 +879,80 @@ mod tests {
         assert!(export_of(&["diskwatch", "export", "--paths"]).is_err());
     }
 
+    // ---- unified filter flags (D69) ----
+
+    fn filter_of(args: &[&str]) -> Result<Filter, clap::Error> {
+        match Cli::try_parse_from(args)?.command {
+            Cmd::Export { filters, .. } | Cmd::Top { filters, .. } => Ok(filter(filters)),
+            _ => panic!("no filters"),
+        }
+    }
+
+    #[test]
+    fn filter_flag_works_on_top_and_export() {
+        for cmd in ["export", "top"] {
+            let f = filter_of(&["diskwatch", cmd, "--filter", "pid=7 pname~chr"]).unwrap();
+            assert!(f.matches_process(7, "Chrome.exe"), "{cmd}");
+            assert!(!f.matches_process(8, "Chrome.exe"), "{cmd}");
+            assert!(!f.matches_process(7, "x.exe"), "{cmd}");
+            assert!(filter_of(&["diskwatch", cmd]).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_malformed_filter_is_a_usage_error_naming_the_term() {
+        for cmd in ["export", "top"] {
+            let e = match filter_of(&["diskwatch", cmd, "--filter", "pid=1 size~2"]) {
+                Err(e) => e,
+                Ok(_) => panic!("accepted"),
+            };
+            assert_eq!(e.exit_code(), 2);
+            let m = e.to_string();
+            assert!(m.contains("invalid filter") && m.contains("term 2"), "{m}");
+        }
+        assert!(filter_of(&["diskwatch", "top", "--filter", "pid=abc"]).is_err());
+        assert!(filter_of(&["diskwatch", "top", "--filter", "\"open"]).is_err());
+        let long = "a".repeat(5000);
+        assert!(filter_of(&["diskwatch", "top", "--filter", &long]).is_err());
+    }
+
+    #[test]
+    fn legacy_process_and_path_flags_still_work_and_combine_with_filter() {
+        let f = filter_of(&["diskwatch", "top", "--process", "chrome"]).unwrap();
+        assert!(f.matches_process(1, "Chrome.exe") && !f.matches_process(1, "x"));
+        let f = filter_of(&["diskwatch", "export", "--path", "Cache"]).unwrap();
+        assert!(f.matches_file(r"C:\a\cache\x", 1, "x") && !f.matches_file(r"C:\a", 1, "x"));
+        // a literal `=` or space is text for the old flags, not syntax
+        let f = filter_of(&["diskwatch", "top", "--process", "a=b c"]).unwrap();
+        assert!(f.matches_process(1, "xa=b cx"));
+        // all three together: every one must hold
+        let f = filter_of(&[
+            "diskwatch",
+            "top",
+            "--process",
+            "chrome",
+            "--path",
+            "cache",
+            "--filter",
+            "pid=3 pid=4",
+        ])
+        .unwrap();
+        assert!(f.matches_file(r"C:\Cache\x", 4, "chrome.exe"));
+        assert!(!f.matches_file(r"C:\Cache\x", 5, "chrome.exe"));
+        assert!(!f.matches_file(r"C:\Cache\x", 4, "other.exe"));
+        assert!(!f.matches_file(r"C:\other\x", 4, "chrome.exe"));
+        let e = filter_of(&["diskwatch", "top", "--process", &"a".repeat(300)]);
+        assert!(e.is_err());
+        assert!(e.err().unwrap().to_string().contains("--process"));
+    }
+
     #[test]
     fn export_args_reach_every_option() {
         let a = ExportArgs {
             seconds: 7,
             top: 3,
             by: SortBy::Iops,
-            filter: Filter {
-                process: Some("p".into()),
-                path: None,
-            },
+            filter: parse_filter("pname~p").unwrap(),
             disk: Some(2),
             volume: Some("D:".into()),
             include_paths: true,
@@ -893,7 +961,8 @@ mod tests {
         let o = a.options(1234);
         assert_eq!((o.now_ms, o.secs, o.top, o.disk), (1234, 7, 3, Some(2)));
         assert_eq!(o.by, SortBy::Iops);
-        assert_eq!(o.filter.process.as_deref(), Some("p"));
+        assert!(o.filter.matches_process(1, "xpx"));
+        assert!(!o.filter.matches_process(1, "x"));
         assert_eq!(o.volume.as_deref(), Some("D:"));
         assert!(o.include_paths && o.summary);
         let b = ExportArgs {

@@ -622,3 +622,30 @@ fn expected_conditions_are_not_written_to_the_error_log() {
     let file = log_dir().join("errors.jsonl");
     assert!(!file.exists(), "unexpected error log: {file:?}");
 }
+
+#[test]
+fn a_malformed_filter_is_rejected_with_exit_code_2_before_anything_starts() {
+    for cmd in ["top", "export"] {
+        for bad in ["size~5", "pid=abc", "pid~1", "\"open", "pname="] {
+            let o = run(&[cmd, "--filter", bad]);
+            assert_eq!(o.status.code(), Some(2), "{cmd} {bad}");
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(err.contains("invalid filter"), "{cmd} {bad}: {err}");
+            assert!(err.contains("term 1"), "{cmd} {bad}: {err}");
+        }
+    }
+}
+
+#[test]
+fn help_documents_the_filter_flag() {
+    for cmd in ["top", "export"] {
+        let h = String::from_utf8_lossy(&run(&[cmd, "--help"]).stdout).to_string();
+        assert!(h.contains("--filter"), "{cmd}: {h}");
+        assert!(h.contains("pid=1234") && h.contains("pname"), "{cmd}: {h}");
+        // the old flags are still there
+        assert!(
+            h.contains("--process") && h.contains("--path"),
+            "{cmd}: {h}"
+        );
+    }
+}

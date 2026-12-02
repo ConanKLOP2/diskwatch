@@ -370,10 +370,33 @@ mod tests {
 
     #[test]
     fn filter_applies_to_export() {
+        let kind = |csv: &str, k: &str| csv.lines().any(|l| l.starts_with(&format!("1,{k},")));
         let mut o = opts();
-        o.filter.path = Some("nomatch".into());
+        o.include_paths = true;
         let csv = to_csv(&agg(), &o);
-        assert!(!csv.contains(",file,"));
+        assert!(kind(&csv, "file") && kind(&csv, "process"), "{csv}");
+        // legacy path flag
+        o.filter = Filter::legacy(None, Some("nomatch")).unwrap();
+        let csv = to_csv(&agg(), &o);
+        assert!(!kind(&csv, "file"));
+        assert!(
+            kind(&csv, "process"),
+            "a path term does not touch process rows"
+        );
+        // unified language: pid, exact name, path
+        for (text, files, procs) in [
+            ("pid=7", true, true),
+            ("pid=8", false, false),
+            ("pname~EVIL", true, true),
+            ("pname=evil", false, false),
+            ("path~a,b", true, true),
+            ("path~zzz", false, true),
+        ] {
+            o.filter = Filter::parse(text).unwrap();
+            let csv = to_csv(&agg(), &o);
+            assert_eq!(kind(&csv, "file"), files, "{text}");
+            assert_eq!(kind(&csv, "process"), procs, "{text}");
+        }
     }
 
     #[test]

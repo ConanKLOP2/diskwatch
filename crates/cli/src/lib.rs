@@ -2,6 +2,7 @@
 
 pub mod duration;
 pub mod export;
+pub mod filter_args;
 pub mod localtime;
 pub mod reconcile;
 pub mod render;

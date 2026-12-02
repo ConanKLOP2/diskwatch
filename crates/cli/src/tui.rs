@@ -116,6 +116,8 @@ pub struct DiskView {
 pub struct Snapshot {
     pub disks: Vec<DiskView>,
     pub status: String,
+    /// Why the filter text was not applied (D69); the tables are then unfiltered.
+    pub filter_error: Option<String>,
 }
 
 /// Build what the screen needs from the aggregator (no I/O).
@@ -128,21 +130,10 @@ pub fn build_snapshot(
     status: String,
 ) -> Snapshot {
     let w = app.window.max(1);
-    let (pf, fl) = match app.view {
-        View::Files => (
-            Filter::default(),
-            Filter {
-                process: None,
-                path: (!app.filter.is_empty()).then(|| app.filter.clone()),
-            },
-        ),
-        View::Processes => (
-            Filter {
-                process: (!app.filter.is_empty()).then(|| app.filter.clone()),
-                path: None,
-            },
-            Filter::default(),
-        ),
+    // Same language as `--filter` (D69). A malformed text filters nothing and says why.
+    let (filter, filter_error) = match Filter::parse(&app.filter) {
+        Ok(f) => (f, None),
+        Err(e) => (Filter::default(), Some(e.to_string())),
     };
     let disks = agg
         .disks()
@@ -160,12 +151,16 @@ pub fn build_snapshot(
                     .iter()
                     .map(|(_, c)| c.bytes())
                     .collect(),
-                procs: agg.top_processes(d, now_ms, w, app.sort, rows, &pf),
-                files: agg.top_files(d, now_ms, w, app.sort, rows, &fl),
+                procs: agg.top_processes(d, now_ms, w, app.sort, rows, &filter),
+                files: agg.top_files(d, now_ms, w, app.sort, rows, &filter),
             }
         })
         .collect();
-    Snapshot { disks, status }
+    Snapshot {
+        disks,
+        status,
+        filter_error,
+    }
 }
 
 /// The time the snapshot is built for: the live clock, or the instant the pause began (so the
@@ -181,6 +176,14 @@ pub fn effective_now(paused: bool, frozen: &mut Option<u64>, now_ms: u64) -> u64
 
 fn rate(v: u64, w: u64) -> String {
     format!("{}/s", human_bytes(v as f64 / w.max(1) as f64))
+}
+
+/// The footer's second line: the status, plus the reason a malformed filter was not applied.
+pub fn status_line(snap: &Snapshot) -> String {
+    match &snap.filter_error {
+        Some(e) => format!("filter not applied: {e}  {}", snap.status),
+        None => snap.status.clone(),
+    }
 }
 
 pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
@@ -305,7 +308,7 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
         )
     };
     f.render_widget(
-        Paragraph::new(vec![Line::from(help), Line::from(snap.status.as_str())]),
+        Paragraph::new(vec![Line::from(help), Line::from(status_line(snap))]),
         foot_a,
     );
 }
@@ -341,6 +344,7 @@ pub fn run(live: &crate::live::Live, labels: &HashMap<u32, String>) -> std::io::
                 .unwrap_or(Snapshot {
                     disks: Vec::new(),
                     status: String::new(),
+                    filter_error: None,
                 });
             terminal.draw(|f| draw(f, &app, &snap))?;
             if event::poll(Duration::from_millis(500))? {
@@ -424,6 +428,74 @@ mod tests {
         assert!(!render(&app, &a).contains("svc.exe"));
         app.on_key(KeyCode::Char('c'), &[0, 2]);
         assert!(render(&app, &a).contains("svc.exe"));
+    }
+
+    fn typed(app: &mut App, text: &str) {
+        app.on_key(KeyCode::Char('/'), &[0, 2]);
+        for c in text.chars() {
+            app.on_key(KeyCode::Char(c), &[0, 2]);
+        }
+        app.on_key(KeyCode::Enter, &[0, 2]);
+    }
+
+    #[test]
+    fn the_filter_box_speaks_the_unified_language() {
+        let a = agg();
+        // files view of disk 0
+        for (text, shows) in [
+            ("pid=5", true),
+            ("pid=6", false),
+            ("pname=SVC.EXE", true),
+            ("pname=svc", false),
+            ("pname~svc", true),
+            ("path~sys", true),
+            ("path~video", false),
+            ("boot", true),
+            ("svc", true), // a bare word also reads the process name
+            ("pid=5 pid=6 path~sys", true),
+            ("pid=5 path~video", false),
+        ] {
+            let mut app = App::default();
+            typed(&mut app, text);
+            let out = render(&app, &a);
+            assert_eq!(out.contains("boot.bin"), shows, "files: {text}");
+            assert!(!out.contains("filter not applied"), "{text}");
+        }
+        // process view: path terms are ignored, as in the CLI
+        let mut app = App::default();
+        app.on_key(KeyCode::Char('p'), &[0, 2]);
+        typed(&mut app, "path~nothing");
+        assert!(render(&app, &a).contains("svc.exe"));
+        let mut app = App::default();
+        app.on_key(KeyCode::Char('p'), &[0, 2]);
+        typed(&mut app, "pid=6");
+        assert!(!render(&app, &a).contains("svc.exe"));
+    }
+
+    #[test]
+    fn a_malformed_filter_filters_nothing_and_says_why() {
+        let a = agg();
+        let mut app = App::default();
+        typed(&mut app, "size~5");
+        let out = render(&app, &a);
+        assert!(out.contains("boot.bin"), "unfiltered");
+        assert!(out.contains("filter not applied"), "{out}");
+        assert!(out.contains("unknown key"), "{out}");
+        // fixing the text removes the message
+        app.on_key(KeyCode::Char('c'), &[0, 2]);
+        assert!(!render(&app, &a).contains("filter not applied"));
+    }
+
+    #[test]
+    fn status_line_joins_the_error_and_the_status() {
+        let mut snap = Snapshot {
+            disks: Vec::new(),
+            status: "s".into(),
+            filter_error: None,
+        };
+        assert_eq!(status_line(&snap), "s");
+        snap.filter_error = Some("bad".into());
+        assert_eq!(status_line(&snap), "filter not applied: bad  s");
     }
 
     #[test]
