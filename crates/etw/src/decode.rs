@@ -649,4 +649,44 @@ mod tests {
         assert_eq!(out[0].file.as_deref(), Some(r"E:\usb.bin"));
         assert_eq!(d.stats().unmapped, 1, "no new unmapped after the swap");
     }
+
+    #[test]
+    fn events_carry_the_volume_of_their_path() {
+        let mut v = VolumeMap::new();
+        v.insert("C:", vec![0]);
+        v.insert(r"\Device\HarddiskVolume3", vec![0]);
+        v.insert_letter(r"\Device\HarddiskVolume3", "c:");
+        v.insert(r"\Device\HarddiskVolume8", vec![1]);
+        let mut d = Decoder::new(v, 100, HZ);
+        name(&mut d, 1, r"\Device\HarddiskVolume3\a.txt");
+        name(&mut d, 2, r"c:\b.txt");
+        name(&mut d, 3, r"\Device\HarddiskVolume8\c.txt");
+        name(&mut d, 4, r"\srv\share\d.txt");
+        name(&mut d, 5, r"\Device\HarddiskVolume99\e.txt");
+        let vol = |d: &mut Decoder, key: u64| {
+            feed(d, 10, io(IoKind::Read, 0, key, 8, 0))
+                .first()
+                .map(|e| e.volume.as_deref().map(str::to_string))
+        };
+        assert_eq!(vol(&mut d, 1), Some(Some("C:".to_string())));
+        assert_eq!(vol(&mut d, 2), Some(Some("C:".to_string())));
+        assert_eq!(
+            vol(&mut d, 3),
+            Some(Some(r"\device\harddiskvolume8".to_string()))
+        );
+        // UNC and unmapped devices produce no event at all (counted as unmapped)
+        assert_eq!(vol(&mut d, 4), None);
+        assert_eq!(vol(&mut d, 5), None);
+        assert_eq!(d.stats().unmapped, 2);
+    }
+
+    #[test]
+    fn volume_survives_the_pending_irp_path() {
+        let mut d = dec();
+        name(&mut d, 7, r"\Device\HarddiskVolume3\a.txt");
+        assert!(feed(&mut d, 1_000, io(IoKind::Write, 1, 7, 10, 0xAA)).is_empty());
+        let out = feed(&mut d, 2_000, end(0xAA));
+        // `dec()` has no letter for the device, so the device key is the volume
+        assert_eq!(out[0].volume.as_deref(), Some(r"\device\harddiskvolume3"));
+    }
 }
