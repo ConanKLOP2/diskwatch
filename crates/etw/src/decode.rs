@@ -162,6 +162,7 @@ impl Decoder {
                     kind,
                     bytes: u64::from(size),
                     latency_us: None,
+                    volume: self.volumes.volume_for_path(&path),
                 };
                 if irp == 0 {
                     out.push(event);
