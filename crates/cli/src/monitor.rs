@@ -11,7 +11,7 @@ use diskwatch_core::{Config, Filter, SortBy};
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
 use diskwatch_mcp::ReportSource;
-use diskwatch_pdh::{DiskSample, Sampler};
+use diskwatch_pdh::{DiskSample, Sampler, VolumeSample, VolumeSampler};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,6 +101,10 @@ struct State {
     latest: Vec<DiskSample>,
     history: BTreeMap<u32, VecDeque<(f64, f64)>>,
     space: BTreeMap<u32, Option<(u64, u64)>>,
+    /// Latest `LogicalDisk` samples (empty when the counters are not available).
+    vol_latest: Vec<VolumeSample>,
+    /// Free and total bytes per drive letter (`C:`).
+    vol_space: BTreeMap<String, Option<(u64, u64)>>,
 }
 
 /// Live report source. ETW is optional: without administrator rights only per-disk totals exist.
@@ -238,12 +242,46 @@ impl ReportSource for LiveSource {
                 Err(_) => (Vec::new(), Vec::new()),
             }
         };
+        let vol_tables = |letter: &str| -> (Vec<ProcessRow>, Vec<FileRow>) {
+            match &self.live {
+                Ok(l) => l
+                    .with(|agg, now| {
+                        let f = Filter::default();
+                        (
+                            agg.top_processes_volume(
+                                letter,
+                                now,
+                                window_secs,
+                                SortBy::Bytes,
+                                REPORT_ROWS,
+                                &f,
+                            ),
+                            agg.top_files_volume(
+                                letter,
+                                now,
+                                window_secs,
+                                SortBy::Bytes,
+                                REPORT_ROWS,
+                                &f,
+                            ),
+                        )
+                    })
+                    .unwrap_or_default(),
+                Err(_) => (Vec::new(), Vec::new()),
+            }
+        };
         let mut disks = Vec::new();
         if let Ok(st) = self.state.lock() {
             for s in &st.latest {
                 let (top_processes, top_files) = tables(s.disk);
                 let space = st.space.get(&s.disk).copied().flatten();
                 disks.push(DiskReport {
+                    volumes: crate::volume::volume_reports(
+                        &s.volumes,
+                        &st.vol_latest,
+                        &st.vol_space,
+                        vol_tables,
+                    ),
                     disk: s.disk,
                     label: s.volumes.join(" "),
                     read_bps: s.read_bytes_per_sec,
@@ -317,7 +355,27 @@ fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<Di
     let Ok(mut sampler) = Sampler::new() else {
         return;
     };
+    // Optional: without the LogicalDisk counters the report simply has no volume numbers.
+    let mut vol_sampler = VolumeSampler::new().ok();
     while !stop.load(Ordering::Relaxed) {
+        if let Some(v) = vol_sampler.as_mut() {
+            match v.sample() {
+                Ok(rows) if !rows.is_empty() => {
+                    if let Ok(mut st) = state.lock() {
+                        st.vol_latest = rows;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    vol_sampler = None;
+                    if let Ok(mut st) = state.lock() {
+                        st.vol_latest.clear();
+                    }
+                }
+            }
+        } else {
+            vol_sampler = VolumeSampler::new().ok();
+        }
         if let Ok(rows) = sampler.sample() {
             if !rows.is_empty() {
                 if let Ok(mut r) = reads.lock() {
@@ -370,6 +428,11 @@ fn space_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>) {
             let sum = diskwatch_pdh::sum_space(&each);
             if let Ok(mut st) = state.lock() {
                 st.space.insert(disk, sum);
+                for (letter, space) in vols.iter().zip(&each) {
+                    if let Some(key) = diskwatch_core::parse_volume_arg(letter) {
+                        st.vol_space.insert(key, *space);
+                    }
+                }
             }
         }
         let mut waited = Duration::ZERO;

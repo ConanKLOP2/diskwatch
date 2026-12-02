@@ -2,9 +2,11 @@
 //! argument parser. Pure functions, so every line is testable without a collector.
 
 use crate::render::{file_table, human_bytes, process_table};
+use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::report::VolumeReport;
 use diskwatch_core::{canonical_volume, parse_volume_arg, Aggregator, Filter, SortBy};
 use diskwatch_pdh::{DiskSample, VolumeSample};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Parse `--volume`: a drive letter with or without the colon (`c`, `C:`), never a path.
 /// Returns the canonical `C:` form.
@@ -124,6 +126,43 @@ pub fn top_text(
             out.push_str(&process_table(&rows, w));
         }
         out.push('\n');
+    }
+    out
+}
+
+/// The report rows of one disk's drive letters (as PDH lists them): rates, queue, response time
+/// from the `LogicalDisk` samples, free and total bytes from `space`, and the process and file
+/// tables from `tables` (called with the canonical letter). A letter without a sample still has
+/// a row with zero rates; names that are not a plain drive letter are dropped.
+pub fn volume_reports(
+    letters: &[String],
+    samples: &[VolumeSample],
+    space: &BTreeMap<String, Option<(u64, u64)>>,
+    tables: impl Fn(&str) -> (Vec<ProcessRow>, Vec<FileRow>),
+) -> Vec<VolumeReport> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for letter in letters.iter().filter_map(|l| parse_volume_arg(l)) {
+        if seen.contains(&letter) {
+            continue;
+        }
+        seen.push(letter.clone());
+        let s = samples
+            .iter()
+            .find(|s| s.volume.eq_ignore_ascii_case(&letter));
+        let sp = space.get(&letter).copied().flatten();
+        let (top_processes, top_files) = tables(&letter);
+        out.push(VolumeReport {
+            read_bps: s.map_or(0.0, |s| s.read_bytes_per_sec),
+            write_bps: s.map_or(0.0, |s| s.write_bytes_per_sec),
+            queue: s.and_then(|s| s.queue_length),
+            latency_ms: s.and_then(|s| s.sec_per_transfer).map(|x| x * 1000.0),
+            free_bytes: sp.map(|(free, _)| free),
+            total_bytes: sp.map(|(_, total)| total),
+            top_processes,
+            top_files,
+            volume: letter,
+        });
     }
     out
 }
@@ -385,5 +424,48 @@ mod tests {
         assert_eq!(none, "== Volume Z: no activity seen yet\n\n");
         let other = top_text(&agg(), 1500, &view(&f, Some("D:"), Some(3)), &labels);
         assert_eq!(other, "== Volume D: no activity seen yet\n\n");
+    }
+
+    #[test]
+    fn volume_reports_combine_samples_space_and_tables() {
+        let mut c = VolumeSample::new("C:".into());
+        c.read_bytes_per_sec = 5.0;
+        c.write_bytes_per_sec = 6.0;
+        c.queue_length = Some(0.5);
+        c.sec_per_transfer = Some(0.002);
+        let space = BTreeMap::from([("C:".to_string(), Some((10u64, 100u64)))]);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let rows = volume_reports(
+            &[
+                "c:".to_string(),
+                "D:".to_string(),
+                "C:".to_string(),
+                "\\x".to_string(),
+            ],
+            &[c, VolumeSample::new("Z:".into())],
+            &space,
+            |l| {
+                asked.borrow_mut().push(l.to_string());
+                (Vec::new(), Vec::new())
+            },
+        );
+        // C: once (the duplicate is dropped), D: without a sample, the junk name gone
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].volume, "C:");
+        assert_eq!((rows[0].read_bps, rows[0].write_bps), (5.0, 6.0));
+        assert_eq!(rows[0].queue, Some(0.5));
+        assert_eq!(rows[0].latency_ms, Some(2.0));
+        assert_eq!(
+            (rows[0].free_bytes, rows[0].total_bytes),
+            (Some(10), Some(100))
+        );
+        assert_eq!(rows[1].volume, "D:");
+        assert_eq!(
+            (rows[1].read_bps, rows[1].queue, rows[1].free_bytes),
+            (0.0, None, None)
+        );
+        // the tables are asked once per letter, with the canonical name
+        assert_eq!(*asked.borrow(), vec!["C:".to_string(), "D:".to_string()]);
+        assert!(volume_reports(&[], &[], &space, |_| (vec![], vec![])).is_empty());
     }
 }

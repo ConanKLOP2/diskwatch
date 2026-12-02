@@ -439,6 +439,7 @@ mod bridge {
                 window_secs,
                 etw_available: true,
                 disks: vec![DiskReport {
+                    volumes: Vec::new(),
                     disk: 7,
                     label: "Z:".into(),
                     read_bps: 1_000_000.0,
