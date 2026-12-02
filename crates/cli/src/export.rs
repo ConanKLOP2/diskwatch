@@ -1,5 +1,10 @@
 //! CSV and JSON export of what the aggregator holds. Nothing is written here:
 //! the caller decides where the text goes (stdout by default, a file only if asked).
+//!
+//! File paths reveal what the user does, so they are dropped unless `include_paths` is set
+//! (D68, the same rule as the alert log's `--log-paths`, D34): with the paths dropped the file
+//! rows are left out entirely (a row without its name would only be noise). Process names stay.
+//! The pure functions here serve the `export` command and the GUI's "Export history..." action.
 
 use diskwatch_core::{Aggregator, Counters, Filter, SortBy};
 use serde_json::{json, Value};
@@ -16,6 +21,35 @@ pub struct ExportOptions {
     /// entries then hold that volume's totals, rankings and history, and only the disk the
     /// volume lives on is listed. `None`: whole disks.
     pub volume: Option<String>,
+    /// Write the file rows (full paths). Off by default: no file name leaves the aggregator.
+    pub include_paths: bool,
+    /// Totals only: no per-second history rows (the end-of-run summary of `--summary`).
+    pub summary: bool,
+}
+
+/// The two text formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Csv,
+    Json,
+}
+
+impl ExportFormat {
+    /// File extension without the dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Csv => "csv",
+            ExportFormat::Json => "json",
+        }
+    }
+}
+
+/// Render `agg` in `format`.
+pub fn render(agg: &Aggregator, o: &ExportOptions, format: ExportFormat) -> String {
+    match format {
+        ExportFormat::Csv => to_csv(agg, o),
+        ExportFormat::Json => to_json(agg, o),
+    }
 }
 
 fn selected_disks(agg: &Aggregator, o: &ExportOptions) -> Vec<u32> {
@@ -54,20 +88,28 @@ pub fn to_json(agg: &Aggregator, o: &ExportOptions) -> String {
             .iter()
                 .map(|r| json!({"pid": r.pid, "process": &*r.process, "counters": counters_json(&r.counters)}))
                 .collect();
-            let files: Vec<Value> = match vol {
-                Some(v) => agg.top_files_volume(v, o.now_ms, o.secs, o.by, o.top, &o.filter),
-                None => agg.top_files(d, o.now_ms, o.secs, o.by, o.top, &o.filter),
-            }
-            .iter()
+            let files: Vec<Value> = if !o.include_paths {
+                Vec::new()
+            } else {
+                match vol {
+                    Some(v) => agg.top_files_volume(v, o.now_ms, o.secs, o.by, o.top, &o.filter),
+                    None => agg.top_files(d, o.now_ms, o.secs, o.by, o.top, &o.filter),
+                }
+                .iter()
                 .map(|r| json!({"path": &*r.path, "pid": r.pid, "process": &*r.process, "counters": counters_json(&r.counters)}))
-                .collect();
-            let history: Vec<Value> = match vol {
-                Some(v) => agg.volume_history(v, o.now_ms, o.secs),
-                None => agg.history(d, o.now_ms, o.secs),
-            }
-            .iter()
-            .map(|(s, c)| json!({"second": s, "counters": counters_json(c)}))
-            .collect();
+                .collect()
+            };
+            let history: Vec<Value> = if o.summary {
+                Vec::new()
+            } else {
+                match vol {
+                    Some(v) => agg.volume_history(v, o.now_ms, o.secs),
+                    None => agg.history(d, o.now_ms, o.secs),
+                }
+                .iter()
+                .map(|(s, c)| json!({"second": s, "counters": counters_json(c)}))
+                .collect()
+            };
             // Per-volume totals of this disk (empty when a single volume was asked for).
             let volumes: Vec<Value> = if vol.is_some() {
                 Vec::new()
@@ -91,6 +133,8 @@ pub fn to_json(agg: &Aggregator, o: &ExportOptions) -> String {
         .collect();
     let doc = json!({
         "window_secs": o.secs,
+        "paths_included": o.include_paths,
+        "summary": o.summary,
         "disks": disks,
         "lost_events": agg.lost(),
         "late_dropped": agg.late_dropped(),
@@ -152,12 +196,16 @@ pub fn to_csv(agg: &Aggregator, o: &ExportOptions) -> String {
                     let (n, c) = (&r.process, &r.counters);
                     csv_row(&mut out, d, &v, "process", n, r.pid, n, c);
                 }
-                for r in agg.top_files_volume(&v, o.now_ms, o.secs, o.by, o.top, &o.filter) {
-                    let c = &r.counters;
-                    csv_row(&mut out, d, &v, "file", &r.path, r.pid, &r.process, c);
+                if o.include_paths {
+                    for r in agg.top_files_volume(&v, o.now_ms, o.secs, o.by, o.top, &o.filter) {
+                        let c = &r.counters;
+                        csv_row(&mut out, d, &v, "file", &r.path, r.pid, &r.process, c);
+                    }
                 }
-                for (s, c) in agg.volume_history(&v, o.now_ms, o.secs) {
-                    csv_row(&mut out, d, &v, "history", &s.to_string(), 0, "", &c);
+                if !o.summary {
+                    for (s, c) in agg.volume_history(&v, o.now_ms, o.secs) {
+                        csv_row(&mut out, d, &v, "history", &s.to_string(), 0, "", &c);
+                    }
                 }
             }
             None => {
@@ -171,12 +219,16 @@ pub fn to_csv(agg: &Aggregator, o: &ExportOptions) -> String {
                     let (n, c) = (&r.process, &r.counters);
                     csv_row(&mut out, d, "", "process", n, r.pid, n, c);
                 }
-                for r in agg.top_files(d, o.now_ms, o.secs, o.by, o.top, &o.filter) {
-                    let c = &r.counters;
-                    csv_row(&mut out, d, "", "file", &r.path, r.pid, &r.process, c);
+                if o.include_paths {
+                    for r in agg.top_files(d, o.now_ms, o.secs, o.by, o.top, &o.filter) {
+                        let c = &r.counters;
+                        csv_row(&mut out, d, "", "file", &r.path, r.pid, &r.process, c);
+                    }
                 }
-                for (s, c) in agg.history(d, o.now_ms, o.secs) {
-                    csv_row(&mut out, d, "", "history", &s.to_string(), 0, "", &c);
+                if !o.summary {
+                    for (s, c) in agg.history(d, o.now_ms, o.secs) {
+                        csv_row(&mut out, d, "", "history", &s.to_string(), 0, "", &c);
+                    }
                 }
             }
         }
@@ -215,6 +267,8 @@ mod tests {
             filter: Filter::default(),
             disk: None,
             volume: None,
+            include_paths: true,
+            summary: false,
         }
     }
 
@@ -469,5 +523,189 @@ mod tests {
         a.record(&vol_ev(2000, 0, Some("=x,y"), 1, "f", 1));
         let csv = to_csv(&a, &opts());
         assert!(csv.contains(",\"'=x,y\""), "{csv}");
+    }
+
+    // --- D68: paths dropped by default, summary, render ---
+
+    const HEADER: &str =
+        "disk,kind,name,pid,process,read_bytes,write_bytes,read_ops,write_ops,avg_latency_ms,volume";
+
+    fn private() -> ExportOptions {
+        ExportOptions {
+            include_paths: false,
+            ..opts()
+        }
+    }
+
+    #[test]
+    fn empty_aggregator_exports_only_the_header_and_an_empty_disk_list() {
+        let a = Aggregator::new(Config::default());
+        for o in [opts(), private()] {
+            assert_eq!(to_csv(&a, &o), format!("{HEADER}\n"));
+            let v: Value = serde_json::from_str(&to_json(&a, &o)).unwrap();
+            assert!(v["disks"].as_array().unwrap().is_empty());
+            assert_eq!(v["lost_events"], 0);
+            assert_eq!(v["window_secs"], 3);
+        }
+    }
+
+    #[test]
+    fn column_order_is_stable() {
+        let csv = to_csv(&agg(), &opts());
+        assert_eq!(csv.lines().next(), Some(HEADER));
+        // the old columns keep their positions in every row kind
+        let row = csv.lines().find(|l| l.contains(",file,")).unwrap();
+        assert!(row.starts_with("1,file,\"C:\\dir\\a,b.txt\",7,"), "{row}");
+        let v: Value = serde_json::from_str(&to_json(&agg(), &opts())).unwrap();
+        let keys: Vec<&String> = v["disks"][0].as_object().unwrap().keys().collect();
+        for k in [
+            "disk",
+            "files",
+            "history",
+            "processes",
+            "totals",
+            "volume",
+            "volumes",
+        ] {
+            assert!(keys.iter().any(|x| *x == k), "{k} missing in {keys:?}");
+        }
+    }
+
+    #[test]
+    fn paths_are_dropped_from_csv_unless_asked() {
+        let a = two_disks();
+        let off = to_csv(&a, &private());
+        assert!(!off.contains(",file,"), "{off}");
+        for secret in ["a,b.txt", "dir", "o.bin", "D:\\"] {
+            assert!(!off.contains(secret), "{secret} leaked: {off}");
+        }
+        // everything else is still there: disks, processes, history
+        assert!(off.contains("\n1,disk,total,"), "{off}");
+        assert!(off.contains(",process,"), "{off}");
+        assert_eq!(off.lines().filter(|l| l.contains(",history,")).count(), 6);
+        let on = to_csv(&a, &opts());
+        assert!(on.contains("o.bin") && on.contains("a,b.txt"), "{on}");
+        // the only difference is the file rows
+        let strip = |t: &str| {
+            t.lines()
+                .filter(|l| !l.contains(",file,"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(strip(&on), strip(&off));
+    }
+
+    #[test]
+    fn paths_are_dropped_from_json_unless_asked() {
+        let a = two_disks();
+        let text = to_json(&a, &private());
+        for secret in ["a,b.txt", "dir", "o.bin"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["paths_included"], false);
+        for d in v["disks"].as_array().unwrap() {
+            assert!(d["files"].as_array().unwrap().is_empty());
+            assert!(!d["processes"].as_array().unwrap().is_empty());
+        }
+        let v: Value = serde_json::from_str(&to_json(&a, &opts())).unwrap();
+        assert_eq!(v["paths_included"], true);
+        assert_eq!(v["disks"][0]["files"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn paths_are_dropped_with_a_volume_filter_too() {
+        let mut o = private();
+        o.volume = Some("D:".into());
+        let a = with_volumes();
+        let csv = to_csv(&a, &o);
+        assert!(!csv.contains("b.txt") && !csv.contains(",file,"), "{csv}");
+        assert!(csv.contains("0,disk,total,0,,700,"), "{csv}");
+        let text = to_json(&a, &o);
+        assert!(!text.contains("b.txt"), "{text}");
+        o.include_paths = true;
+        assert!(to_csv(&a, &o).contains("D:\\b.txt"));
+        assert!(to_json(&a, &o).contains("b.txt"));
+    }
+
+    #[test]
+    fn one_disk_export_has_that_disk_only_with_totals() {
+        let mut o = private();
+        o.disk = Some(1);
+        let csv = to_csv(&two_disks(), &o);
+        assert!(
+            csv.lines().any(|l| l == "1,disk,total,0,,0,100,0,1,,"),
+            "{csv}"
+        );
+        assert!(!csv.contains("\n2,"), "{csv}");
+        assert!(csv.contains(",process,"), "{csv}");
+    }
+
+    #[test]
+    fn csv_cells_with_newlines_carriage_returns_and_formulas_are_neutralised() {
+        let mut a = Aggregator::new(Config::default());
+        let mut e = vol_ev(2000, 0, Some("C:"), 1, "C:\\x\ny\r,\"z\".txt", 5);
+        e.process = Arc::from("@cmd\n|calc");
+        a.record(&e);
+        let mut f = vol_ev(2000, 0, Some("C:"), 2, "-2+3.txt", 5);
+        f.process = Arc::from("+sum");
+        a.record(&f);
+        let csv = to_csv(&a, &opts());
+        // the multi-line path is one quoted cell with doubled quotes
+        assert!(csv.contains("\"C:\\x\ny\r,\"\"z\"\".txt\""), "{csv:?}");
+        // formula starters get a leading apostrophe, in the file and process cells alike
+        assert!(csv.contains("\"'@cmd\n|calc\""), "{csv:?}");
+        assert!(csv.contains(",'-2+3.txt,2,'+sum,"), "{csv:?}");
+        assert!(
+            !csv.contains(",=") && !csv.contains(",@") && !csv.contains(",+"),
+            "{csv:?}"
+        );
+        assert_eq!(csv_field("a\rb"), "\"a\rb\"");
+        assert_eq!(csv_field("=\n"), "\"'=\n\"");
+    }
+
+    #[test]
+    fn summary_drops_the_per_second_history_and_keeps_every_total() {
+        let a = with_volumes();
+        let full = to_csv(&a, &opts());
+        let mut o = opts();
+        o.summary = true;
+        let sum = to_csv(&a, &o);
+        assert!(!sum.contains(",history,"), "{sum}");
+        assert!(full.contains(",history,"));
+        let keep = |t: &str| {
+            t.lines()
+                .filter(|l| !l.contains(",history,"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(keep(&full), sum.trim_end());
+        // with a volume filter as well
+        o.volume = Some("C:".into());
+        let sum = to_csv(&a, &o);
+        assert!(
+            !sum.contains(",history,") && sum.contains(",file,"),
+            "{sum}"
+        );
+        let v: Value = serde_json::from_str(&to_json(&a, &o)).unwrap();
+        assert_eq!(v["summary"], true);
+        assert!(v["disks"][0]["history"].as_array().unwrap().is_empty());
+        assert_eq!(v["disks"][0]["totals"]["read_bytes"], 100);
+        o.summary = false;
+        let v: Value = serde_json::from_str(&to_json(&a, &o)).unwrap();
+        assert_eq!(v["summary"], false);
+        assert_eq!(v["disks"][0]["history"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn render_dispatches_on_the_format_and_extensions_match() {
+        let a = agg();
+        assert_eq!(render(&a, &opts(), ExportFormat::Csv), to_csv(&a, &opts()));
+        assert_eq!(
+            render(&a, &opts(), ExportFormat::Json),
+            to_json(&a, &opts())
+        );
+        assert_eq!(ExportFormat::Csv.extension(), "csv");
+        assert_eq!(ExportFormat::Json.extension(), "json");
     }
 }

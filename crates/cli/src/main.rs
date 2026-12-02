@@ -208,6 +208,12 @@ enum Cmd {
         volume: VolumeOpt,
         #[command(flatten)]
         filters: Filters,
+        /// Also write the file rows with full paths (default: no file names are exported)
+        #[arg(long)]
+        include_paths: bool,
+        /// End-of-run totals only: leave out the per-second history rows
+        #[arg(long)]
+        summary: bool,
     },
 }
 
@@ -357,15 +363,21 @@ fn run(cmd: Cmd) -> i32 {
             disk,
             volume,
             filters,
+            include_paths,
+            summary,
         } => export(
             format,
-            seconds.clamp(1, 86_400),
-            top,
-            sort_by(sort),
+            ExportArgs {
+                seconds: seconds.clamp(1, 86_400),
+                top,
+                by: sort_by(sort),
+                filter: filter(filters),
+                disk,
+                volume: volume.volume,
+                include_paths,
+                summary,
+            },
             output,
-            disk,
-            volume.volume,
-            filter(filters),
         ),
     }
 }
@@ -587,18 +599,37 @@ fn stats_line(s: Option<&diskwatch_etw::session::CollectorStats>) -> String {
     }
 }
 
-#[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
-fn export(
-    format: Format,
+/// What `export` was asked for, apart from the format and the output file.
+struct ExportArgs {
     seconds: u64,
     top: usize,
-    sort: SortBy,
-    output: Option<std::path::PathBuf>,
+    by: SortBy,
+    filter: Filter,
     disk: Option<u32>,
     volume: Option<String>,
-    filter: Filter,
-) -> i32 {
+    include_paths: bool,
+    summary: bool,
+}
+
+impl ExportArgs {
+    fn options(self, now_ms: u64) -> ExportOptions {
+        ExportOptions {
+            now_ms,
+            secs: self.seconds,
+            top: self.top,
+            by: self.by,
+            filter: self.filter,
+            disk: self.disk,
+            volume: self.volume,
+            include_paths: self.include_paths,
+            summary: self.summary,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn export(format: Format, args: ExportArgs, output: Option<std::path::PathBuf>) -> i32 {
+    let seconds = args.seconds;
     use diskwatch::live::Live;
     use std::sync::atomic::Ordering;
     let stop = install_ctrlc();
@@ -618,15 +649,7 @@ fn export(
     }
     let text = live
         .with(|agg, now| {
-            let o = ExportOptions {
-                now_ms: now,
-                secs: seconds,
-                top,
-                by: sort,
-                filter,
-                disk,
-                volume,
-            };
+            let o = args.options(now);
             match format {
                 Format::Csv => to_csv(agg, &o),
                 Format::Json => to_json(agg, &o),
@@ -819,6 +842,73 @@ fn mcp(
 mod tests {
     use super::*;
     use diskwatch_core::profile::Profile;
+
+    // ---- export flags (D68): paths and history are chosen, never implied ----
+
+    fn export_of(args: &[&str]) -> Result<(bool, bool), clap::Error> {
+        match Cli::try_parse_from(args)?.command {
+            Cmd::Export {
+                include_paths,
+                summary,
+                ..
+            } => Ok((include_paths, summary)),
+            _ => panic!("not export"),
+        }
+    }
+
+    #[test]
+    fn export_drops_paths_and_keeps_history_unless_asked() {
+        assert_eq!(export_of(&["diskwatch", "export"]).unwrap(), (false, false));
+        assert_eq!(
+            export_of(&["diskwatch", "export", "--include-paths"]).unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            export_of(&["diskwatch", "export", "--summary"]).unwrap(),
+            (false, true)
+        );
+        assert_eq!(
+            export_of(&["diskwatch", "export", "--summary", "--include-paths"]).unwrap(),
+            (true, true)
+        );
+        // the old spelling of a path flag does not exist: no silent aliases
+        assert!(export_of(&["diskwatch", "export", "--paths"]).is_err());
+    }
+
+    #[test]
+    fn export_args_reach_every_option() {
+        let a = ExportArgs {
+            seconds: 7,
+            top: 3,
+            by: SortBy::Iops,
+            filter: Filter {
+                process: Some("p".into()),
+                path: None,
+            },
+            disk: Some(2),
+            volume: Some("D:".into()),
+            include_paths: true,
+            summary: true,
+        };
+        let o = a.options(1234);
+        assert_eq!((o.now_ms, o.secs, o.top, o.disk), (1234, 7, 3, Some(2)));
+        assert_eq!(o.by, SortBy::Iops);
+        assert_eq!(o.filter.process.as_deref(), Some("p"));
+        assert_eq!(o.volume.as_deref(), Some("D:"));
+        assert!(o.include_paths && o.summary);
+        let b = ExportArgs {
+            seconds: 1,
+            top: 1,
+            by: SortBy::Bytes,
+            filter: Filter::default(),
+            disk: None,
+            volume: None,
+            include_paths: false,
+            summary: false,
+        };
+        let o = b.options(0);
+        assert!(!o.include_paths && !o.summary);
+    }
 
     fn profile_of(args: &[&str]) -> Result<ProfileChoice, clap::Error> {
         let cli = Cli::try_parse_from(args)?;
