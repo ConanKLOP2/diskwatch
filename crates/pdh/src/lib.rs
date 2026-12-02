@@ -165,6 +165,28 @@ fn finite_rate_opt(v: f64) -> Option<f64> {
     (v.is_finite() && v >= 0.0).then_some(v)
 }
 
+/// The drive letters each disk owns when PDH lists one letter under more than one disk (a
+/// spanned volume, or a stale instance): a letter belongs to the lowest disk number that lists it
+/// (compared case-insensitively), so a volume row appears once and its space is counted once.
+/// Every disk in the input has an entry, possibly empty. The strings are kept as PDH gave them.
+pub fn owned_letters<'a>(
+    disks: impl IntoIterator<Item = (u32, &'a [String])>,
+) -> std::collections::BTreeMap<u32, Vec<String>> {
+    let mut sorted: Vec<(u32, &[String])> = disks.into_iter().collect();
+    sorted.sort_by_key(|(d, _)| *d);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = std::collections::BTreeMap::new();
+    for (disk, letters) in sorted {
+        let mine: &mut Vec<String> = out.entry(disk).or_default();
+        for l in letters {
+            if seen.insert(l.trim().to_ascii_uppercase()) {
+                mine.push(l.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Free and total bytes summed over the volumes of one disk.
 /// `None` entries (volume not readable) are skipped; `None` when no volume could be read.
 pub fn sum_space(volumes: &[Option<(u64, u64)>]) -> Option<(u64, u64)> {
@@ -246,6 +268,21 @@ mod tests {
             sum_space(&[Some((u64::MAX, u64::MAX)), Some((1, 1))]),
             Some((u64::MAX, u64::MAX))
         );
+    }
+
+    #[test]
+    fn a_letter_listed_under_two_disks_belongs_to_the_lowest_one() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let (a, b, c) = (s(&["C:", "D:"]), s(&["d:", "E:"]), s(&["C:"]));
+        // input order does not matter: the lowest disk number wins
+        let owned = owned_letters([(2, c.as_slice()), (1, b.as_slice()), (0, a.as_slice())]);
+        assert_eq!(owned[&0], s(&["C:", "D:"]));
+        assert_eq!(owned[&1], s(&["E:"]));
+        assert_eq!(owned[&2], Vec::<String>::new());
+        assert_eq!(owned.len(), 3);
+        // no duplicates inside one disk either
+        let dup = s(&["F:", "f:", "F:"]);
+        assert_eq!(owned_letters([(0, dup.as_slice())])[&0], s(&["F:"]));
     }
 
     #[test]

@@ -676,10 +676,17 @@ impl Source {
         let Ok(g) = self.pdh.lock() else {
             return Vec::new();
         };
+        // A letter PDH lists under two disks is shown under the first one only.
+        let owned =
+            diskwatch_pdh::owned_letters(g.latest.iter().map(|s| (s.disk, s.volumes.as_slice())));
         g.latest
             .iter()
             .map(|s| DiskInfo {
-                volumes: crate::volumes::infos(&s.volumes, &g.vol_latest, &g.vol_space),
+                volumes: crate::volumes::infos(
+                    owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
+                    &g.vol_latest,
+                    &g.vol_space,
+                ),
                 disk: s.disk,
                 label: if s.volumes.is_empty() {
                     self.labels.get(&s.disk).cloned().unwrap_or_default()
@@ -802,16 +809,18 @@ impl PdhRecovery {
 }
 
 impl PdhShared {
-    /// Keep one `LogicalDisk` result: a non-empty sample replaces the last one, an empty one (the
-    /// first collection of a rate counter) leaves it alone, an error clears it. Returns false
-    /// when the sampler has to be re-created.
+    /// Keep one `LogicalDisk` result: a non-empty sample replaces the last one; an empty one
+    /// keeps the old value only while the sampler is warming up (the first collection of a rate
+    /// counter is always empty) and clears it later; an error clears it. Returns false when the
+    /// sampler has to be re-created.
     fn store_volume_samples<E>(
         &mut self,
         result: Result<Vec<diskwatch_pdh::VolumeSample>, E>,
+        warming_up: bool,
     ) -> bool {
         match result {
             Ok(rows) => {
-                if !rows.is_empty() {
+                if !rows.is_empty() || !warming_up {
                     self.vol_latest = rows;
                 }
                 true
@@ -841,6 +850,7 @@ fn pdh_loop(
 ) {
     let mut sampler: Option<Sampler> = None;
     let mut vol_sampler: Option<diskwatch_pdh::VolumeSampler> = None;
+    let mut vol_warming = true;
     let mut recovery = PdhRecovery::default();
     while !stop.load(Ordering::Relaxed) {
         if sampler.is_none() {
@@ -906,7 +916,7 @@ fn pdh_loop(
                 }
             }
         }
-        sample_volumes(&shared, &mut vol_sampler);
+        sample_volumes(&shared, &mut vol_sampler, &mut vol_warming);
         // Sleep in small steps so Drop does not wait a whole second.
         for _ in 0..10 {
             if stop.load(Ordering::Relaxed) {
@@ -919,10 +929,17 @@ fn pdh_loop(
 
 /// One `LogicalDisk` sample per drive letter, stored for the Storage table. The counters are
 /// optional: a machine without them just shows no volume rows (the error is logged once).
-fn sample_volumes(shared: &Mutex<PdhShared>, sampler: &mut Option<diskwatch_pdh::VolumeSampler>) {
+fn sample_volumes(
+    shared: &Mutex<PdhShared>,
+    sampler: &mut Option<diskwatch_pdh::VolumeSampler>,
+    warming_up: &mut bool,
+) {
     if sampler.is_none() {
         match diskwatch_pdh::VolumeSampler::new() {
-            Ok(s) => *sampler = Some(s),
+            Ok(s) => {
+                *sampler = Some(s);
+                *warming_up = true;
+            }
             Err(e) => {
                 diskwatch_core::error_log::log_error("gui-pdh-volume", &e.to_string());
                 return;
@@ -940,8 +957,9 @@ fn sample_volumes(shared: &Mutex<PdhShared>, sampler: &mut Option<diskwatch_pdh:
     // counters).
     let keep = shared
         .lock()
-        .map(|mut g| g.store_volume_samples(result))
+        .map(|mut g| g.store_volume_samples(result, *warming_up))
         .unwrap_or(true);
+    *warming_up = false;
     *sampler = sampler.take().filter(|_| keep);
 }
 
@@ -953,7 +971,9 @@ fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
             Ok(g) => g.volumes.iter().map(|(d, v)| (*d, v.clone())).collect(),
             Err(_) => return,
         };
-        for (disk, vols) in volumes {
+        let owned = diskwatch_pdh::owned_letters(volumes.iter().map(|(d, v)| (*d, v.as_slice())));
+        for (disk, _) in volumes {
+            let vols = owned.get(&disk).cloned().unwrap_or_default();
             let each: Vec<Option<(u64, u64)>> = vols
                 .iter()
                 .map(|v| diskwatch_pdh::volume_space(v))
@@ -1235,17 +1255,21 @@ mod tests {
     fn volume_samples_replace_keep_or_clear_the_last_result() {
         let mut g = PdhShared::default();
         let sample = |l: &str| diskwatch_pdh::VolumeSample::new(l.to_string());
-        assert!(g.store_volume_samples::<()>(Ok(vec![])));
+        assert!(g.store_volume_samples::<()>(Ok(vec![]), true));
         assert!(g.vol_latest.is_empty());
-        assert!(g.store_volume_samples::<()>(Ok(vec![sample("C:")])));
+        assert!(g.store_volume_samples::<()>(Ok(vec![sample("C:")]), false));
         assert_eq!(g.vol_latest.len(), 1);
-        // an empty result later does not wipe the last good one
-        assert!(g.store_volume_samples::<()>(Ok(vec![])));
+        // an empty warm-up result (a re-created sampler) does not wipe the last good one
+        assert!(g.store_volume_samples::<()>(Ok(vec![]), true));
         assert_eq!(g.vol_latest.len(), 1);
-        assert!(g.store_volume_samples::<()>(Ok(vec![sample("D:"), sample("E:")])));
+        assert!(g.store_volume_samples::<()>(Ok(vec![sample("D:"), sample("E:")]), false));
         assert_eq!(g.vol_latest.len(), 2);
+        // an empty result after warm-up means the volumes are gone: clear, sampler stays
+        assert!(g.store_volume_samples::<()>(Ok(vec![]), false));
+        assert!(g.vol_latest.is_empty());
         // an error clears it and asks for a new sampler
-        assert!(!g.store_volume_samples(Err("boom")));
+        g.vol_latest = vec![sample("C:")];
+        assert!(!g.store_volume_samples(Err("boom"), false));
         assert!(g.vol_latest.is_empty());
     }
 
