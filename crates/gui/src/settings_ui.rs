@@ -389,18 +389,20 @@ fn details_row(ui: &mut Ui, p: &Palette, label: &str, body: &str) {
     }
     focus_ring(ui, p, &resp, rect, 8.0);
     if open {
-        ui.horizontal_top(|ui| {
-            ui.add_space(PAD);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(body)
-                        .font(small_font())
-                        .color(p.footnote),
-                )
-                .wrap(),
-            );
-            ui.add_space(PAD);
-        });
+        // a frame with side margins: the wrapped text takes what is left of the card, so a long
+        // text never widens the card (and with it the whole column)
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(PAD as i8, 0))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(body)
+                            .font(small_font())
+                            .color(p.footnote),
+                    )
+                    .wrap(),
+                );
+            });
         ui.add_space(10.0);
     }
 }

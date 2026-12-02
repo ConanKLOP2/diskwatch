@@ -2505,6 +2505,12 @@ fn the_profile_numbers_are_behind_a_details_row() {
             1,
             "{lang:?}: Details opens them"
         );
+        // the long text wraps inside the card: it must not widen the column past the sheet
+        let card = label_rects(&h, t(lang, Text::AlertsSwitch))[0];
+        assert!(
+            card.right() <= BIG.0 - 15.0,
+            "{lang:?}: the cards stick out of the sheet: {card:?}"
+        );
         click_exact(&mut h, t(lang, Text::ProfDetailsRow));
         assert_eq!(count_contains(&h, &numbers), 0, "{lang:?}: and closes them");
     }
