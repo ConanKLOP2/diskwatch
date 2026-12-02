@@ -145,7 +145,10 @@ pub fn findings_ui(
                     // the title names the disk already; the label only stays for a finding
                     // whose title does not (machine-wide, or the core text of an old peer)
                     let named = f.disk.is_some_and(|n| {
-                        title.contains(&format!("{} {n}", t(lang, Text::ColDisk)))
+                        // an old peer's title is the core English one in every language
+                        [lang, Lang::En]
+                            .iter()
+                            .any(|l| title.contains(&format!("{} {n}", t(*l, Text::ColDisk))))
                     });
                     if !named {
                         ui.label(secondary(ui, disk_name(lang, f.disk, disks)));
@@ -210,6 +213,15 @@ mod tests {
 
     /// Every text one headless frame of `findings_ui` draws.
     fn drawn(findings: &[Finding], disks: &[DiskInfo], basis: &Basis) -> Vec<String> {
+        drawn_in(Lang::En, findings, disks, basis)
+    }
+
+    fn drawn_in(
+        lang: Lang,
+        findings: &[Finding],
+        disks: &[DiskInfo],
+        basis: &Basis,
+    ) -> Vec<String> {
         use eframe::egui::{Pos2, RawInput, Rect, Shape, Vec2};
         fn walk(s: &Shape, v: &mut Vec<String>) {
             match s {
@@ -229,7 +241,7 @@ mod tests {
             };
             out = Some(ctx.run(input, |c| {
                 egui::CentralPanel::default()
-                    .show(c, |ui| findings_ui(ui, Lang::En, findings, disks, basis));
+                    .show(c, |ui| findings_ui(ui, lang, findings, disks, basis));
             }));
         }
         let out = out.expect("frames ran");
@@ -275,6 +287,16 @@ mod tests {
             v.iter().any(|x| x == t(Lang::En, Text::FindingsUnitNote)),
             "{v:?}"
         );
+    }
+
+    #[test]
+    fn an_old_peer_finding_without_params_names_its_disk_once_in_vi() {
+        let disks = [disk(1, "D:")];
+        let basis = basis_text(Lang::Vi, 30, 1, true, 0);
+        let f = finding(Severity::Warning, Some(1), "Disk 1 (D:) is busy", "Detail");
+        let v = drawn_in(Lang::Vi, &[f], &disks, &basis);
+        let named = v.iter().filter(|x| x.contains("Disk 1")).count();
+        assert_eq!(named, 1, "{v:?}");
     }
 
     #[test]
