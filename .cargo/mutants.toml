@@ -11,6 +11,9 @@ exclude_re = [
   'space\.rs:10:51',
   # Dropping the PDH query handle closes it; nothing observable is left behind to assert on.
   'logical\.rs:\d+:\d+: replace <impl Drop for VolumeSampler>::drop with \(\)',
+  # sample_volumes(): thread glue around the live LogicalDisk counters; the decision it takes
+  # (store_volume_samples) is unit tested, the loop itself needs a real PDH query.
+  'source\.rs:\d+:\d+: replace sample_volumes with \(\)',
   # `x < requested` vs `x <= requested` in actual_bytes: x == requested gives the same size.
   'decode\.rs:243:26',
 
