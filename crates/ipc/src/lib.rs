@@ -46,8 +46,8 @@ mod tests;
 
 pub use limit::limit_alerts;
 pub use wire::{
-    alerts_from_json, alerts_to_json, report_from_json, report_to_json, MAX_ALERTS, MAX_DISKS,
-    MAX_HISTORY, MAX_ROWS,
+    alerts_from_json, alerts_to_json, finding_params_to_json, findings_from_json, findings_to_json,
+    report_from_json, report_to_json, MAX_ALERTS, MAX_DISKS, MAX_FINDINGS, MAX_HISTORY, MAX_ROWS,
 };
 
 use diskwatch_core::report::{PathDetail, Report};

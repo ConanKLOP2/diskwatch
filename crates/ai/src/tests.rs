@@ -110,6 +110,7 @@ fn finding(n: usize) -> Finding {
         code: "high_active_time",
         title: format!("Title {n}"),
         detail: format!("Detail {n}"),
+        params: None,
     }
 }
 

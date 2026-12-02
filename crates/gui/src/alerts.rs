@@ -1495,6 +1495,7 @@ mod tests {
             code: "lost_events",
             title: "Some events could not be used".into(),
             detail: "73287 events were lost".into(),
+            params: None,
         };
         let s = copy_all_text(Lang::En, &alerts, &[], std::slice::from_ref(&f), &[]);
         let a = s.find("== Alerts (2) ==").expect("alerts header");

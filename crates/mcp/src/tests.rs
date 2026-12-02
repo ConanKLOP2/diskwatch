@@ -1975,3 +1975,82 @@ fn get_alerts_params_with_non_finite_numbers_do_not_panic() {
     let r = alert_result(a, &opts(false, true));
     assert_eq!(r["params"]["avg_bps"], Value::Null);
 }
+
+// ---- D63: structured finding params ----
+
+fn dominant_source() -> Fake {
+    let mut r = report();
+    r.disks.truncate(1);
+    r.disks[0].queue = 6.0;
+    r.disks[0].top_processes = vec![ProcessRow {
+        pid: 4242,
+        process: Arc::from("hog.exe"),
+        counters: Counters {
+            read_bytes: 100 << 20,
+            ..Counters::default()
+        },
+    }];
+    Fake { report: r }
+}
+
+fn finding_of<'a>(v: &'a Value, code: &str) -> &'a Value {
+    v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == code)
+        .unwrap_or_else(|| panic!("{code} in {v}"))
+}
+
+#[test]
+fn find_anomalies_adds_params_that_match_the_text() {
+    let v = tool_json(&call_with(
+        &dominant_source(),
+        &ServerOptions::default(),
+        "find_anomalies",
+        json!({}),
+    ));
+    for f in v["findings"].as_array().unwrap() {
+        assert_eq!(f["params"]["kind"], f["code"], "{f}");
+        // The old fields are all still there.
+        for k in ["severity", "disk", "code", "title", "detail"] {
+            assert!(f.get(k).is_some(), "{k}");
+        }
+    }
+    let q = finding_of(&v, "high_queue");
+    assert_eq!(q["params"]["queue"], 6.0);
+    assert!(q["detail"]
+        .as_str()
+        .unwrap()
+        .contains("queue length is 6.0"));
+    let dq = finding_of(&v, "data_quality");
+    assert_eq!(dq["params"]["lost"], 3);
+    assert_eq!(dq["params"]["unnamed"], 4);
+    assert_eq!(dq["params"]["unmapped"], 5);
+    let dom = finding_of(&v, "dominant_process");
+    assert_eq!(dom["params"]["process"], "hog.exe");
+    assert_eq!(dom["params"]["pid"], 4242);
+    assert_eq!(dom["params"]["share_percent"], 100);
+    assert_eq!(dom["params"]["window_secs"], 10);
+    assert!(dom["detail"].as_str().unwrap().contains("caused 100%"));
+}
+
+#[test]
+fn find_anomalies_params_drop_hidden_names() {
+    let o = ServerOptions {
+        process_names: false,
+        ..ServerOptions::default()
+    };
+    let r = call_with(&dominant_source(), &o, "find_anomalies", json!({}));
+    let t = tool_text(&r).to_string();
+    assert!(!t.contains("hog.exe") && !t.contains("4242"), "{t}");
+    let v = tool_json(&r);
+    let dom = finding_of(&v, "dominant_process");
+    assert!(dom["params"]["process"].is_null(), "{dom}");
+    assert_eq!(dom["params"]["share_percent"], 100);
+    // The text keeps the numbered stand-in, as before.
+    assert!(
+        dom["title"].as_str().unwrap().contains("process-1"),
+        "{dom}"
+    );
+}

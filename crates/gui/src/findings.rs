@@ -229,6 +229,7 @@ mod tests {
             code: "test",
             title: title.to_string(),
             detail: detail.to_string(),
+            params: None,
         }
     }
 

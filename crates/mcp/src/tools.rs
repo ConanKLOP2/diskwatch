@@ -4,7 +4,8 @@ use crate::{ReportSource, RpcError, ServerOptions, MAX_TOOL_OUTPUT_BYTES};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
 use diskwatch_core::report::{
-    analyze_with, redact, DiskReport, PathDetail, Redaction, Report, Severity,
+    analyze_with, limit_finding_params, redact, DiskReport, FindingParams, PathDetail, Redaction,
+    Report, Severity,
 };
 use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
 use serde_json::{json, Map, Value};
@@ -715,19 +716,90 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
     finish(m, "files", MAX_TOOL_OUTPUT_BYTES)
 }
 
+/// The structured facts behind a finding (D63), `kind` = the finding's code. A hidden name is
+/// null and a non-finite number is null.
+fn finding_params_json(p: &FindingParams) -> Value {
+    match p {
+        FindingParams::HighActiveTime {
+            percent,
+            warn_percent,
+            crit_percent,
+        } => json!({"kind": p.code(), "percent": percent, "warn_percent": warn_percent,
+                    "crit_percent": crit_percent}),
+        FindingParams::HighQueue { queue, warn, crit } => {
+            json!({"kind": p.code(), "queue": queue, "warn": warn, "crit": crit})
+        }
+        FindingParams::HighLatency {
+            ms,
+            warn_ms,
+            crit_ms,
+        } => json!({"kind": p.code(), "ms": ms, "warn_ms": warn_ms, "crit_ms": crit_ms}),
+        FindingParams::LowFreeSpace {
+            free_bytes,
+            total_bytes,
+            percent,
+            warn_percent,
+            crit_percent,
+        } => json!({"kind": p.code(), "free_bytes": free_bytes, "total_bytes": total_bytes,
+                    "percent": percent, "warn_percent": warn_percent,
+                    "crit_percent": crit_percent}),
+        FindingParams::ThroughputSpike {
+            what,
+            recent_bps,
+            median_bps,
+            recent_secs,
+            earlier_secs,
+            factor,
+        } => json!({"kind": p.code(), "what": what.as_str(), "recent_bps": recent_bps,
+                    "median_bps": median_bps, "recent_secs": recent_secs,
+                    "earlier_secs": earlier_secs, "factor": factor}),
+        FindingParams::DominantProcess {
+            process,
+            pid,
+            share_percent,
+            disk_bps,
+            window_secs,
+        } => json!({"kind": p.code(), "process": process, "pid": pid,
+                    "share_percent": share_percent, "disk_bps": disk_bps,
+                    "window_secs": window_secs}),
+        FindingParams::SlowResponse {
+            kind,
+            name,
+            pid,
+            avg_ms,
+            ops,
+            threshold_ms,
+        } => json!({"kind": p.code(), "what": kind.as_str(), "name": name, "pid": pid,
+                    "avg_ms": avg_ms, "ops": ops, "threshold_ms": threshold_ms}),
+        FindingParams::DataQuality {
+            lost,
+            unnamed,
+            unmapped,
+        } => json!({"kind": p.code(), "lost": lost, "unnamed": unnamed, "unmapped": unmapped}),
+        FindingParams::EtwUnavailable => json!({"kind": p.code()}),
+    }
+}
+
 fn find_anomalies(src: &dyn ReportSource, options: &ServerOptions, window: u64) -> Value {
     // Findings may quote process names, never paths.
-    let (report, _) = redacted(src, options, window, PathDetail::None);
-    let findings: Vec<Value> = analyze_with(&report, &options.profile.thresholds())
+    let (report, r) = redacted(src, options, window, PathDetail::None);
+    let mut found = analyze_with(&report, &options.profile.thresholds());
+    // The structured params shrink the way the texts do (D63): hidden names are dropped.
+    limit_finding_params(&mut found, r);
+    let findings: Vec<Value> = found
         .iter()
         .map(|f| {
-            json!({
-                "severity": severity_name(f.severity),
-                "disk": f.disk,
-                "code": f.code,
-                "title": f.title,
-                "detail": f.detail,
-            })
+            let mut m = Map::new();
+            m.insert("severity".into(), json!(severity_name(f.severity)));
+            m.insert("disk".into(), json!(f.disk));
+            m.insert("code".into(), json!(f.code));
+            m.insert("title".into(), json!(f.title));
+            m.insert("detail".into(), json!(f.detail));
+            // Additive: absent when the finding has no params.
+            if let Some(p) = &f.params {
+                m.insert("params".into(), finding_params_json(p));
+            }
+            Value::Object(m)
         })
         .collect();
     let mut m = Map::new();

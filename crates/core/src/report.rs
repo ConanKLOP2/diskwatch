@@ -62,6 +62,265 @@ pub struct Finding {
     pub code: &'static str,
     pub title: String,
     pub detail: String,
+    /// The facts behind `title` and `detail` (D63), so a front end can phrase them in its own
+    /// language. The English strings are built from these very values (`FindingParams::title`
+    /// and `detail`), so the two cannot drift. `None` for findings that did not come from the
+    /// analyser (old peers, tests).
+    pub params: Option<FindingParams>,
+}
+
+/// Which direction a `throughput_spike` is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpikeKind {
+    Read,
+    Write,
+}
+
+impl SpikeKind {
+    /// `read` or `write`, the word used in the English text.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+/// What a `slow_file_response` is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlowKind {
+    Process,
+    File,
+}
+
+impl SlowKind {
+    /// `process` or `file`, the word used in the English text.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Process => "process",
+            Self::File => "file",
+        }
+    }
+}
+
+/// The numbers (and the few names) the English `title` and `detail` of a finding are built from
+/// (D63), one variant per code the analyser can emit. Percentages, rates and sizes are as the
+/// text shows them before rounding; rates are bytes per second, times are milliseconds or
+/// seconds as named. A name is `None` when the privacy level hides it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FindingParams {
+    /// `high_active_time`
+    HighActiveTime {
+        percent: f64,
+        warn_percent: f64,
+        crit_percent: f64,
+    },
+    /// `high_queue`
+    HighQueue { queue: f64, warn: f64, crit: f64 },
+    /// `high_latency`
+    HighLatency { ms: f64, warn_ms: f64, crit_ms: f64 },
+    /// `low_free_space`
+    LowFreeSpace {
+        free_bytes: u64,
+        total_bytes: u64,
+        /// Whole percent free (rounded down), as in the text.
+        percent: u64,
+        warn_percent: u64,
+        crit_percent: u64,
+    },
+    /// `throughput_spike`
+    ThroughputSpike {
+        what: SpikeKind,
+        recent_bps: f64,
+        median_bps: f64,
+        recent_secs: u64,
+        earlier_secs: u64,
+        factor: f64,
+    },
+    /// `dominant_process`
+    DominantProcess {
+        process: Option<String>,
+        pid: u32,
+        share_percent: u64,
+        disk_bps: f64,
+        window_secs: u64,
+    },
+    /// `slow_file_response`
+    SlowResponse {
+        kind: SlowKind,
+        /// The process image or the file path.
+        name: Option<String>,
+        pid: u32,
+        avg_ms: f64,
+        ops: u64,
+        threshold_ms: f64,
+    },
+    /// `data_quality`
+    DataQuality {
+        lost: u64,
+        unnamed: u64,
+        unmapped: u64,
+    },
+    /// `etw_unavailable`
+    EtwUnavailable,
+}
+
+impl FindingParams {
+    /// The stable `Finding::code` of this variant.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::HighActiveTime { .. } => "high_active_time",
+            Self::HighQueue { .. } => "high_queue",
+            Self::HighLatency { .. } => "high_latency",
+            Self::LowFreeSpace { .. } => "low_free_space",
+            Self::ThroughputSpike { .. } => "throughput_spike",
+            Self::DominantProcess { .. } => "dominant_process",
+            Self::SlowResponse { .. } => "slow_file_response",
+            Self::DataQuality { .. } => "data_quality",
+            Self::EtwUnavailable => "etw_unavailable",
+        }
+    }
+
+    /// The English title. `disk` is the disk's display name (`Disk 0 (C:)`); the machine-wide
+    /// codes ignore it. A hidden name reads as `a process` / `a file`.
+    pub fn title(&self, disk: &str) -> String {
+        match self {
+            Self::HighActiveTime { .. } => format!("{disk}: high active time"),
+            Self::HighQueue { .. } => format!("{disk}: long disk queue"),
+            Self::HighLatency { .. } => format!("{disk}: high response time"),
+            Self::LowFreeSpace { .. } => format!("{disk}: low free space"),
+            Self::ThroughputSpike { what, .. } => {
+                format!("{disk}: {} throughput spike", what.as_str())
+            }
+            Self::DominantProcess { process, .. } => format!(
+                "{disk}: {} dominates the traffic",
+                process.as_deref().unwrap_or("a process")
+            ),
+            Self::SlowResponse { kind, name, .. } => format!(
+                "{disk}: slow response for {}",
+                name.as_deref().unwrap_or(match kind {
+                    SlowKind::Process => "a process",
+                    SlowKind::File => "a file",
+                })
+            ),
+            Self::DataQuality { .. } => "Some events could not be used".to_string(),
+            Self::EtwUnavailable => "Process and file data is missing".to_string(),
+        }
+    }
+
+    /// The English detail.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::HighActiveTime {
+                percent,
+                warn_percent,
+                crit_percent,
+            } => format!(
+                "The disk was busy {percent:.1}% of the time (warning at {warn_percent}%, \
+                 critical at {crit_percent}%)."
+            ),
+            Self::HighQueue { queue, warn, crit } => format!(
+                "The average queue length is {queue:.1} (warning at {warn}, critical at {crit})."
+            ),
+            Self::HighLatency {
+                ms,
+                warn_ms,
+                crit_ms,
+            } => format!(
+                "The average response time is {ms:.1} ms (warning at {warn_ms} ms, critical at \
+                 {crit_ms} ms)."
+            ),
+            Self::LowFreeSpace {
+                free_bytes,
+                total_bytes,
+                percent,
+                warn_percent,
+                crit_percent,
+            } => format!(
+                "Only {free_bytes} of {total_bytes} bytes are free ({percent}%; warning below \
+                 {warn_percent}%, critical below {crit_percent}%)."
+            ),
+            Self::ThroughputSpike {
+                what,
+                recent_bps,
+                median_bps,
+                recent_secs,
+                earlier_secs,
+                factor,
+            } => format!(
+                "The {} rate averaged {:.1} MB/s over the last {recent_secs} seconds, versus a \
+                 median of {:.1} MB/s over the {earlier_secs} seconds before (spike factor \
+                 {factor}).",
+                what.as_str(),
+                recent_bps / MIB,
+                median_bps / MIB,
+            ),
+            Self::DominantProcess {
+                process,
+                pid,
+                share_percent,
+                disk_bps,
+                window_secs,
+            } => format!(
+                "{} (pid {pid}) caused {share_percent}% of the {:.1} MB/s this disk moved over \
+                 the last {window_secs} seconds.",
+                process.as_deref().unwrap_or("A process"),
+                disk_bps / MIB
+            ),
+            Self::SlowResponse {
+                kind,
+                name,
+                pid,
+                avg_ms,
+                ops,
+                threshold_ms,
+            } => {
+                let who = match name {
+                    Some(n) => format!("The {} {n}", kind.as_str()),
+                    None => format!("A {}", kind.as_str()),
+                };
+                format!(
+                    "{who} (pid {pid}) averaged {avg_ms:.1} ms per operation over {ops} \
+                     measured operations (threshold {threshold_ms} ms)."
+                )
+            }
+            Self::DataQuality {
+                lost,
+                unnamed,
+                unmapped,
+            } => format!(
+                "{lost} events were lost, {unnamed} had no file name and {unmapped} could not be \
+                 mapped to a disk, so process and file totals may be incomplete."
+            ),
+            Self::EtwUnavailable => "The ETW collector is not running, so there is no per-process \
+                 or per-file data. Run diskwatch as Administrator to enable it."
+                .to_string(),
+        }
+    }
+
+    /// The form that leaves the machine under `r` (D63): where redaction hides a name today,
+    /// the name is dropped here too and only the numbers stay. A process name goes when
+    /// `process_names` is off (a file path too: a copy that hides names carries none); a file
+    /// path goes when the paths level kept no files.
+    #[must_use]
+    pub fn limited(&self, r: Redaction) -> Self {
+        let mut p = self.clone();
+        let hide_file = !r.process_names || r.paths == PathDetail::None;
+        match &mut p {
+            Self::DominantProcess { process, .. } if !r.process_names => *process = None,
+            Self::SlowResponse { kind, name, .. } => {
+                let hide = match kind {
+                    SlowKind::Process => !r.process_names,
+                    SlowKind::File => hide_file,
+                };
+                if hide {
+                    *name = None;
+                }
+            }
+            _ => {}
+        }
+        p
+    }
 }
 
 /// How much of a file path may leave the machine.
@@ -210,19 +469,16 @@ fn tier(value: f64, warn: f64, crit: f64) -> Option<Severity> {
     }
 }
 
-fn finding(
-    severity: Severity,
-    disk: Option<u32>,
-    code: &'static str,
-    title: String,
-    detail: String,
-) -> Finding {
+/// Build a finding whose title and detail come from its params, in this one place.
+fn finding(severity: Severity, disk: Option<&DiskReport>, params: FindingParams) -> Finding {
+    let name = disk.map(disk_name).unwrap_or_default();
     Finding {
         severity,
-        disk,
-        code,
-        title,
-        detail,
+        disk: disk.map(|d| d.disk),
+        code: params.code(),
+        title: params.title(&name),
+        detail: params.detail(),
+        params: Some(params),
     }
 }
 
@@ -259,7 +515,7 @@ fn median(sorted: &[f64]) -> f64 {
 fn spike(
     d: &DiskReport,
     t: &Thresholds,
-    what: &str,
+    what: SpikeKind,
     pick: impl Fn(&(f64, f64)) -> f64,
     out: &mut Vec<Finding>,
 ) {
@@ -277,18 +533,15 @@ fn spike(
     if mean >= t.spike_min_bps && mean >= t.spike_factor * med {
         out.push(finding(
             Severity::Warning,
-            Some(d.disk),
-            "throughput_spike",
-            format!("{}: {what} throughput spike", disk_name(d)),
-            format!(
-                "The {what} rate averaged {:.1} MB/s over the last {SPIKE_RECENT_SECS} seconds, \
-                 versus a median of {:.1} MB/s over the {} seconds before (spike factor \
-                 {}).",
-                mean / MIB,
-                med / MIB,
-                earlier.len(),
-                t.spike_factor,
-            ),
+            Some(d),
+            FindingParams::ThroughputSpike {
+                what,
+                recent_bps: mean,
+                median_bps: med,
+                recent_secs: u64::try_from(SPIKE_RECENT_SECS).unwrap_or(u64::MAX),
+                earlier_secs: u64::try_from(earlier.len()).unwrap_or(u64::MAX),
+                factor: t.spike_factor,
+            },
         ));
     }
 }
@@ -319,22 +572,20 @@ fn dominant(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
         let share = u128::from(tb) * 100 / total;
         out.push(finding(
             Severity::Info,
-            Some(d.disk),
-            "dominant_process",
-            format!("{}: {} dominates the traffic", disk_name(d), top.process),
-            format!(
-                "{} (pid {}) caused {share}% of the {:.1} MB/s this disk moved over the last \
-                 {window} seconds.",
-                top.process,
-                top.pid,
-                bps / MIB
-            ),
+            Some(d),
+            FindingParams::DominantProcess {
+                process: Some(top.process.to_string()),
+                pid: top.pid,
+                share_percent: u64::try_from(share).unwrap_or(100),
+                disk_bps: bps,
+                window_secs: window,
+            },
         ));
     }
 }
 
 fn slow(d: &DiskReport, t: &Thresholds, out: &mut Vec<Finding>) {
-    let mut check = |kind: &str, name: &str, pid: u32, c: &crate::model::Counters| {
+    let mut check = |kind: SlowKind, name: &str, pid: u32, c: &crate::model::Counters| {
         if c.latency_ops < SLOW_MIN_OPS {
             return;
         }
@@ -342,64 +593,61 @@ fn slow(d: &DiskReport, t: &Thresholds, out: &mut Vec<Finding>) {
             if ms >= t.slow_response_ms {
                 out.push(finding(
                     Severity::Warning,
-                    Some(d.disk),
-                    "slow_file_response",
-                    format!("{}: slow response for {name}", disk_name(d)),
-                    format!(
-                        "The {kind} {name} (pid {pid}) averaged {ms:.1} ms per operation over {} \
-                         measured operations (threshold {} ms).",
-                        c.latency_ops, t.slow_response_ms
-                    ),
+                    Some(d),
+                    FindingParams::SlowResponse {
+                        kind,
+                        name: Some(name.to_string()),
+                        pid,
+                        avg_ms: ms,
+                        ops: c.latency_ops,
+                        threshold_ms: t.slow_response_ms,
+                    },
                 ));
             }
         }
     };
     for p in &d.top_processes {
-        check("process", &p.process, p.pid, &p.counters);
+        check(SlowKind::Process, &p.process, p.pid, &p.counters);
     }
     for f in &d.top_files {
-        check("file", &f.path, f.pid, &f.counters);
+        check(SlowKind::File, &f.path, f.pid, &f.counters);
     }
 }
 
 fn analyze_disk(d: &DiskReport, window: u64, t: &Thresholds, out: &mut Vec<Finding>) {
-    let name = disk_name(d);
     if let Some(p) = d.active_percent {
         if let Some(sev) = tier(p, t.active_warn_percent, t.active_crit_percent) {
             out.push(finding(
                 sev,
-                Some(d.disk),
-                "high_active_time",
-                format!("{name}: high active time"),
-                format!(
-                    "The disk was busy {p:.1}% of the time (warning at {}%, critical at {}%).",
-                    t.active_warn_percent, t.active_crit_percent
-                ),
+                Some(d),
+                FindingParams::HighActiveTime {
+                    percent: p,
+                    warn_percent: t.active_warn_percent,
+                    crit_percent: t.active_crit_percent,
+                },
             ));
         }
     }
     if let Some(sev) = tier(d.queue, t.queue_warn, t.queue_crit) {
         out.push(finding(
             sev,
-            Some(d.disk),
-            "high_queue",
-            format!("{name}: long disk queue"),
-            format!(
-                "The average queue length is {:.1} (warning at {}, critical at {}).",
-                d.queue, t.queue_warn, t.queue_crit
-            ),
+            Some(d),
+            FindingParams::HighQueue {
+                queue: d.queue,
+                warn: t.queue_warn,
+                crit: t.queue_crit,
+            },
         ));
     }
     if let Some(sev) = tier(d.latency_ms, t.latency_warn_ms, t.latency_crit_ms) {
         out.push(finding(
             sev,
-            Some(d.disk),
-            "high_latency",
-            format!("{name}: high response time"),
-            format!(
-                "The average response time is {:.1} ms (warning at {} ms, critical at {} ms).",
-                d.latency_ms, t.latency_warn_ms, t.latency_crit_ms
-            ),
+            Some(d),
+            FindingParams::HighLatency {
+                ms: d.latency_ms,
+                warn_ms: t.latency_warn_ms,
+                crit_ms: t.latency_crit_ms,
+            },
         ));
     }
     if let (Some(free), Some(total)) = (d.free_bytes, d.total_bytes) {
@@ -416,20 +664,20 @@ fn analyze_disk(d: &DiskReport, window: u64, t: &Thresholds, out: &mut Vec<Findi
                 let pct = f / u128::from(total);
                 out.push(finding(
                     sev,
-                    Some(d.disk),
-                    "low_free_space",
-                    format!("{name}: low free space"),
-                    format!(
-                        "Only {free} of {total} bytes are free ({pct}%; warning below {}%, \
-                         critical below {}%).",
-                        t.free_warn_percent, t.free_crit_percent
-                    ),
+                    Some(d),
+                    FindingParams::LowFreeSpace {
+                        free_bytes: free,
+                        total_bytes: total,
+                        percent: u64::try_from(pct).unwrap_or(100),
+                        warn_percent: t.free_warn_percent,
+                        crit_percent: t.free_crit_percent,
+                    },
                 ));
             }
         }
     }
-    spike(d, t, "read", |s| s.0, out);
-    spike(d, t, "write", |s| s.1, out);
+    spike(d, t, SpikeKind::Read, |s| s.0, out);
+    spike(d, t, SpikeKind::Write, |s| s.1, out);
     dominant(d, window, out);
     slow(d, t, out);
 }
@@ -458,25 +706,15 @@ pub fn analyze_with(report: &Report, thresholds: &Thresholds) -> Vec<Finding> {
         out.push(finding(
             Severity::Info,
             None,
-            "data_quality",
-            "Some events could not be used".to_string(),
-            format!(
-                "{lost} events were lost, {} had no file name and {} could not be mapped to a \
-                 disk, so process and file totals may be incomplete.",
-                report.unnamed_events, report.unmapped_events
-            ),
+            FindingParams::DataQuality {
+                lost,
+                unnamed: report.unnamed_events,
+                unmapped: report.unmapped_events,
+            },
         ));
     }
     if !report.etw_available {
-        out.push(finding(
-            Severity::Info,
-            None,
-            "etw_unavailable",
-            "Process and file data is missing".to_string(),
-            "The ETW collector is not running, so there is no per-process or per-file data. \
-             Run diskwatch as Administrator to enable it."
-                .to_string(),
-        ));
+        out.push(finding(Severity::Info, None, FindingParams::EtwUnavailable));
     }
     out.sort_by(|a, b| {
         b.severity
@@ -493,12 +731,25 @@ pub fn analyze_with(report: &Report, thresholds: &Thresholds) -> Vec<Finding> {
 /// need removed data (for example `slow_file_response` on files when no paths are kept) simply
 /// do not fire.
 pub fn analyze_redacted(report: &Report, r: Redaction) -> Vec<Finding> {
-    analyze(&redact(report, r))
+    analyze_redacted_with(report, r, &Thresholds::default())
 }
 
 /// `analyze_redacted` with the given thresholds.
+///
+/// The params are limited to what the text of the same finding shows (`limit_finding_params`).
 pub fn analyze_redacted_with(report: &Report, r: Redaction, t: &Thresholds) -> Vec<Finding> {
-    analyze_with(&redact(report, r), t)
+    let mut f = analyze_with(&redact(report, r), t);
+    limit_finding_params(&mut f, r);
+    f
+}
+
+/// Shrink the params of findings that leave the machine under `r` (D63, see
+/// `FindingParams::limited`). Titles and details are not touched: they came from a report that
+/// was already redacted.
+pub fn limit_finding_params(findings: &mut [Finding], r: Redaction) {
+    for f in findings {
+        f.params = f.params.as_ref().map(|p| p.limited(r));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1886,5 +2137,270 @@ mod tests {
             .expect("low free finding");
         assert_eq!(f.severity, Severity::Warning);
         assert!(f.detail.contains("(7%;"), "{}", f.detail);
+    }
+
+    // ----- finding params (D63) -----
+
+    /// A report on which every code of the analyser fires, with names to leak.
+    fn everything() -> Report {
+        let mut r = leaky_report();
+        let d = &mut r.disks[0];
+        d.active_percent = Some(99.0);
+        d.queue = 20.0;
+        d.latency_ms = 300.0;
+        d.free_bytes = Some(30);
+        d.total_bytes = Some(1000);
+        let mut h = vec![(M, 2.0 * M); 20];
+        h.extend(vec![(50.0 * M, 40.0 * M); SPIKE_RECENT_SECS]);
+        d.history = h;
+        r.lost_events = 7;
+        r.unnamed_events = 3;
+        r.unmapped_events = 2;
+        r.etw_available = false;
+        r
+    }
+
+    const ALL_CODES: [&str; 9] = [
+        "data_quality",
+        "dominant_process",
+        "etw_unavailable",
+        "high_active_time",
+        "high_latency",
+        "high_queue",
+        "low_free_space",
+        "slow_file_response",
+        "throughput_spike",
+    ];
+
+    fn sorted_codes(f: &[Finding]) -> Vec<&'static str> {
+        let mut c: Vec<_> = f.iter().map(|x| x.code).collect();
+        c.sort_unstable();
+        c.dedup();
+        c
+    }
+
+    fn display_name(f: &Finding) -> String {
+        match f.disk {
+            Some(_) => "Disk 0 (C:)".to_string(),
+            None => String::new(),
+        }
+    }
+
+    #[test]
+    fn every_finding_carries_params_that_rebuild_its_english_text() {
+        let f = analyze(&everything());
+        assert_eq!(sorted_codes(&f), ALL_CODES.to_vec());
+        for x in &f {
+            let p = x.params.as_ref().expect("params");
+            assert_eq!(p.code(), x.code);
+            assert_eq!(p.title(&display_name(x)), x.title, "{}", x.code);
+            assert_eq!(p.detail(), x.detail, "{}", x.code);
+        }
+    }
+
+    #[test]
+    fn params_hold_the_numbers_of_the_english_text() {
+        let f = analyze(&everything());
+        let get = |code: &str, n: usize| {
+            f.iter()
+                .filter(|x| x.code == code)
+                .nth(n)
+                .and_then(|x| x.params.clone())
+                .unwrap_or_else(|| panic!("{code}"))
+        };
+        assert_eq!(
+            get("high_active_time", 0),
+            FindingParams::HighActiveTime {
+                percent: 99.0,
+                warn_percent: ACTIVE_WARN_PERCENT,
+                crit_percent: ACTIVE_CRIT_PERCENT
+            }
+        );
+        assert_eq!(
+            get("high_queue", 0),
+            FindingParams::HighQueue {
+                queue: 20.0,
+                warn: QUEUE_WARN,
+                crit: QUEUE_CRIT
+            }
+        );
+        assert_eq!(
+            get("high_latency", 0),
+            FindingParams::HighLatency {
+                ms: 300.0,
+                warn_ms: LATENCY_WARN_MS,
+                crit_ms: LATENCY_CRIT_MS
+            }
+        );
+        assert_eq!(
+            get("low_free_space", 0),
+            FindingParams::LowFreeSpace {
+                free_bytes: 30,
+                total_bytes: 1000,
+                percent: 3,
+                warn_percent: FREE_WARN_PERCENT,
+                crit_percent: FREE_CRIT_PERCENT
+            }
+        );
+        assert_eq!(
+            get("data_quality", 0),
+            FindingParams::DataQuality {
+                lost: 7,
+                unnamed: 3,
+                unmapped: 2
+            }
+        );
+        assert_eq!(get("etw_unavailable", 0), FindingParams::EtwUnavailable);
+        let FindingParams::ThroughputSpike {
+            what,
+            recent_bps,
+            median_bps,
+            recent_secs,
+            earlier_secs,
+            factor,
+        } = get("throughput_spike", 0)
+        else {
+            panic!("spike");
+        };
+        assert_eq!(what, SpikeKind::Read);
+        assert_eq!((recent_bps, median_bps), (50.0 * M, M));
+        assert_eq!((recent_secs, earlier_secs), (5, 20));
+        assert_eq!(factor, SPIKE_FACTOR);
+        let FindingParams::ThroughputSpike { what, .. } = get("throughput_spike", 1) else {
+            panic!("spike");
+        };
+        assert_eq!(what, SpikeKind::Write);
+        let FindingParams::DominantProcess {
+            process,
+            pid,
+            share_percent,
+            disk_bps,
+            window_secs,
+        } = get("dominant_process", 0)
+        else {
+            panic!("dominant");
+        };
+        assert_eq!(process.as_deref(), Some("secretproc.exe"));
+        assert_eq!((pid, share_percent, window_secs), (4242, 100, 10));
+        assert!((disk_bps - 10.0 * M).abs() < 1.0, "{disk_bps}");
+        let FindingParams::SlowResponse {
+            kind,
+            name,
+            pid,
+            avg_ms,
+            ops,
+            threshold_ms,
+        } = get("slow_file_response", 0)
+        else {
+            panic!("slow");
+        };
+        assert_eq!(pid, 4242);
+        assert_eq!((avg_ms, ops, threshold_ms), (1000.0, 5, SLOW_RESPONSE_MS));
+        assert!(
+            (kind == SlowKind::Process && name.as_deref() == Some("secretproc.exe"))
+                || (kind == SlowKind::File && name.as_deref() == Some(r"C:\Users\bob\secret.docx"))
+        );
+    }
+
+    #[test]
+    fn hidden_names_are_dropped_from_params_at_every_privacy_level() {
+        let raw = everything();
+        for paths in [PathDetail::None, PathDetail::Extension, PathDetail::Full] {
+            for names in [true, false] {
+                let r = Redaction {
+                    paths,
+                    process_names: names,
+                };
+                let f = analyze_redacted(&raw, r);
+                assert!(!f.is_empty());
+                let dbg = format!("{:?}", f.iter().map(|x| &x.params).collect::<Vec<_>>());
+                if paths != PathDetail::Full {
+                    assert!(!dbg.contains("bob"), "{r:?}: {dbg}");
+                    assert!(!dbg.contains("secret.docx"), "{r:?}: {dbg}");
+                }
+                if names {
+                    assert!(dbg.contains("secretproc.exe"), "{r:?}: {dbg}");
+                } else {
+                    assert!(
+                        !dbg.contains("secretproc") && !dbg.contains("4242"),
+                        "{r:?}: {dbg}"
+                    );
+                    assert!(!dbg.contains("process-1"), "dropped, not renamed: {dbg}");
+                }
+                if paths == PathDetail::None {
+                    assert!(
+                        !f.iter().any(|x| matches!(
+                            x.params,
+                            Some(FindingParams::SlowResponse {
+                                kind: SlowKind::File,
+                                ..
+                            })
+                        )),
+                        "no file rows, no file finding"
+                    );
+                }
+                // The texts are exactly what the plain analysis of the redacted report gives.
+                let plain = analyze(&redact(&raw, r));
+                assert_eq!(f.len(), plain.len());
+                for (a, b) in f.iter().zip(plain.iter()) {
+                    assert_eq!((&a.title, &a.detail, a.code), (&b.title, &b.detail, b.code));
+                    assert_eq!(a.params.as_ref().map(FindingParams::code), Some(a.code));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limited_keeps_every_number() {
+        let f = analyze(&everything());
+        let r = Redaction {
+            paths: PathDetail::None,
+            process_names: false,
+        };
+        for x in &f {
+            let p = x.params.as_ref().expect("params");
+            let l = p.limited(r);
+            match (p, &l) {
+                (
+                    FindingParams::DominantProcess { process, .. },
+                    FindingParams::DominantProcess { process: q, .. },
+                ) => assert!(process.is_some() && q.is_none()),
+                (
+                    FindingParams::SlowResponse { name, .. },
+                    FindingParams::SlowResponse { name: q, .. },
+                ) => assert!(name.is_some() && q.is_none()),
+                _ => assert_eq!(p, &l, "{}", x.code),
+            }
+        }
+        // A hidden name still reads as a sentence.
+        let dom = FindingParams::DominantProcess {
+            process: None,
+            pid: 0,
+            share_percent: 90,
+            disk_bps: 2.0 * M,
+            window_secs: 10,
+        };
+        assert_eq!(
+            dom.title("Disk 1"),
+            "Disk 1: a process dominates the traffic"
+        );
+        assert!(dom.detail().starts_with("A process (pid 0) caused 90%"));
+    }
+
+    #[test]
+    fn limit_finding_params_works_in_place() {
+        let mut f = analyze(&everything());
+        limit_finding_params(
+            &mut f,
+            Redaction {
+                paths: PathDetail::Full,
+                process_names: false,
+            },
+        );
+        let dbg = format!("{:?}", f.iter().map(|x| &x.params).collect::<Vec<_>>());
+        assert!(
+            !dbg.contains("secretproc") && !dbg.contains("secret.docx"),
+            "{dbg}"
+        );
     }
 }
