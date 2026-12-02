@@ -382,9 +382,7 @@ fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<Di
                 .lock()
                 .map(|mut st| store_volume_samples(&mut st, result))
                 .unwrap_or(true);
-            if !keep {
-                vol_sampler = None;
-            }
+            vol_sampler = vol_sampler.take().filter(|_| keep);
         } else {
             vol_sampler = VolumeSampler::new().ok();
         }
