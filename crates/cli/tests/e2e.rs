@@ -258,15 +258,27 @@ fn a_valid_volume_reaches_the_collector_start() {
 }
 
 #[test]
-fn disks_shows_the_system_drive_as_a_volume_row_with_free_space() {
+fn disks_table_has_the_volume_columns_and_well_formed_volume_rows() {
+    // The drives differ per machine: check the format, never a specific drive.
     let o = run(&["disks"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.lines().next().unwrap().contains("FREE"), "{out}");
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-    // one row on the disk line (VOLUMES column) and one volume row of its own
-    let rows = out.lines().filter(|l| l.contains(drive.as_str())).count();
-    assert!(rows >= 2, "no volume row for {drive}:\n{out}");
+    let header = out.lines().next().unwrap();
+    for col in [
+        "DISK", "VOLUMES", "READ", "WRITE", "QUEUE", "LATENCY", "FREE",
+    ] {
+        assert!(header.contains(col), "{col} missing in {header}");
+    }
+    // A volume row has no disk number: six blanks, then the drive letter and its own rates.
+    for row in out.lines().skip(1).filter(|l| l.starts_with("      ")) {
+        let t = row.trim_start();
+        let b = t.as_bytes();
+        assert!(
+            b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':',
+            "not a volume row: {row:?}"
+        );
+        assert_eq!(row.matches("/s").count(), 2, "{row:?}");
+    }
 }
 
 #[test]

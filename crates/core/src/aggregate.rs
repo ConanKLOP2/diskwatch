@@ -1241,7 +1241,9 @@ mod tests {
         assert_eq!(a.volume_totals("C:", 10_500, 100).counters.read_bytes, 5);
         let h = a.volume_history("C:", 10_500, 3);
         assert_eq!(
-            h.iter().map(|(s, c)| (*s, c.read_bytes)).collect::<Vec<_>>(),
+            h.iter()
+                .map(|(s, c)| (*s, c.read_bytes))
+                .collect::<Vec<_>>(),
             vec![(8, 0), (9, 4), (10, 1)]
         );
         assert_eq!(a.disk_totals(0, 10_500, 100).counters.read_bytes, 15);
@@ -1251,7 +1253,9 @@ mod tests {
         a.record(&vev(8_100, 0, Some("C:"), 1, "x", IoKind::Read, 16));
         let h = a.volume_history("C:", 10_500, 3);
         assert_eq!(
-            h.iter().map(|(s, c)| (*s, c.read_bytes)).collect::<Vec<_>>(),
+            h.iter()
+                .map(|(s, c)| (*s, c.read_bytes))
+                .collect::<Vec<_>>(),
             vec![(8, 16), (9, 4), (10, 1)]
         );
     }
