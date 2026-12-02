@@ -140,12 +140,19 @@ pub fn findings_ui(
                             .background_color(severity_color(f.severity))
                             .strong(),
                     );
-                    ui.label(
-                        RichText::new(crate::finding_text::title(lang, f, disks))
-                            .strong()
-                            .size(15.0),
-                    );
-                    ui.label(secondary(ui, disk_name(lang, f.disk, disks)));
+                    let title = crate::finding_text::title(lang, f, disks);
+                    ui.label(RichText::new(&title).strong().size(15.0));
+                    // the title names the disk already; the label only stays for a finding
+                    // whose title does not (machine-wide, or the core text of an old peer)
+                    let named = f.disk.is_some_and(|n| {
+                        // an old peer's title is the core English one in every language
+                        [lang, Lang::En]
+                            .iter()
+                            .any(|l| title.contains(&format!("{} {n}", t(*l, Text::ColDisk))))
+                    });
+                    if !named {
+                        ui.label(secondary(ui, disk_name(lang, f.disk, disks)));
+                    }
                 });
                 ui.add_space(2.0);
                 ui.add(
@@ -157,6 +164,9 @@ pub fn findings_ui(
             });
         });
     }
+    // the unit of the numbers, once for the whole list (rate over the window, not a total)
+    ui.add_space(4.0);
+    ui.add(egui::Label::new(secondary(ui, t(lang, Text::FindingsUnitNote)).size(12.0)).wrap());
 }
 
 #[cfg(test)]
@@ -203,6 +213,15 @@ mod tests {
 
     /// Every text one headless frame of `findings_ui` draws.
     fn drawn(findings: &[Finding], disks: &[DiskInfo], basis: &Basis) -> Vec<String> {
+        drawn_in(Lang::En, findings, disks, basis)
+    }
+
+    fn drawn_in(
+        lang: Lang,
+        findings: &[Finding],
+        disks: &[DiskInfo],
+        basis: &Basis,
+    ) -> Vec<String> {
         use eframe::egui::{Pos2, RawInput, Rect, Shape, Vec2};
         fn walk(s: &Shape, v: &mut Vec<String>) {
             match s {
@@ -222,7 +241,7 @@ mod tests {
             };
             out = Some(ctx.run(input, |c| {
                 egui::CentralPanel::default()
-                    .show(c, |ui| findings_ui(ui, Lang::En, findings, disks, basis));
+                    .show(c, |ui| findings_ui(ui, lang, findings, disks, basis));
             }));
         }
         let out = out.expect("frames ran");
@@ -240,6 +259,44 @@ mod tests {
             detail: detail.to_string(),
             params: None,
         }
+    }
+
+    #[test]
+    fn the_disk_is_named_once_when_the_title_has_it_and_the_unit_line_follows_the_list() {
+        use diskwatch_core::report::FindingParams;
+        let disks = [disk(1, "D: E:")];
+        let basis = basis_text(Lang::En, 30, 1, true, 0);
+        let p = FindingParams::HighQueue {
+            queue: 3.0,
+            warn: 2.0,
+            crit: 8.0,
+        };
+        let f = Finding {
+            severity: Severity::Warning,
+            disk: Some(1),
+            code: p.code(),
+            title: p.title("Disk 1 (D: E:)"),
+            detail: p.detail(),
+            params: Some(p),
+        };
+        let v = drawn(&[f], &disks, &basis);
+        let named = v.iter().filter(|x| x.contains("Disk 1")).count();
+        assert_eq!(named, 1, "the disk is named once: {v:?}");
+        assert!(!v.iter().any(|x| x == "Disk 1  D: E:"), "{v:?}");
+        assert!(
+            v.iter().any(|x| x == t(Lang::En, Text::FindingsUnitNote)),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn an_old_peer_finding_without_params_names_its_disk_once_in_vi() {
+        let disks = [disk(1, "D:")];
+        let basis = basis_text(Lang::Vi, 30, 1, true, 0);
+        let f = finding(Severity::Warning, Some(1), "Disk 1 (D:) is busy", "Detail");
+        let v = drawn_in(Lang::Vi, &[f], &disks, &basis);
+        let named = v.iter().filter(|x| x.contains("Disk 1")).count();
+        assert_eq!(named, 1, "{v:?}");
     }
 
     #[test]
