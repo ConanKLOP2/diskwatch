@@ -1261,6 +1261,68 @@ mod tests {
     }
 
     #[test]
+    fn a_late_bucket_goes_between_the_volume_buckets_around_it() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(8_000, 0, Some("C:"), 1, "x", IoKind::Read, 1));
+        a.record(&vev(9_000, 0, Some("D:"), 1, "x", IoKind::Read, 2));
+        a.record(&vev(10_000, 0, Some("C:"), 1, "x", IoKind::Read, 4));
+        a.record(&vev(9_500, 0, Some("C:"), 1, "x", IoKind::Read, 8));
+        let h = a.volume_history("C:", 10_500, 3);
+        assert_eq!(
+            h.iter()
+                .map(|(s, c)| (*s, c.read_bytes))
+                .collect::<Vec<_>>(),
+            vec![(8, 1), (9, 8), (10, 4)]
+        );
+        // a later event for the newest second still lands in the newest bucket
+        a.record(&vev(10_900, 0, Some("C:"), 1, "x", IoKind::Read, 16));
+        assert_eq!(a.volume_totals("C:", 10_950, 100).counters.read_bytes, 29);
+        assert_eq!(a.volume_late_dropped(), 0);
+    }
+
+    #[test]
+    fn an_inserted_late_bucket_keeps_the_volume_ring_sorted_for_eviction() {
+        let mut a = Aggregator::new(Config {
+            history_secs: 5,
+            max_keys_per_bucket: 4,
+        });
+        a.record(&vev(8_000, 0, Some("C:"), 1, "x", IoKind::Read, 1));
+        a.record(&vev(9_000, 0, Some("D:"), 1, "x", IoKind::Read, 2));
+        a.record(&vev(10_000, 0, Some("C:"), 1, "x", IoKind::Read, 4));
+        a.record(&vev(11_000, 0, Some("D:"), 1, "x", IoKind::Read, 2));
+        a.record(&vev(12_000, 0, Some("C:"), 1, "x", IoKind::Read, 32));
+        // C: has seconds 8, 10, 12; the late seconds 9 and 11 go in the middle
+        a.record(&vev(9_500, 0, Some("C:"), 1, "x", IoKind::Read, 8));
+        a.record(&vev(11_500, 0, Some("C:"), 1, "x", IoKind::Read, 64));
+        // second 14 evicts seconds 8 and 9 only; an unsorted ring would keep one of them behind a newer front
+        a.record(&vev(14_000, 0, Some("D:"), 1, "x", IoKind::Read, 16));
+        assert_eq!(a.volume_totals("C:", 14_500, 100).counters.read_bytes, 100);
+    }
+
+    #[test]
+    fn the_disk_ring_still_drops_a_late_event_without_a_bucket() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(5_000, 0, Some("C:"), 1, "x", IoKind::Read, 1));
+        a.record(&vev(10_000, 0, Some("C:"), 1, "x", IoKind::Read, 2));
+        // second 7 is inside the history but the disk has no bucket for it: counted late
+        a.record(&vev(7_000, 0, Some("C:"), 1, "x", IoKind::Read, 4));
+        assert_eq!(a.late_dropped(), 1);
+        assert_eq!(a.volume_late_dropped(), 0);
+        assert_eq!(a.disk_totals(0, 10_500, 100).counters.read_bytes, 3);
+        assert_eq!(a.volume_totals("C:", 10_500, 100).counters.read_bytes, 3);
+    }
+
+    #[test]
+    fn a_volume_event_from_the_same_second_on_another_disk_restarts_the_ring() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(2_000, 2, Some("C:"), 1, "x", IoKind::Read, 1));
+        a.record(&vev(2_400, 5, Some("C:"), 1, "x", IoKind::Read, 10));
+        assert_eq!(a.volume_disk("C:"), Some(5));
+        assert_eq!(a.volume_totals("C:", 2_500, 10).counters.read_bytes, 10);
+        assert_eq!(a.volume_late_dropped(), 0);
+    }
+
+    #[test]
     fn volume_totals_of_a_disk_sum_exactly_when_every_event_has_a_volume() {
         // deterministic xorshift, no clock
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
