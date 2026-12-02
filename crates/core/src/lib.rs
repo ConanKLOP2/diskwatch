@@ -6,6 +6,7 @@ pub mod buildinfo;
 pub mod cache;
 pub mod clock;
 pub mod error_log;
+pub mod filter;
 pub mod fmt;
 pub mod model;
 pub mod profile;
