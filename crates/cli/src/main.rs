@@ -503,6 +503,7 @@ fn stats_line(s: Option<&diskwatch_etw::session::CollectorStats>) -> String {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn export(
     format: Format,
     seconds: u64,

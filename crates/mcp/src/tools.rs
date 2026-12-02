@@ -762,6 +762,7 @@ fn top_processes(
     finish(m, "processes", MAX_TOOL_OUTPUT_BYTES)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn top_files(
     src: &dyn ReportSource,
     options: &ServerOptions,

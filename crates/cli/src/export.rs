@@ -112,6 +112,7 @@ pub fn csv_field(s: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn csv_row(
     out: &mut String,
     disk: u32,
