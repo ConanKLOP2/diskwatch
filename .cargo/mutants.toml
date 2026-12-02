@@ -25,6 +25,10 @@ exclude_re = [
   # `x < requested` vs `x <= requested` in actual_bytes: x == requested gives the same size.
   'decode\.rs:243:26',
 
+  # --- reconcile (core/src/reconcile.rs) ---
+  # to_bytes(): `rate > 0.0` -> `>=`: a rate of exactly 0.0 casts to 0 either way.
+  'reconcile\.rs:\d+:\d+: replace > with >= in to_bytes',
+
   # --- watchdog (core/src/watch.rs) ---
   # observe(): the guard `target <= last` -> false: the fall-through arm yields an empty range.
   'watch\.rs:234:27',

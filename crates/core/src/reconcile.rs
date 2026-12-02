@@ -534,6 +534,9 @@ mod tests {
         rec(&mut h, 0, base + 2, IoKind::Read, 2, true);
         rec(&mut h, 0, base + 5, IoKind::Read, 50, true);
         rec(&mut h, 0, base + 3, IoKind::Read, 3, true);
+        // one bucket per second, kept in time order
+        let secs: Vec<u64> = h.disks[&0].iter().map(|b| b.sec - base).collect();
+        assert_eq!(secs, vec![2, 3, 5]);
         let now = (base + 6) * 1000;
         assert_eq!(h.window(0, now, 2).unwrap().read, 55); // seconds 5 and 6
         assert_eq!(h.window(0, now, 4).unwrap().read, 58); // 3..=6
