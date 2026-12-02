@@ -363,6 +363,14 @@ struct PdhShared {
     error: Option<String>,
 }
 
+/// The aggregator config of the live source: it keeps the same seconds the PDH history does.
+fn live_config() -> Config {
+    Config {
+        history_secs: HISTORY_SECS as u64,
+        ..Config::default()
+    }
+}
+
 /// What the live source collects beyond the default (D67). Everything is off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SourceOptions {
@@ -411,10 +419,7 @@ impl Source {
         let stop = Arc::new(AtomicBool::new(false));
         let mode = Mode::Real(Box::new(
             match Live::start_with(
-                Config {
-                    history_secs: HISTORY_SECS as u64,
-                    ..Config::default()
-                },
+                live_config(),
                 diskwatch::live::LiveOptions {
                     disk_io: options.disk_io,
                 },
@@ -1669,6 +1674,13 @@ mod tests {
             .disks
             .iter()
             .all(|d| d.gap.is_some_and(|g| g.window_secs == 2)));
+    }
+
+    #[test]
+    fn the_live_aggregator_keeps_as_long_as_the_pdh_history() {
+        let c = live_config();
+        assert_eq!(c.history_secs, HISTORY_SECS as u64);
+        assert_eq!(c.max_keys_per_bucket, Config::default().max_keys_per_bucket);
     }
 
     #[test]

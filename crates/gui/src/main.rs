@@ -45,6 +45,11 @@ fn parse_profile_arg(args: &[String]) -> Result<Option<ProfileChoice>, ()> {
         .ok_or(())
 }
 
+/// `--disk-io`: opt in to the Kernel-Disk provider (D67); absent means off.
+fn parse_disk_io_arg(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--disk-io")
+}
+
 fn main() -> eframe::Result {
     diskwatch_core::buildinfo::init(env!("DW_GIT"));
     let args: Vec<String> = std::env::args().collect();
@@ -93,7 +98,7 @@ fn main() -> eframe::Result {
     // `--disk-io` (off by default): also trace Kernel-Disk events, so the disk bytes of the
     // reconcile line are measured instead of sampled (Administrator only, D67).
     let source_options = source::SourceOptions {
-        disk_io: args.iter().any(|a| a == "--disk-io"),
+        disk_io: parse_disk_io_arg(&args),
     };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -133,6 +138,19 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn disk_io_is_off_unless_the_flag_is_given() {
+        assert!(!parse_disk_io_arg(&args(&["gui"])));
+        assert!(!parse_disk_io_arg(&args(&["gui", "--demo", "--disk"])));
+        assert!(parse_disk_io_arg(&args(&["gui", "--disk-io"])));
+        assert!(parse_disk_io_arg(&args(&[
+            "gui",
+            "--demo",
+            "--disk-io",
+            "--tabs"
+        ])));
     }
 
     #[test]
