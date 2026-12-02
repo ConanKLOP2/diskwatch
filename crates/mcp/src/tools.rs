@@ -713,6 +713,10 @@ fn redacted(
     (report, r)
 }
 
+/// Said when a volume was asked for, its tables are empty and the disk's are not: the source
+/// (for example the GUI bridge) fills only the disk tables.
+const NO_VOLUME_TABLES_NOTE: &str = "per-volume tables are not available from this source";
+
 fn effective_window(report: &Report, requested: u64) -> u64 {
     if report.window_secs == 0 {
         requested
@@ -755,7 +759,9 @@ fn top_processes(
         m.insert("volume".into(), json!(v.volume));
     }
     m.insert("window_secs".into(), json!(win));
-    if rows.is_empty() && !report.etw_available {
+    if vol.is_some_and(|v| v.top_processes.is_empty()) && !d.top_processes.is_empty() {
+        m.insert("note".into(), json!(NO_VOLUME_TABLES_NOTE));
+    } else if rows.is_empty() && !report.etw_available {
         m.insert("note".into(), json!(ETW_NOTE));
     }
     m.insert("processes".into(), Value::Array(rows));
@@ -822,6 +828,8 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
             "note".into(),
             json!("paths is none: file rows are withheld."),
         );
+    } else if vol.is_some_and(|v| v.top_files.is_empty()) && !d.top_files.is_empty() {
+        m.insert("note".into(), json!(NO_VOLUME_TABLES_NOTE));
     } else if rows.is_empty() && !report.etw_available {
         m.insert("note".into(), json!(ETW_NOTE));
     }

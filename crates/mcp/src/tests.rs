@@ -2208,6 +2208,44 @@ fn an_unknown_volume_lists_the_valid_ones() {
 }
 
 #[test]
+fn empty_volume_tables_beside_filled_disk_tables_say_so() {
+    // a source (the GUI bridge) that fills the disk tables but builds none per volume
+    let mut f = vol_fake();
+    for v in &mut f.report.disks[0].volumes {
+        v.top_processes.clear();
+        v.top_files.clear();
+    }
+    f.report.disks[0].top_processes = vec![proc_row(2, "big.exe", counters(900, 900, 2, 4000))];
+    f.report.disks[0].top_files = vec![file_row(
+        SECRET_PATH,
+        2,
+        "big.exe",
+        counters(900, 0, 2, 4000),
+    )];
+    for (tool, rows) in [("top_processes", "processes"), ("top_files", "files")] {
+        let r = tool_json(&call_with(
+            &f,
+            &ServerOptions::default(),
+            tool,
+            json!({"disk": 0, "volume": "C"}),
+        ));
+        assert_eq!(r[rows], json!([]), "{tool}");
+        assert_eq!(
+            r["note"], "per-volume tables are not available from this source",
+            "{tool}"
+        );
+        // the disk itself is not affected
+        let r = tool_json(&call_with(
+            &f,
+            &ServerOptions::default(),
+            tool,
+            json!({"disk": 0}),
+        ));
+        assert!(r.get("note").is_none(), "{tool}");
+    }
+}
+
+#[test]
 fn volume_must_be_a_plain_drive_letter() {
     for tool in ["top_processes", "top_files"] {
         for bad in [
