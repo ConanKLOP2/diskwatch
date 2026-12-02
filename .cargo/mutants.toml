@@ -29,6 +29,20 @@ exclude_re = [
   # to_bytes(): `rate > 0.0` -> `>=`: a rate of exactly 0.0 casts to 0 either way.
   'reconcile\.rs:\d+:\d+: replace > with >= in to_bytes',
 
+  # Live glue of the reconcile view (D67): each needs a real ETW session or PDH query, which a
+  # test never starts. What they decide is unit tested where it is pure (`gap_at`, `disk_gap`,
+  # `push_sample`, `reconcile_block`, the clap flags).
+  # disks_reconcile(): the whole `disks --reconcile` flow over a live collector and a PDH thread.
+  'main\.rs:\d+:\d+: replace disks_reconcile',
+  'main\.rs:\d+:\d+: .* in disks_reconcile',
+  # PdhRecorder: the sampling thread, its accessors over the thread's map, and its stop-and-join.
+  'reconcile\.rs:\d+:\d+: replace (<impl Drop for PdhRecorder>::drop|PdhRecorder::\w+)',
+  'reconcile\.rs:\d+:\d+: .* in PdhRecorder::start',
+  # Live::physical / gap / gap_in: one-line adapters over the live collector to `gap_at`.
+  'live\.rs:\d+:\d+: replace Live::(physical|gap|gap_in) ->',
+  # The aggregator history of the live MCP source: only observable through a real session.
+  'monitor\.rs:\d+:\d+: delete field history_secs from struct Config expression in LiveSource::start_with',
+
   # --- watchdog (core/src/watch.rs) ---
   # observe(): the guard `target <= last` -> false: the fall-through arm yields an empty range.
   'watch\.rs:234:27',
