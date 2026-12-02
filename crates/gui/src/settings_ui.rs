@@ -56,6 +56,9 @@ pub fn sheet_width(screen_w: f32) -> f32 {
     }
 }
 
+/// Space between the header's hairline and the first card.
+const BODY_GAP: f32 = 6.0;
+
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
@@ -241,7 +244,7 @@ fn paint_switch(ui: &Ui, p: &Palette, rect: Rect, on: bool, id: Id, enabled: boo
 
 /// A row with a label and a switch. Returns true when it was toggled.
 pub fn toggle_row(ui: &mut Ui, p: &Palette, label: &str, on: &mut bool, enabled: bool) -> bool {
-    let text_color = dim(ui.visuals().text_color(), enabled);
+    let text_color = dim(p.label, enabled);
     let wrap = ui.available_width() - PAD * 2.0 - SWITCH_W - 8.0;
     let galley = label_galley(ui, label, text_color, wrap);
     let h = ROW_H.max(galley.size().y + 16.0);
@@ -267,7 +270,7 @@ pub fn toggle_row(ui: &mut Ui, p: &Palette, label: &str, on: &mut bool, enabled:
 /// A row with a label and a checkmark at the right when `selected` (iOS "select one" list).
 /// Returns true when the row was pressed.
 pub fn check_row(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> bool {
-    let text_color = ui.visuals().text_color();
+    let text_color = p.label;
     let wrap = ui.available_width() - PAD * 2.0 - 28.0;
     let galley = label_galley(ui, label, text_color, wrap);
     let h = ROW_H.max(galley.size().y + 16.0);
@@ -298,7 +301,7 @@ pub fn button_row(
     enabled: bool,
     id_salt: &str,
 ) -> bool {
-    let text_color = dim(ui.visuals().text_color(), enabled);
+    let text_color = dim(p.label, enabled);
     let btn_galley =
         ui.painter()
             .layout_no_wrap(button.to_string(), body_font(), dim(p.accent, enabled));
@@ -349,7 +352,7 @@ pub fn button_row(
 /// detected disks and threshold numbers live behind one (D64). The state is kept in memory for
 /// the session only.
 fn details_row(ui: &mut Ui, p: &Palette, label: &str, body: &str) {
-    let text_color = ui.visuals().text_color();
+    let text_color = p.label;
     let wrap = ui.available_width() - PAD * 2.0 - 28.0;
     let galley = label_galley(ui, label, text_color, wrap);
     let h = ROW_H.max(galley.size().y + 16.0);
@@ -409,7 +412,7 @@ fn details_row(ui: &mut Ui, p: &Palette, label: &str, body: &str) {
 
 /// A row that only shows `label` and a grey `value` at the right.
 fn value_row(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
-    let text_color = ui.visuals().text_color();
+    let text_color = p.label;
     let value_galley = ui
         .painter()
         .layout_no_wrap(value.to_string(), body_font(), p.caption);
@@ -501,7 +504,7 @@ fn paint_segmented(
         let color = if strong {
             ui.visuals().strong_text_color()
         } else {
-            ui.visuals().text_color()
+            p.label
         };
         if resp.hovered() && !strong {
             ui.painter().rect_filled(
@@ -535,7 +538,7 @@ pub fn segmented_row(
     selected: usize,
 ) -> Option<usize> {
     let avail = ui.available_width();
-    let text_color = ui.visuals().text_color();
+    let text_color = p.label;
     let label_w = ui
         .painter()
         .layout_no_wrap(label.to_string(), body_font(), text_color)
@@ -954,6 +957,9 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
                     .max_rect(body)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
+            // the scrolling cards are cut at the hairline under the header, so a row that
+            // scrolls up never runs under the title or Done
+            body_ui.set_clip_rect(body.intersect(full).intersect(screen));
             egui::ScrollArea::vertical()
                 .id_salt("settings-scroll")
                 // no invisible drag area: it would be a stop for Tab (D64)
@@ -969,6 +975,8 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
                         })
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
+                            // a gap under the hairline, so the first row does not touch it
+                            ui.add_space(BODY_GAP);
                             content(ui, &p, m, &mut out);
                         });
                 });

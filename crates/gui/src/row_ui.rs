@@ -195,6 +195,9 @@ struct Entry {
     shortcut: Option<&'static str>,
     enabled: bool,
     tip: Option<String>,
+    /// A line of help shown in the menu itself while the entry is the selected one (a mouse
+    /// tooltip alone is out of reach of the keyboard).
+    hint: Option<String>,
     choice: Choice,
     /// A separator line above it.
     rule_before: bool,
@@ -207,6 +210,7 @@ impl Entry {
             shortcut: None,
             enabled: true,
             tip: None,
+            hint: None,
             choice,
             rule_before: false,
         }
@@ -219,6 +223,11 @@ impl Entry {
 
     fn tip(mut self, tip: String) -> Self {
         self.tip = Some(tip);
+        self
+    }
+
+    fn hint(mut self, hint: String) -> Self {
+        self.hint = Some(hint);
         self
     }
 
@@ -250,6 +259,7 @@ fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
             Choice::Ignore(image.to_string()),
         )
         .tip(crate::alerts::ignore_hint(lang, image))
+        .hint(t(lang, Text::AlertIgnoreShort).to_string())
         .rule()
     };
     let mut v = Vec::new();
@@ -409,6 +419,13 @@ pub fn menu(
                         }
                     }
                     ui.separator();
+                    // the help of the selected entry, so the keyboard sees it too
+                    if let Some(h) = cursor
+                        .and_then(|c| list.get(c))
+                        .and_then(|e| e.hint.as_ref())
+                    {
+                        ui.add(egui::Label::new(secondary(ui, h.as_str()).size(11.0)).wrap());
+                    }
                     ui.add(
                         egui::Label::new(secondary(ui, t(lang, Text::RowMenuKeys)).size(11.0))
                             .wrap(),

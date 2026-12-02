@@ -504,8 +504,10 @@ mod tests {
         };
         let d = render_detail(Lang::Vi, &p).expect("detail");
         assert!(
-            d.contains("tốc độ trung bình, không phải tổng dung lượng"),
+            d.contains("chiếm 62% lưu lượng; tổng tốc độ trung bình của ổ là 48.0 MB/s"),
             "{d}"
         );
+        // the unit explanation is one shared line under the list, not in every finding
+        assert!(!d.contains("không phải tổng"), "{d}");
     }
 }

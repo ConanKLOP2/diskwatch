@@ -152,8 +152,7 @@ pub fn explanation(lang: Lang, c: ProfileChoice, det: &Detection) -> String {
             &[profile_name(lang, p), profile_name(lang, auto)],
         ));
     }
-    s.push_str("\n\n");
-    s.push_str(t(lang, Text::ProfEffect));
+    // what changing the profile does is the footnote of the sheet (`summary`): said once
     for p in Profile::ALL {
         s.push('\n');
         s.push_str(&numbers_text(lang, p));
@@ -407,7 +406,13 @@ mod tests {
             "the detected disks are listed: {e}"
         );
         assert!(e.contains("Auto picked NVMe because every disk above is NVMe"));
-        assert!(e.contains("Remember settings") && e.contains("queue 8/32"));
+        assert!(e.contains("queue 8/32"));
+        // what changing the profile does is said once, in the footnote, not again here
+        assert!(!e.contains(t(Lang::En, Text::ProfEffectShort)), "{e}");
+        assert!(
+            !e.contains("Only changes the warning and critical levels"),
+            "{e}"
+        );
     }
 
     #[test]

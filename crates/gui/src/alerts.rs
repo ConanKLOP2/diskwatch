@@ -455,8 +455,8 @@ pub fn is_host_process(process: &str) -> bool {
     process.eq_ignore_ascii_case("svchost.exe")
 }
 
-/// `Ignore all svchost.exe (every disk)`: the real scope of the button. For the service host
-/// it says so (`Ignore ALL services in svchost.exe (every disk)`).
+/// `Ignore alerts for all svchost.exe (every disk)`: the real scope of the button. For the service host
+/// it says so (`Ignore alerts for ALL services in svchost.exe (every disk)`).
 pub fn ignore_label(lang: Lang, process: &str) -> String {
     let key = if is_host_process(process) {
         Text::AlertIgnoreHost
@@ -1625,7 +1625,7 @@ mod tests {
             [AlertAction::Dismiss("key-a".to_string())]
         );
         assert_eq!(
-            click_nth("Ignore all proc-a.exe (every disk)", 0, draw),
+            click_nth("Ignore alerts for all proc-a.exe (every disk)", 0, draw),
             [AlertAction::Ignore("proc-a.exe".to_string())]
         );
         assert_eq!(click_nth("Details", 0, draw), [AlertAction::ShowDetails]);
@@ -1647,7 +1647,7 @@ mod tests {
             [AlertAction::Dismiss("key-b".to_string())]
         );
         assert_eq!(
-            click_nth("Ignore all proc-b.exe (every disk)", 0, draw),
+            click_nth("Ignore alerts for all proc-b.exe (every disk)", 0, draw),
             [AlertAction::Ignore("proc-b.exe".to_string())]
         );
         assert_eq!(
@@ -1655,7 +1655,7 @@ mod tests {
             [AlertAction::Dismiss("key-a".to_string())]
         );
         assert_eq!(
-            click_nth("Ignore all proc-a.exe (every disk)", 0, draw),
+            click_nth("Ignore alerts for all proc-a.exe (every disk)", 0, draw),
             [AlertAction::Ignore("proc-a.exe".to_string())]
         );
     }
@@ -1934,7 +1934,7 @@ mod tests {
         assert!(dismissed.contains(&AlertAction::Dismiss(v[0].key.clone())));
         assert!(dismissed.contains(&AlertAction::Dismiss(v[1].key.clone())));
         assert_eq!(
-            click_nth("Ignore all p.exe (every disk)", 0, draw),
+            click_nth("Ignore alerts for all p.exe (every disk)", 0, draw),
             [AlertAction::Ignore("p.exe".to_string())]
         );
     }
@@ -2062,11 +2062,11 @@ mod tests {
         // the label says the real scope: every disk, and for the service host every service
         assert_eq!(
             ignore_label(Lang::En, "svchost.exe"),
-            "Ignore ALL services in svchost.exe (every disk)"
+            "Ignore alerts for ALL services in svchost.exe (every disk)"
         );
         assert_eq!(
             ignore_label(Lang::En, "chrome.exe"),
-            "Ignore all chrome.exe (every disk)"
+            "Ignore alerts for all chrome.exe (every disk)"
         );
         let i = ignore_hint(Lang::En, "svchost.exe");
         assert!(
@@ -2078,7 +2078,7 @@ mod tests {
         // a name with braces is never treated as a placeholder
         assert_eq!(
             ignore_label(Lang::En, "a{}b.exe"),
-            "Ignore all a{}b.exe (every disk)"
+            "Ignore alerts for all a{}b.exe (every disk)"
         );
         for lang in Lang::ALL {
             assert!(dismiss_label(lang, 3600).contains(&duration_words(lang, 3600)));

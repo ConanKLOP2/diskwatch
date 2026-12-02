@@ -54,6 +54,9 @@ pub struct Palette {
     pub muted: Color32,
     /// Running text of the alert cards (sentences and advice): clearer than egui's default grey.
     pub body: Color32,
+    /// Labels of the Settings rows (switches, choices, Details): at least 4.5:1 on the card and
+    /// on its hover fill, which egui's default text grey is not in the dark theme (D65).
+    pub label: Color32,
     /// Emphasised button text (Restore layout when the layout was changed): readable on egui's
     /// button fill, which egui's own light hyperlink blue is not.
     pub link: Color32,
@@ -96,6 +99,7 @@ impl Palette {
                 row_link: Color32::from_rgba_unmultiplied(90, 160, 230, 46),
                 muted: Color32::from_gray(190),
                 body: Color32::from_gray(225),
+                label: Color32::from_gray(232),
                 link: Color32::from_rgb(120, 190, 255),
             }
         } else {
@@ -133,6 +137,7 @@ impl Palette {
                 row_link: Color32::from_rgba_unmultiplied(0, 100, 220, 40),
                 muted: Color32::from_gray(75),
                 body: Color32::from_gray(30),
+                label: Color32::from_gray(28),
                 link: Color32::from_rgb(0, 85, 190),
             }
         }
@@ -359,6 +364,26 @@ mod tests {
 
     /// The faint egui `weak` colour is not used for text any more: the secondary text goes
     /// through `theme::secondary` / `Palette::muted`.
+    #[test]
+    fn settings_row_labels_reach_4_5_to_1_on_the_card_and_its_hover_in_both_themes() {
+        for dark in [true, false] {
+            let p = Palette::of(dark);
+            for (name, bg) in [("card", p.card), ("card_hover", p.card_hover)] {
+                let c = contrast(p.label, bg);
+                assert!(c >= 4.5, "dark={dark} label on {name}: {c:.2}");
+            }
+            // the disabled shade (gamma 0.45) is meant to be dimmer than the live label
+            let dimmed = over(p.label.gamma_multiply(0.45), p.card);
+            assert!(
+                contrast(dimmed, p.card) < contrast(p.label, p.card),
+                "dark={dark}"
+            );
+        }
+        // egui's own default text colour is what the dark card failed with
+        let egui_text = eframe::egui::Visuals::dark().text_color();
+        assert!(contrast(egui_text, Palette::of(true).card) < 4.5);
+    }
+
     #[test]
     fn no_text_uses_the_faint_weak_colour() {
         for (name, src) in [
