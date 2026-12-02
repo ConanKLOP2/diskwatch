@@ -43,6 +43,7 @@ fn frow(path: &str, pid: u32, name: &str, bytes: u64) -> FileRow {
 
 fn disk(n: u32) -> DiskReport {
     DiskReport {
+        volumes: Vec::new(),
         disk: n,
         label: "C: D:".into(),
         read_bps: 1.5,
@@ -2443,6 +2444,7 @@ fn non_finite_finding_params_become_null_and_read_back_as_zero() {
 fn analysed_findings_survive_the_wire_at_every_privacy_level() {
     use diskwatch_core::report::{analyze_redacted, PathDetail, Redaction};
     let d = DiskReport {
+        volumes: Vec::new(),
         disk: 0,
         label: "C:".into(),
         read_bps: 0.0,
@@ -2489,4 +2491,208 @@ fn analysed_findings_survive_the_wire_at_every_privacy_level() {
             assert_eq!(wire.contains("secretproc.exe"), names, "{wire}");
         }
     }
+}
+
+// ------------------------------------------------------------------ per-volume data
+
+use diskwatch_core::report::VolumeReport;
+
+fn vrep(letter: &str) -> VolumeReport {
+    VolumeReport {
+        volume: letter.into(),
+        read_bps: 10.5,
+        write_bps: 20.5,
+        queue: Some(0.5),
+        latency_ms: None,
+        free_bytes: Some(7),
+        total_bytes: Some(70),
+        top_processes: vec![prow(10, SECRET_PROC, 900)],
+        top_files: vec![frow(SECRET_PATH, 10, SECRET_PROC, 800)],
+    }
+}
+
+fn volume_report() -> Report {
+    let mut d = disk(0);
+    d.top_processes = vec![prow(10, SECRET_PROC, 900)];
+    d.top_files = vec![frow(SECRET_PATH, 10, SECRET_PROC, 800)];
+    d.volumes = vec![vrep("C:"), vrep("D:")];
+    Report {
+        window_secs: 5,
+        disks: vec![d],
+        etw_available: true,
+        ..Report::default()
+    }
+}
+
+#[test]
+fn volumes_roundtrip_exactly() {
+    let r = volume_report();
+    assert_eq!(roundtrip(&r), r);
+    let v = report_to_json(&r);
+    assert_eq!(v["disks"][0]["volumes"][0]["volume"], "C:");
+    assert!(v["disks"][0]["volumes"][0]["latency_ms"].is_null());
+    assert_eq!(v["disks"][0]["volumes"][1]["free_bytes"], 7);
+}
+
+#[test]
+fn a_peer_without_volumes_still_parses() {
+    // An older server sends no `volumes` field at all (or null): that means no volumes.
+    let mut v = report_to_json(&sample_report());
+    for d in v["disks"].as_array_mut().unwrap() {
+        d.as_object_mut().unwrap().remove("volumes");
+    }
+    let r = report_from_json(&v).unwrap();
+    assert!(r.disks.iter().all(|d| d.volumes.is_empty()));
+    v["disks"][0]["volumes"] = Value::Null;
+    assert!(report_from_json(&v).unwrap().disks[0].volumes.is_empty());
+}
+
+#[test]
+fn hostile_volume_data_is_an_error_naming_the_field() {
+    let base = report_to_json(&volume_report());
+    let bad = |edit: &dyn Fn(&mut Value), what: &str| {
+        let mut v = base.clone();
+        edit(&mut v);
+        let e = report_from_json(&v).unwrap_err();
+        assert!(e.contains(what), "{what}: {e}");
+    };
+    // a path or anything but a canonical drive letter is refused: letters only
+    for name in [
+        r"C:\Users",
+        "c:",
+        "C",
+        "CD:",
+        "",
+        "\\\\srv\\share",
+        "1:",
+        "C: ",
+        "é:",
+    ] {
+        bad(
+            &|v| v["disks"][0]["volumes"][0]["volume"] = Value::from(name),
+            "volume",
+        );
+    }
+    bad(
+        &|v| v["disks"][0]["volumes"][0]["volume"] = Value::from(5),
+        "volume",
+    );
+    bad(&|v| v["disks"][0]["volumes"] = Value::from("x"), "volumes");
+    bad(
+        &|v| {
+            v["disks"][0]["volumes"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("read_bps");
+        },
+        "read_bps",
+    );
+    bad(
+        &|v| v["disks"][0]["volumes"][0]["free_bytes"] = Value::from(-1),
+        "free_bytes",
+    );
+    bad(
+        &|v| v["disks"][0]["volumes"][0]["top_files"] = Value::from(1),
+        "top_files",
+    );
+    // too many volumes
+    bad(
+        &|v| {
+            let one = v["disks"][0]["volumes"][0].clone();
+            v["disks"][0]["volumes"] = Value::Array(vec![one; MAX_VOLUMES + 1]);
+        },
+        "volumes",
+    );
+    // too many rows inside a volume
+    bad(
+        &|v| {
+            let row = v["disks"][0]["volumes"][0]["top_files"][0].clone();
+            v["disks"][0]["volumes"][0]["top_files"] = Value::Array(vec![row; MAX_ROWS + 1]);
+        },
+        "top_files",
+    );
+}
+
+#[test]
+fn the_ceiling_redacts_volume_rows_like_disk_rows() {
+    let p = Fake::new(volume_report(), vec![]);
+    let l = shared(limits(PathDetail::None, false));
+    let greedy = r#"{"op":"report","paths":"full","process_names":true}"#;
+    let v = ask(greedy, &p, &l);
+    assert_absent(
+        &v.to_string(),
+        &[SECRET_PATH, "Movie", "alice", SECRET_PROC],
+    );
+    let r = report_from_json(&v["data"]).unwrap();
+    assert!(r.disks[0].volumes.iter().all(|x| x.top_files.is_empty()));
+    assert_eq!(
+        &*r.disks[0].volumes[0].top_processes[0].process,
+        "process-1"
+    );
+    assert_eq!(r.disks[0].volumes.len(), 2);
+    // Extension level: the volume rows are reduced to drive and extension too.
+    *l.lock().unwrap() = limits(PathDetail::Extension, true);
+    let v = ask(greedy, &p, &l);
+    assert_absent(&v.to_string(), &[SECRET_PATH, "Movie", "alice"]);
+    let r = report_from_json(&v["data"]).unwrap();
+    assert_eq!(&*r.disks[0].volumes[1].top_files[0].path, r"C:\*.mkv");
+    // Everything allowed: unchanged.
+    *l.lock().unwrap() = limits(PathDetail::Full, true);
+    let r = report_from_json(&ask(greedy, &p, &l)["data"]).unwrap();
+    assert_eq!(r, volume_report());
+}
+
+#[test]
+fn respond_clamps_volume_counts_and_rows_and_says_so() {
+    let mut r = volume_report();
+    r.disks[0].volumes = (0..MAX_VOLUMES + 4)
+        .map(|i| {
+            vrep(&format!(
+                "{}:",
+                char::from(b'A' + u8::try_from(i % 26).unwrap())
+            ))
+        })
+        .collect();
+    r.disks[0].volumes[0].top_files = vec![frow("C:\\a.bin", 1, "a.exe", 1); MAX_ROWS + 10];
+    r.disks[0].volumes[0].top_processes = vec![prow(1, "a.exe", 1); MAX_ROWS + 10];
+    let p = Fake::new(r, vec![]);
+    let l = shared(limits(PathDetail::Full, true));
+    let v: Value = serde_json::from_slice(&respond(br#"{"op":"report"}"#, &*p, &l)).unwrap();
+    assert_eq!(v["data"]["truncated"], true);
+    let back = report_from_json(&v["data"]).expect("the client accepts what the server sends");
+    assert_eq!(back.disks[0].volumes.len(), MAX_VOLUMES);
+    assert_eq!(back.disks[0].volumes[0].top_files.len(), MAX_ROWS);
+    assert_eq!(back.disks[0].volumes[0].top_processes.len(), MAX_ROWS);
+}
+
+#[test]
+fn a_huge_report_sheds_volume_tables_before_the_disk_tables() {
+    let mut r = huge_report();
+    let path = format!("C:\\{}\\file.bin", "d".repeat(200));
+    for d in &mut r.disks {
+        let mut v = vrep("C:");
+        v.top_files = (0..MAX_ROWS)
+            .map(|i| frow(&path, u32::try_from(i).unwrap(), "proc.exe", 10))
+            .collect();
+        d.volumes = vec![v];
+    }
+    let p = Fake::new(r, vec![]);
+    let l = shared(limits(PathDetail::Full, true));
+    let out = respond(br#"{"op":"report"}"#, &*p, &l);
+    assert!(out.len() <= MAX_LINE_BYTES, "{} bytes", out.len());
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["data"]["truncated"], true);
+    let back = report_from_json(&v["data"]).unwrap();
+    let vol_rows: usize = back
+        .disks
+        .iter()
+        .map(|d| d.volumes[0].top_files.len())
+        .sum();
+    let disk_rows: usize = back.disks.iter().map(|d| d.top_files.len()).sum();
+    assert!(vol_rows < MAX_DISKS * MAX_ROWS);
+    // the disk tables are shed only after the volume tables are gone
+    assert!(
+        disk_rows == MAX_DISKS * MAX_ROWS || vol_rows == 0,
+        "{vol_rows} {disk_rows}"
+    );
 }

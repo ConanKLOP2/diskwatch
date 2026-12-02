@@ -6,7 +6,7 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::{CacheClass, CacheEvidence};
 use diskwatch_core::model::Counters;
 use diskwatch_core::report::{
-    DiskReport, Finding, FindingParams, Report, Severity, SlowKind, SpikeKind,
+    DiskReport, Finding, FindingParams, Report, Severity, SlowKind, SpikeKind, VolumeReport,
 };
 use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
 use serde_json::{Map, Value};
@@ -16,6 +16,8 @@ use std::sync::Arc;
 pub const MAX_DISKS: usize = 64;
 /// Most process rows (and most file rows) per disk.
 pub const MAX_ROWS: usize = 500;
+/// Most volumes (drive letters) per disk.
+pub const MAX_VOLUMES: usize = 26;
 /// Most history samples per disk.
 pub const MAX_HISTORY: usize = 3600;
 /// Most alerts in one list.
@@ -60,6 +62,26 @@ fn file_row_to_json(f: &FileRow) -> Value {
     Value::Object(m)
 }
 
+fn volume_to_json(v: &VolumeReport) -> Value {
+    let mut m = Map::new();
+    m.insert("volume".into(), Value::from(v.volume.as_str()));
+    m.insert("read_bps".into(), num(v.read_bps));
+    m.insert("write_bps".into(), num(v.write_bps));
+    m.insert("queue".into(), opt_num(v.queue));
+    m.insert("latency_ms".into(), opt_num(v.latency_ms));
+    m.insert("free_bytes".into(), opt_u64(v.free_bytes));
+    m.insert("total_bytes".into(), opt_u64(v.total_bytes));
+    m.insert(
+        "top_processes".into(),
+        Value::Array(v.top_processes.iter().map(process_row_to_json).collect()),
+    );
+    m.insert(
+        "top_files".into(),
+        Value::Array(v.top_files.iter().map(file_row_to_json).collect()),
+    );
+    Value::Object(m)
+}
+
 fn disk_to_json(d: &DiskReport) -> Value {
     let mut m = Map::new();
     m.insert("disk".into(), Value::from(d.disk));
@@ -87,6 +109,10 @@ fn disk_to_json(d: &DiskReport) -> Value {
     m.insert(
         "top_files".into(),
         Value::Array(d.top_files.iter().map(file_row_to_json).collect()),
+    );
+    m.insert(
+        "volumes".into(),
+        Value::Array(d.volumes.iter().map(volume_to_json).collect()),
     );
     Value::Object(m)
 }
@@ -356,9 +382,47 @@ fn history_from(a: &[Value]) -> Result<Vec<(f64, f64)>, String> {
         .collect()
 }
 
+/// A volume name from the wire: exactly a canonical drive letter (`C:`), never a path.
+fn volume_name_from(o: &Obj) -> Result<String, String> {
+    let name = get_str(o, "volume")?;
+    match diskwatch_core::parse_volume_arg(name) {
+        Some(canon) if canon == name => Ok(canon),
+        _ => Err("field volume must be a drive letter such as C:".to_string()),
+    }
+}
+
+fn volume_from(v: &Value) -> Result<VolumeReport, String> {
+    let o = obj(v, "volume")?;
+    Ok(VolumeReport {
+        volume: volume_name_from(o)?,
+        read_bps: get_f64(o, "read_bps")?,
+        write_bps: get_f64(o, "write_bps")?,
+        queue: get_opt_f64(o, "queue")?,
+        latency_ms: get_opt_f64(o, "latency_ms")?,
+        free_bytes: get_opt_u64(o, "free_bytes")?,
+        total_bytes: get_opt_u64(o, "total_bytes")?,
+        top_processes: get_arr(o, "top_processes", MAX_ROWS)?
+            .iter()
+            .map(process_row_from)
+            .collect::<Result<_, _>>()?,
+        top_files: get_arr(o, "top_files", MAX_ROWS)?
+            .iter()
+            .map(file_row_from)
+            .collect::<Result<_, _>>()?,
+    })
+}
+
 fn disk_from(v: &Value) -> Result<DiskReport, String> {
     let o = obj(v, "disk")?;
     Ok(DiskReport {
+        // Optional: a peer that predates per-volume data simply has none.
+        volumes: match o.get("volumes") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(_) => get_arr(o, "volumes", MAX_VOLUMES)?
+                .iter()
+                .map(volume_from)
+                .collect::<Result<_, _>>()?,
+        },
         disk: get_u32(o, "disk")?,
         label: get_str(o, "label")?.to_string(),
         read_bps: get_f64(o, "read_bps")?,
