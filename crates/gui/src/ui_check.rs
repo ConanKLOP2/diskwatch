@@ -4701,9 +4701,21 @@ fn export_history_writes_only_when_pressed_and_drops_paths_by_default() {
 fn export_history_with_paths_switched_on_and_json_format() {
     let dir = temp_dir("export-json");
     let mut h = export_scene(&dir, "history.csv");
+    // a message about an earlier attempt goes away as soon as a choice changes
+    h.state_mut().export.last = Some(crate::export_ui::Outcome::Failed("old".into()));
     click_exact(&mut h, "Include file paths");
     assert!(h.state().export.include_paths);
+    assert!(
+        h.state().export.last.is_none(),
+        "a changed choice clears it"
+    );
+    // CSV is the chosen format to start with, and the selection follows the click
+    let on = |h: &H, label: &str| {
+        h.get_by_label(label).toggled() == Some(egui::accesskit::Toggled::True)
+    };
+    assert!(on(&h, "CSV") && !on(&h, "JSON"));
     click_exact(&mut h, "JSON");
+    assert!(on(&h, "JSON") && !on(&h, "CSV"));
     // the typed extension follows the format
     assert_eq!(h.state().export.path, export_path_in(&dir, "history.json"));
     export_button(&h).click();
@@ -4811,4 +4823,41 @@ fn the_export_card_is_translated_in_every_language() {
             assert!(found >= 1, "{lang:?}: {label:?} not in the sheet");
         }
     }
+}
+
+#[test]
+fn the_export_path_box_takes_typed_text_and_stays_inside_the_card() {
+    let dir = temp_dir("export-typing");
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    let label = t(Lang::En, Text::ExportPathField);
+    let field_of = |h: &H| {
+        h.query_all_by_label(label)
+            .find(|n| n.role() == egui::accesskit::Role::TextInput)
+            .and_then(|n| rect_of(&n))
+    };
+    let rect = field_of(&h).expect("the path box is a text input named by its caption");
+    // inside the sheet, with the card's side padding to spare
+    assert!(
+        rect.right() <= BIG.0 - 16.0,
+        "{rect:?} sticks out of the sheet"
+    );
+    assert!(rect.width() > 100.0, "{rect:?}");
+    // typing reaches the state, and a message about an earlier attempt goes away
+    h.state_mut().export.last = Some(crate::export_ui::Outcome::Failed("old".into()));
+    let typed = export_path_in(&dir, "typed.csv");
+    let node = h
+        .query_all_by_label(label)
+        .find(|n| n.role() == egui::accesskit::Role::TextInput)
+        .expect("text input");
+    node.focus();
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::Text(typed.clone()));
+    h.run_steps(3);
+    assert_eq!(h.state().export.path, typed);
+    assert!(
+        h.state().export.last.is_none(),
+        "editing clears the old result"
+    );
+    assert!(!export_button(&h).is_disabled(), "the typed path is usable");
 }

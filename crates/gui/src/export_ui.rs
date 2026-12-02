@@ -389,6 +389,10 @@ mod tests {
             v(&format!("{}:x.csv", d.file("a"))),
             Err(PathProblem::BadChars)
         );
+        // a colon anywhere but right after a drive letter is refused, whatever precedes it
+        assert_eq!(v(":x.csv"), Err(PathProblem::BadChars));
+        assert_eq!(v("1:x.csv"), Err(PathProblem::BadChars));
+        assert_eq!(v("::x.csv"), Err(PathProblem::BadChars));
         assert_eq!(v(r"\\.\PhysicalDrive0"), Err(PathProblem::BadChars));
         assert_eq!(v(r"\\?\C:\x.csv"), Err(PathProblem::BadChars));
         for name in [
@@ -527,25 +531,49 @@ mod tests {
         assert!(s.replace_on(), "nothing was written, the choice stays");
     }
 
+    /// Links to `target_dir` made without any privilege (a junction) and, when the account may
+    /// create them, a file symlink to `target_file`. Both count as links for the export.
+    fn make_links(d: &Dir, target_dir: &Path, target_file: &Path) -> Vec<PathBuf> {
+        let mut links = Vec::new();
+        let junction = d.0.join("junction.csv");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(target_dir)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(made, "cannot make a junction in the temp folder");
+        links.push(junction);
+        let symlink = d.0.join("symlink.csv");
+        if std::os::windows::fs::symlink_file(target_file, &symlink).is_ok() {
+            links.push(symlink); // needs a privilege on some setups
+        }
+        links
+    }
+
     #[test]
-    fn write_file_refuses_a_link_and_leaves_its_target_alone() {
+    fn a_link_is_refused_by_the_gate_and_by_the_write_and_its_target_stays() {
         let d = Dir::new();
+        let target_dir = d.0.join("target-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::write(target_dir.join("inside.txt"), "keep").unwrap();
         let target = d.file("target.csv");
         std::fs::write(&target, "keep").unwrap();
-        let link = d.0.join("link.csv");
-        #[cfg(windows)]
-        let made = std::os::windows::fs::symlink_file(&target, &link).is_ok();
-        #[cfg(not(windows))]
-        let made = std::os::unix::fs::symlink(&target, &link).is_ok();
-        if !made {
-            return; // creating a symlink needs a privilege on some Windows setups
+        for link in make_links(&d, &target_dir, Path::new(&target)) {
+            for replace in [false, true] {
+                let e = write_file(&link, "evil", replace).unwrap_err();
+                assert!(e.to_string().contains("link"), "{link:?}: {e}");
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+                assert_eq!(
+                    std::fs::read_to_string(target_dir.join("inside.txt")).unwrap(),
+                    "keep"
+                );
+            }
+            let mut s = state(&link.to_string_lossy());
+            assert_eq!(s.gate(true), Gate::Invalid(PathProblem::IsLink), "{link:?}");
+            s.set_replace(true);
+            assert_eq!(s.gate(true), Gate::Invalid(PathProblem::IsLink), "{link:?}");
         }
-        for replace in [false, true] {
-            assert!(write_file(&link, "evil", replace).is_err());
-            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
-        }
-        let s = state(&link.to_string_lossy());
-        assert_eq!(s.gate(true), Gate::Invalid(PathProblem::IsLink));
     }
 
     #[test]
