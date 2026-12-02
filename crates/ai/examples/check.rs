@@ -24,6 +24,7 @@ fn main() {
     let report = Report {
         window_secs: 5,
         disks: vec![DiskReport {
+            volumes: Vec::new(),
             disk: 0,
             label: "X:".into(),
             read_bps: 1_000_000.0,
