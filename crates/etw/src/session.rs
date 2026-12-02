@@ -667,6 +667,96 @@ mod tests {
         assert_eq!(query_events_lost("abc", &q2), Some(3));
     }
 
+    /// A zeroed Win32 record with the given id, flags and user data.
+    fn raw_record(id: u16, flags: u16, data: &[u8], len: u16) -> EVENT_RECORD {
+        // SAFETY: `EVENT_RECORD` is plain C data; all zero bytes (null pointers, zero counts) is a
+        // valid value for every field.
+        let mut r: EVENT_RECORD = unsafe { std::mem::zeroed() };
+        r.EventHeader.EventDescriptor.Id = id;
+        r.EventHeader.Flags = flags;
+        r.UserData = if data.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            data.as_ptr().cast_mut().cast()
+        };
+        r.UserDataLength = len;
+        r
+    }
+
+    /// The ferrisetw view of a raw record (a test stand-in for what ETW hands the callback).
+    fn as_event(r: &EVENT_RECORD) -> &EventRecord {
+        // SAFETY: `EventRecord` is `#[repr(transparent)]` over the Win32 record (size asserted
+        // equal at the top of this file) and `r` outlives the returned reference.
+        unsafe { &*(r as *const EVENT_RECORD).cast::<EventRecord>() }
+    }
+
+    const FLAG_32: u16 = EVENT_HEADER_FLAG_32_BIT_HEADER as u16;
+
+    #[test]
+    fn payload_of_returns_the_user_data_and_the_pointer_size() {
+        let data = [1u8, 2, 3, 4, 5];
+        for (flags, ptr) in [
+            (0u16, 8usize),
+            (FLAG_32, 4),
+            (0x0001, 8),
+            (FLAG_32 | 0x0001, 4),
+        ] {
+            let r = raw_record(10, flags, &data, 5);
+            let (bytes, p) = payload_of(as_event(&r));
+            assert_eq!((bytes, p), (&data[..], ptr), "flags {flags:#x}");
+        }
+        // a shorter declared length cuts the slice
+        let r = raw_record(10, 0, &data, 3);
+        assert_eq!(payload_of(as_event(&r)).0, &data[..3]);
+    }
+
+    #[test]
+    fn payload_of_is_empty_without_data_or_length() {
+        let data = [9u8; 4];
+        let no_len = raw_record(10, 0, &data, 0);
+        assert!(payload_of(as_event(&no_len)).0.is_empty());
+        let null = raw_record(10, 0, &[], 5);
+        assert!(payload_of(as_event(&null)).0.is_empty());
+        assert_eq!(payload_of(as_event(&null)).1, 8);
+    }
+
+    /// A DiskRead/DiskWrite payload for disk `d` and `size` bytes with a file object.
+    fn disk_payload(d: u32, size: u32) -> Vec<u8> {
+        let mut p = vec![0u8; 24 + 16 + 4];
+        p[0..4].copy_from_slice(&d.to_le_bytes());
+        p[8..12].copy_from_slice(&size.to_le_bytes());
+        p[24..32].copy_from_slice(&7u64.to_le_bytes());
+        p
+    }
+
+    #[test]
+    fn disk_events_are_counted_by_disk_and_direction_and_others_are_ignored() {
+        let h = Mutex::new(PhysicalHistory::new(0));
+        let pl = disk_payload(3, 4096);
+        let len = u16::try_from(pl.len()).unwrap();
+        on_disk_event(
+            &h,
+            as_event(&raw_record(EVENT_DISK_READ, 0, &pl, len)),
+            10_000_000,
+        );
+        on_disk_event(
+            &h,
+            as_event(&raw_record(EVENT_DISK_WRITE, 0, &pl, len)),
+            10_000_000,
+        );
+        on_disk_event(
+            &h,
+            as_event(&raw_record(EVENT_DISK_WRITE, 0, &pl, len)),
+            10_000_000,
+        );
+        // other ids carry the same payload shape but are not DiskRead / DiskWrite
+        for id in [0u16, 9, 12, 14, 15] {
+            on_disk_event(&h, as_event(&raw_record(id, 0, &pl, len)), 10_000_000);
+        }
+        let w = h.lock().unwrap().window(3, now_ms(), 3).unwrap();
+        assert_eq!((w.read, w.write, w.no_file), (4096, 8192, 0));
+    }
+
     #[test]
     fn disk_io_is_off_by_default() {
         assert!(!CollectorOptions::default().disk_io);
