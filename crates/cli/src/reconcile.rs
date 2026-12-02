@@ -7,6 +7,14 @@ use diskwatch_core::Aggregator;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
+/// The aggregator config of `disks --reconcile`: it keeps exactly the collected window.
+pub fn window_config(window_secs: u64) -> diskwatch_core::Config {
+    diskwatch_core::Config {
+        history_secs: window_secs,
+        ..diskwatch_core::Config::default()
+    }
+}
+
 /// Per-disk PDH `(read, write)` bytes per second, one entry a second, oldest first.
 pub type RateHistory = BTreeMap<u32, VecDeque<(f64, f64)>>;
 
@@ -151,6 +159,16 @@ mod tests {
             latency_us: None,
             volume: None,
         }
+    }
+
+    #[test]
+    fn window_config_keeps_exactly_the_window() {
+        assert_eq!(window_config(7).history_secs, 7);
+        assert_eq!(window_config(300).history_secs, 300);
+        assert_eq!(
+            window_config(7).max_keys_per_bucket,
+            diskwatch_core::Config::default().max_keys_per_bucket
+        );
     }
 
     #[test]

@@ -445,10 +445,7 @@ fn disks_reconcile(disks: &[u32], window: u64, disk_io: bool) -> i32 {
     use diskwatch::reconcile::PdhRecorder;
     let stop = install_ctrlc();
     let live = match Live::start_with(
-        Config {
-            history_secs: window,
-            ..Config::default()
-        },
+        diskwatch::reconcile::window_config(window),
         LiveOptions { disk_io },
     ) {
         Ok(l) => l,

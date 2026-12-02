@@ -107,6 +107,14 @@ struct State {
     vol_space: BTreeMap<String, Option<(u64, u64)>>,
 }
 
+/// The aggregator config of the live source: an hour of history, so any window of the tools fits.
+pub fn live_source_config() -> Config {
+    Config {
+        history_secs: 3600,
+        ..Config::default()
+    }
+}
+
 /// Live report source. ETW is optional: without administrator rights only per-disk totals exist.
 pub struct LiveSource {
     state: Arc<Mutex<State>>,
@@ -129,22 +137,18 @@ impl LiveSource {
     pub fn start_with(profile: Profile, options: LiveOptions) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let live = Live::start_with(
-            Config {
-                history_secs: 3600,
-                ..Config::default()
-            },
-            options,
-        )
-        .map(Arc::new)
-        .map_err(|e| match e {
+        let live = Live::start_with(live_source_config(), options)
+            .map(Arc::new)
+            .map_err(|e| {
+                match e {
             EtwError::NotElevated => {
                 "not elevated: per-disk totals only; run the agent or terminal as Administrator \
                  for process and file data"
                     .to_string()
             }
             other => other.to_string(),
-        });
+        }
+            });
         // Physical read bytes per disk for the alerts' cache flag. Its own small lock, never held
         // together with another one (the watchdog reads it while the aggregator is locked).
         let reads = Arc::new(Mutex::new(DiskReadHistory::new()));
@@ -485,6 +489,13 @@ fn space_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_live_source_keeps_an_hour_of_file_level_history() {
+        let c = live_source_config();
+        assert_eq!(c.history_secs, 3600);
+        assert_eq!(c.max_keys_per_bucket, Config::default().max_keys_per_bucket);
+    }
 
     #[test]
     fn only_drive_letter_paths_are_looked_at() {
