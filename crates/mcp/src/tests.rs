@@ -53,6 +53,7 @@ fn file_row(path: &str, pid: u32, name: &str, c: Counters) -> FileRow {
 
 fn disk(n: u32, label: &str) -> DiskReport {
     DiskReport {
+        volumes: Vec::new(),
         disk: n,
         label: label.to_string(),
         read_bps: 1000.0,
@@ -2053,4 +2054,242 @@ fn find_anomalies_params_drop_hidden_names() {
         dom["title"].as_str().unwrap().contains("process-1"),
         "{dom}"
     );
+}
+
+// ------------------------------------------------------------ per-volume data
+
+use diskwatch_core::report::VolumeReport;
+
+fn vol(letter: &str, procs: Vec<ProcessRow>, files: Vec<FileRow>) -> VolumeReport {
+    VolumeReport {
+        volume: letter.to_string(),
+        read_bps: 300.0,
+        write_bps: 100.0,
+        queue: Some(0.25),
+        latency_ms: None,
+        free_bytes: Some(40),
+        total_bytes: Some(400),
+        top_processes: procs,
+        top_files: files,
+    }
+}
+
+fn vol_fake() -> Fake {
+    let mut d = disk(0, "C: D:");
+    d.volumes = vec![
+        vol(
+            "C:",
+            vec![proc_row(2, "big.exe", counters(900, 900, 2, 4000))],
+            vec![file_row(
+                SECRET_PATH,
+                2,
+                "big.exe",
+                counters(900, 0, 2, 4000),
+            )],
+        ),
+        vol(
+            "D:",
+            vec![proc_row(3, "chatty.exe", counters(100, 100, 50, 9000))],
+            vec![file_row(
+                r"D:\data\log.txt",
+                3,
+                "chatty.exe",
+                counters(5, 5, 30, 100),
+            )],
+        ),
+    ];
+    Fake {
+        report: Report {
+            window_secs: 10,
+            disks: vec![d, disk(1, "E:")],
+            etw_available: true,
+            ..Report::default()
+        },
+    }
+}
+
+fn vcall(tool: &str, args: Value) -> Value {
+    call_with(&vol_fake(), &ServerOptions::default(), tool, args)
+}
+
+#[test]
+fn list_disks_has_a_volumes_array_with_rates_and_nulls() {
+    let r = tool_json(&vcall("list_disks", json!({})));
+    let vols = r["disks"][0]["volumes"].as_array().unwrap();
+    assert_eq!(vols.len(), 2);
+    assert_eq!(vols[0]["volume"], "C:");
+    assert_eq!(vols[0]["read_bps"], 300.0);
+    assert_eq!(vols[0]["total_bps"], 400.0);
+    assert_eq!(vols[0]["queue"], 0.25);
+    assert!(vols[0]["latency_ms"].is_null());
+    assert_eq!(vols[0]["free_bytes"], 40);
+    assert_eq!(vols[1]["volume"], "D:");
+    // a disk without volume data has the field, empty; the old fields are unchanged
+    assert_eq!(r["disks"][1]["volumes"], json!([]));
+    assert_eq!(r["disks"][0]["read_bps"], 1000.0);
+    // never a path: a volume entry holds nothing but the letter and numbers
+    for v in vols {
+        for (k, val) in v.as_object().unwrap() {
+            if let Some(s) = val.as_str() {
+                assert!(k == "volume" && s.len() == 2, "{k}={s}");
+            }
+        }
+    }
+}
+
+#[test]
+fn top_processes_and_files_can_be_limited_to_a_volume() {
+    for spelling in ["C", "c", "C:", "c:"] {
+        let r = tool_json(&vcall(
+            "top_processes",
+            json!({"disk": 0, "volume": spelling}),
+        ));
+        assert_eq!(r["volume"], "C:", "{spelling}");
+        let rows = r["processes"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["process"], "big.exe");
+    }
+    let r = tool_json(&vcall("top_processes", json!({"disk": 0, "volume": "D"})));
+    assert_eq!(r["processes"][0]["process"], "chatty.exe");
+    // without the argument: the whole disk, no `volume` field
+    let r = tool_json(&vcall("top_processes", json!({"disk": 0})));
+    assert!(r.get("volume").is_none());
+    assert_eq!(r["processes"].as_array().unwrap().len(), 3);
+    // files: default privacy still reduces the path to drive and extension
+    let r = tool_json(&vcall("top_files", json!({"disk": 0, "volume": "c"})));
+    assert_eq!(r["volume"], "C:");
+    let files = r["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"], r"C:\*.mkv");
+    assert!(!tool_text(&vcall("top_files", json!({"disk": 0, "volume": "C"}))).contains("alice"));
+}
+
+#[test]
+fn volume_files_follow_the_path_ceiling() {
+    let none = tool_json(&vcall(
+        "top_files",
+        json!({"disk": 0, "volume": "C", "paths": "none"}),
+    ));
+    assert_eq!(none["files"], json!([]));
+    // full paths are refused without the server's permission, with or without a volume
+    let r = vcall(
+        "top_files",
+        json!({"disk": 0, "volume": "C", "paths": "full"}),
+    );
+    assert_eq!(r["result"]["isError"], true);
+    assert!(!tool_text(&r).contains("alice"));
+    let allowed = ServerOptions {
+        allow_full_paths: true,
+        ..ServerOptions::default()
+    };
+    let r = tool_json(&call_with(
+        &vol_fake(),
+        &allowed,
+        "top_files",
+        json!({"disk": 0, "volume": "C", "paths": "full"}),
+    ));
+    assert_eq!(r["files"][0]["path"], SECRET_PATH);
+}
+
+#[test]
+fn an_unknown_volume_lists_the_valid_ones() {
+    let r = vcall("top_processes", json!({"disk": 0, "volume": "Z"}));
+    assert_eq!(r["result"]["isError"], true);
+    let t = tool_text(&r);
+    assert!(
+        t.contains("unknown volume Z:") && t.contains("C:, D:"),
+        "{t}"
+    );
+    let r = vcall("top_files", json!({"disk": 1, "volume": "C"}));
+    assert!(tool_text(&r).contains("valid volumes: none"), "{r}");
+    // the disk is checked first
+    let r = vcall("top_processes", json!({"disk": 9, "volume": "C"}));
+    assert!(tool_text(&r).contains("unknown disk 9"), "{r}");
+}
+
+#[test]
+fn volume_must_be_a_plain_drive_letter() {
+    for tool in ["top_processes", "top_files"] {
+        for bad in [
+            json!(r"C:\Users"),
+            json!(r"\\srv\share"),
+            json!("CD"),
+            json!(""),
+            json!("1"),
+            json!("C::"),
+            json!(r"C:\"),
+            json!("C:/"),
+            json!(5),
+            json!(null),
+            json!(["C"]),
+        ] {
+            let r = vcall(tool, json!({"disk": 0, "volume": bad}));
+            assert_eq!(code(&r), -32602, "{tool} {bad}: {r}");
+        }
+    }
+    // list_disks and disk_history take no volume argument
+    for (tool, args) in [
+        ("list_disks", json!({"volume": "C"})),
+        ("disk_history", json!({"disk": 0, "volume": "C"})),
+        ("find_anomalies", json!({"volume": "C"})),
+    ] {
+        assert_eq!(code(&vcall(tool, args)), -32602, "{tool}");
+    }
+}
+
+#[test]
+fn the_schemas_offer_an_optional_letters_only_volume() {
+    let list = send(
+        &fake(),
+        &ServerOptions::default(),
+        &rpc("tools/list", json!({})),
+    )
+    .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    for name in ["top_processes", "top_files"] {
+        let schema = &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+        assert_eq!(schema["required"], json!(["disk"]), "{name}");
+        assert_eq!(schema["properties"]["volume"]["type"], "string");
+        assert_eq!(schema["properties"]["volume"]["pattern"], "^[A-Za-z]:?$");
+    }
+    let disks = tools.iter().find(|t| t["name"] == "list_disks").unwrap();
+    assert!(disks["description"].as_str().unwrap().contains("volumes"));
+}
+
+#[test]
+fn hidden_process_names_are_hidden_in_volume_rows_too() {
+    let o = ServerOptions {
+        process_names: false,
+        ..ServerOptions::default()
+    };
+    for (tool, args) in [
+        ("top_processes", json!({"disk": 0, "volume": "C"})),
+        ("top_files", json!({"disk": 0, "volume": "D"})),
+    ] {
+        let r = call_with(&vol_fake(), &o, tool, args);
+        let t = tool_text(&r);
+        for name in ["big.exe", "chatty.exe", "small.exe"] {
+            assert!(!t.contains(name), "{tool}: {t}");
+        }
+        assert!(t.contains("process-"), "{tool}: {t}");
+    }
+}
+
+#[test]
+fn the_defence_in_depth_anonymiser_covers_volume_rows() {
+    let mut r = vol_fake().report;
+    crate::tools::anonymise_process_names(&mut r);
+    let all = format!("{:?}", r.disks[0].volumes);
+    assert!(
+        !all.contains("big.exe") && !all.contains("chatty.exe"),
+        "{all}"
+    );
+    // the same name keeps the same alias between a disk's table and its volume's
+    let disk_alias = r.disks[0]
+        .top_processes
+        .iter()
+        .find(|p| p.pid == 2)
+        .map(|p| p.process.clone())
+        .unwrap();
+    assert_eq!(r.disks[0].volumes[0].top_processes[0].process, disk_alias);
 }
