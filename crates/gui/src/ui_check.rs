@@ -372,7 +372,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 31] = [
+const SCENES: [&str; 34] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -404,6 +404,9 @@ const SCENES: [&str; 31] = [
     "etw-error-unknown",
     "resize-focus",
     "resize-menu",
+    "findings-local",
+    "rows-menu-key",
+    "settings-details",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -603,6 +606,28 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             size,
             EtwState::Failed("The session failed with code 0x8000FFFF".into()),
         ),
+        "findings-local" => {
+            let mut h = with_findings(lang, size);
+            show_findings_expanded(&mut h, lang);
+            scroll_findings(&mut h, size, 100_000.0);
+            h
+        }
+        "rows-menu-key" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            click_proc(&mut h, "chrome.exe");
+            press_with(&mut h, egui::Key::F10, shift());
+            press_key(&mut h, egui::Key::ArrowDown);
+            h.run_steps(2);
+            h
+        }
+        "settings-details" => {
+            let mut h = settings_scene(lang, size, Appearance::Light, 0.0);
+            // the Details row of the profile card, opened and scrolled into view
+            click_exact(&mut h, t(lang, Text::ProfDetailsRow));
+            scroll_sheet(&mut h, size, 420.0);
+            h
+        }
         other => panic!("unknown scene {other}"),
     }
 }
@@ -1558,6 +1583,20 @@ fn open_settings(h: &mut H, lang: Lang) {
     assert!(h.state().settings_open, "the gear opens the sheet");
 }
 
+/// Scroll the open Settings sheet down by `points` with a synthetic wheel event over it.
+fn scroll_sheet(h: &mut H, (w, hgt): (f32, f32), points: f32) {
+    let input = h.input_mut();
+    input
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(w - 120.0, hgt * 0.5)));
+    input.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -points),
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(6);
+}
+
 /// The demo with the sheet open, scrolled down by `points` (0 = top).
 fn settings_scene(lang: Lang, size: (f32, f32), look: Appearance, points: f32) -> H {
     let mut h = demo(lang, size, Preset::Tabs);
@@ -1849,6 +1888,42 @@ fn remember_off_writes_nothing_and_on_writes_and_off_deletes() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// D64: the footnote of Remember settings says exactly what the file holds and that the alert
+/// log and the error log are other files with their own controls.
+#[test]
+fn the_remember_note_says_what_the_file_holds_and_names_the_separate_logs() {
+    for lang in Lang::ALL {
+        let note = t(lang, Text::NoteRemember);
+        assert!(note.contains("{}"), "{lang:?} shows the file path");
+        assert!(
+            note.contains("--no-error-log"),
+            "{lang:?} says how to turn the error log off"
+        );
+        assert!(
+            note.contains(t(lang, Text::LogAlerts)),
+            "{lang:?} names the alert log switch by its label"
+        );
+    }
+    let en = t(Lang::En, Text::NoteRemember);
+    for want in [
+        "layout preset",
+        "graph scale",
+        "section heights",
+        "threshold profile",
+        "never process names, file paths, alerts or filters",
+        "the alert log and the error log are separate files",
+    ] {
+        assert!(en.contains(want), "{want:?} in {en:?}");
+    }
+    assert!(!en.contains("It never saves"), "the old overclaim is gone");
+    // and the sheet really shows it
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    with_store(&mut h, &temp_dir("remember-note"));
+    open_settings(&mut h, Lang::En);
+    assert_eq!(count_contains(&h, "layout preset"), 1);
+    assert_eq!(count_contains(&h, "separate files"), 1);
+}
+
 #[test]
 fn without_a_settings_folder_the_remember_switch_is_disabled() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
@@ -2137,6 +2212,341 @@ fn the_sheet_fits_a_narrow_window_in_every_language() {
     }
 }
 
+/// The label of the widget that has the keyboard focus, if any.
+fn focused_label(h: &H) -> Option<String> {
+    // the accessibility tree has no "which one is focused" query: ask every role that can be
+    for role in [
+        egui::accesskit::Role::Button,
+        egui::accesskit::Role::CheckBox,
+        egui::accesskit::Role::RadioButton,
+        egui::accesskit::Role::DisclosureTriangle,
+        egui::accesskit::Role::TextInput,
+        egui::accesskit::Role::Label,
+    ] {
+        if let Some(n) = h.query_all_by_role(role).find(|n| n.is_focused()) {
+            return n.label();
+        }
+    }
+    None
+}
+
+/// Every label a control of the Settings sheet can have (the focus never leaves this set).
+fn sheet_control_labels(lang: Lang) -> Vec<String> {
+    let mut v: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_string()).collect();
+    for k in [
+        Text::AppearanceSystem,
+        Text::AppearanceLight,
+        Text::AppearanceDark,
+        Text::SameScale,
+        Text::ShowTips,
+        Text::AlertsSwitch,
+        Text::FlashTaskbar,
+        Text::LogAlerts,
+        Text::ProfDetailsRow,
+        Text::RememberLabel,
+        Text::OpenFolder,
+        Text::AboutCopy,
+        Text::Copied,
+        Text::SettingsDone,
+        Text::SettingsClose,
+    ] {
+        v.push(t(lang, k).to_string());
+    }
+    for c in ["Auto (Standard)", "Standard", "NVMe"] {
+        v.push(c.to_string());
+    }
+    v
+}
+
+/// D64: Tab and Shift+Tab cycle among the sheet's own controls and Done, and never reach the
+/// toolbar, the tabs or the rows behind the dimmed window.
+#[test]
+fn tab_and_shift_tab_stay_inside_the_sheet_and_wrap_around() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    // a settings folder, so that the Remember switch and Open folder are controls too
+    with_store(&mut h, &temp_dir("tab-trap"));
+    open_settings(&mut h, Lang::En);
+    let allowed = sheet_control_labels(Lang::En);
+    assert_eq!(
+        focused_label(&h).as_deref(),
+        Some("Done"),
+        "the sheet starts on Done"
+    );
+    let mut seen = Vec::new();
+    for i in 0..60 {
+        press_key(&mut h, egui::Key::Tab);
+        h.run_steps(2);
+        let f = focused_label(&h).unwrap_or_else(|| panic!("Tab {i}: nothing has the focus"));
+        assert!(
+            allowed.contains(&f),
+            "Tab {i} left the sheet: the focus is on {f:?}"
+        );
+        seen.push(f);
+    }
+    for must in ["Done", "Show alerts", "Remember settings", "English"] {
+        assert!(
+            seen.iter().any(|s| s == must),
+            "Tab never reached {must:?}: {seen:?}"
+        );
+    }
+    let first = seen[0].clone();
+    assert!(
+        seen.iter().filter(|s| **s == first).count() >= 2,
+        "Tab wraps around to the start: {seen:?}"
+    );
+    // Shift+Tab walks back one step
+    let before = focused_label(&h).expect("focus");
+    press_key(&mut h, egui::Key::Tab);
+    h.run_steps(2);
+    let forward = focused_label(&h).expect("focus");
+    press_with(&mut h, egui::Key::Tab, shift());
+    h.run_steps(2);
+    assert_eq!(focused_label(&h).as_deref(), Some(before.as_str()));
+    assert!(allowed.contains(&forward));
+    // and backwards past the first control wraps to the last one, still inside the sheet
+    for _ in 0..40 {
+        press_with(&mut h, egui::Key::Tab, shift());
+        h.run_steps(2);
+        let f = focused_label(&h).expect("focus");
+        assert!(allowed.contains(&f), "Shift+Tab left the sheet: {f:?}");
+    }
+}
+
+/// D64: closing the sheet gives the keyboard back to the gear button that opened it.
+#[test]
+fn closing_the_sheet_returns_the_focus_to_the_gear_button() {
+    for how in ["Esc", "Done", "scrim"] {
+        let mut h = demo(Lang::En, BIG, Preset::Tabs);
+        open_settings(&mut h, Lang::En);
+        match how {
+            "Esc" => press_key(&mut h, egui::Key::Escape),
+            "Done" => click_exact(&mut h, "Done"),
+            _ => left_click(&mut h, egui::pos2(60.0, 300.0)),
+        }
+        settle(&mut h);
+        assert!(!h.state().settings_open, "{how} closed the sheet");
+        assert_eq!(
+            focused_label(&h).as_deref(),
+            Some("Settings"),
+            "{how}: the focus is back on the gear"
+        );
+    }
+}
+
+/// D64: while the sheet is open the windows behind it get no clicks and no keys.
+#[test]
+fn the_background_gets_no_clicks_and_no_keys_while_the_sheet_is_open() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    let row = proc_label(&h, "svchost.exe").left_center() + egui::vec2(8.0, 0.0);
+    // a sortable table header that is not under the sheet (it covers the right 440 px)
+    let header = *label_rects(&h, "Read").first().expect("the Read header");
+    assert!(header.right() < BIG.0 - SHEET_W_FOR_TEST, "{header:?}");
+    let sort = h.state().panels[&0].proc_sort;
+    open_settings(&mut h, Lang::En);
+    // keys that act on the rows or the panels
+    press_with(&mut h, egui::Key::F10, shift());
+    press_with(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    press_with(&mut h, egui::Key::G, ctrl());
+    let copied = {
+        h.input_mut().events.push(egui::Event::Copy);
+        copied_during(&mut h, 3)
+    };
+    assert!(copied.is_empty(), "Ctrl+C did not copy a row: {copied:?}");
+    assert!(rows_of(&h, 0).menu.is_none(), "no menu from Shift+F10");
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    assert!(h.state().settings_open);
+    // a right click on a row behind the sheet opens no menu and selects nothing
+    right_click(&mut h, row);
+    assert!(
+        rows_of(&h, 0).menu.is_none(),
+        "no row menu behind the sheet"
+    );
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    assert!(
+        h.state().settings_open,
+        "a right click on the scrim keeps it open"
+    );
+    // a click on a table header behind the dimmed window only closes the sheet
+    left_click(&mut h, header.center());
+    settle(&mut h);
+    assert!(
+        !h.state().settings_open,
+        "the dimmed window closes the sheet"
+    );
+    assert_eq!(
+        h.state().panels[&0].proc_sort,
+        sort,
+        "the click did not sort the table under it"
+    );
+    // and a click on a row only closes the sheet too
+    open_settings(&mut h, Lang::En);
+    left_click(&mut h, row);
+    settle(&mut h);
+    assert!(!h.state().settings_open);
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::Process(chrome())),
+        "the click did not select the row under it"
+    );
+    // with the sheet closed the same click works again
+    left_click(&mut h, row);
+    assert!(matches!(sel(&h, 0), Some(Selection::Process(p)) if p.image == "svchost.exe"));
+}
+
+/// D64: every control of the sheet can be hit within 44 px, whatever is drawn inside it.
+#[test]
+fn every_control_of_the_sheet_has_a_hit_area_of_44_px() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, BIG, Preset::Tabs);
+        open_settings(&mut h, lang);
+        let labels = [
+            t(lang, Text::SettingsDone).to_string(),
+            t(lang, Text::AlertsSwitch).to_string(),
+            t(lang, Text::SameScale).to_string(),
+            t(lang, Text::RememberLabel).to_string(),
+            t(lang, Text::OpenFolder).to_string(),
+            t(lang, Text::AboutCopy).to_string(),
+            t(lang, Text::ProfDetailsRow).to_string(),
+            crate::profile_ui::choice_name(
+                lang,
+                ProfileChoice::Fixed(diskwatch_core::profile::Profile::Standard),
+            )
+            .to_string(),
+        ]
+        .into_iter()
+        .chain(Lang::ALL.iter().map(|l| l.name().to_string()))
+        .chain(
+            [
+                Text::AppearanceSystem,
+                Text::AppearanceLight,
+                Text::AppearanceDark,
+            ]
+            .map(|k| t(lang, k).to_string()),
+        );
+        for label in labels {
+            let rects = label_rects(&h, &label);
+            assert!(!rects.is_empty(), "{lang:?}: {label:?} is not on the sheet");
+            for r in rects {
+                assert!(
+                    r.height() >= 43.5,
+                    "{lang:?}: {label:?} is only {} px high",
+                    r.height()
+                );
+            }
+        }
+    }
+}
+
+/// D64: the title and Done line up with the column of cards, at both sizes and in every
+/// language (the Chinese and Japanese ones at 760 px included).
+#[test]
+fn the_sheet_header_lines_up_with_the_column_of_cards() {
+    for lang in Lang::ALL {
+        for size in [BIG, SMALL] {
+            let mut h = demo(lang, size, Preset::Tabs);
+            open_settings(&mut h, lang);
+            let card = label_rects(&h, t(lang, Text::AlertsSwitch))[0];
+            let done = label_rects(&h, t(lang, Text::SettingsDone))[0];
+            assert!(
+                (done.right() - card.right()).abs() <= 1.0,
+                "{lang:?} {size:?}: Done ends at {} but the cards at {}",
+                done.right(),
+                card.right()
+            );
+            // the title is painted text: find it by its string and read where it starts
+            let title = painted_title_x(&h, t(lang, Text::SettingsTitle));
+            assert!(
+                (title - card.left()).abs() <= 1.0,
+                "{lang:?} {size:?}: the title starts at {title} but the cards at {}",
+                card.left()
+            );
+        }
+    }
+}
+
+/// Where the sheet's big title starts (the left edge of the painted text).
+fn painted_title_x(h: &H, title: &str) -> f32 {
+    fn walk(s: &egui::Shape, title: &str, best: &mut Option<f32>) {
+        match s {
+            egui::Shape::Text(t)
+                if t.galley.text() == title
+                    && t.galley.job.sections[0].format.font_id.size > 20.0 =>
+            {
+                *best = Some(t.pos.x);
+            }
+            egui::Shape::Vec(inner) => inner.iter().for_each(|x| walk(x, title, best)),
+            _ => {}
+        }
+    }
+    let mut best = None;
+    h.output()
+        .shapes
+        .iter()
+        .for_each(|c| walk(&c.shape, title, &mut best));
+    best.unwrap_or_else(|| panic!("the title {title:?} is not painted"))
+}
+
+/// D64: the profile numbers sit behind a Details row, closed until it is pressed.
+#[test]
+fn the_profile_numbers_are_behind_a_details_row() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, BIG, Preset::Tabs);
+        open_settings(&mut h, lang);
+        let numbers = crate::profile_ui::numbers_text(lang, diskwatch_core::profile::Profile::Nvme);
+        assert_eq!(
+            count_contains(&h, &numbers),
+            0,
+            "{lang:?}: the numbers are not in the footnote"
+        );
+        click_exact(&mut h, t(lang, Text::ProfDetailsRow));
+        assert_eq!(
+            count_contains(&h, &numbers),
+            1,
+            "{lang:?}: Details opens them"
+        );
+        // the long text wraps inside the card: it must not widen the column past the sheet
+        let card = label_rects(&h, t(lang, Text::AlertsSwitch))[0];
+        assert!(
+            card.right() <= BIG.0 - 15.0,
+            "{lang:?}: the cards stick out of the sheet: {card:?}"
+        );
+        click_exact(&mut h, t(lang, Text::ProfDetailsRow));
+        assert_eq!(count_contains(&h, &numbers), 0, "{lang:?}: and closes them");
+    }
+}
+
+/// D64: every footnote of the sheet is one or two sentences.
+#[test]
+fn the_footnotes_of_the_sheet_are_one_or_two_sentences() {
+    fn sentences(text: &str) -> usize {
+        text.split(['.', '。'])
+            .filter(|s| s.trim().chars().any(char::is_alphanumeric))
+            .count()
+    }
+    for lang in Lang::ALL {
+        for (name, text) in [
+            ("display", t(lang, Text::NoteDisplay).to_string()),
+            (
+                "alerts",
+                format!(
+                    "{} {}",
+                    t(lang, Text::AlertsSwitchHint),
+                    t(lang, Text::NoteLogPath)
+                ),
+            ),
+            ("profile", t(lang, Text::ProfEffectShort).to_string()),
+            ("remember", t(lang, Text::NoteRemember).to_string()),
+        ] {
+            let n = sentences(&text);
+            assert!(
+                (1..=2).contains(&n),
+                "{lang:?} {name}: {n} sentences: {text}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_sheet_can_be_driven_by_the_keyboard() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
@@ -2334,10 +2744,11 @@ fn copied_during(h: &mut H, frames: usize) -> Vec<String> {
     copied
 }
 
-/// What the panel paints at the left edge of a row (where only the row background shows).
+/// What the panel paints just after the name of a row (where only the row background shows).
 fn row_color(h: &mut H, label: egui::Rect) -> [u8; 4] {
     let img = h.render().expect("render");
-    let (x, y) = ((label.left() - 2.0) as u32, label.center().y as u32);
+    // just after the text: the bar that marks the selected row stands before it (D64)
+    let (x, y) = ((label.right() + 3.0) as u32, label.center().y as u32);
     img.get_pixel(x, y).0
 }
 
@@ -2530,22 +2941,23 @@ fn every_process_and_file_row_has_its_own_id() {
     );
 }
 
-fn menu_entries(h: &H, lang: Lang) -> Vec<&'static str> {
+/// The entries on screen, in menu order. `image` is the process the menu is about: its Hide and
+/// Ignore entries name it.
+fn menu_entries(h: &H, lang: Lang, image: &str) -> Vec<String> {
     [
-        Text::RowFilterProcess,
-        Text::RowFilterFile,
-        Text::RowHide,
-        Text::RowCopyName,
-        Text::RowCopyPid,
-        Text::RowCopyPath,
-        Text::CopyRow,
-        Text::CopyTable,
-        Text::RowIgnore,
-        Text::RowOpenFolder,
-        Text::RowGoTo,
+        t(lang, Text::RowFilterProcess).to_string(),
+        t(lang, Text::RowFilterFile).to_string(),
+        crate::row_ui::hide_label(lang, image),
+        t(lang, Text::RowCopyName).to_string(),
+        t(lang, Text::RowCopyPid).to_string(),
+        t(lang, Text::RowCopyPath).to_string(),
+        t(lang, Text::CopyRow).to_string(),
+        t(lang, Text::CopyTable).to_string(),
+        crate::alerts::ignore_label(lang, image),
+        t(lang, Text::RowOpenFolder).to_string(),
+        t(lang, Text::RowGoTo).to_string(),
     ]
     .into_iter()
-    .map(|k| t(lang, k))
     .filter(|label| count_label(h, label) > 0)
     .collect()
 }
@@ -2561,19 +2973,16 @@ fn the_process_menu_has_the_process_entries_only() {
             Some(Selection::Process(chrome())),
             "{lang:?}: a right click selects the row"
         );
-        let want: Vec<&str> = [
-            Text::RowFilterProcess,
-            Text::RowHide,
-            Text::RowCopyName,
-            Text::RowCopyPid,
-            Text::CopyRow,
-            Text::CopyTable,
-            Text::RowIgnore,
-        ]
-        .into_iter()
-        .map(|k| t(lang, k))
-        .collect();
-        assert_eq!(menu_entries(&h, lang), want, "{lang:?}");
+        let want: Vec<String> = vec![
+            t(lang, Text::RowFilterProcess).to_string(),
+            crate::row_ui::hide_label(lang, "chrome.exe"),
+            t(lang, Text::RowCopyName).to_string(),
+            t(lang, Text::RowCopyPid).to_string(),
+            t(lang, Text::CopyRow).to_string(),
+            t(lang, Text::CopyTable).to_string(),
+            crate::alerts::ignore_label(lang, "chrome.exe"),
+        ];
+        assert_eq!(menu_entries(&h, lang, "chrome.exe"), want, "{lang:?}");
     }
 }
 
@@ -2584,23 +2993,20 @@ fn the_file_menu_adds_path_folder_and_go_to_process() {
         let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
         right_click(&mut h, at);
         assert_eq!(sel(&h, 0), Some(Selection::File(chrome_file())));
-        let want: Vec<&str> = [
-            Text::RowFilterProcess,
-            Text::RowFilterFile,
-            Text::RowHide,
-            Text::RowCopyName,
-            Text::RowCopyPid,
-            Text::RowCopyPath,
-            Text::CopyRow,
-            Text::CopyTable,
-            Text::RowIgnore,
-            Text::RowOpenFolder,
-            Text::RowGoTo,
-        ]
-        .into_iter()
-        .map(|k| t(lang, k))
-        .collect();
-        assert_eq!(menu_entries(&h, lang), want, "{lang:?}");
+        let want: Vec<String> = vec![
+            t(lang, Text::RowFilterProcess).to_string(),
+            t(lang, Text::RowFilterFile).to_string(),
+            crate::row_ui::hide_label(lang, "chrome.exe"),
+            t(lang, Text::RowCopyName).to_string(),
+            t(lang, Text::RowCopyPid).to_string(),
+            t(lang, Text::RowCopyPath).to_string(),
+            t(lang, Text::CopyRow).to_string(),
+            t(lang, Text::CopyTable).to_string(),
+            crate::alerts::ignore_label(lang, "chrome.exe"),
+            t(lang, Text::RowOpenFolder).to_string(),
+            t(lang, Text::RowGoTo).to_string(),
+        ];
+        assert_eq!(menu_entries(&h, lang, "chrome.exe"), want, "{lang:?}");
     }
 }
 
@@ -2661,7 +3067,7 @@ fn hide_removes_the_process_from_the_tables_only_and_the_chip_brings_it_back() {
     let alerts_before = h.state().snap.alerts.len();
     let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
     right_click(&mut h, at);
-    click_exact(&mut h, "Hide this process from the table");
+    click_exact(&mut h, "Hide all chrome.exe from both tables of this disk");
     assert_eq!(rows_of(&h, 0).hidden, vec!["chrome.exe".to_string()]);
     assert!(label_rects(&h, "chrome.exe").is_empty(), "no process row");
     assert!(
@@ -2734,7 +3140,7 @@ fn ignore_alerts_reuses_the_ignore_action_and_its_undo_strip() {
     let mut h = disk0(Lang::En);
     let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
     right_click(&mut h, at);
-    click_exact(&mut h, "Ignore alerts for this process");
+    click_exact(&mut h, "Ignore all chrome.exe (every disk)");
     let undo = h.state().undo.clone().expect("the undo strip");
     assert!(matches!(&undo.kind, UndoKind::Ignored { process, .. } if process == "chrome.exe"));
     assert!(h
@@ -3080,6 +3486,285 @@ fn the_row_menu_fits_the_narrow_window_in_every_language() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// D64: the row menu names its scope, shows its keys and works from the keyboard; the selected
+// row has a bar of its own
+// ---------------------------------------------------------------------------------------------
+
+/// Every text the last frame painted (a tooltip, a shortcut, a footer: things the accessibility
+/// tree does not carry).
+fn painted_texts(h: &H) -> Vec<String> {
+    fn walk(s: &egui::Shape, v: &mut Vec<String>) {
+        match s {
+            egui::Shape::Text(t) => v.push(t.galley.text().to_string()),
+            egui::Shape::Vec(inner) => inner.iter().for_each(|x| walk(x, v)),
+            _ => {}
+        }
+    }
+    let mut v = Vec::new();
+    h.output()
+        .shapes
+        .iter()
+        .for_each(|c| walk(&c.shape, &mut v));
+    v
+}
+
+fn shift() -> egui::Modifiers {
+    egui::Modifiers::SHIFT
+}
+
+#[test]
+fn the_menu_names_the_real_scope_of_hide_and_ignore_in_every_language() {
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+        right_click(&mut h, at);
+        let hide = crate::row_ui::hide_label(lang, "chrome.exe");
+        let ignore = crate::alerts::ignore_label(lang, "chrome.exe");
+        assert!(hide.contains("chrome.exe"), "{lang:?}: {hide}");
+        assert_eq!(count_label(&h, &hide), 1, "{lang:?}");
+        assert_eq!(count_label(&h, &ignore), 1, "{lang:?}");
+        // the old, vaguer words are gone
+        assert!(!hide.contains("{}") && !ignore.contains("{}"));
+    }
+    // the service host says that it silences every service in it, like the alert cards
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        let at = proc_label(&h, "svchost.exe").left_center() + egui::vec2(8.0, 0.0);
+        right_click(&mut h, at);
+        let host = crate::alerts::ignore_label(lang, "svchost.exe");
+        assert_eq!(count_label(&h, &host), 1, "{lang:?}: {host}");
+        assert_ne!(
+            host,
+            crate::states::fill(t(lang, Text::AlertIgnore), &["svchost.exe"])
+        );
+    }
+    // the English words, in full
+    let mut h = disk0(Lang::En);
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    assert_eq!(
+        count_label(&h, "Hide all chrome.exe from both tables of this disk"),
+        1
+    );
+    assert_eq!(count_label(&h, "Ignore all chrome.exe (every disk)"), 1);
+}
+
+#[test]
+fn the_menu_shows_its_shortcuts_and_the_keys_that_drive_it() {
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+        right_click(&mut h, at);
+        let drawn = painted_texts(&h);
+        for want in ["Ctrl+C", "Ctrl+G", t(lang, Text::RowMenuKeys)] {
+            assert!(
+                drawn.iter().any(|x| x == want),
+                "{lang:?}: {want:?} is not on the menu: {drawn:?}"
+            );
+        }
+        assert!(
+            t(lang, Text::RowMenuKeys).contains("Esc"),
+            "{lang:?} names Esc"
+        );
+    }
+}
+
+#[test]
+fn a_hint_under_the_filter_says_what_the_bar_and_the_tint_mean_and_how_to_open_the_menu() {
+    for lang in Lang::ALL {
+        let h = disk0(lang);
+        assert_eq!(
+            count_label(&h, t(lang, Text::RowHint)),
+            1,
+            "{lang:?}: one hint line under the filter, not one per pane"
+        );
+        assert!(t(lang, Text::RowHint).contains("Shift+F10"), "{lang:?}");
+        assert!(t(lang, Text::RowHintTip).contains("Ctrl+C"), "{lang:?}");
+        assert!(t(lang, Text::RowHintTip).contains("Esc"), "{lang:?}");
+    }
+}
+
+#[test]
+fn shift_f10_opens_the_menu_of_the_selected_row_and_the_arrows_enter_and_esc_drive_it() {
+    let mut h = disk0(Lang::En);
+    // nothing selected: nothing to open
+    press_with(&mut h, egui::Key::F10, shift());
+    assert!(rows_of(&h, 0).menu.is_none(), "no selection, no menu");
+    click_proc(&mut h, "chrome.exe");
+    press_with(&mut h, egui::Key::F10, shift());
+    h.run_steps(2);
+    let m = rows_of(&h, 0)
+        .menu
+        .clone()
+        .expect("Shift+F10 opens the menu");
+    assert_eq!(m.target, MenuTarget::Process(chrome()));
+    assert_eq!(m.cursor, Some(0), "the keyboard starts on the first entry");
+    // the menu sits under the selected row
+    let row = proc_label(&h, "chrome.exe");
+    assert!(
+        (m.pos.y - row.bottom()).abs() < 20.0,
+        "{:?} is not under the row {row:?}",
+        m.pos
+    );
+    // Down / Up move the cursor and wrap
+    press_key(&mut h, egui::Key::ArrowDown);
+    assert_eq!(rows_of(&h, 0).menu.as_ref().and_then(|m| m.cursor), Some(1));
+    press_key(&mut h, egui::Key::ArrowUp);
+    press_key(&mut h, egui::Key::ArrowUp);
+    assert_eq!(
+        rows_of(&h, 0).menu.as_ref().and_then(|m| m.cursor),
+        Some(6),
+        "Up from the first entry wraps to the last (Ignore)"
+    );
+    // the selection did not move under the menu
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    // Esc closes the menu first and keeps the selection
+    press_key(&mut h, egui::Key::Escape);
+    assert!(rows_of(&h, 0).menu.is_none());
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    // Enter chooses the entry under the cursor: Down, Down is "Copy name"? No: entry 1 is Hide
+    press_with(&mut h, egui::Key::F10, shift());
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::ArrowDown);
+    press_key(&mut h, egui::Key::Enter);
+    h.run_steps(2);
+    assert!(rows_of(&h, 0).menu.is_none(), "Enter closed the menu");
+    assert_eq!(
+        rows_of(&h, 0).hidden,
+        vec!["chrome.exe".to_string()],
+        "and did what the entry says"
+    );
+}
+
+/// An open row menu does not outlive the opening of the Settings sheet: its Enter and arrow
+/// keys must not act on a row while the sheet owns the keyboard.
+#[test]
+fn an_open_row_menu_closes_when_the_sheet_opens_and_enter_then_acts_on_the_sheet_only() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    press_with(&mut h, egui::Key::F10, shift());
+    h.run_steps(2);
+    assert!(rows_of(&h, 0).menu.is_some(), "the menu is open");
+    // the sheet opens by the keyboard (the gear), which leaves the menu open
+    h.state_mut().settings_open = true;
+    h.run_steps(3);
+    assert!(
+        rows_of(&h, 0).menu.is_none(),
+        "the menu closed with the sheet"
+    );
+    press_key(&mut h, egui::Key::Enter);
+    h.run_steps(2);
+    assert!(
+        rows_of(&h, 0).hidden.is_empty(),
+        "Enter on the sheet did not run a menu entry"
+    );
+}
+
+#[test]
+fn shift_f10_on_a_file_row_offers_the_file_entries_and_enter_on_copy_path_copies_it() {
+    let mut h = disk0(Lang::En);
+    click_file(&mut h, "data_3");
+    press_with(&mut h, egui::Key::F10, shift());
+    h.run_steps(2);
+    let m = rows_of(&h, 0).menu.clone().expect("the menu of a file row");
+    assert_eq!(
+        m.target,
+        MenuTarget::File {
+            file: chrome_file(),
+            process: "chrome.exe".into()
+        }
+    );
+    // entries: filter file, filter process, hide, copy name, copy PID, copy path ...
+    for _ in 0..5 {
+        press_key(&mut h, egui::Key::ArrowDown);
+    }
+    assert_eq!(rows_of(&h, 0).menu.as_ref().and_then(|m| m.cursor), Some(5));
+    h.input_mut().events.push(egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: Some(egui::Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let copied = copied_during(&mut h, 3);
+    assert_eq!(copied, vec![CHROME_FILE.to_string()]);
+}
+
+#[test]
+fn shift_f10_while_typing_in_the_filter_box_is_left_to_the_box() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    let filter = rects_of_filter(&h);
+    left_click(&mut h, filter.center());
+    h.run_steps(2);
+    press_with(&mut h, egui::Key::F10, shift());
+    assert!(
+        rows_of(&h, 0).menu.is_none(),
+        "a focused text field keeps every key"
+    );
+}
+
+/// The filter box of the disk panel (the one text field on the page).
+fn rects_of_filter(h: &H) -> egui::Rect {
+    h.query_all_by_role(egui::accesskit::Role::TextInput)
+        .filter_map(|n| rect_of(&n))
+        .next()
+        .expect("the filter box")
+}
+
+/// True when the render has a pixel of `color` in the 6 px wide strip left of `label`.
+fn bar_before(h: &mut H, label: egui::Rect, color: egui::Color32) -> bool {
+    let img = h.render().expect("render");
+    let y = label.center().y as u32;
+    ((label.left() as u32).saturating_sub(40)..=label.left() as u32)
+        .any(|x| near(img.get_pixel(x, y).0, color))
+}
+
+#[test]
+fn the_selected_row_has_a_solid_bar_and_the_related_rows_only_the_soft_tint() {
+    for dark in [true, false] {
+        let mut h = disk0(Lang::En);
+        h.state_mut().appearance = if dark {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        };
+        h.run_steps(4);
+        let accent = crate::theme::Palette::of(dark).accent;
+        let chrome_row = proc_label(&h, "chrome.exe");
+        let file_row = file_label(&h, "data_3");
+        assert!(
+            !bar_before(&mut h, chrome_row, accent),
+            "dark={dark}: no bar before a click"
+        );
+        click_proc(&mut h, "chrome.exe");
+        let chrome_row = proc_label(&h, "chrome.exe");
+        let file_row2 = file_label(&h, "data_3");
+        assert_eq!(file_row, file_row2, "rows did not move");
+        assert!(
+            bar_before(&mut h, chrome_row, accent),
+            "dark={dark}: the selected process row has the accent bar"
+        );
+        assert!(
+            !bar_before(&mut h, file_row2, accent),
+            "dark={dark}: its file row (related) has the tint but no bar"
+        );
+        // the other way round
+        click_file(&mut h, "data_3");
+        let file_row3 = file_label(&h, "data_3");
+        assert!(
+            bar_before(&mut h, file_row3, accent),
+            "dark={dark}: the file row has the bar"
+        );
+        let chrome_row = proc_label(&h, "chrome.exe");
+        assert!(
+            !bar_before(&mut h, chrome_row, accent),
+            "dark={dark}: the process of a selected file is only tinted"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // D61: alert wording and scope, compact cards, readable recovery, ETW advice, narrow window
 // ---------------------------------------------------------------------------------------------
 
@@ -3269,6 +3954,132 @@ fn a_long_list_is_compact_and_cards_open_one_by_one_or_all_at_once() {
     click_exact(&mut h, t(Lang::En, Text::AlCompact));
     assert_eq!(count_label(&h, copy), 0);
     assert_eq!(count_label(&h, t(Lang::En, Text::AlExpandAll)), 1);
+}
+
+/// D64: the whole header line of a card opens and closes it, not only the process name.
+#[test]
+fn a_click_anywhere_on_a_card_header_opens_and_closes_it() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    show_findings_expanded(&mut h, Lang::En);
+    let copy = t(Lang::En, Text::AlertCopy);
+    assert_eq!(count_label(&h, copy), 0, "the list starts compact");
+    let first = h
+        .state()
+        .snap
+        .alerts
+        .iter()
+        .min_by_key(|a| {
+            (
+                std::cmp::Reverse(a.severity),
+                a.first_seen_ms,
+                a.key.clone(),
+            )
+        })
+        .cloned()
+        .expect("an alert");
+    let name = label_rects(&h, &crate::alerts::who(&first))[0];
+    // the "for N min" label of the same header line, far from the name
+    let span = crate::alerts::duration_text(Lang::En, &first);
+    let other = label_rects(&h, &span)
+        .into_iter()
+        .find(|r| (r.center().y - name.center().y).abs() < 4.0)
+        .expect("the duration label on the same line");
+    assert!(other.left() > name.right(), "it is not the name");
+    left_click(&mut h, other.center());
+    assert_eq!(count_label(&h, copy), 1, "a click beside the name opens it");
+    let name = label_rects(&h, &crate::alerts::who(&first))[0];
+    let other = label_rects(&h, &span)
+        .into_iter()
+        .find(|r| (r.center().y - name.center().y).abs() < 4.0)
+        .expect("the duration label on the same line");
+    left_click(&mut h, other.center());
+    assert_eq!(
+        count_label(&h, copy),
+        0,
+        "and the same click closes it again"
+    );
+}
+
+/// The demo app with thresholds so low that the local rules find something on every disk.
+fn with_findings(lang: Lang, size: (f32, f32)) -> H {
+    let mut h = demo(lang, size, Preset::Tabs);
+    {
+        let th = &mut h.state_mut().ai.thresholds;
+        th.active_warn_percent = 1.0;
+        th.active_crit_percent = 2.0;
+        th.queue_warn = 0.01;
+        th.queue_crit = 0.02;
+        th.latency_warn_ms = 0.1;
+        th.latency_crit_ms = 0.2;
+        th.free_warn_percent = 99;
+        th.free_crit_percent = 98;
+        th.slow_response_ms = 0.001;
+    }
+    h.run_steps(3);
+    h
+}
+
+/// The findings the pane is showing now.
+fn findings_now(h: &H) -> Vec<Finding> {
+    let a = h.state();
+    findings_for(&a.snap, a.window, &a.ai.thresholds)
+}
+
+/// D64: the Findings pane, its Copy all text and the redacted copy follow the UI language, with
+/// the numbers of the English text, and the copy without file paths never carries one.
+#[test]
+fn the_findings_follow_the_ui_language_in_the_pane_and_in_both_copies() {
+    for lang in Lang::ALL {
+        let mut h = with_findings(lang, BIG);
+        let findings = findings_now(&h);
+        assert!(
+            findings.len() >= 3,
+            "{lang:?}: the demo has findings: {findings:?}"
+        );
+        assert!(
+            findings.iter().all(|f| f.params.is_some()),
+            "{lang:?}: every local finding has its params"
+        );
+        show_pane(&mut h, Pane::Findings);
+        let disks = h.state().snap.disks.clone();
+        for f in &findings {
+            let title = crate::finding_text::title(lang, f, &disks);
+            let detail = crate::finding_text::detail(lang, f);
+            assert!(
+                count_label(&h, &title) >= 1,
+                "{lang:?}: {title:?} is not on screen"
+            );
+            assert!(
+                count_label(&h, &detail) >= 1,
+                "{lang:?}: {detail:?} is not on screen"
+            );
+            if lang == Lang::En {
+                assert_eq!(detail, f.detail, "English is the core text");
+            } else {
+                assert_ne!(detail, f.detail, "{lang:?} is translated: {detail}");
+                assert_ne!(title, f.title, "{lang:?} is translated: {title}");
+            }
+        }
+        // Copy all: the same sentences
+        let full = click_and_copy(&mut h, t(lang, Text::CopyAll));
+        assert_eq!(full.len(), 1, "{lang:?}: one text copied");
+        for f in &findings {
+            let detail = crate::finding_text::detail(lang, f);
+            assert!(
+                full[0].contains(&detail),
+                "{lang:?}: Copy all misses {detail:?}"
+            );
+        }
+        // and the copy without paths: localised too, and path-free
+        let safe = click_and_copy(&mut h, t(lang, Text::CopyNoPaths));
+        assert_eq!(safe.len(), 1);
+        assert!(
+            !safe[0].contains(r":\"),
+            "{lang:?}: a path in the redacted copy: {}",
+            safe[0]
+        );
+    }
 }
 
 #[test]

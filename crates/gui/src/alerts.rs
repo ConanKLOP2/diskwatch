@@ -648,9 +648,12 @@ pub fn copy_all_text(
             "[{}] {} — {}\n",
             t(lang, severity_text(f.severity)),
             disk_name(lang, f.disk, disks),
-            f.title
+            crate::finding_text::title(lang, f, disks)
         ));
-        for line in f.detail.lines().filter(|l| !l.trim().is_empty()) {
+        for line in crate::finding_text::detail(lang, f)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+        {
             s.push_str(&format!("  {}\n", line.trim()));
         }
         s.push('\n');
@@ -840,7 +843,7 @@ struct Head {
 }
 
 /// The header row: severity, process, disk, key number, file count, how long, cache badge.
-/// True when the process name was clicked (it opens or closes the card).
+/// True when the header was clicked anywhere (it opens or closes the card).
 fn header_ui(
     ui: &mut Ui,
     lang: Lang,
@@ -849,7 +852,7 @@ fn header_ui(
 ) -> bool {
     let m = pal(ui).muted;
     let mut clicked = false;
-    ui.horizontal_wrapped(|ui| {
+    let line = ui.horizontal_wrapped(|ui| {
         if h.ended.is_some() {
             was_badge(ui, lang, h.sev);
         } else {
@@ -882,7 +885,14 @@ fn header_ui(
             badge_ui(ui, class, text, &full);
         }
     });
-    clicked
+    // the whole header line opens or closes the card, not only the process name (the labels
+    // and the badge keep their tooltips: they only sense hover)
+    let whole = ui.interact(
+        line.response.rect,
+        ui.id().with("header-click"),
+        egui::Sense::click(),
+    );
+    clicked || whole.clicked()
 }
 
 /// A body line of secondary information.
@@ -1495,6 +1505,7 @@ mod tests {
             code: "lost_events",
             title: "Some events could not be used".into(),
             detail: "73287 events were lost".into(),
+            params: None,
         };
         let s = copy_all_text(Lang::En, &alerts, &[], std::slice::from_ref(&f), &[]);
         let a = s.find("== Alerts (2) ==").expect("alerts header");

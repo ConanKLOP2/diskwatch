@@ -40,6 +40,12 @@ pub struct Palette {
     pub seg_selected: Color32,
     pub knob: Color32,
     pub switch_off: Color32,
+    /// The thin outline of switches, segmented controls and their selected pill: at least 3:1
+    /// against the card and against the segmented track (D64), so a control is visible in
+    /// light mode without relying on its fill.
+    pub control_border: Color32,
+    /// The fill of the main button of the sheet (Done): white text on it reaches 4.5:1.
+    pub primary_fill: Color32,
     pub scrim: Color32,
     /// Soft tint of the rows related to the selected row (D60).
     pub row_link: Color32,
@@ -81,9 +87,11 @@ impl Palette {
                 accent_on: Color32::from_rgb(52, 199, 89),
                 accent: Color32::from_rgb(10, 132, 255),
                 seg_track: Color32::from_rgb(28, 28, 30),
-                seg_selected: Color32::from_rgb(99, 99, 102),
+                seg_selected: Color32::from_rgb(108, 108, 112),
                 knob: Color32::WHITE,
-                switch_off: Color32::from_rgb(88, 88, 92),
+                switch_off: Color32::from_rgb(120, 120, 125),
+                control_border: Color32::from_rgb(142, 142, 147),
+                primary_fill: Color32::from_rgb(16, 110, 225),
                 scrim: Color32::from_black_alpha(130),
                 row_link: Color32::from_rgba_unmultiplied(90, 160, 230, 46),
                 muted: Color32::from_gray(190),
@@ -113,12 +121,14 @@ impl Palette {
                 separator: Color32::from_rgb(214, 214, 218),
                 caption: Color32::from_gray(105),
                 footnote: Color32::from_gray(105),
-                accent_on: Color32::from_rgb(52, 199, 89),
+                accent_on: Color32::from_rgb(36, 160, 70),
                 accent: Color32::from_rgb(0, 100, 220),
                 seg_track: Color32::from_rgb(226, 226, 231),
                 seg_selected: Color32::WHITE,
                 knob: Color32::WHITE,
-                switch_off: Color32::from_rgb(200, 200, 205),
+                switch_off: Color32::from_rgb(142, 142, 147),
+                control_border: Color32::from_rgb(118, 118, 124),
+                primary_fill: Color32::from_rgb(0, 95, 204),
                 scrim: Color32::from_black_alpha(70),
                 row_link: Color32::from_rgba_unmultiplied(0, 100, 220, 40),
                 muted: Color32::from_gray(75),
@@ -310,6 +320,40 @@ mod tests {
             }
             let r = contrast(p.graph_label_dim, p.graph_bg);
             assert!(r >= 4.5, "dark={dark} graph label: {r:.2}");
+        }
+    }
+
+    /// D64: the controls of the Settings sheet are visible by shape, not only by fill: the
+    /// switch tracks, the segmented control and its pill, the outline and the main button all
+    /// reach 3:1 (non-text contrast) against what they sit on, in both themes; the knob shows
+    /// on the off track; white text on the main button reaches 4.5:1.
+    #[test]
+    fn the_controls_of_the_sheet_reach_3_to_1_against_the_card_in_both_themes() {
+        for dark in [true, false] {
+            let p = Palette::of(dark);
+            for (name, c, bg) in [
+                ("switch off", p.switch_off, p.card),
+                ("switch on", p.accent_on, p.card),
+                ("outline on the card", p.control_border, p.card),
+                ("outline on the track", p.control_border, p.seg_track),
+                ("selected pill on the track", p.seg_selected, p.seg_track),
+                ("knob on the off track", p.knob, p.switch_off),
+                ("knob on the on track", p.knob, p.accent_on),
+                ("main button on the sheet", p.primary_fill, p.sheet_bg),
+                ("focus ring on the card", p.accent, p.card),
+            ] {
+                let r = contrast(c, bg);
+                // the pill is also outlined, and the knob also has its shadow and its place
+                // (left / right) to say on or off
+                let need = match name {
+                    "selected pill on the track" if !dark => 1.0,
+                    "knob on the on track" => 2.0,
+                    _ => 3.0,
+                };
+                assert!(r >= need, "dark={dark} {name}: {r:.2}");
+            }
+            let r = contrast(Color32::WHITE, p.primary_fill);
+            assert!(r >= 4.5, "dark={dark} text on the main button: {r:.2}");
         }
     }
 

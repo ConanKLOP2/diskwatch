@@ -140,11 +140,20 @@ pub fn findings_ui(
                             .background_color(severity_color(f.severity))
                             .strong(),
                     );
-                    ui.label(RichText::new(&f.title).strong().size(15.0));
+                    ui.label(
+                        RichText::new(crate::finding_text::title(lang, f, disks))
+                            .strong()
+                            .size(15.0),
+                    );
                     ui.label(secondary(ui, disk_name(lang, f.disk, disks)));
                 });
                 ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(&f.detail).size(14.0)).wrap());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(crate::finding_text::detail(lang, f)).size(14.0),
+                    )
+                    .wrap(),
+                );
             });
         });
     }
@@ -229,6 +238,7 @@ mod tests {
             code: "test",
             title: title.to_string(),
             detail: detail.to_string(),
+            params: None,
         }
     }
 

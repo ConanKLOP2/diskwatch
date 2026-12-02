@@ -161,6 +161,12 @@ pub fn explanation(lang: Lang, c: ProfileChoice, det: &Detection) -> String {
     s
 }
 
+/// The one-paragraph version for the footnote of the Settings sheet (D64); `explanation` is
+/// the full text behind its Details row.
+pub fn summary(lang: Lang) -> &'static str {
+    t(lang, Text::ProfEffectShort)
+}
+
 /// The profile's own name in the user's language.
 pub fn profile_name(lang: Lang, p: Profile) -> &'static str {
     t(

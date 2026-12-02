@@ -5,7 +5,9 @@
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::{CacheClass, CacheEvidence};
 use diskwatch_core::model::Counters;
-use diskwatch_core::report::{DiskReport, Report, Severity};
+use diskwatch_core::report::{
+    DiskReport, Finding, FindingParams, Report, Severity, SlowKind, SpikeKind,
+};
 use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -529,4 +531,256 @@ pub fn alerts_from_json(v: &Value) -> Result<Vec<Alert>, String> {
         return Err(format!("more than {MAX_ALERTS} alerts"));
     }
     a.iter().map(alert_from).collect()
+}
+
+/// Most findings in one list.
+pub const MAX_FINDINGS: usize = 500;
+
+/// `FindingParams` -> JSON (D63): `kind` is the finding's code. Non-finite numbers become
+/// null, a hidden name is null.
+pub fn finding_params_to_json(p: &FindingParams) -> Value {
+    let mut m = Map::new();
+    m.insert("kind".into(), Value::from(p.code()));
+    let name = |v: &Option<String>| v.as_deref().map_or(Value::Null, Value::from);
+    match p {
+        FindingParams::HighActiveTime {
+            percent,
+            warn_percent,
+            crit_percent,
+        } => {
+            m.insert("percent".into(), num(*percent));
+            m.insert("warn_percent".into(), num(*warn_percent));
+            m.insert("crit_percent".into(), num(*crit_percent));
+        }
+        FindingParams::HighQueue { queue, warn, crit } => {
+            m.insert("queue".into(), num(*queue));
+            m.insert("warn".into(), num(*warn));
+            m.insert("crit".into(), num(*crit));
+        }
+        FindingParams::HighLatency {
+            ms,
+            warn_ms,
+            crit_ms,
+        } => {
+            m.insert("ms".into(), num(*ms));
+            m.insert("warn_ms".into(), num(*warn_ms));
+            m.insert("crit_ms".into(), num(*crit_ms));
+        }
+        FindingParams::LowFreeSpace {
+            free_bytes,
+            total_bytes,
+            percent,
+            warn_percent,
+            crit_percent,
+        } => {
+            m.insert("free_bytes".into(), Value::from(*free_bytes));
+            m.insert("total_bytes".into(), Value::from(*total_bytes));
+            m.insert("percent".into(), Value::from(*percent));
+            m.insert("warn_percent".into(), Value::from(*warn_percent));
+            m.insert("crit_percent".into(), Value::from(*crit_percent));
+        }
+        FindingParams::ThroughputSpike {
+            what,
+            recent_bps,
+            median_bps,
+            recent_secs,
+            earlier_secs,
+            factor,
+        } => {
+            m.insert("what".into(), Value::from(what.as_str()));
+            m.insert("recent_bps".into(), num(*recent_bps));
+            m.insert("median_bps".into(), num(*median_bps));
+            m.insert("recent_secs".into(), Value::from(*recent_secs));
+            m.insert("earlier_secs".into(), Value::from(*earlier_secs));
+            m.insert("factor".into(), num(*factor));
+        }
+        FindingParams::DominantProcess {
+            process,
+            pid,
+            share_percent,
+            disk_bps,
+            window_secs,
+        } => {
+            m.insert("process".into(), name(process));
+            m.insert("pid".into(), Value::from(*pid));
+            m.insert("share_percent".into(), Value::from(*share_percent));
+            m.insert("disk_bps".into(), num(*disk_bps));
+            m.insert("window_secs".into(), Value::from(*window_secs));
+        }
+        FindingParams::SlowResponse {
+            kind,
+            name: n,
+            pid,
+            avg_ms,
+            ops,
+            threshold_ms,
+        } => {
+            m.insert("what".into(), Value::from(kind.as_str()));
+            m.insert("name".into(), name(n));
+            m.insert("pid".into(), Value::from(*pid));
+            m.insert("avg_ms".into(), num(*avg_ms));
+            m.insert("ops".into(), Value::from(*ops));
+            m.insert("threshold_ms".into(), num(*threshold_ms));
+        }
+        FindingParams::DataQuality {
+            lost,
+            unnamed,
+            unmapped,
+        } => {
+            m.insert("lost".into(), Value::from(*lost));
+            m.insert("unnamed".into(), Value::from(*unnamed));
+            m.insert("unmapped".into(), Value::from(*unmapped));
+        }
+        FindingParams::EtwUnavailable => {}
+    }
+    Value::Object(m)
+}
+
+/// `Finding`s -> a JSON array. `params` is additive: absent when `None`, so an older reader
+/// sees the same JSON as before.
+pub fn findings_to_json(f: &[Finding]) -> Value {
+    Value::Array(
+        f.iter()
+            .map(|x| {
+                let mut m = Map::new();
+                m.insert("severity".into(), Value::from(severity_str(x.severity)));
+                m.insert("disk".into(), x.disk.map_or(Value::Null, Value::from));
+                m.insert("code".into(), Value::from(x.code));
+                m.insert("title".into(), Value::from(x.title.as_str()));
+                m.insert("detail".into(), Value::from(x.detail.as_str()));
+                if let Some(p) = &x.params {
+                    m.insert("params".into(), finding_params_to_json(p));
+                }
+                Value::Object(m)
+            })
+            .collect(),
+    )
+}
+
+fn finding_code_from(s: &str) -> Result<&'static str, String> {
+    const CODES: [&str; 9] = [
+        "high_active_time",
+        "high_queue",
+        "high_latency",
+        "low_free_space",
+        "throughput_spike",
+        "dominant_process",
+        "slow_file_response",
+        "data_quality",
+        "etw_unavailable",
+    ];
+    CODES
+        .iter()
+        .find(|c| **c == s)
+        .copied()
+        .ok_or_else(|| "field code has an unknown value".to_string())
+}
+
+/// A percentage count: at most 100.
+fn get_pct(o: &Obj, name: &str) -> Result<u64, String> {
+    let v = get_u64(o, name)?;
+    if v > 100 {
+        return Err(format!("field {name} must be at most 100"));
+    }
+    Ok(v)
+}
+
+/// The optional `params` object of a finding; absent or null (an older peer) is `None`. A
+/// `kind` that is not the finding's `code` is refused.
+fn finding_params_from(o: &Obj, code: &str) -> Result<Option<FindingParams>, String> {
+    let p = match o.get("params") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(p) => obj(p, "params")?,
+    };
+    let kind = get_str(p, "kind")?;
+    if kind != code {
+        return Err("field kind does not match the code".to_string());
+    }
+    let out = match kind {
+        "high_active_time" => FindingParams::HighActiveTime {
+            percent: get_nonneg(p, "percent")?,
+            warn_percent: get_nonneg(p, "warn_percent")?,
+            crit_percent: get_nonneg(p, "crit_percent")?,
+        },
+        "high_queue" => FindingParams::HighQueue {
+            queue: get_nonneg(p, "queue")?,
+            warn: get_nonneg(p, "warn")?,
+            crit: get_nonneg(p, "crit")?,
+        },
+        "high_latency" => FindingParams::HighLatency {
+            ms: get_nonneg(p, "ms")?,
+            warn_ms: get_nonneg(p, "warn_ms")?,
+            crit_ms: get_nonneg(p, "crit_ms")?,
+        },
+        "low_free_space" => FindingParams::LowFreeSpace {
+            free_bytes: get_u64(p, "free_bytes")?,
+            total_bytes: get_u64(p, "total_bytes")?,
+            percent: get_pct(p, "percent")?,
+            warn_percent: get_pct(p, "warn_percent")?,
+            crit_percent: get_pct(p, "crit_percent")?,
+        },
+        "throughput_spike" => FindingParams::ThroughputSpike {
+            what: match get_str(p, "what")? {
+                "read" => SpikeKind::Read,
+                "write" => SpikeKind::Write,
+                _ => return Err("field what has an unknown value".to_string()),
+            },
+            recent_bps: get_nonneg(p, "recent_bps")?,
+            median_bps: get_nonneg(p, "median_bps")?,
+            recent_secs: get_u64(p, "recent_secs")?,
+            earlier_secs: get_u64(p, "earlier_secs")?,
+            factor: get_nonneg(p, "factor")?,
+        },
+        "dominant_process" => FindingParams::DominantProcess {
+            process: get_opt_str(p, "process")?,
+            pid: get_u32(p, "pid")?,
+            share_percent: get_pct(p, "share_percent")?,
+            disk_bps: get_nonneg(p, "disk_bps")?,
+            window_secs: get_u64(p, "window_secs")?,
+        },
+        "slow_file_response" => FindingParams::SlowResponse {
+            kind: match get_str(p, "what")? {
+                "process" => SlowKind::Process,
+                "file" => SlowKind::File,
+                _ => return Err("field what has an unknown value".to_string()),
+            },
+            name: get_opt_str(p, "name")?,
+            pid: get_u32(p, "pid")?,
+            avg_ms: get_nonneg(p, "avg_ms")?,
+            ops: get_u64(p, "ops")?,
+            threshold_ms: get_nonneg(p, "threshold_ms")?,
+        },
+        "data_quality" => FindingParams::DataQuality {
+            lost: get_u64(p, "lost")?,
+            unnamed: get_u64(p, "unnamed")?,
+            unmapped: get_u64(p, "unmapped")?,
+        },
+        "etw_unavailable" => FindingParams::EtwUnavailable,
+        _ => return Err("field kind has an unknown value".to_string()),
+    };
+    Ok(Some(out))
+}
+
+fn finding_from(v: &Value) -> Result<Finding, String> {
+    let o = obj(v, "finding")?;
+    let code = finding_code_from(get_str(o, "code")?)?;
+    Ok(Finding {
+        severity: severity_from(get_str(o, "severity")?)?,
+        disk: get_opt_u64(o, "disk")?
+            .map(|d| u32::try_from(d).map_err(|_| "field disk is out of range".to_string()))
+            .transpose()?,
+        code,
+        title: get_str(o, "title")?.to_string(),
+        detail: get_str(o, "detail")?.to_string(),
+        params: finding_params_from(o, code)?,
+    })
+}
+
+/// A JSON array -> `Finding`s. Hostile input is an error, never a panic.
+pub fn findings_from_json(v: &Value) -> Result<Vec<Finding>, String> {
+    let a = v.as_array().ok_or("findings must be an array")?;
+    if a.len() > MAX_FINDINGS {
+        return Err("findings: too many entries".to_string());
+    }
+    a.iter().map(finding_from).collect()
 }

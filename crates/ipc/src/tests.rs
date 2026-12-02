@@ -6,7 +6,9 @@ use crate::proto::respond;
 use crate::*;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
-use diskwatch_core::report::{DiskReport, Severity};
+use diskwatch_core::report::{
+    DiskReport, Finding, FindingParams, Report, Severity, SlowKind, SpikeKind,
+};
 use diskwatch_core::watch::{AlertParams, SuggestionKind};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2240,5 +2242,251 @@ fn limit_alerts_params_follow_the_same_hiding_as_the_texts() {
         // The numbers survive, the file size does not.
         assert!(wire.contains("60000"));
         assert!(!wire.contains("\"file_size\":1000"));
+    }
+}
+
+// ---- D63: structured finding params -------------------------------------------------------
+
+fn finding_with(params: FindingParams, disk: Option<u32>) -> Finding {
+    Finding {
+        severity: Severity::Warning,
+        disk,
+        code: params.code(),
+        title: params.title("Disk 0 (C:)"),
+        detail: params.detail(),
+        params: Some(params),
+    }
+}
+
+fn every_finding_params() -> Vec<FindingParams> {
+    vec![
+        FindingParams::HighActiveTime {
+            percent: 99.5,
+            warn_percent: 90.0,
+            crit_percent: 98.0,
+        },
+        FindingParams::HighQueue {
+            queue: 20.0,
+            warn: 4.0,
+            crit: 16.0,
+        },
+        FindingParams::HighLatency {
+            ms: 300.0,
+            warn_ms: 50.0,
+            crit_ms: 200.0,
+        },
+        FindingParams::LowFreeSpace {
+            free_bytes: 30,
+            total_bytes: 1000,
+            percent: 3,
+            warn_percent: 10,
+            crit_percent: 5,
+        },
+        FindingParams::ThroughputSpike {
+            what: SpikeKind::Write,
+            recent_bps: 5.0e7,
+            median_bps: 1.0e6,
+            recent_secs: 5,
+            earlier_secs: 20,
+            factor: 4.0,
+        },
+        FindingParams::DominantProcess {
+            process: Some("chrome.exe".into()),
+            pid: 10,
+            share_percent: 90,
+            disk_bps: 2.0e6,
+            window_secs: 60,
+        },
+        FindingParams::SlowResponse {
+            kind: SlowKind::File,
+            name: Some(r"C:\*.mkv".into()),
+            pid: 4,
+            avg_ms: 250.5,
+            ops: 9,
+            threshold_ms: 100.0,
+        },
+        FindingParams::DataQuality {
+            lost: 7,
+            unnamed: 3,
+            unmapped: 2,
+        },
+        FindingParams::EtwUnavailable,
+    ]
+}
+
+fn finding_list() -> Vec<Finding> {
+    every_finding_params()
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| finding_with(p, if i % 2 == 0 { Some(0) } else { None }))
+        .collect()
+}
+
+#[test]
+fn finding_params_round_trip_for_every_code() {
+    let list = finding_list();
+    assert_eq!(findings_from_json(&findings_to_json(&list)).unwrap(), list);
+    // Hidden names round trip as null.
+    let hidden = vec![
+        finding_with(
+            FindingParams::DominantProcess {
+                process: None,
+                pid: 0,
+                share_percent: 90,
+                disk_bps: 2.0e6,
+                window_secs: 60,
+            },
+            Some(1),
+        ),
+        finding_with(
+            FindingParams::SlowResponse {
+                kind: SlowKind::Process,
+                name: None,
+                pid: 0,
+                avg_ms: 120.0,
+                ops: 5,
+                threshold_ms: 100.0,
+            },
+            Some(1),
+        ),
+    ];
+    assert_eq!(
+        findings_from_json(&findings_to_json(&hidden)).unwrap(),
+        hidden
+    );
+}
+
+#[test]
+fn finding_without_params_omits_the_field_and_old_peers_parse() {
+    let mut list = finding_list();
+    list[0].params = None;
+    let v = findings_to_json(&list);
+    assert!(v[0].get("params").is_none());
+    assert!(findings_from_json(&v).unwrap()[0].params.is_none());
+    let mut with_null = v.clone();
+    with_null[0]["params"] = Value::Null;
+    assert!(findings_from_json(&with_null).unwrap()[0].params.is_none());
+    // The old fields are the same ones as before, an old reader ignores `params`.
+    let new = findings_to_json(&finding_list());
+    assert!(new[1]["params"].is_object());
+    for k in ["severity", "disk", "code", "title", "detail"] {
+        assert!(new[1].get(k).is_some(), "{k}");
+    }
+}
+
+#[test]
+fn bad_finding_params_are_refused() {
+    let base = findings_to_json(&finding_list());
+    type Edit = (&'static str, fn(&mut Value));
+    let edits: Vec<Edit> = vec![
+        ("not an object", |v| v[0]["params"] = json!(5)),
+        ("unknown kind", |v| v[0]["params"]["kind"] = json!("x")),
+        ("kind differs from code", |v| {
+            v[0]["params"]["kind"] = json!("high_queue")
+        }),
+        ("unknown code", |v| v[0]["code"] = json!("nope")),
+        ("negative percent", |v| {
+            v[0]["params"]["percent"] = json!(-1.0)
+        }),
+        ("string number", |v| v[1]["params"]["queue"] = json!("20")),
+        ("percent over 100", |v| {
+            v[3]["params"]["percent"] = json!(101)
+        }),
+        ("float byte count", |v| {
+            v[3]["params"]["free_bytes"] = json!(1.5)
+        }),
+        ("unknown spike kind", |v| {
+            v[4]["params"]["what"] = json!("erase")
+        }),
+        ("name not a string", |v| {
+            v[5]["params"]["process"] = json!(3)
+        }),
+        ("pid out of range", |v| {
+            v[5]["params"]["pid"] = json!(u64::MAX)
+        }),
+        ("unknown slow kind", |v| v[6]["params"]["what"] = json!("x")),
+        ("missing field", |v| {
+            v[7]["params"].as_object_mut().unwrap().remove("lost");
+        }),
+        ("bad severity", |v| v[0]["severity"] = json!("fatal")),
+        ("disk out of range", |v| v[0]["disk"] = json!(u64::MAX)),
+    ];
+    for (name, edit) in edits {
+        let mut v = base.clone();
+        edit(&mut v);
+        assert!(findings_from_json(&v).is_err(), "{name}");
+    }
+    assert!(findings_from_json(&json!({})).is_err());
+    let many = Value::Array(vec![base[0].clone(); MAX_FINDINGS + 1]);
+    assert!(findings_from_json(&many).is_err());
+}
+
+#[test]
+fn non_finite_finding_params_become_null_and_read_back_as_zero() {
+    let mut list = finding_list();
+    list[1].params = Some(FindingParams::HighQueue {
+        queue: f64::NAN,
+        warn: 4.0,
+        crit: f64::INFINITY,
+    });
+    let v = findings_to_json(&list);
+    assert!(v[1]["params"]["queue"].is_null() && v[1]["params"]["crit"].is_null());
+    let back = findings_from_json(&v).unwrap();
+    assert!(matches!(
+        back[1].params,
+        Some(FindingParams::HighQueue { queue, warn, crit })
+            if queue == 0.0 && warn == 4.0 && crit == 0.0
+    ));
+}
+
+#[test]
+fn analysed_findings_survive_the_wire_at_every_privacy_level() {
+    use diskwatch_core::report::{analyze_redacted, PathDetail, Redaction};
+    let d = DiskReport {
+        disk: 0,
+        label: "C:".into(),
+        read_bps: 0.0,
+        write_bps: 0.0,
+        queue: 20.0,
+        latency_ms: 0.0,
+        active_percent: Some(99.0),
+        free_bytes: Some(10),
+        total_bytes: Some(1000),
+        history: vec![(1.0e6, 0.0); 25],
+        top_processes: vec![ProcessRow {
+            pid: 4242,
+            process: "secretproc.exe".into(),
+            counters: Counters {
+                read_bytes: 100 << 20,
+                latency_ops: 5,
+                latency_us_sum: 5_000_000,
+                ..Counters::default()
+            },
+        }],
+        top_files: vec![],
+    };
+    let report = Report {
+        window_secs: 10,
+        disks: vec![d],
+        lost_events: 1,
+        ..Report::default()
+    };
+    for paths in [PathDetail::None, PathDetail::Extension, PathDetail::Full] {
+        for names in [true, false] {
+            let f = analyze_redacted(
+                &report,
+                Redaction {
+                    paths,
+                    process_names: names,
+                },
+            );
+            assert!(f.len() >= 5);
+            let v = findings_to_json(&f);
+            assert_eq!(findings_from_json(&v).unwrap(), f);
+            let wire = v.to_string();
+            assert_eq!(wire.contains("4242"), names, "{wire}");
+            // The title and detail text of a redacted report never carry a hidden name.
+            assert_eq!(wire.contains("secretproc.exe"), names, "{wire}");
+        }
     }
 }
