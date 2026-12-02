@@ -28,7 +28,7 @@ impl std::fmt::Display for PdhError {
 }
 impl std::error::Error for PdhError {}
 
-fn check(status: u32) -> Result<(), PdhError> {
+pub(crate) fn check(status: u32) -> Result<(), PdhError> {
     if status == 0 {
         Ok(())
     } else {
@@ -103,7 +103,7 @@ impl Drop for Sampler {
     }
 }
 
-fn add(query: PDH_HQUERY, path: PCWSTR) -> Result<PDH_HCOUNTER, PdhError> {
+pub(crate) fn add(query: PDH_HQUERY, path: PCWSTR) -> Result<PDH_HCOUNTER, PdhError> {
     let mut counter = PDH_HCOUNTER::default();
     // SAFETY: `path` is a valid NUL-terminated wide string literal, `counter` a valid out-pointer.
     check(unsafe { PdhAddEnglishCounterW(query, path, 0, &mut counter) })?;
@@ -112,7 +112,7 @@ fn add(query: PDH_HQUERY, path: PCWSTR) -> Result<PDH_HCOUNTER, PdhError> {
 
 /// Read every instance of a wildcard counter as `(instance name, value)`.
 /// Instances whose status is not valid (e.g. the first sample of a rate) are skipped.
-fn read_array(counter: PDH_HCOUNTER) -> Result<Vec<(String, f64)>, PdhError> {
+pub(crate) fn read_array(counter: PDH_HCOUNTER) -> Result<Vec<(String, f64)>, PdhError> {
     let mut bytes: u32 = 0;
     let mut count: u32 = 0;
     // SAFETY: a null buffer with size 0 asks PDH for the required size; out-pointers are valid.

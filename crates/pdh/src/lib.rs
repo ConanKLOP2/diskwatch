@@ -71,6 +71,86 @@ impl DiskSample {
     }
 }
 
+/// One logical volume (drive letter) at one sampling instant, from `LogicalDisk(*)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolumeSample {
+    /// Drive letter in the canonical `C:` form.
+    pub volume: String,
+    pub read_bytes_per_sec: f64,
+    pub write_bytes_per_sec: f64,
+    /// `None` when this counter is not available on the machine.
+    pub queue_length: Option<f64>,
+    pub sec_per_transfer: Option<f64>,
+    /// Free space in bytes, from `Free Megabytes`.
+    pub free_bytes: Option<u64>,
+    /// `% Free Space`, within `0..=100`.
+    pub free_percent: Option<f64>,
+}
+
+/// `LogicalDisk` counters in the order the sampler reads them.
+pub const VCOUNTER_READ: u8 = 0;
+pub const VCOUNTER_WRITE: u8 = 1;
+pub const VCOUNTER_QUEUE: u8 = 2;
+pub const VCOUNTER_LATENCY: u8 = 3;
+pub const VCOUNTER_FREE_MB: u8 = 4;
+pub const VCOUNTER_FREE_PCT: u8 = 5;
+
+/// Parse a `LogicalDisk` instance name. Only plain drive letters (`C:`, any case) are kept;
+/// `_Total`, `HarddiskVolume3` (volumes without a letter) and mount-point names return `None`.
+pub fn parse_logical_instance(name: &str) -> Option<String> {
+    let b = name.trim().as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Some(format!("{}:", char::from(b[0].to_ascii_uppercase())))
+    } else {
+        None
+    }
+}
+
+/// Megabytes (PDH `Free Megabytes`, 1 MB = 1048576 bytes) to bytes; `None` for NaN, negative or
+/// values that do not fit a `u64`.
+pub fn megabytes_to_bytes(mb: f64) -> Option<u64> {
+    if !mb.is_finite() || mb < 0.0 {
+        return None;
+    }
+    let bytes = mb * 1_048_576.0;
+    // 2^64 as f64 is exact; anything at or above it does not fit.
+    if bytes >= 18_446_744_073_709_551_616.0 {
+        return None;
+    }
+    // Truncating the fractional byte is intended; the range was checked above.
+    Some(bytes as u64)
+}
+
+impl VolumeSample {
+    /// A sample with no data yet.
+    pub fn new(volume: String) -> Self {
+        Self {
+            volume,
+            read_bytes_per_sec: 0.0,
+            write_bytes_per_sec: 0.0,
+            queue_length: None,
+            sec_per_transfer: None,
+            free_bytes: None,
+            free_percent: None,
+        }
+    }
+
+    /// Store one counter value in the right field. Unknown counters are ignored.
+    pub fn set(&mut self, counter: u8, value: f64) {
+        match counter {
+            VCOUNTER_READ => self.read_bytes_per_sec = value,
+            VCOUNTER_WRITE => self.write_bytes_per_sec = value,
+            VCOUNTER_QUEUE => self.queue_length = Some(value),
+            VCOUNTER_LATENCY => self.sec_per_transfer = Some(value),
+            VCOUNTER_FREE_MB => self.free_bytes = megabytes_to_bytes(value),
+            VCOUNTER_FREE_PCT => {
+                self.free_percent = value.is_finite().then(|| value.clamp(0.0, 100.0));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Free and total bytes summed over the volumes of one disk.
 /// `None` entries (volume not readable) are skipped; `None` when no volume could be read.
 pub fn sum_space(volumes: &[Option<(u64, u64)>]) -> Option<(u64, u64)> {
@@ -86,11 +166,15 @@ pub fn sum_space(volumes: &[Option<(u64, u64)>]) -> Option<(u64, u64)> {
 
 #[cfg(windows)]
 mod bus;
+#[cfg(windows)]
+mod logical;
 mod sampler;
 #[cfg(windows)]
 mod space;
 #[cfg(windows)]
 pub use bus::{detect_nvme, disk_is_nvme};
+#[cfg(windows)]
+pub use logical::VolumeSampler;
 #[cfg(windows)]
 pub use sampler::{PdhError, Sampler};
 pub use space::volume_space;
@@ -161,5 +245,67 @@ mod tests {
         assert_eq!(parse_instance("_Total"), None);
         assert_eq!(parse_instance(""), None);
         assert_eq!(parse_instance("99999999999 C:"), None);
+    }
+
+    #[test]
+    fn logical_instances_keep_only_drive_letters() {
+        assert_eq!(parse_logical_instance("C:"), Some("C:".into()));
+        assert_eq!(parse_logical_instance("d:"), Some("D:".into()));
+        assert_eq!(parse_logical_instance(" e: "), Some("E:".into()));
+        assert_eq!(parse_logical_instance("_Total"), None);
+        assert_eq!(parse_logical_instance("HarddiskVolume3"), None);
+        assert_eq!(parse_logical_instance("C:\\mount"), None);
+        assert_eq!(parse_logical_instance("C"), None);
+        assert_eq!(parse_logical_instance("1:"), None);
+        assert_eq!(parse_logical_instance(""), None);
+        assert_eq!(parse_logical_instance("é:"), None);
+    }
+
+    #[test]
+    fn megabytes_convert_with_range_checks() {
+        assert_eq!(megabytes_to_bytes(0.0), Some(0));
+        assert_eq!(megabytes_to_bytes(1.0), Some(1_048_576));
+        assert_eq!(megabytes_to_bytes(0.5), Some(524_288));
+        assert_eq!(megabytes_to_bytes(-1.0), None);
+        assert_eq!(megabytes_to_bytes(f64::NAN), None);
+        assert_eq!(megabytes_to_bytes(f64::INFINITY), None);
+        assert_eq!(megabytes_to_bytes(1e30), None);
+        // the largest whole megabyte count that still fits
+        assert!(megabytes_to_bytes(17_592_186_044_415.0).is_some());
+        assert_eq!(megabytes_to_bytes(17_592_186_044_416.0), None);
+    }
+
+    #[test]
+    fn each_volume_counter_lands_in_its_own_field() {
+        let mut v = VolumeSample::new("C:".into());
+        assert_eq!((v.queue_length, v.sec_per_transfer), (None, None));
+        assert_eq!((v.free_bytes, v.free_percent), (None, None));
+        v.set(VCOUNTER_READ, 1.0);
+        v.set(VCOUNTER_WRITE, 2.0);
+        v.set(VCOUNTER_QUEUE, 3.0);
+        v.set(VCOUNTER_LATENCY, 0.004);
+        v.set(VCOUNTER_FREE_MB, 2.0);
+        v.set(VCOUNTER_FREE_PCT, 42.5);
+        assert_eq!((v.read_bytes_per_sec, v.write_bytes_per_sec), (1.0, 2.0));
+        assert_eq!(v.queue_length, Some(3.0));
+        assert_eq!(v.sec_per_transfer, Some(0.004));
+        assert_eq!(v.free_bytes, Some(2_097_152));
+        assert_eq!(v.free_percent, Some(42.5));
+        v.set(77, 9.0); // unknown counter: nothing changes
+        assert_eq!(v.read_bytes_per_sec, 1.0);
+        assert_eq!(v.volume, "C:");
+    }
+
+    #[test]
+    fn free_percent_is_clamped_and_junk_is_dropped() {
+        let mut v = VolumeSample::new("D:".into());
+        v.set(VCOUNTER_FREE_PCT, 104.0);
+        assert_eq!(v.free_percent, Some(100.0));
+        v.set(VCOUNTER_FREE_PCT, -3.0);
+        assert_eq!(v.free_percent, Some(0.0));
+        v.set(VCOUNTER_FREE_PCT, f64::NAN);
+        assert_eq!(v.free_percent, None);
+        v.set(VCOUNTER_FREE_MB, f64::NAN);
+        assert_eq!(v.free_bytes, None);
     }
 }
