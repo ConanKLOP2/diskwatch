@@ -2614,6 +2614,22 @@ fn hostile_volume_data_is_an_error_naming_the_field() {
 }
 
 #[test]
+fn a_drive_letter_twice_on_one_disk_is_refused_but_once_per_disk_is_fine() {
+    let mut v = report_to_json(&volume_report());
+    let first = v["disks"][0]["volumes"][0].clone();
+    v["disks"][0]["volumes"][1] = first;
+    let e = report_from_json(&v).unwrap_err();
+    assert!(e.contains("volumes") && e.contains("C: twice"), "{e}");
+    // the same letter under two different disks is a different matter: the reader accepts it
+    // (the consumers show it under the first disk only)
+    let mut r = volume_report();
+    let mut d1 = disk(1);
+    d1.volumes = vec![vrep("C:")];
+    r.disks.push(d1);
+    assert_eq!(roundtrip(&r), r);
+}
+
+#[test]
 fn the_ceiling_redacts_volume_rows_like_disk_rows() {
     let p = Fake::new(volume_report(), vec![]);
     let l = shared(limits(PathDetail::None, false));

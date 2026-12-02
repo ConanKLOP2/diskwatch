@@ -412,17 +412,33 @@ fn volume_from(v: &Value) -> Result<VolumeReport, String> {
     })
 }
 
+/// The volumes of one disk from the wire. A drive letter may appear once per disk: names are
+/// already exactly canonical, so a repeat is the same letter, and a peer that sends one is
+/// refused instead of having one letter drawn or counted twice.
+fn volumes_from(o: &Obj) -> Result<Vec<VolumeReport>, String> {
+    let volumes: Vec<VolumeReport> = match o.get("volumes") {
+        // Optional: a peer that predates per-volume data simply has none.
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(_) => get_arr(o, "volumes", MAX_VOLUMES)?
+            .iter()
+            .map(volume_from)
+            .collect::<Result<_, _>>()?,
+    };
+    for (i, v) in volumes.iter().enumerate() {
+        if volumes[..i]
+            .iter()
+            .any(|w| w.volume.eq_ignore_ascii_case(&v.volume))
+        {
+            return Err(format!("field volumes lists {} twice", v.volume));
+        }
+    }
+    Ok(volumes)
+}
+
 fn disk_from(v: &Value) -> Result<DiskReport, String> {
     let o = obj(v, "disk")?;
     Ok(DiskReport {
-        // Optional: a peer that predates per-volume data simply has none.
-        volumes: match o.get("volumes") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(_) => get_arr(o, "volumes", MAX_VOLUMES)?
-                .iter()
-                .map(volume_from)
-                .collect::<Result<_, _>>()?,
-        },
+        volumes: volumes_from(o)?,
         disk: get_u32(o, "disk")?,
         label: get_str(o, "label")?.to_string(),
         read_bps: get_f64(o, "read_bps")?,
