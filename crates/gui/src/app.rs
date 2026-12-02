@@ -1061,6 +1061,9 @@ impl TabViewer for Viewer<'_> {
                 row_ui::chips(ui, lang, st);
                 row_ui::applied_filter(ui, lang, st);
                 row_ui::notice(ui, lang, st);
+                row_ui::hint(ui, lang);
+                row_ui::hint(ui, lang);
+                row_ui::hint(ui, lang);
                 state_notice(ui, lang, &state, self.restart);
                 let empty = table_empty_text(lang, &state, &st.filter, window);
                 let Some(tb) = tables else {
@@ -1087,6 +1090,9 @@ impl TabViewer for Viewer<'_> {
                 row_ui::chips(ui, lang, st);
                 row_ui::applied_filter(ui, lang, st);
                 row_ui::notice(ui, lang, st);
+                row_ui::hint(ui, lang);
+                row_ui::hint(ui, lang);
+                row_ui::hint(ui, lang);
                 state_notice(ui, lang, &state, self.restart);
                 let empty = table_empty_text(lang, &state, &st.filter, window);
                 let Some(tb) = tables else {
@@ -1805,8 +1811,23 @@ fn placeholder_snapshot() -> Snapshot {
 fn row_clicks(
     resp: &egui::Response,
     rs: &mut RowState,
+    direct: bool,
     build: impl FnOnce(bool) -> (MenuTarget, String, String),
 ) {
+    // Shift+F10 asked for the menu of the selected row: it opens at that row once it is drawn
+    if direct && rs.open_menu.is_some() {
+        rs.open_menu = None;
+        let (target, row_text, table_text) = build(true);
+        rs.menu = Some(Menu {
+            pos: row_rect(resp).left_bottom() + egui::vec2(24.0, 0.0),
+            opened_pass: resp.ctx.cumulative_pass_nr(),
+            target,
+            row_text,
+            table_text,
+            cursor: Some(0),
+        });
+        return;
+    }
     // the cells' responses reach into the gap below the row: a click there is not this row's
     if let Some(p) = resp.interact_pointer_pos() {
         if !row_rect(resp).expand2(egui::vec2(0.0, 2.0)).contains(p) {
@@ -1823,6 +1844,7 @@ fn row_clicks(
             target,
             row_text,
             table_text,
+            cursor: None,
         });
     } else if resp.clicked() {
         rs.menu = None;
@@ -1851,6 +1873,22 @@ fn paint_link(ctx: &egui::Context, layer: egui::LayerId, clip: egui::Rect, row: 
             .rect_filled(rect, 0.0, tint);
     }
 }
+
+/// The bar at the left edge of the selected row (D64): the row itself is marked by this solid
+/// bar, the related rows only by the soft tint, so the two never look alike.
+fn paint_mark(ctx: &egui::Context, layer: egui::LayerId, clip: egui::Rect, row: egui::Rect) {
+    let color = crate::theme::Palette::of(ctx.style().visuals.dark_mode).accent;
+    let bar = egui::Rect::from_min_size(row.left_top(), egui::vec2(SELECT_BAR_W, row.height()))
+        .intersect(clip);
+    if bar.is_positive() {
+        ctx.layer_painter(layer)
+            .with_clip_rect(clip)
+            .rect_filled(bar, 0.0, color);
+    }
+}
+
+/// Width of the bar that marks the selected row.
+const SELECT_BAR_W: f32 = 4.0;
 
 /// Top-bar label of the bridge button: a dot shows that the bridge is serving data.
 fn bridge_button_label(running: bool, name: &str) -> String {
@@ -2409,6 +2447,9 @@ fn disk_body(
         row_ui::chips(ui, lang, st);
         row_ui::applied_filter(ui, lang, st);
         row_ui::notice(ui, lang, st);
+        row_ui::hint(ui, lang);
+        row_ui::hint(ui, lang);
+        row_ui::hint(ui, lang);
 
         // The sections are always shown (empty when there is no data), so it is clear that
         // process and file tables exist; a notice explains why they are empty.
@@ -2978,7 +3019,10 @@ fn process_table(
                 if link == Link::Soft {
                     paint_link(&ctx, layer, clip, row_rect(&resp));
                 }
-                row_clicks(&resp, rs, |menu| {
+                if link == Link::Direct {
+                    paint_mark(&ctx, layer, clip, row_rect(&resp));
+                }
+                row_clicks(&resp, rs, link == Link::Direct, |menu| {
                     let (row_text, table_text) = if menu {
                         (process_row_tsv(r), process_table_tsv(rows))
                     } else {
@@ -3135,7 +3179,10 @@ fn file_table(
                 if link == Link::Soft {
                     paint_link(&ctx, layer, clip, row_rect(&resp));
                 }
-                row_clicks(&resp, rs, |menu| {
+                if link == Link::Direct {
+                    paint_mark(&ctx, layer, clip, row_rect(&resp));
+                }
+                row_clicks(&resp, rs, link == Link::Direct, |menu| {
                     let (row_text, table_text) = if menu {
                         (file_row_tsv(r), file_table_tsv(rows))
                     } else {

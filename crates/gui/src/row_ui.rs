@@ -13,7 +13,7 @@ use crate::row_select::{
 };
 use crate::source::DiskTables;
 use crate::states::fill;
-use crate::theme::pal;
+use crate::theme::{pal, secondary};
 use eframe::egui::{self, Key, Modifiers, RichText, Ui};
 use std::collections::HashMap;
 
@@ -178,6 +178,7 @@ pub fn go_to(
 }
 
 /// What a menu entry does.
+#[derive(Clone)]
 enum Choice {
     FilterBy(String),
     Hide(String),
@@ -187,8 +188,166 @@ enum Choice {
     GoTo,
 }
 
-/// The right-click menu (one per disk's panel), drawn at the pointer where the click happened.
-/// It acts on the row that was clicked, whatever the tables have been sorted into since.
+/// One line of the menu.
+struct Entry {
+    label: String,
+    /// The key that does the same without the menu (shown at the right).
+    shortcut: Option<&'static str>,
+    enabled: bool,
+    tip: Option<String>,
+    choice: Choice,
+    /// A separator line above it.
+    rule_before: bool,
+}
+
+impl Entry {
+    fn new(label: impl Into<String>, choice: Choice) -> Self {
+        Self {
+            label: label.into(),
+            shortcut: None,
+            enabled: true,
+            tip: None,
+            choice,
+            rule_before: false,
+        }
+    }
+
+    fn key(mut self, shortcut: &'static str) -> Self {
+        self.shortcut = Some(shortcut);
+        self
+    }
+
+    fn tip(mut self, tip: String) -> Self {
+        self.tip = Some(tip);
+        self
+    }
+
+    fn rule(mut self) -> Self {
+        self.rule_before = true;
+        self
+    }
+}
+
+/// `Hide all chrome.exe from both tables of this disk`: the real scope of the entry (D64).
+pub fn hide_label(lang: Lang, image: &str) -> String {
+    fill(t(lang, Text::RowHide), &[image])
+}
+
+/// The entries of the menu of `m`, in order.
+fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
+    let copy_row =
+        Entry::new(t(lang, Text::CopyRow), Choice::Copy(m.row_text.clone())).key("Ctrl+C");
+    let copy_table = Entry::new(t(lang, Text::CopyTable), Choice::Copy(m.table_text.clone()));
+    let hide = |image: &str| {
+        Entry::new(hide_label(lang, image), Choice::Hide(image.to_string()))
+            .tip(fill(t(lang, Text::RowHideHint), &[image]))
+    };
+    // the same words and tooltip as the alert cards: every process with this image name, on
+    // every disk (all the services of svchost.exe), until the session ends (D64)
+    let ignore = |image: &str| {
+        Entry::new(
+            crate::alerts::ignore_label(lang, image),
+            Choice::Ignore(image.to_string()),
+        )
+        .tip(crate::alerts::ignore_hint(lang, image))
+        .rule()
+    };
+    let mut v = Vec::new();
+    match &m.target {
+        MenuTarget::Process(p) => {
+            v.push(Entry::new(
+                t(lang, Text::RowFilterProcess),
+                Choice::FilterBy(p.image.clone()),
+            ));
+            v.push(hide(&p.image));
+            v.push(Entry::new(t(lang, Text::RowCopyName), Choice::Copy(p.image.clone())).rule());
+            v.push(Entry::new(
+                t(lang, Text::RowCopyPid),
+                Choice::Copy(p.pid.to_string()),
+            ));
+            v.push(copy_row);
+            v.push(copy_table);
+            v.push(ignore(&p.image));
+        }
+        MenuTarget::File { file, process } => {
+            v.push(Entry::new(
+                t(lang, Text::RowFilterFile),
+                Choice::FilterBy(file.path.clone()),
+            ));
+            v.push(Entry::new(
+                t(lang, Text::RowFilterProcess),
+                Choice::FilterBy(process.clone()),
+            ));
+            v.push(hide(process));
+            v.push(
+                Entry::new(
+                    t(lang, Text::RowCopyName),
+                    Choice::Copy(file_name(&file.path).to_string()),
+                )
+                .rule(),
+            );
+            v.push(Entry::new(
+                t(lang, Text::RowCopyPid),
+                Choice::Copy(file.pid.to_string()),
+            ));
+            v.push(Entry::new(
+                t(lang, Text::RowCopyPath),
+                Choice::Copy(file.path.clone()),
+            ));
+            v.push(copy_row);
+            v.push(copy_table);
+            v.push(ignore(process));
+            let local = explorer_select_arg(&file.path).is_some();
+            let mut open = Entry::new(
+                t(lang, Text::RowOpenFolder),
+                Choice::Reveal(file.path.clone()),
+            );
+            open.enabled = local;
+            if !local {
+                open.tip = Some(t(lang, Text::RowOpenNeedsDrive).to_string());
+            }
+            v.push(open);
+            v.push(Entry::new(t(lang, Text::RowGoTo), Choice::GoTo).key("Ctrl+G"));
+        }
+    }
+    v
+}
+
+/// Up (`1`) / Down (`-1` is Up) among the entries that can be chosen, wrapping at the ends.
+/// With the cursor nowhere, Down goes to the first and Up to the last. `None` when nothing is
+/// enabled.
+pub fn step_cursor(enabled: &[bool], cur: Option<usize>, delta: i32) -> Option<usize> {
+    let n = enabled.len();
+    if n == 0 || !enabled.iter().any(|e| *e) {
+        return None;
+    }
+    let mut i = match cur {
+        Some(c) if c < n => c,
+        _ if delta > 0 => n - 1,
+        _ => 0,
+    };
+    loop {
+        i = if delta > 0 {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        };
+        if enabled[i] {
+            return Some(i);
+        }
+    }
+}
+
+/// One quiet line under the filter box (D64): what the bar and the tint on a row mean and how
+/// to open the row menu from the keyboard; the tooltip has the whole key list.
+pub fn hint(ui: &mut Ui, lang: Lang) {
+    ui.add(egui::Label::new(secondary(ui, t(lang, Text::RowHint)).small()).truncate())
+        .on_hover_text(t(lang, Text::RowHintTip));
+}
+
+/// The right-click menu (one per disk's panel), drawn at the pointer where the click happened
+/// (or under the row, for Shift+F10). It acts on the row that was clicked, whatever the tables
+/// have been sorted into since. Up / Down move among the entries, Enter chooses, Esc closes.
 pub fn menu(
     ui: &Ui,
     lang: Lang,
@@ -201,17 +360,59 @@ pub fn menu(
     };
     let ctx = ui.ctx();
     let pass = ctx.cumulative_pass_nr();
-    let mut chosen: Option<Choice> = None;
+    let list = entries(lang, &m);
+    let enabled: Vec<bool> = list.iter().map(|e| e.enabled).collect();
+    let mut cursor = m.cursor;
+    let mut picked: Option<usize> = None;
+    if pass != m.opened_pass {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            cursor = step_cursor(&enabled, cursor, 1);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            cursor = step_cursor(&enabled, cursor, -1);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            picked = cursor.filter(|c| enabled.get(*c).copied().unwrap_or(false));
+        }
+    }
+    if cursor != m.cursor {
+        if let Some(open) = st.rows.menu.as_mut() {
+            open.cursor = cursor;
+        }
+    }
     let area = egui::Area::new(ui.id().with("row-menu"))
         .order(egui::Order::Foreground)
         .fixed_pos(m.pos)
         .constrain(true)
         .show(ctx, |ui| {
             egui::Frame::menu(ui.style()).show(ui, |ui| {
-                ui.set_min_width(220.0);
+                ui.set_min_width(240.0);
+                ui.set_max_width(420.0);
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                    menu_items(ui, lang, &m, &mut chosen)
-                });
+                    for (i, e) in list.iter().enumerate() {
+                        if e.rule_before {
+                            ui.separator();
+                        }
+                        let mut b = egui::Button::new(e.label.as_str())
+                            .frame(false)
+                            .selected(cursor == Some(i))
+                            .min_size(egui::vec2(0.0, 26.0));
+                        if let Some(k) = e.shortcut {
+                            b = b.shortcut_text(k);
+                        }
+                        let mut r = ui.add_enabled(e.enabled, b);
+                        if let Some(tip) = &e.tip {
+                            r = r.on_hover_text(tip).on_disabled_hover_text(tip);
+                        }
+                        if r.clicked() {
+                            picked = Some(i);
+                        }
+                    }
+                    ui.separator();
+                    ui.add(
+                        egui::Label::new(secondary(ui, t(lang, Text::RowMenuKeys)).small()).wrap(),
+                    );
+                })
             });
         });
     let rect = area.response.rect;
@@ -222,7 +423,7 @@ pub fn menu(
     if outside {
         st.rows.menu = None;
     }
-    let Some(choice) = chosen else {
+    let Some(choice) = picked.and_then(|i| list.get(i)).map(|e| e.choice.clone()) else {
         return;
     };
     st.rows.menu = None;
@@ -243,139 +444,6 @@ pub fn menu(
             if let MenuTarget::File { file, process } = &m.target {
                 go_to(st, tables, file.pid, Some(process), pass);
             }
-        }
-    }
-}
-
-fn menu_items(ui: &mut Ui, lang: Lang, m: &Menu, chosen: &mut Option<Choice>) {
-    let mut item = |ui: &mut Ui, text: Text, enabled: bool, tip: Option<&str>, c: Choice| {
-        let mut r = ui.add_enabled(enabled, egui::Button::new(t(lang, text)).frame(false));
-        if let Some(tip) = tip {
-            r = r.on_hover_text(tip).on_disabled_hover_text(tip);
-        }
-        if r.clicked() {
-            *chosen = Some(c);
-        }
-    };
-    match &m.target {
-        MenuTarget::Process(p) => {
-            item(
-                ui,
-                Text::RowFilterProcess,
-                true,
-                None,
-                Choice::FilterBy(p.image.clone()),
-            );
-            item(ui, Text::RowHide, true, None, Choice::Hide(p.image.clone()));
-            ui.separator();
-            item(
-                ui,
-                Text::RowCopyName,
-                true,
-                None,
-                Choice::Copy(p.image.clone()),
-            );
-            item(
-                ui,
-                Text::RowCopyPid,
-                true,
-                None,
-                Choice::Copy(p.pid.to_string()),
-            );
-            item(
-                ui,
-                Text::CopyRow,
-                true,
-                None,
-                Choice::Copy(m.row_text.clone()),
-            );
-            item(
-                ui,
-                Text::CopyTable,
-                true,
-                None,
-                Choice::Copy(m.table_text.clone()),
-            );
-            ui.separator();
-            let hint = fill(t(lang, Text::AlertIgnoreHint), &[&p.image]);
-            item(
-                ui,
-                Text::RowIgnore,
-                true,
-                Some(&hint),
-                Choice::Ignore(p.image.clone()),
-            );
-        }
-        MenuTarget::File { file, process } => {
-            item(
-                ui,
-                Text::RowFilterFile,
-                true,
-                None,
-                Choice::FilterBy(file.path.clone()),
-            );
-            item(
-                ui,
-                Text::RowFilterProcess,
-                true,
-                None,
-                Choice::FilterBy(process.clone()),
-            );
-            item(ui, Text::RowHide, true, None, Choice::Hide(process.clone()));
-            ui.separator();
-            item(
-                ui,
-                Text::RowCopyName,
-                true,
-                None,
-                Choice::Copy(file_name(&file.path).to_string()),
-            );
-            item(
-                ui,
-                Text::RowCopyPid,
-                true,
-                None,
-                Choice::Copy(file.pid.to_string()),
-            );
-            item(
-                ui,
-                Text::RowCopyPath,
-                true,
-                None,
-                Choice::Copy(file.path.clone()),
-            );
-            item(
-                ui,
-                Text::CopyRow,
-                true,
-                None,
-                Choice::Copy(m.row_text.clone()),
-            );
-            item(
-                ui,
-                Text::CopyTable,
-                true,
-                None,
-                Choice::Copy(m.table_text.clone()),
-            );
-            ui.separator();
-            let hint = fill(t(lang, Text::AlertIgnoreHint), &[process]);
-            item(
-                ui,
-                Text::RowIgnore,
-                true,
-                Some(&hint),
-                Choice::Ignore(process.clone()),
-            );
-            let local = explorer_select_arg(&file.path).is_some();
-            item(
-                ui,
-                Text::RowOpenFolder,
-                local,
-                (!local).then(|| t(lang, Text::RowOpenNeedsDrive)),
-                Choice::Reveal(file.path.clone()),
-            );
-            item(ui, Text::RowGoTo, true, None, Choice::GoTo);
         }
     }
 }
@@ -413,7 +481,7 @@ fn process_of(f: &FileId, tables: Option<&DiskTables>) -> Option<String> {
         })
 }
 
-/// Up / Down, Ctrl+C, Ctrl+G and Esc for the panel last used. They stay out of the way of the
+/// Up / Down, Ctrl+C, Ctrl+G, Shift+F10 and Esc for the panel last used. They stay out of the way of the
 /// filter box (a text field that has the focus keeps every key; the Esc that clears the filter
 /// does not also clear the selection), of an open menu (Esc closes it first) and of the
 /// Settings sheet (the caller skips this while it is open).
@@ -448,6 +516,14 @@ pub fn handle_keys(
             st.rows.sel = None;
         }
     }
+    // a request for the menu that no frame could honour (the row never came into view) lapses
+    if st
+        .rows
+        .open_menu
+        .is_some_and(|p| pass > p.saturating_add(6))
+    {
+        st.rows.open_menu = None;
+    }
     if st.rows.menu.is_some() {
         return;
     }
@@ -460,6 +536,17 @@ pub fn handle_keys(
     let Some(sel) = st.rows.sel.clone() else {
         return;
     };
+    // Shift+F10: the menu of the selected row (scrolled into view first if it is not)
+    if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F10)) {
+        let in_view = match &sel {
+            Selection::Process(p) => st.rows.vis_procs.contains(p),
+            Selection::File(f) => st.rows.vis_files.contains(f),
+        };
+        if !in_view {
+            st.rows.scroll_to = Some(sel.clone());
+        }
+        st.rows.open_menu = Some(pass);
+    }
     // the platform may deliver Ctrl+C as a Copy event or as the key
     let copy_asked = ctx.input(|i| {
         i.events.iter().any(|e| matches!(e, egui::Event::Copy))
@@ -488,5 +575,44 @@ pub fn handle_keys(
             let image = process_of(f, tb);
             go_to(st, tb, f.pid, image.as_deref(), pass);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cursor_steps_over_disabled_entries_and_wraps() {
+        let e = [true, false, true, true];
+        assert_eq!(
+            step_cursor(&e, None, 1),
+            Some(0),
+            "Down from nowhere: the first"
+        );
+        assert_eq!(
+            step_cursor(&e, None, -1),
+            Some(3),
+            "Up from nowhere: the last"
+        );
+        assert_eq!(
+            step_cursor(&e, Some(0), 1),
+            Some(2),
+            "skips the disabled entry"
+        );
+        assert_eq!(step_cursor(&e, Some(2), -1), Some(0));
+        assert_eq!(step_cursor(&e, Some(3), 1), Some(0), "wraps down");
+        assert_eq!(step_cursor(&e, Some(0), -1), Some(3), "wraps up");
+        assert_eq!(
+            step_cursor(&e, Some(99), 1),
+            Some(0),
+            "a stale cursor starts over"
+        );
+    }
+
+    #[test]
+    fn a_menu_with_nothing_to_choose_has_no_cursor() {
+        assert_eq!(step_cursor(&[], None, 1), None);
+        assert_eq!(step_cursor(&[false, false], Some(0), 1), None);
     }
 }

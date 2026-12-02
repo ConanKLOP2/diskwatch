@@ -209,6 +209,9 @@ pub struct Menu {
     /// The row and the whole table as text, for "Copy row" / "Copy table".
     pub row_text: String,
     pub table_text: String,
+    /// The entry the keyboard is on (Up / Down move it, Enter chooses it); `None` until a key
+    /// is pressed after a mouse click opened the menu.
+    pub cursor: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -242,6 +245,9 @@ pub struct RowState {
     /// The filter text that "Show this process on Disk N" set from an alert (D61): the panel
     /// says so and offers "Clear filter" for as long as the filter still is this text.
     pub show_filter: Option<String>,
+    /// Shift+F10 asked for the menu of the selected row (D64), in this pass: the table opens it
+    /// at that row on the next frame that draws it (the request lapses after a few passes).
+    pub open_menu: Option<u64>,
 }
 
 impl RowState {

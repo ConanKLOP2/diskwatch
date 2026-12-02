@@ -2566,22 +2566,23 @@ fn every_process_and_file_row_has_its_own_id() {
     );
 }
 
-fn menu_entries(h: &H, lang: Lang) -> Vec<&'static str> {
+/// The entries on screen, in menu order. `image` is the process the menu is about: its Hide and
+/// Ignore entries name it.
+fn menu_entries(h: &H, lang: Lang, image: &str) -> Vec<String> {
     [
-        Text::RowFilterProcess,
-        Text::RowFilterFile,
-        Text::RowHide,
-        Text::RowCopyName,
-        Text::RowCopyPid,
-        Text::RowCopyPath,
-        Text::CopyRow,
-        Text::CopyTable,
-        Text::RowIgnore,
-        Text::RowOpenFolder,
-        Text::RowGoTo,
+        t(lang, Text::RowFilterProcess).to_string(),
+        t(lang, Text::RowFilterFile).to_string(),
+        crate::row_ui::hide_label(lang, image),
+        t(lang, Text::RowCopyName).to_string(),
+        t(lang, Text::RowCopyPid).to_string(),
+        t(lang, Text::RowCopyPath).to_string(),
+        t(lang, Text::CopyRow).to_string(),
+        t(lang, Text::CopyTable).to_string(),
+        crate::alerts::ignore_label(lang, image),
+        t(lang, Text::RowOpenFolder).to_string(),
+        t(lang, Text::RowGoTo).to_string(),
     ]
     .into_iter()
-    .map(|k| t(lang, k))
     .filter(|label| count_label(h, label) > 0)
     .collect()
 }
@@ -2597,19 +2598,16 @@ fn the_process_menu_has_the_process_entries_only() {
             Some(Selection::Process(chrome())),
             "{lang:?}: a right click selects the row"
         );
-        let want: Vec<&str> = [
-            Text::RowFilterProcess,
-            Text::RowHide,
-            Text::RowCopyName,
-            Text::RowCopyPid,
-            Text::CopyRow,
-            Text::CopyTable,
-            Text::RowIgnore,
-        ]
-        .into_iter()
-        .map(|k| t(lang, k))
-        .collect();
-        assert_eq!(menu_entries(&h, lang), want, "{lang:?}");
+        let want: Vec<String> = vec![
+            t(lang, Text::RowFilterProcess).to_string(),
+            crate::row_ui::hide_label(lang, "chrome.exe"),
+            t(lang, Text::RowCopyName).to_string(),
+            t(lang, Text::RowCopyPid).to_string(),
+            t(lang, Text::CopyRow).to_string(),
+            t(lang, Text::CopyTable).to_string(),
+            crate::alerts::ignore_label(lang, "chrome.exe"),
+        ];
+        assert_eq!(menu_entries(&h, lang, "chrome.exe"), want, "{lang:?}");
     }
 }
 
@@ -2620,23 +2618,20 @@ fn the_file_menu_adds_path_folder_and_go_to_process() {
         let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
         right_click(&mut h, at);
         assert_eq!(sel(&h, 0), Some(Selection::File(chrome_file())));
-        let want: Vec<&str> = [
-            Text::RowFilterProcess,
-            Text::RowFilterFile,
-            Text::RowHide,
-            Text::RowCopyName,
-            Text::RowCopyPid,
-            Text::RowCopyPath,
-            Text::CopyRow,
-            Text::CopyTable,
-            Text::RowIgnore,
-            Text::RowOpenFolder,
-            Text::RowGoTo,
-        ]
-        .into_iter()
-        .map(|k| t(lang, k))
-        .collect();
-        assert_eq!(menu_entries(&h, lang), want, "{lang:?}");
+        let want: Vec<String> = vec![
+            t(lang, Text::RowFilterProcess).to_string(),
+            t(lang, Text::RowFilterFile).to_string(),
+            crate::row_ui::hide_label(lang, "chrome.exe"),
+            t(lang, Text::RowCopyName).to_string(),
+            t(lang, Text::RowCopyPid).to_string(),
+            t(lang, Text::RowCopyPath).to_string(),
+            t(lang, Text::CopyRow).to_string(),
+            t(lang, Text::CopyTable).to_string(),
+            crate::alerts::ignore_label(lang, "chrome.exe"),
+            t(lang, Text::RowOpenFolder).to_string(),
+            t(lang, Text::RowGoTo).to_string(),
+        ];
+        assert_eq!(menu_entries(&h, lang, "chrome.exe"), want, "{lang:?}");
     }
 }
 
@@ -2697,7 +2692,7 @@ fn hide_removes_the_process_from_the_tables_only_and_the_chip_brings_it_back() {
     let alerts_before = h.state().snap.alerts.len();
     let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
     right_click(&mut h, at);
-    click_exact(&mut h, "Hide this process from the table");
+    click_exact(&mut h, "Hide all chrome.exe from both tables of this disk");
     assert_eq!(rows_of(&h, 0).hidden, vec!["chrome.exe".to_string()]);
     assert!(label_rects(&h, "chrome.exe").is_empty(), "no process row");
     assert!(
@@ -2770,7 +2765,7 @@ fn ignore_alerts_reuses_the_ignore_action_and_its_undo_strip() {
     let mut h = disk0(Lang::En);
     let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
     right_click(&mut h, at);
-    click_exact(&mut h, "Ignore alerts for this process");
+    click_exact(&mut h, "Ignore all chrome.exe (every disk)");
     let undo = h.state().undo.clone().expect("the undo strip");
     assert!(matches!(&undo.kind, UndoKind::Ignored { process, .. } if process == "chrome.exe"));
     assert!(h
@@ -3112,6 +3107,260 @@ fn the_row_menu_fits_the_narrow_window_in_every_language() {
                 "{lang:?} {k:?}: the menu stays on screen: {rect:?}"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// D64: the row menu names its scope, shows its keys and works from the keyboard; the selected
+// row has a bar of its own
+// ---------------------------------------------------------------------------------------------
+
+/// Every text the last frame painted (a tooltip, a shortcut, a footer: things the accessibility
+/// tree does not carry).
+fn painted_texts(h: &H) -> Vec<String> {
+    fn walk(s: &egui::Shape, v: &mut Vec<String>) {
+        match s {
+            egui::Shape::Text(t) => v.push(t.galley.text().to_string()),
+            egui::Shape::Vec(inner) => inner.iter().for_each(|x| walk(x, v)),
+            _ => {}
+        }
+    }
+    let mut v = Vec::new();
+    h.output()
+        .shapes
+        .iter()
+        .for_each(|c| walk(&c.shape, &mut v));
+    v
+}
+
+fn shift() -> egui::Modifiers {
+    egui::Modifiers::SHIFT
+}
+
+#[test]
+fn the_menu_names_the_real_scope_of_hide_and_ignore_in_every_language() {
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+        right_click(&mut h, at);
+        let hide = crate::row_ui::hide_label(lang, "chrome.exe");
+        let ignore = crate::alerts::ignore_label(lang, "chrome.exe");
+        assert!(hide.contains("chrome.exe"), "{lang:?}: {hide}");
+        assert_eq!(count_label(&h, &hide), 1, "{lang:?}");
+        assert_eq!(count_label(&h, &ignore), 1, "{lang:?}");
+        // the old, vaguer words are gone
+        assert!(!hide.contains("{}") && !ignore.contains("{}"));
+    }
+    // the service host says that it silences every service in it, like the alert cards
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        let at = proc_label(&h, "svchost.exe").left_center() + egui::vec2(8.0, 0.0);
+        right_click(&mut h, at);
+        let host = crate::alerts::ignore_label(lang, "svchost.exe");
+        assert_eq!(count_label(&h, &host), 1, "{lang:?}: {host}");
+        assert_ne!(
+            host,
+            crate::states::fill(t(lang, Text::AlertIgnore), &["svchost.exe"])
+        );
+    }
+    // the English words, in full
+    let mut h = disk0(Lang::En);
+    let at = proc_label(&h, "chrome.exe").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    assert_eq!(
+        count_label(&h, "Hide all chrome.exe from both tables of this disk"),
+        1
+    );
+    assert_eq!(count_label(&h, "Ignore all chrome.exe (every disk)"), 1);
+}
+
+#[test]
+fn the_menu_shows_its_shortcuts_and_the_keys_that_drive_it() {
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+        right_click(&mut h, at);
+        let drawn = painted_texts(&h);
+        for want in ["Ctrl+C", "Ctrl+G", t(lang, Text::RowMenuKeys)] {
+            assert!(
+                drawn.iter().any(|x| x == want),
+                "{lang:?}: {want:?} is not on the menu: {drawn:?}"
+            );
+        }
+        assert!(
+            t(lang, Text::RowMenuKeys).contains("Esc"),
+            "{lang:?} names Esc"
+        );
+    }
+}
+
+#[test]
+fn a_hint_under_the_filter_says_what_the_bar_and_the_tint_mean_and_how_to_open_the_menu() {
+    for lang in Lang::ALL {
+        let h = disk0(lang);
+        assert!(
+            count_label(&h, t(lang, Text::RowHint)) >= 1,
+            "{lang:?}: the hint line is there"
+        );
+        assert!(t(lang, Text::RowHint).contains("Shift+F10"), "{lang:?}");
+        assert!(t(lang, Text::RowHintTip).contains("Ctrl+C"), "{lang:?}");
+        assert!(t(lang, Text::RowHintTip).contains("Esc"), "{lang:?}");
+    }
+}
+
+#[test]
+fn shift_f10_opens_the_menu_of_the_selected_row_and_the_arrows_enter_and_esc_drive_it() {
+    let mut h = disk0(Lang::En);
+    // nothing selected: nothing to open
+    press_with(&mut h, egui::Key::F10, shift());
+    assert!(rows_of(&h, 0).menu.is_none(), "no selection, no menu");
+    click_proc(&mut h, "chrome.exe");
+    press_with(&mut h, egui::Key::F10, shift());
+    h.run_steps(2);
+    let m = rows_of(&h, 0)
+        .menu
+        .clone()
+        .expect("Shift+F10 opens the menu");
+    assert_eq!(m.target, MenuTarget::Process(chrome()));
+    assert_eq!(m.cursor, Some(0), "the keyboard starts on the first entry");
+    // the menu sits under the selected row
+    let row = proc_label(&h, "chrome.exe");
+    assert!(
+        (m.pos.y - row.bottom()).abs() < 20.0,
+        "{:?} is not under the row {row:?}",
+        m.pos
+    );
+    // Down / Up move the cursor and wrap
+    press_key(&mut h, egui::Key::ArrowDown);
+    assert_eq!(rows_of(&h, 0).menu.as_ref().and_then(|m| m.cursor), Some(1));
+    press_key(&mut h, egui::Key::ArrowUp);
+    press_key(&mut h, egui::Key::ArrowUp);
+    assert_eq!(
+        rows_of(&h, 0).menu.as_ref().and_then(|m| m.cursor),
+        Some(6),
+        "Up from the first entry wraps to the last (Ignore)"
+    );
+    // the selection did not move under the menu
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    // Esc closes the menu first and keeps the selection
+    press_key(&mut h, egui::Key::Escape);
+    assert!(rows_of(&h, 0).menu.is_none());
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    // Enter chooses the entry under the cursor: Down, Down is "Copy name"? No: entry 1 is Hide
+    press_with(&mut h, egui::Key::F10, shift());
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::ArrowDown);
+    press_key(&mut h, egui::Key::Enter);
+    h.run_steps(2);
+    assert!(rows_of(&h, 0).menu.is_none(), "Enter closed the menu");
+    assert_eq!(
+        rows_of(&h, 0).hidden,
+        vec!["chrome.exe".to_string()],
+        "and did what the entry says"
+    );
+}
+
+#[test]
+fn shift_f10_on_a_file_row_offers_the_file_entries_and_enter_on_copy_path_copies_it() {
+    let mut h = disk0(Lang::En);
+    click_file(&mut h, "data_3");
+    press_with(&mut h, egui::Key::F10, shift());
+    h.run_steps(2);
+    let m = rows_of(&h, 0).menu.clone().expect("the menu of a file row");
+    assert_eq!(
+        m.target,
+        MenuTarget::File {
+            file: chrome_file(),
+            process: "chrome.exe".into()
+        }
+    );
+    // entries: filter file, filter process, hide, copy name, copy PID, copy path ...
+    for _ in 0..5 {
+        press_key(&mut h, egui::Key::ArrowDown);
+    }
+    assert_eq!(rows_of(&h, 0).menu.as_ref().and_then(|m| m.cursor), Some(5));
+    h.input_mut().events.push(egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: Some(egui::Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let copied = copied_during(&mut h, 3);
+    assert_eq!(copied, vec![CHROME_FILE.to_string()]);
+}
+
+#[test]
+fn shift_f10_while_typing_in_the_filter_box_is_left_to_the_box() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    let filter = rects_of_filter(&h);
+    left_click(&mut h, filter.center());
+    h.run_steps(2);
+    press_with(&mut h, egui::Key::F10, shift());
+    assert!(
+        rows_of(&h, 0).menu.is_none(),
+        "a focused text field keeps every key"
+    );
+}
+
+/// The filter box of the disk panel (the one text field on the page).
+fn rects_of_filter(h: &H) -> egui::Rect {
+    h.query_all_by_role(egui::accesskit::Role::TextInput)
+        .filter_map(|n| rect_of(&n))
+        .next()
+        .expect("the filter box")
+}
+
+/// True when the render has a pixel of `color` in the 6 px wide strip left of `label`.
+fn bar_before(h: &mut H, label: egui::Rect, color: egui::Color32) -> bool {
+    let img = h.render().expect("render");
+    let y = label.center().y as u32;
+    ((label.left() as u32).saturating_sub(40)..=label.left() as u32)
+        .any(|x| near(img.get_pixel(x, y).0, color))
+}
+
+#[test]
+fn the_selected_row_has_a_solid_bar_and_the_related_rows_only_the_soft_tint() {
+    for dark in [true, false] {
+        let mut h = disk0(Lang::En);
+        h.state_mut().appearance = if dark {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        };
+        h.run_steps(4);
+        let accent = crate::theme::Palette::of(dark).accent;
+        let chrome_row = proc_label(&h, "chrome.exe");
+        let file_row = file_label(&h, "data_3");
+        assert!(
+            !bar_before(&mut h, chrome_row, accent),
+            "dark={dark}: no bar before a click"
+        );
+        click_proc(&mut h, "chrome.exe");
+        let chrome_row = proc_label(&h, "chrome.exe");
+        let file_row2 = file_label(&h, "data_3");
+        assert_eq!(file_row, file_row2, "rows did not move");
+        assert!(
+            bar_before(&mut h, chrome_row, accent),
+            "dark={dark}: the selected process row has the accent bar"
+        );
+        assert!(
+            !bar_before(&mut h, file_row2, accent),
+            "dark={dark}: its file row (related) has the tint but no bar"
+        );
+        // the other way round
+        click_file(&mut h, "data_3");
+        let file_row3 = file_label(&h, "data_3");
+        assert!(
+            bar_before(&mut h, file_row3, accent),
+            "dark={dark}: the file row has the bar"
+        );
+        let chrome_row = proc_label(&h, "chrome.exe");
+        assert!(
+            !bar_before(&mut h, chrome_row, accent),
+            "dark={dark}: the process of a selected file is only tinted"
+        );
     }
 }
 
