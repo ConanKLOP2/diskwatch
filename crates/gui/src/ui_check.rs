@@ -1849,6 +1849,42 @@ fn remember_off_writes_nothing_and_on_writes_and_off_deletes() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// D64: the footnote of Remember settings says exactly what the file holds and that the alert
+/// log and the error log are other files with their own controls.
+#[test]
+fn the_remember_note_says_what_the_file_holds_and_names_the_separate_logs() {
+    for lang in Lang::ALL {
+        let note = t(lang, Text::NoteRemember);
+        assert!(note.contains("{}"), "{lang:?} shows the file path");
+        assert!(
+            note.contains("--no-error-log"),
+            "{lang:?} says how to turn the error log off"
+        );
+        assert!(
+            note.contains(t(lang, Text::LogAlerts)),
+            "{lang:?} names the alert log switch by its label"
+        );
+    }
+    let en = t(Lang::En, Text::NoteRemember);
+    for want in [
+        "layout preset",
+        "graph scale",
+        "section heights",
+        "threshold profile",
+        "never process names, file paths, alerts or filters",
+        "The alert log and the error log are separate files",
+    ] {
+        assert!(en.contains(want), "{want:?} in {en:?}");
+    }
+    assert!(!en.contains("It never saves"), "the old overclaim is gone");
+    // and the sheet really shows it
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    with_store(&mut h, &temp_dir("remember-note"));
+    open_settings(&mut h, Lang::En);
+    assert_eq!(count_contains(&h, "layout preset"), 1);
+    assert_eq!(count_contains(&h, "separate files"), 1);
+}
+
 #[test]
 fn without_a_settings_folder_the_remember_switch_is_disabled() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
@@ -3269,6 +3305,51 @@ fn a_long_list_is_compact_and_cards_open_one_by_one_or_all_at_once() {
     click_exact(&mut h, t(Lang::En, Text::AlCompact));
     assert_eq!(count_label(&h, copy), 0);
     assert_eq!(count_label(&h, t(Lang::En, Text::AlExpandAll)), 1);
+}
+
+/// D64: the whole header line of a card opens and closes it, not only the process name.
+#[test]
+fn a_click_anywhere_on_a_card_header_opens_and_closes_it() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    show_findings_expanded(&mut h, Lang::En);
+    let copy = t(Lang::En, Text::AlertCopy);
+    assert_eq!(count_label(&h, copy), 0, "the list starts compact");
+    let first = h
+        .state()
+        .snap
+        .alerts
+        .iter()
+        .min_by_key(|a| {
+            (
+                std::cmp::Reverse(a.severity),
+                a.first_seen_ms,
+                a.key.clone(),
+            )
+        })
+        .cloned()
+        .expect("an alert");
+    let name = label_rects(&h, &crate::alerts::who(&first))[0];
+    // the "for N min" label of the same header line, far from the name
+    let span = crate::alerts::duration_text(Lang::En, &first);
+    let other = label_rects(&h, &span)
+        .into_iter()
+        .find(|r| (r.center().y - name.center().y).abs() < 4.0)
+        .expect("the duration label on the same line");
+    assert!(other.left() > name.right(), "it is not the name");
+    left_click(&mut h, other.center());
+    assert_eq!(count_label(&h, copy), 1, "a click beside the name opens it");
+    let name = label_rects(&h, &crate::alerts::who(&first))[0];
+    let other = label_rects(&h, &span)
+        .into_iter()
+        .find(|r| (r.center().y - name.center().y).abs() < 4.0)
+        .expect("the duration label on the same line");
+    left_click(&mut h, other.center());
+    assert_eq!(
+        count_label(&h, copy),
+        0,
+        "and the same click closes it again"
+    );
 }
 
 #[test]
