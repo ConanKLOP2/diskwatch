@@ -45,6 +45,9 @@ pub struct DiskInfo {
     pub history: Vec<(f64, f64)>,
     /// The drive letters on this disk with their own rates (`crate::volumes`).
     pub volumes: Vec<crate::volumes::VolumeInfo>,
+    /// File-level against physical bytes over the averaging window (D67); `None` when ETW is not
+    /// running or there is nothing to compare yet. The panel hides its line then.
+    pub gap: Option<diskwatch_core::reconcile::DiskGap>,
 }
 
 /// Process and file rows of one disk (unfiltered; the UI filters and sorts).
@@ -360,6 +363,13 @@ struct PdhShared {
     error: Option<String>,
 }
 
+/// What the live source collects beyond the default (D67). Everything is off by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SourceOptions {
+    /// Also trace Kernel-Disk events so the physical bytes are measured, not sampled.
+    pub disk_io: bool,
+}
+
 enum Mode {
     Real(Box<Result<Live, EtwState>>),
     Demo(Mutex<Demo>),
@@ -380,7 +390,13 @@ pub struct Source {
 }
 
 impl Source {
+    #[cfg(test)]
     pub fn new(demo: bool) -> Self {
+        Self::with_options(demo, SourceOptions::default())
+    }
+
+    /// `new` with options; the default options give exactly the plain source.
+    pub fn with_options(demo: bool, options: SourceOptions) -> Self {
         // Tests never start the real collector or its PDH / space / size threads (D58): their
         // results depend on the machine and on real time.
         #[cfg(test)]
@@ -394,10 +410,15 @@ impl Source {
         let pdh = Arc::new(Mutex::new(PdhShared::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let mode = Mode::Real(Box::new(
-            match Live::start(Config {
-                history_secs: HISTORY_SECS as u64,
-                ..Config::default()
-            }) {
+            match Live::start_with(
+                Config {
+                    history_secs: HISTORY_SECS as u64,
+                    ..Config::default()
+                },
+                diskwatch::live::LiveOptions {
+                    disk_io: options.disk_io,
+                },
+            ) {
                 Ok(l) => Ok(l),
                 Err(EtwError::NotElevated) => Err(EtwState::NeedsAdmin),
                 Err(e) => {
@@ -527,7 +548,18 @@ impl Source {
                     return empty(EtwState::Demo);
                 };
                 d.step(now);
-                let disks = d.disks(now);
+                let mut disks = d.disks(now);
+                for disk in &mut disks {
+                    disk.gap = diskwatch_core::reconcile::disk_gap(
+                        &d.agg,
+                        disk.disk,
+                        now,
+                        window,
+                        HISTORY_SECS as u64,
+                        &disk.history,
+                        None,
+                    );
+                }
                 let tables = all_tables(&d.agg, &disks, now, window);
                 let (alerts, new_alerts) = self.alerts_for(&d.agg, now, tick);
                 Snapshot {
@@ -543,12 +575,16 @@ impl Source {
                 }
             }
             Mode::Real(live) => {
-                let disks = self.pdh_disks();
+                let mut disks = self.pdh_disks();
                 match live.as_ref() {
                     Ok(l) => {
                         let (tables, alerts, new_alerts) = l
                             .with(|agg, n| {
                                 let (a, na) = self.alerts_for(agg, n, tick);
+                                // `gap_in`, not `gap`: the aggregator is already locked here.
+                                for d in &mut disks {
+                                    d.gap = l.gap_in(agg, n, d.disk, window, &d.history);
+                                }
                                 (all_tables(agg, &disks, n, window), a, na)
                             })
                             .unwrap_or_default();
@@ -704,6 +740,7 @@ impl Source {
                     .get(&s.disk)
                     .map(|h| h.iter().copied().collect())
                     .unwrap_or_default(),
+                gap: None,
             })
             .collect()
     }
@@ -1160,6 +1197,7 @@ impl Demo {
                         500_000_000_000 + u64::from(*d) * 500_000_000_000,
                     )),
                     history: hist,
+                    gap: None,
                 }
             })
             .collect()
@@ -1605,6 +1643,37 @@ mod tests {
         assert_eq!(c.sustained_warn_bps, d.sustained_warn_bps);
         assert_eq!(c.repeat_read_bytes, d.repeat_read_bytes);
         assert_eq!(s.camsvc_label, Some(Some("camsvc".to_string())));
+    }
+
+    #[test]
+    fn demo_snapshot_carries_a_gap_per_disk_over_the_asked_window() {
+        use diskwatch_core::reconcile::PhysicalSource;
+        let (src, _) = rec_source(r"C:\nope");
+        let snap = src.snapshot_at(5, 10_000_000);
+        assert_eq!(snap.disks.len(), 3);
+        for d in &snap.disks {
+            let g = d
+                .gap
+                .unwrap_or_else(|| panic!("disk {} has no gap", d.disk));
+            assert_eq!(g.window_secs, 5);
+            // the demo has no separate physical measurement: its PDH-like history is the
+            // aggregator's own bytes, so the two sides agree exactly
+            assert_eq!(g.source, PhysicalSource::Pdh);
+            let t = g.total();
+            assert_eq!(t.file_bytes, t.physical_bytes);
+            assert_eq!(t.gap_bytes, 0);
+        }
+        // another window is used as asked
+        let snap = src.snapshot_at(2, 10_000_000);
+        assert!(snap
+            .disks
+            .iter()
+            .all(|d| d.gap.is_some_and(|g| g.window_secs == 2)));
+    }
+
+    #[test]
+    fn disk_io_is_off_in_the_default_options() {
+        assert!(!SourceOptions::default().disk_io);
     }
 
     #[test]

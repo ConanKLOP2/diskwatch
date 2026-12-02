@@ -49,6 +49,7 @@ fn disk_report(d: &DiskInfo, tables: Option<&DiskTables>) -> DiskReport {
     });
     files.truncate(TOP_ROWS);
     DiskReport {
+        reconcile: d.gap,
         volumes: d.volumes.iter().map(volume_report).collect(),
         disk: d.disk,
         label: d.label.clone(),
@@ -91,6 +92,7 @@ mod tests {
 
     fn disk(n: u32) -> DiskInfo {
         DiskInfo {
+            gap: None,
             volumes: Vec::new(),
             disk: n,
             label: format!("{}:", (b'C' + n as u8) as char),
@@ -102,6 +104,22 @@ mod tests {
             space: Some((100, 400)),
             history: vec![(1.0, 2.0), (3.0, 4.0)],
         }
+    }
+
+    #[test]
+    fn the_gap_goes_into_the_report_as_it_is() {
+        use diskwatch_core::reconcile::{DiskGap, Gap, PhysicalSource};
+        let gap = DiskGap {
+            window_secs: 5,
+            source: PhysicalSource::Pdh,
+            read: Gap::new(10, 4),
+            write: Gap::new(0, 1),
+            no_file_bytes: None,
+        };
+        let mut d = disk(0);
+        assert_eq!(disk_report(&d, None).reconcile, None);
+        d.gap = Some(gap);
+        assert_eq!(disk_report(&d, None).reconcile, Some(gap));
     }
 
     fn proc_row(pid: u32, bytes: u64) -> ProcessRow {

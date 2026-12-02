@@ -607,6 +607,7 @@ mod tests {
             window_secs: 5,
             etw_available: true,
             disks: vec![DiskReport {
+                reconcile: None,
                 volumes: Vec::new(),
                 disk: 0,
                 label: "C:".into(),

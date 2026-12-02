@@ -421,6 +421,7 @@ mod tests {
         );
         Snapshot {
             disks: vec![DiskInfo {
+                gap: None,
                 volumes: Vec::new(),
                 disk: 0,
                 label: "C:".into(),

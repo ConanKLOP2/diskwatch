@@ -326,6 +326,7 @@ fn without_collector(lang: Lang, size: (f32, f32), state: EtwState) -> H {
 /// Save the picture of the idle disk panel (no `App`: the panel is drawn on its own).
 fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
     let disk = DiskInfo {
+        gap: None,
         volumes: Vec::new(),
         disk: 3,
         label: "G:".into(),
@@ -1097,6 +1098,25 @@ fn without_administrator_rights_the_ui_says_so_and_offers_the_restart() {
 fn an_etw_failure_shows_the_error_text() {
     let h = without_collector(Lang::En, BIG, EtwState::Failed("boom-123".into()));
     assert!(count_contains(&h, "boom-123") >= 1);
+}
+
+#[test]
+fn the_reconcile_line_shows_when_there_is_data_in_every_language_and_hides_without() {
+    for lang in Lang::ALL {
+        let needle = t(lang, Text::ReconSystem);
+        let h = demo(lang, BIG, Preset::Tabs);
+        assert!(
+            count_contains(&h, needle) >= 1,
+            "{lang:?}: the demo disk panel has no reconcile line"
+        );
+        // the tooltip text is not painted until hovered
+        assert!(!painted_texts(&h)
+            .iter()
+            .any(|x| x == t(lang, Text::ReconTip)));
+    }
+    // no collector, no file-level bytes: nothing to reconcile, so no line at all
+    let h = without_collector(Lang::En, BIG, EtwState::NeedsAdmin);
+    assert_eq!(count_contains(&h, t(Lang::En, Text::ReconSystem)), 0);
 }
 
 #[test]

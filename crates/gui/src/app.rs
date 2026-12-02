@@ -475,6 +475,7 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub fn new(
         demo: bool,
         preset: Preset,
@@ -482,8 +483,27 @@ impl App {
         lang: Lang,
         profile: ProfileChoice,
     ) -> Self {
+        Self::new_with_options(
+            demo,
+            preset,
+            detached,
+            lang,
+            profile,
+            crate::source::SourceOptions::default(),
+        )
+    }
+
+    /// `new` with source options (`--disk-io`, D67).
+    pub fn new_with_options(
+        demo: bool,
+        preset: Preset,
+        detached: Vec<u32>,
+        lang: Lang,
+        profile: ProfileChoice,
+        options: crate::source::SourceOptions,
+    ) -> Self {
         Self::with_source(
-            Arc::new(Source::new(demo)),
+            Arc::new(Source::with_options(demo, options)),
             demo,
             preset,
             detached,
@@ -2446,6 +2466,7 @@ fn disk_panel(
             }
         });
         status_line(ui, lang, disk);
+        reconcile_line(ui, lang, disk);
         // The visible height: the sections may add up to more than this (the body then scrolls).
         let viewport = resize::sane_viewport(ui.available_height());
         egui::ScrollArea::vertical()
@@ -2720,6 +2741,17 @@ fn status_line(ui: &mut Ui, lang: Lang, disk: &DiskInfo) {
                 }
             });
     });
+}
+
+/// One compact line under the summary: file-level against physical bytes (D67). Hidden while
+/// there is nothing to compare (no ETW, nothing measured yet). The full explanation is the tooltip.
+fn reconcile_line(ui: &mut Ui, lang: Lang, disk: &DiskInfo) {
+    let Some(gap) = &disk.gap else {
+        return;
+    };
+    let text = crate::i18n::reconcile_summary(lang, gap);
+    ui.add(egui::Label::new(secondary(ui, text)).truncate())
+        .on_hover_text(t(lang, Text::ReconTip));
 }
 
 fn header_cell<C: Copy + PartialEq>(
@@ -3325,6 +3357,7 @@ mod tests {
     fn snap_with_queue(queue: f64) -> Snapshot {
         let mut snap = placeholder_snapshot();
         snap.disks.push(DiskInfo {
+            gap: None,
             volumes: Vec::new(),
             disk: 0,
             label: "C:".into(),
@@ -3389,6 +3422,7 @@ mod tests {
         }
         let disks: Vec<DiskInfo> = (0..3)
             .map(|n| DiskInfo {
+                gap: None,
                 volumes: Vec::new(),
                 disk: n,
                 label: "C:".into(),
@@ -3677,6 +3711,7 @@ mod tests {
 
     fn sample_disk() -> DiskInfo {
         DiskInfo {
+            gap: None,
             volumes: Vec::new(),
             disk: 0,
             label: "C:".into(),
@@ -3710,6 +3745,49 @@ mod tests {
             });
         });
         out.expect("frame ran")
+    }
+
+    fn sample_gap() -> diskwatch_core::reconcile::DiskGap {
+        use diskwatch_core::reconcile::{DiskGap, Gap, PhysicalSource};
+        DiskGap {
+            window_secs: 5,
+            source: PhysicalSource::Pdh,
+            read: Gap::new(5_000_000, 1_000_000),
+            write: Gap::new(100, 2_000),
+            no_file_bytes: None,
+        }
+    }
+
+    #[test]
+    fn reconcile_line_is_hidden_without_data_and_is_one_row_with_it() {
+        let measure = |disk: &DiskInfo, lang: Lang, width: f32| {
+            in_panel(width, |ui| {
+                let (top, before) = (ui.cursor().top(), ui.available_width());
+                reconcile_line(ui, lang, disk);
+                (ui.cursor().top() - top, ui.available_width() - before)
+            })
+        };
+        let mut d = sample_disk();
+        assert_eq!(
+            measure(&d, Lang::En, 800.0),
+            (0.0, 0.0),
+            "nothing to say: nothing drawn"
+        );
+        d.gap = Some(sample_gap());
+        let (h, grew) = measure(&d, Lang::En, 800.0);
+        assert!(h > 0.0, "the line takes room once there is data");
+        assert!(grew <= 0.5, "the panel grew by {grew}");
+        // a narrow panel and the longest language still use one row and do not widen the panel
+        for lang in Lang::ALL {
+            for width in [800.0, 400.0, 200.0] {
+                let (h2, grew) = measure(&d, lang, width);
+                assert!(
+                    (h2 - h).abs() < 1.0,
+                    "{lang:?} at {width}: {h2} high instead of {h}"
+                );
+                assert!(grew <= 0.5, "{lang:?} at {width}: the panel grew by {grew}");
+            }
+        }
     }
 
     #[test]

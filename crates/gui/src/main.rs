@@ -31,7 +31,7 @@ mod theme;
 mod volumes;
 
 const USAGE: &str = "usage: diskwatch-gui [--demo] [--tabs|--monitor] [--open-window N] \
-[--lang en|vi|zh|ja] [--profile auto|standard|nvme] [--no-error-log]";
+[--lang en|vi|zh|ja] [--profile auto|standard|nvme] [--disk-io] [--no-error-log]";
 
 /// The value of `--profile`: `None` when the flag is absent, `Err` when it is missing its value
 /// or the value is not `auto`, `standard` or `nvme`.
@@ -90,6 +90,11 @@ fn main() -> eframe::Result {
         profile: profile_flag.is_some(),
         preset: preset_flag.is_some(),
     };
+    // `--disk-io` (off by default): also trace Kernel-Disk events, so the disk bytes of the
+    // reconcile line are measured instead of sampled (Administrator only, D67).
+    let source_options = source::SourceOptions {
+        disk_io: args.iter().any(|a| a == "--disk-io"),
+    };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(format!(
@@ -107,8 +112,15 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             app::install_fonts(&cc.egui_ctx);
             Ok(Box::new(
-                app::App::new(demo, preset, open.clone(), lang, profile)
-                    .with_settings(settings::Store::default_dir(), given),
+                app::App::new_with_options(
+                    demo,
+                    preset,
+                    open.clone(),
+                    lang,
+                    profile,
+                    source_options,
+                )
+                .with_settings(settings::Store::default_dir(), given),
             ))
         }),
     )

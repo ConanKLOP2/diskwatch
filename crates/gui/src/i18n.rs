@@ -366,11 +366,19 @@ pub enum Text {
     StateEtwAdvMissing,
     StateEtwAdvUnknown,
     StateCopyError,
+    ReconFiles,
+    ReconDisk,
+    ReconGap,
+    ReconSystem,
+    ReconSrcDiskIo,
+    ReconSrcPdh,
+    ReconNoFile,
+    ReconTip,
 }
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 316] = [
+    pub const ALL: [Text; 324] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -687,6 +695,14 @@ impl Text {
         Text::StateEtwAdvMissing,
         Text::StateEtwAdvUnknown,
         Text::StateCopyError,
+        Text::ReconFiles,
+        Text::ReconDisk,
+        Text::ReconGap,
+        Text::ReconSystem,
+        Text::ReconSrcDiskIo,
+        Text::ReconSrcPdh,
+        Text::ReconNoFile,
+        Text::ReconTip,
     ];
 }
 
@@ -713,6 +729,43 @@ pub fn etw_stats(
         Lang::Zh => format!("ETW 丢失：{lost}   丢弃：{dropped}   无名称：{unnamed}   未映射：{unmapped}"),
         Lang::Ja => format!("ETW 損失：{lost}   破棄：{dropped}   名前なし：{unnamed}   未割り当て：{unmapped}"),
     }
+}
+
+/// The reconcile line of a disk panel (D67): file-level bytes against physical bytes over the
+/// window, the gap, the not attributable bucket and where the disk number came from. Numbers only.
+pub fn reconcile_summary(lang: Lang, g: &diskwatch_core::reconcile::DiskGap) -> String {
+    use diskwatch_core::fmt::{human_bytes, signed_bytes};
+    use diskwatch_core::reconcile::PhysicalSource;
+    let total = g.total();
+    let source = match g.source {
+        PhysicalSource::DiskIo => Text::ReconSrcDiskIo,
+        PhysicalSource::Pdh => Text::ReconSrcPdh,
+    };
+    let percent = total
+        .gap_percent
+        .map(|p| format!(" ({p:+.0}%)"))
+        .unwrap_or_default();
+    let mut s = format!(
+        "{}: {}   {}: {}   {}: {}{percent}   {}: {}   [{}, {} s]",
+        t(lang, Text::ReconFiles),
+        human_bytes(total.file_bytes as f64),
+        t(lang, Text::ReconDisk),
+        human_bytes(total.physical_bytes as f64),
+        t(lang, Text::ReconGap),
+        signed_bytes(total.gap_bytes),
+        t(lang, Text::ReconSystem),
+        human_bytes(total.unattributed_bytes as f64),
+        t(lang, source),
+        g.window_secs,
+    );
+    if let Some(n) = g.no_file_bytes {
+        s.push_str(&format!(
+            "   {}: {}",
+            t(lang, Text::ReconNoFile),
+            human_bytes(n as f64)
+        ));
+    }
+    s
 }
 
 pub fn t(lang: Lang, key: Text) -> &'static str {
@@ -1045,6 +1098,14 @@ fn en(k: Text) -> &'static str {
         StateEtwAdvMissing => "Cause: Windows could not find a file or the event provider it needs. Running as Administrator does not fix this. Check that Windows is up to date and its system files are intact, then restart diskwatch.",
         StateEtwAdvUnknown => "The cause is unknown: the error above is exactly what Windows returned. You can select and copy it.",
         StateCopyError => "Copy error text",
+        ReconFiles => "Files",
+        ReconDisk => "Disk",
+        ReconGap => "Gap",
+        ReconSystem => "System / not attributable",
+        ReconSrcDiskIo => "measured (Kernel-Disk)",
+        ReconSrcPdh => "sampled (PDH)",
+        ReconNoFile => "disk transfers without a file",
+        ReconTip => "Files: bytes the file system was asked to move (ETW), including reads answered from the OS cache. Disk: bytes the physical disk moved, measured from Kernel-Disk events or sampled from performance counters (the source is in brackets). Gap = disk - files: negative means the cache answered or the numbers do not line up; positive means the disk did more than any file event explains (metadata, paging, other callers) and is shown as System / not attributable.",
     }
 }
 
@@ -1367,6 +1428,14 @@ fn vi(k: Text) -> &'static str {
         StateEtwAdvMissing => "Nguyên nhân: Windows không tìm thấy một tệp hoặc nhà cung cấp sự kiện cần thiết. Chạy với quyền Administrator không sửa được lỗi này. Hãy kiểm tra Windows đã cập nhật và các tệp hệ thống còn nguyên vẹn, rồi chạy lại diskwatch.",
         StateEtwAdvUnknown => "Chưa rõ nguyên nhân: lỗi ở trên là đúng nguyên văn Windows trả về. Bạn có thể chọn và sao chép nó.",
         StateCopyError => "Sao chép nội dung lỗi",
+        ReconFiles => "Tệp",
+        ReconDisk => "Đĩa",
+        ReconGap => "Chênh lệch",
+        ReconSystem => "Hệ thống / không gán được cho tệp",
+        ReconSrcDiskIo => "đo trực tiếp (Kernel-Disk)",
+        ReconSrcPdh => "lấy mẫu (PDH)",
+        ReconNoFile => "lượt truyền đĩa không gắn với tệp",
+        ReconTip => "Tệp: số byte hệ thống tệp được yêu cầu di chuyển (ETW), gồm cả phần đọc được bộ nhớ đệm của hệ điều hành trả lời. Đĩa: số byte đĩa vật lý thực sự di chuyển, đo từ sự kiện Kernel-Disk hoặc lấy mẫu từ bộ đếm hiệu năng (nguồn ghi trong ngoặc). Chênh lệch = đĩa - tệp: số âm nghĩa là bộ nhớ đệm đã trả lời hoặc hai số liệu không khớp thời điểm; số dương nghĩa là đĩa làm nhiều hơn mọi sự kiện tệp giải thích được (siêu dữ liệu, phân trang, bên gọi khác) và được hiện là Hệ thống / không gán được cho tệp.",
     }
 }
 
@@ -1689,6 +1758,14 @@ fn zh(k: Text) -> &'static str {
         StateEtwAdvMissing => "原因：Windows 找不到所需的文件或事件提供程序。以管理员身份运行无法解决此问题。请确认 Windows 已更新、系统文件完好，然后重新启动 diskwatch。",
         StateEtwAdvUnknown => "原因未知：上方的错误就是 Windows 返回的原文。你可以选中并复制它。",
         StateCopyError => "复制错误文本",
+        ReconFiles => "文件",
+        ReconDisk => "磁盘",
+        ReconGap => "差额",
+        ReconSystem => "系统 / 无法归属",
+        ReconSrcDiskIo => "实测 (Kernel-Disk)",
+        ReconSrcPdh => "采样 (PDH)",
+        ReconNoFile => "未关联文件的磁盘传输",
+        ReconTip => "文件：文件系统被要求传输的字节数 (ETW)，包括由操作系统缓存满足的读取。磁盘：物理磁盘实际传输的字节数，来自 Kernel-Disk 事件的实测值或性能计数器的采样值（来源在括号中）。差额 = 磁盘 - 文件：负数表示缓存已响应或两组数据的时间不对齐；正数表示磁盘的工作量超出任何文件事件所能解释的范围（元数据、分页、其他调用方），显示为 系统 / 无法归属。",
     }
 }
 
@@ -2013,6 +2090,14 @@ fn ja(k: Text) -> &'static str {
         StateEtwAdvMissing => "原因：Windows が必要なファイルまたはイベント プロバイダーを見つけられません。管理者として実行しても解決しません。Windows が最新であることとシステム ファイルが損傷していないことを確認し、diskwatch を再起動してください。",
         StateEtwAdvUnknown => "原因は不明です。上のエラーは Windows が返した内容そのままで、選択してコピーできます。",
         StateCopyError => "エラーをコピー",
+        ReconFiles => "ファイル",
+        ReconDisk => "ディスク",
+        ReconGap => "差分",
+        ReconSystem => "システム / 帰属不可",
+        ReconSrcDiskIo => "実測 (Kernel-Disk)",
+        ReconSrcPdh => "サンプリング (PDH)",
+        ReconNoFile => "ファイルに紐づかないディスク転送",
+        ReconTip => "ファイル：ファイル システムが転送を求められたバイト数 (ETW)。OS キャッシュが応答した読み取りを含みます。ディスク：物理ディスクが実際に転送したバイト数で、Kernel-Disk イベントの実測値またはパフォーマンス カウンターのサンプル値です（括弧内が取得元）。差分 = ディスク - ファイル：負の値はキャッシュが応答したか、2 つの数値の時間が揃っていないことを示します。正の値はファイル イベントでは説明できない分（メタデータ、ページング、他の呼び出し元）で、システム / 帰属不可 として表示されます。",
     }
 }
 
@@ -2100,5 +2185,62 @@ mod tests {
             etw_stats(Lang::Ja, Some(1), 2, 3, 4),
             "ETW 損失：1   破棄：2   名前なし：3   未割り当て：4"
         );
+    }
+
+    fn a_gap(
+        source: diskwatch_core::reconcile::PhysicalSource,
+    ) -> diskwatch_core::reconcile::DiskGap {
+        use diskwatch_core::reconcile::{DiskGap, Gap};
+        DiskGap {
+            window_secs: 30,
+            source,
+            read: Gap::new(1_048_576, 262_144),
+            write: Gap::new(0, 1024),
+            no_file_bytes: None,
+        }
+    }
+
+    #[test]
+    fn reconcile_summary_is_translated_and_carries_the_numbers() {
+        use diskwatch_core::reconcile::PhysicalSource;
+        let g = a_gap(PhysicalSource::Pdh);
+        assert_eq!(
+            reconcile_summary(Lang::En, &g),
+            "Files: 1.0 MB   Disk: 257.0 KB   Gap: -767.0 KB (-75%)   System / not attributable: 1.0 KB   [sampled (PDH), 30 s]"
+        );
+        let vi = reconcile_summary(Lang::Vi, &g);
+        assert!(
+            vi.starts_with("Tệp: 1.0 MB   Đĩa: 257.0 KB   Chênh lệch: -767.0 KB"),
+            "{vi}"
+        );
+        let zh = reconcile_summary(Lang::Zh, &g);
+        assert!(
+            zh.starts_with("文件: 1.0 MB   磁盘: 257.0 KB   差额: -767.0 KB"),
+            "{zh}"
+        );
+        let ja = reconcile_summary(Lang::Ja, &g);
+        assert!(
+            ja.starts_with("ファイル: 1.0 MB   ディスク: 257.0 KB   差分: -767.0 KB"),
+            "{ja}"
+        );
+        assert!(ja.ends_with("[サンプリング (PDH), 30 s]"), "{ja}");
+    }
+
+    #[test]
+    fn reconcile_summary_names_the_source_and_the_unfiled_transfers() {
+        use diskwatch_core::reconcile::PhysicalSource;
+        let mut g = a_gap(PhysicalSource::DiskIo);
+        g.no_file_bytes = Some(2048);
+        let s = reconcile_summary(Lang::En, &g);
+        assert!(s.contains("[measured (Kernel-Disk), 30 s]"), "{s}");
+        assert!(
+            s.ends_with("   disk transfers without a file: 2.0 KB"),
+            "{s}"
+        );
+        // no file-level bytes: no percentage in the line
+        g.read = diskwatch_core::reconcile::Gap::new(0, 4096);
+        g.write = diskwatch_core::reconcile::Gap::new(0, 0);
+        let s = reconcile_summary(Lang::En, &g);
+        assert!(s.contains("Gap: +4.0 KB   System"), "{s}");
     }
 }
