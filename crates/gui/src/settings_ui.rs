@@ -19,7 +19,14 @@ use eframe::egui::{
 };
 
 /// Height of a row, and the side padding inside a card.
-pub const ROW_H: f32 = 40.0;
+pub const ROW_H: f32 = 44.0;
+/// Every control can be hit within this height, whatever is drawn inside it (D64).
+pub const HIT_H: f32 = 44.0;
+/// The drawn height of a segmented control and of a small button, inside their hit area.
+const SEG_H: f32 = 32.0;
+const BTN_H: f32 = 32.0;
+/// The drawn height of the Done button.
+const DONE_H: f32 = 36.0;
 const PAD: f32 = 16.0;
 const CARD_RADIUS: f32 = 12.0;
 /// The sheet is this wide on a wide window; on a narrow one it fills the window.
@@ -59,6 +66,70 @@ fn dim(c: Color32, enabled: bool) -> Color32 {
         c
     } else {
         c.gamma_multiply(0.45)
+    }
+}
+
+/// A click target that the Tab key does not stop at (the dimmed window and the sheet's own
+/// background: they only swallow clicks).
+fn click_only() -> Sense {
+    Sense::CLICK
+}
+
+/// A control of the sheet the Tab key can stop at: it is remembered, in drawing order, for
+/// `keep_focus_inside`, and brought into view of the scrolling sheet when the keyboard moves
+/// to it.
+fn track(r: &egui::Response) {
+    if !r.sense.is_focusable() {
+        return;
+    }
+    r.ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<Id>>(focus_list_id())
+            .push(r.id);
+    });
+    if r.gained_focus() {
+        r.scroll_to_me(None);
+    }
+}
+
+fn focus_list_id() -> Id {
+    Id::new("settings-focus-list")
+}
+
+/// Tab and Shift+Tab never leave the sheet (D64). egui's own order also stops at things that
+/// are not controls (the scroll bar) and, past the last control, at nothing: here the focus
+/// wraps from the last control to Done and back, over the controls drawn this frame only.
+fn keep_focus_inside(ctx: &egui::Context) {
+    let list: Vec<Id> = ctx
+        .data(|d| d.get_temp(focus_list_id()))
+        .unwrap_or_default();
+    let n = list.len();
+    if n == 0 {
+        return;
+    }
+    let prev_id = Id::new("settings-last-focus");
+    let shift_id = Id::new("settings-last-shift");
+    let prev: Option<Id> = ctx.data(|d| d.get_temp(prev_id));
+    let (tab, shift_now) = ctx.input(|i| (i.key_pressed(Key::Tab), i.modifiers.shift));
+    if tab {
+        ctx.data_mut(|d| d.insert_temp(shift_id, shift_now));
+    }
+    let shift: bool = ctx.data(|d| d.get_temp(shift_id)).unwrap_or(false);
+    let cur = ctx.memory(|m| m.focused());
+    let outside = cur.is_some_and(|c| !list.contains(&c));
+    let tabbed_out = tab && cur.is_none();
+    if outside || tabbed_out {
+        let at = prev.and_then(|p| list.iter().position(|x| *x == p));
+        let target = match (at, shift) {
+            (Some(i), false) => list[(i + 1) % n],
+            (Some(i), true) => list[(i + n - 1) % n],
+            (None, false) => list[0],
+            (None, true) => list[n - 1],
+        };
+        ctx.memory_mut(|m| m.request_focus(target));
+        ctx.data_mut(|d| d.insert_temp(prev_id, target));
+        ctx.request_repaint();
+    } else if let Some(c) = cur {
+        ctx.data_mut(|d| d.insert_temp(prev_id, c));
     }
 }
 
@@ -155,6 +226,12 @@ fn paint_switch(ui: &Ui, p: &Palette, rect: Rect, on: bool, id: Id, enabled: boo
     let track = dim(lerp_color(p.switch_off, p.accent_on, k), enabled);
     let r = rect.height() / 2.0;
     ui.painter().rect_filled(rect, r, track);
+    ui.painter().rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0_f32, dim(p.control_border, enabled)),
+        StrokeKind::Inside,
+    );
     let x = egui::lerp((rect.left() + r)..=(rect.right() - r), k);
     let c = pos2(x, rect.center().y);
     ui.painter()
@@ -174,6 +251,7 @@ pub fn toggle_row(ui: &mut Ui, p: &Palette, label: &str, on: &mut bool, enabled:
         *on = !*on;
         changed = true;
     }
+    track(&resp);
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, *on, label));
     let text_pos = pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(text_pos, galley, text_color);
@@ -194,6 +272,7 @@ pub fn check_row(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> bool 
     let galley = label_galley(ui, label, text_color, wrap);
     let h = ROW_H.max(galley.size().y + 16.0);
     let (rect, resp) = row_rect(ui, p, h, true);
+    track(&resp);
     resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, label));
     let text_pos = pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(text_pos, galley, text_color);
@@ -233,16 +312,17 @@ pub fn button_row(
         galley,
         text_color,
     );
-    let br = Rect::from_center_size(
-        pos2(rect.right() - PAD - btn_w / 2.0, rect.center().y),
-        vec2(btn_w, 30.0),
-    );
+    let center = pos2(rect.right() - PAD - btn_w / 2.0, rect.center().y);
+    // drawn BTN_H high, hit HIT_H high
+    let br = Rect::from_center_size(center, vec2(btn_w, BTN_H));
+    let hit = Rect::from_center_size(center, vec2(btn_w, HIT_H));
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let resp = ui.interact(br, ui.id().with(("button-row", id_salt)), sense);
+    let resp = ui.interact(hit, ui.id().with(("button-row", id_salt)), sense);
+    track(&resp);
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, button));
     let fill_color = if enabled && resp.hovered() {
         p.card_hover
@@ -250,6 +330,12 @@ pub fn button_row(
         p.seg_track
     };
     ui.painter().rect_filled(br, 8.0, fill_color);
+    ui.painter().rect_stroke(
+        br,
+        8.0,
+        Stroke::new(1.0_f32, dim(p.control_border, enabled)),
+        StrokeKind::Inside,
+    );
     ui.painter().galley(
         br.center() - btn_galley.size() / 2.0,
         btn_galley,
@@ -257,6 +343,66 @@ pub fn button_row(
     );
     focus_ring(ui, p, &resp, br, 8.0);
     enabled && resp.clicked()
+}
+
+/// A row that opens and closes `body` (small text under it, inside the card): the profile's
+/// detected disks and threshold numbers live behind one (D64). The state is kept in memory for
+/// the session only.
+fn details_row(ui: &mut Ui, p: &Palette, label: &str, body: &str) {
+    let text_color = ui.visuals().text_color();
+    let wrap = ui.available_width() - PAD * 2.0 - 28.0;
+    let galley = label_galley(ui, label, text_color, wrap);
+    let h = ROW_H.max(galley.size().y + 16.0);
+    let (rect, resp) = row_rect(ui, p, h, true);
+    let open_id = resp.id.with("open");
+    let mut open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(false);
+    if resp.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(open_id, open));
+    }
+    track(&resp);
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::CollapsingHeader, true, open, label));
+    ui.painter().galley(
+        pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0),
+        galley,
+        text_color,
+    );
+    // the chevron: points right when closed, down when open
+    let c = pos2(rect.right() - PAD - 7.0, rect.center().y);
+    let stroke = Stroke::new(2.0_f32, p.caption);
+    if open {
+        let (a, b, d) = (
+            c + vec2(-5.0, -2.5),
+            c + vec2(0.0, 2.5),
+            c + vec2(5.0, -2.5),
+        );
+        ui.painter().line_segment([a, b], stroke);
+        ui.painter().line_segment([b, d], stroke);
+    } else {
+        let (a, b, d) = (
+            c + vec2(-2.5, -5.0),
+            c + vec2(2.5, 0.0),
+            c + vec2(-2.5, 5.0),
+        );
+        ui.painter().line_segment([a, b], stroke);
+        ui.painter().line_segment([b, d], stroke);
+    }
+    focus_ring(ui, p, &resp, rect, 8.0);
+    if open {
+        ui.horizontal_top(|ui| {
+            ui.add_space(PAD);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(body)
+                        .font(small_font())
+                        .color(p.footnote),
+                )
+                .wrap(),
+            );
+            ui.add_space(PAD);
+        });
+        ui.add_space(10.0);
+    }
 }
 
 /// A row that only shows `label` and a grey `value` at the right.
@@ -297,9 +443,11 @@ pub fn segmented(
     height: f32,
 ) -> Option<usize> {
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    paint_segmented(ui, p, id_salt, labels, selected, rect)
+    paint_segmented(ui, p, id_salt, labels, selected, rect, height)
 }
 
+/// `rect` is what is drawn; each segment is hit within `hit_h` (at least `rect`'s height),
+/// centred on it.
 fn paint_segmented(
     ui: &mut Ui,
     p: &Palette,
@@ -307,10 +455,17 @@ fn paint_segmented(
     labels: &[String],
     selected: usize,
     rect: Rect,
+    hit_h: f32,
 ) -> Option<usize> {
     let n = labels.len().max(1);
     let radius = (rect.height() / 4.0).max(6.0);
     ui.painter().rect_filled(rect, radius, p.seg_track);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0_f32, p.control_border),
+        StrokeKind::Inside,
+    );
     let seg_w = rect.width() / n as f32;
     let seg = |i: usize| {
         Rect::from_min_size(
@@ -328,13 +483,15 @@ fn paint_segmented(
     ui.painter().rect_stroke(
         pill,
         radius - 1.0,
-        Stroke::new(1.0_f32, Color32::from_black_alpha(26)),
+        Stroke::new(1.0_f32, p.control_border),
         StrokeKind::Inside,
     );
     let mut pressed = None;
     for (i, label) in labels.iter().enumerate() {
         let sr = seg(i);
-        let resp = ui.interact(sr, ui.id().with(("seg", id_salt, i)), Sense::click());
+        let hit = Rect::from_center_size(sr.center(), vec2(sr.width(), hit_h.max(sr.height())));
+        let resp = ui.interact(hit, ui.id().with(("seg", id_salt, i)), Sense::click());
+        track(&resp);
         resp.widget_info(|| {
             WidgetInfo::selected(WidgetType::RadioButton, true, i == selected, label)
         });
@@ -394,7 +551,7 @@ pub fn segmented_row(
     let seg_w = (widest + 28.0) * labels.len() as f32;
     let inline = label_w + seg_w + PAD * 3.0 <= avail;
     if inline {
-        let (rect, _) = ui.allocate_exact_size(vec2(avail, ROW_H + 4.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(avail, ROW_H), Sense::hover());
         ui.painter().text(
             pos2(rect.left() + PAD, rect.center().y),
             Align2::LEFT_CENTER,
@@ -404,23 +561,24 @@ pub fn segmented_row(
         );
         let sr = Rect::from_center_size(
             pos2(rect.right() - PAD - seg_w / 2.0, rect.center().y),
-            vec2(seg_w, 32.0),
+            vec2(seg_w, SEG_H),
         );
-        paint_segmented(ui, p, id_salt, labels, selected, sr)
+        paint_segmented(ui, p, id_salt, labels, selected, sr, HIT_H)
     } else {
         let wrap = avail - PAD * 2.0;
         let galley = label_galley(ui, label, text_color, wrap);
-        let h = galley.size().y + 8.0 + 8.0 + 32.0 + 10.0;
+        let h = galley.size().y + 8.0 + 8.0 + HIT_H + 4.0;
         let (rect, _) = ui.allocate_exact_size(vec2(avail, h), Sense::hover());
         let gy = rect.top() + 8.0;
         let gh = galley.size().y;
         ui.painter()
             .galley(pos2(rect.left() + PAD, gy), galley, text_color);
+        let top = gy + gh + 8.0;
         let sr = Rect::from_min_size(
-            pos2(rect.left() + PAD, gy + gh + 8.0),
-            vec2(avail - PAD * 2.0, 32.0),
+            pos2(rect.left() + PAD, top + (HIT_H - SEG_H) / 2.0),
+            vec2(avail - PAD * 2.0, SEG_H),
         );
-        paint_segmented(ui, p, id_salt, labels, selected, sr)
+        paint_segmented(ui, p, id_salt, labels, selected, sr, HIT_H)
     }
 }
 
@@ -432,9 +590,14 @@ pub fn gear_button(
     tip: &str,
     dot: bool,
     open: bool,
+    take_focus: bool,
 ) -> bool {
     let size = vec2(30.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if take_focus {
+        // the sheet just closed: the keyboard goes back to where it came from (D64)
+        ui.memory_mut(|m| m.request_focus(resp.id));
+    }
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, open, label));
     if resp.hovered() || resp.has_focus() || open {
         ui.painter().rect_filled(rect, 6.0, p.card_hover);
@@ -567,13 +730,17 @@ fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
     footnote(
         ui,
         p,
-        &format!("{}\n\n{log_note}", t(lang, Text::AlertsSwitchHint)),
+        &format!("{} {log_note}", t(lang, Text::AlertsSwitchHint)),
     );
 
     caption(ui, p, t(lang, Text::ProfileLabel));
-    card(ui, p, |ui| profile_rows(ui, p, lang, m.profile));
-    let explanation = profile_ui::explanation(lang, m.profile.choice, &m.profile.detection());
-    footnote(ui, p, &explanation);
+    card(ui, p, |ui| {
+        profile_rows(ui, p, lang, m.profile);
+        separator(ui, p);
+        let full = profile_ui::explanation(lang, m.profile.choice, &m.profile.detection());
+        details_row(ui, p, t(lang, Text::ProfDetailsRow), &full);
+    });
+    footnote(ui, p, profile_ui::summary(lang));
 
     // Privacy & storage
     caption(ui, p, t(lang, Text::SecPrivacy));
@@ -653,8 +820,17 @@ fn appearance_name(lang: Lang, a: Appearance) -> &'static str {
     )
 }
 
+/// Where the column of cards starts inside a sheet `w` wide (the header lines up with it).
+pub fn column_inset(w: f32) -> f32 {
+    ((w - COLUMN_MAX) / 2.0).clamp(0.0, 100.0)
+}
+
 /// Draw the sheet for this frame. `open` is the wish; the slide-in/out animation follows it
 /// and nothing is drawn once it has finished sliding out.
+///
+/// The dimmed window and the sheet are ONE layer, and while the sheet is open that layer is
+/// the modal one (D64): the windows and rows behind it get no clicks, no hover and no keyboard
+/// focus, so Tab and Shift+Tab cycle among the sheet's own controls and Done only.
 pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
     let mut out = SheetOut::default();
     let k = ctx.animate_bool_with_time_and_easing(
@@ -678,34 +854,28 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
         out.close = true;
     }
 
-    // the dimmed window behind: a click on it closes the sheet
-    egui::Area::new(Id::new("settings-scrim"))
-        .order(Order::Middle)
-        .fixed_pos(screen.min)
-        .interactable(true)
-        .show(ctx, |ui| {
-            let resp = ui.allocate_response(screen.size(), Sense::click());
-            resp.widget_info(|| {
-                WidgetInfo::labeled(WidgetType::Button, open, t(lang, Text::SettingsClose))
-            });
-            ui.painter()
-                .rect_filled(resp.rect, 0.0, p.scrim.gamma_multiply(k));
-            if open && resp.clicked() {
-                out.close = true;
-            }
-        });
-
+    ctx.data_mut(|d| d.insert_temp(focus_list_id(), Vec::<Id>::new()));
     let x = screen.right() - w * k;
-    egui::Area::new(Id::new("settings-sheet"))
+    let area = egui::Area::new(Id::new("settings-sheet"))
         .order(Order::Foreground)
-        .fixed_pos(pos2(x, screen.top()))
+        .fixed_pos(screen.min)
         .movable(false)
         .interactable(true)
         .show(ctx, |ui| {
+            // the dimmed window behind: a click on it closes the sheet
+            let scrim = ui.allocate_response(screen.size(), click_only());
+            scrim.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Button, open, t(lang, Text::SettingsClose))
+            });
+            ui.painter()
+                .rect_filled(scrim.rect, 0.0, p.scrim.gamma_multiply(k));
+            if open && scrim.clicked() {
+                out.close = true;
+            }
             let full = Rect::from_min_size(pos2(x, screen.top()), vec2(w, screen.height()));
-            // claim the whole sheet, so the Area is as big as it looks and a click on its empty
-            // part is not a click on the dimmed window behind
-            ui.allocate_rect(full, Sense::click());
+            // claim the whole sheet, so a click on its empty part is not a click on the dimmed
+            // window behind
+            ui.allocate_rect(full, click_only());
             ui.painter().rect_filled(full, 0.0, p.sheet_bg);
             ui.painter().line_segment(
                 [full.left_top(), full.left_bottom()],
@@ -718,40 +888,51 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             let ui = &mut inner;
-            // header: the title and Done
-            let head_h = 52.0;
-            // the header lines up with the column of cards on a wide sheet
-            let side = ((w - COLUMN_MAX) / 2.0).clamp(0.0, 100.0);
+            // header: the title and Done, on the column of cards at every width
+            let head_h = 56.0;
+            let side = column_inset(w);
             let (head, _) = ui.allocate_exact_size(vec2(w, head_h), Sense::hover());
             ui.painter().text(
-                pos2(head.left() + side + PAD + 2.0, head.center().y),
+                pos2(head.left() + side + PAD, head.center().y),
                 Align2::LEFT_CENTER,
                 t(lang, Text::SettingsTitle),
                 FontId::proportional(21.0),
                 ui.visuals().strong_text_color(),
             );
             let done = t(lang, Text::SettingsDone);
-            let done_galley =
-                ui.painter()
-                    .layout_no_wrap(done.to_string(), FontId::proportional(15.5), p.accent);
-            let done_rect = Rect::from_center_size(
-                pos2(
-                    head.right() - side - PAD - (done_galley.size().x + 24.0) / 2.0,
-                    head.center().y,
-                ),
-                vec2(done_galley.size().x + 24.0, 34.0),
+            let done_galley = ui.painter().layout_no_wrap(
+                done.to_string(),
+                FontId::proportional(15.5),
+                Color32::WHITE,
             );
-            let done_resp = ui.interact(done_rect, Id::new("settings-done"), Sense::click());
+            let done_w = (done_galley.size().x + 32.0).max(72.0);
+            let done_center = pos2(head.right() - side - PAD - done_w / 2.0, head.center().y);
+            let done_rect = Rect::from_center_size(done_center, vec2(done_w, DONE_H));
+            // drawn DONE_H high, hit HIT_H high
+            let done_hit = Rect::from_center_size(done_center, vec2(done_w, HIT_H));
+            let done_resp = ui.interact(done_hit, Id::new("settings-done"), Sense::click());
+            track(&done_resp);
             done_resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, done));
-            if done_resp.hovered() {
-                ui.painter().rect_filled(done_rect, 8.0, p.card_hover);
-            }
+            let fill = if done_resp.hovered() {
+                lerp_color(p.primary_fill, Color32::WHITE, 0.12)
+            } else {
+                p.primary_fill
+            };
+            ui.painter().rect_filled(done_rect, 10.0, fill);
             ui.painter().galley(
                 done_rect.center() - done_galley.size() / 2.0,
                 done_galley,
-                p.accent,
+                Color32::WHITE,
             );
-            focus_ring(ui, &p, &done_resp, done_rect, 8.0);
+            // the focus ring stands off the fill, so it shows against it
+            if done_resp.has_focus() {
+                ui.painter().rect_stroke(
+                    done_rect.expand(3.0),
+                    12.0,
+                    Stroke::new(2.0_f32, p.accent),
+                    StrokeKind::Outside,
+                );
+            }
             if done_resp.clicked() {
                 out.close = true;
             }
@@ -773,6 +954,8 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
             );
             egui::ScrollArea::vertical()
                 .id_salt("settings-scroll")
+                // no invisible drag area: it would be a stop for Tab (D64)
+                .drag_to_scroll(false)
                 .auto_shrink([false, false])
                 .show(&mut body_ui, |ui| {
                     egui::Frame::new()
@@ -788,6 +971,10 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
                         });
                 });
         });
+    if open {
+        ctx.memory_mut(|mem| mem.set_modal_layer(area.response.layer_id));
+        keep_focus_inside(ctx);
+    }
     out
 }
 

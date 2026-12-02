@@ -1872,7 +1872,7 @@ fn the_remember_note_says_what_the_file_holds_and_names_the_separate_logs() {
         "section heights",
         "threshold profile",
         "never process names, file paths, alerts or filters",
-        "The alert log and the error log are separate files",
+        "the alert log and the error log are separate files",
     ] {
         assert!(en.contains(want), "{want:?} in {en:?}");
     }
@@ -2168,6 +2168,335 @@ fn the_sheet_fits_a_narrow_window_in_every_language() {
             assert!(
                 b.x0 >= 0.0 && b.x1 <= f64::from(SMALL.0),
                 "{lang:?} {text:?} sticks out: {b:?}"
+            );
+        }
+    }
+}
+
+/// The label of the widget that has the keyboard focus, if any.
+fn focused_label(h: &H) -> Option<String> {
+    // the accessibility tree has no "which one is focused" query: ask every role that can be
+    for role in [
+        egui::accesskit::Role::Button,
+        egui::accesskit::Role::CheckBox,
+        egui::accesskit::Role::RadioButton,
+        egui::accesskit::Role::DisclosureTriangle,
+        egui::accesskit::Role::TextInput,
+        egui::accesskit::Role::Label,
+    ] {
+        if let Some(n) = h.query_all_by_role(role).find(|n| n.is_focused()) {
+            return n.label();
+        }
+    }
+    None
+}
+
+/// Every label a control of the Settings sheet can have (the focus never leaves this set).
+fn sheet_control_labels(lang: Lang) -> Vec<String> {
+    let mut v: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_string()).collect();
+    for k in [
+        Text::AppearanceSystem,
+        Text::AppearanceLight,
+        Text::AppearanceDark,
+        Text::SameScale,
+        Text::ShowTips,
+        Text::AlertsSwitch,
+        Text::FlashTaskbar,
+        Text::LogAlerts,
+        Text::ProfDetailsRow,
+        Text::RememberLabel,
+        Text::OpenFolder,
+        Text::AboutCopy,
+        Text::Copied,
+        Text::SettingsDone,
+        Text::SettingsClose,
+    ] {
+        v.push(t(lang, k).to_string());
+    }
+    for c in ["Auto (Standard)", "Standard", "NVMe"] {
+        v.push(c.to_string());
+    }
+    v
+}
+
+/// D64: Tab and Shift+Tab cycle among the sheet's own controls and Done, and never reach the
+/// toolbar, the tabs or the rows behind the dimmed window.
+#[test]
+fn tab_and_shift_tab_stay_inside_the_sheet_and_wrap_around() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    // a settings folder, so that the Remember switch and Open folder are controls too
+    with_store(&mut h, &temp_dir("tab-trap"));
+    open_settings(&mut h, Lang::En);
+    let allowed = sheet_control_labels(Lang::En);
+    assert_eq!(
+        focused_label(&h).as_deref(),
+        Some("Done"),
+        "the sheet starts on Done"
+    );
+    let mut seen = Vec::new();
+    for i in 0..60 {
+        press_key(&mut h, egui::Key::Tab);
+        h.run_steps(2);
+        let f = focused_label(&h).unwrap_or_else(|| panic!("Tab {i}: nothing has the focus"));
+        assert!(
+            allowed.contains(&f),
+            "Tab {i} left the sheet: the focus is on {f:?}"
+        );
+        seen.push(f);
+    }
+    for must in ["Done", "Show alerts", "Remember settings", "English"] {
+        assert!(
+            seen.iter().any(|s| s == must),
+            "Tab never reached {must:?}: {seen:?}"
+        );
+    }
+    let first = seen[0].clone();
+    assert!(
+        seen.iter().filter(|s| **s == first).count() >= 2,
+        "Tab wraps around to the start: {seen:?}"
+    );
+    // Shift+Tab walks back one step
+    let before = focused_label(&h).expect("focus");
+    press_key(&mut h, egui::Key::Tab);
+    h.run_steps(2);
+    let forward = focused_label(&h).expect("focus");
+    press_with(&mut h, egui::Key::Tab, shift());
+    h.run_steps(2);
+    assert_eq!(focused_label(&h).as_deref(), Some(before.as_str()));
+    assert!(allowed.contains(&forward));
+    // and backwards past the first control wraps to the last one, still inside the sheet
+    for _ in 0..40 {
+        press_with(&mut h, egui::Key::Tab, shift());
+        h.run_steps(2);
+        let f = focused_label(&h).expect("focus");
+        assert!(allowed.contains(&f), "Shift+Tab left the sheet: {f:?}");
+    }
+}
+
+/// D64: closing the sheet gives the keyboard back to the gear button that opened it.
+#[test]
+fn closing_the_sheet_returns_the_focus_to_the_gear_button() {
+    for how in ["Esc", "Done", "scrim"] {
+        let mut h = demo(Lang::En, BIG, Preset::Tabs);
+        open_settings(&mut h, Lang::En);
+        match how {
+            "Esc" => press_key(&mut h, egui::Key::Escape),
+            "Done" => click_exact(&mut h, "Done"),
+            _ => left_click(&mut h, egui::pos2(60.0, 300.0)),
+        }
+        settle(&mut h);
+        assert!(!h.state().settings_open, "{how} closed the sheet");
+        assert_eq!(
+            focused_label(&h).as_deref(),
+            Some("Settings"),
+            "{how}: the focus is back on the gear"
+        );
+    }
+}
+
+/// D64: while the sheet is open the windows behind it get no clicks and no keys.
+#[test]
+fn the_background_gets_no_clicks_and_no_keys_while_the_sheet_is_open() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    let row = proc_label(&h, "svchost.exe").left_center() + egui::vec2(8.0, 0.0);
+    // a sortable table header that is not under the sheet (it covers the right 440 px)
+    let header = *label_rects(&h, "Read").first().expect("the Read header");
+    assert!(header.right() < BIG.0 - SHEET_W_FOR_TEST, "{header:?}");
+    let sort = h.state().panels[&0].proc_sort;
+    open_settings(&mut h, Lang::En);
+    // keys that act on the rows or the panels
+    press_with(&mut h, egui::Key::F10, shift());
+    press_with(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    press_with(&mut h, egui::Key::G, ctrl());
+    let copied = {
+        h.input_mut().events.push(egui::Event::Copy);
+        copied_during(&mut h, 3)
+    };
+    assert!(copied.is_empty(), "Ctrl+C did not copy a row: {copied:?}");
+    assert!(rows_of(&h, 0).menu.is_none(), "no menu from Shift+F10");
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    assert!(h.state().settings_open);
+    // a right click on a row behind the sheet opens no menu and selects nothing
+    right_click(&mut h, row);
+    assert!(
+        rows_of(&h, 0).menu.is_none(),
+        "no row menu behind the sheet"
+    );
+    assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
+    assert!(
+        h.state().settings_open,
+        "a right click on the scrim keeps it open"
+    );
+    // a click on a table header behind the dimmed window only closes the sheet
+    left_click(&mut h, header.center());
+    settle(&mut h);
+    assert!(
+        !h.state().settings_open,
+        "the dimmed window closes the sheet"
+    );
+    assert_eq!(
+        h.state().panels[&0].proc_sort,
+        sort,
+        "the click did not sort the table under it"
+    );
+    // and a click on a row only closes the sheet too
+    open_settings(&mut h, Lang::En);
+    left_click(&mut h, row);
+    settle(&mut h);
+    assert!(!h.state().settings_open);
+    assert_eq!(
+        sel(&h, 0),
+        Some(Selection::Process(chrome())),
+        "the click did not select the row under it"
+    );
+    // with the sheet closed the same click works again
+    left_click(&mut h, row);
+    assert!(matches!(sel(&h, 0), Some(Selection::Process(p)) if p.image == "svchost.exe"));
+}
+
+/// D64: every control of the sheet can be hit within 44 px, whatever is drawn inside it.
+#[test]
+fn every_control_of_the_sheet_has_a_hit_area_of_44_px() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, BIG, Preset::Tabs);
+        open_settings(&mut h, lang);
+        let labels = [
+            t(lang, Text::SettingsDone).to_string(),
+            t(lang, Text::AlertsSwitch).to_string(),
+            t(lang, Text::SameScale).to_string(),
+            t(lang, Text::RememberLabel).to_string(),
+            t(lang, Text::OpenFolder).to_string(),
+            t(lang, Text::AboutCopy).to_string(),
+            t(lang, Text::ProfDetailsRow).to_string(),
+            crate::profile_ui::choice_name(
+                lang,
+                ProfileChoice::Fixed(diskwatch_core::profile::Profile::Standard),
+            )
+            .to_string(),
+        ]
+        .into_iter()
+        .chain(Lang::ALL.iter().map(|l| l.name().to_string()))
+        .chain(
+            [
+                Text::AppearanceSystem,
+                Text::AppearanceLight,
+                Text::AppearanceDark,
+            ]
+            .map(|k| t(lang, k).to_string()),
+        );
+        for label in labels {
+            let rects = label_rects(&h, &label);
+            assert!(!rects.is_empty(), "{lang:?}: {label:?} is not on the sheet");
+            for r in rects {
+                assert!(
+                    r.height() >= 43.5,
+                    "{lang:?}: {label:?} is only {} px high",
+                    r.height()
+                );
+            }
+        }
+    }
+}
+
+/// D64: the title and Done line up with the column of cards, at both sizes and in every
+/// language (the Chinese and Japanese ones at 760 px included).
+#[test]
+fn the_sheet_header_lines_up_with_the_column_of_cards() {
+    for lang in Lang::ALL {
+        for size in [BIG, SMALL] {
+            let mut h = demo(lang, size, Preset::Tabs);
+            open_settings(&mut h, lang);
+            let card = label_rects(&h, t(lang, Text::AlertsSwitch))[0];
+            let done = label_rects(&h, t(lang, Text::SettingsDone))[0];
+            assert!(
+                (done.right() - card.right()).abs() <= 1.0,
+                "{lang:?} {size:?}: Done ends at {} but the cards at {}",
+                done.right(),
+                card.right()
+            );
+            // the title is painted text: find it by its string and read where it starts
+            let title = painted_title_x(&h, t(lang, Text::SettingsTitle));
+            assert!(
+                (title - card.left()).abs() <= 1.0,
+                "{lang:?} {size:?}: the title starts at {title} but the cards at {}",
+                card.left()
+            );
+        }
+    }
+}
+
+/// Where the sheet's big title starts (the left edge of the painted text).
+fn painted_title_x(h: &H, title: &str) -> f32 {
+    fn walk(s: &egui::Shape, title: &str, best: &mut Option<f32>) {
+        match s {
+            egui::Shape::Text(t)
+                if t.galley.text() == title
+                    && t.galley.job.sections[0].format.font_id.size > 20.0 =>
+            {
+                *best = Some(t.pos.x);
+            }
+            egui::Shape::Vec(inner) => inner.iter().for_each(|x| walk(x, title, best)),
+            _ => {}
+        }
+    }
+    let mut best = None;
+    h.output()
+        .shapes
+        .iter()
+        .for_each(|c| walk(&c.shape, title, &mut best));
+    best.unwrap_or_else(|| panic!("the title {title:?} is not painted"))
+}
+
+/// D64: the profile numbers sit behind a Details row, closed until it is pressed.
+#[test]
+fn the_profile_numbers_are_behind_a_details_row() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, BIG, Preset::Tabs);
+        open_settings(&mut h, lang);
+        let numbers = crate::profile_ui::numbers_text(lang, diskwatch_core::profile::Profile::Nvme);
+        assert_eq!(
+            count_contains(&h, &numbers),
+            0,
+            "{lang:?}: the numbers are not in the footnote"
+        );
+        click_exact(&mut h, t(lang, Text::ProfDetailsRow));
+        assert_eq!(
+            count_contains(&h, &numbers),
+            1,
+            "{lang:?}: Details opens them"
+        );
+        click_exact(&mut h, t(lang, Text::ProfDetailsRow));
+        assert_eq!(count_contains(&h, &numbers), 0, "{lang:?}: and closes them");
+    }
+}
+
+/// D64: every footnote of the sheet is one or two sentences.
+#[test]
+fn the_footnotes_of_the_sheet_are_one_or_two_sentences() {
+    fn sentences(text: &str) -> usize {
+        text.split(['.', '。'])
+            .filter(|s| s.trim().chars().any(char::is_alphanumeric))
+            .count()
+    }
+    for lang in Lang::ALL {
+        for (name, text) in [
+            ("display", t(lang, Text::NoteDisplay).to_string()),
+            (
+                "alerts",
+                format!(
+                    "{} {}",
+                    t(lang, Text::AlertsSwitchHint),
+                    t(lang, Text::NoteLogPath)
+                ),
+            ),
+            ("profile", t(lang, Text::ProfEffectShort).to_string()),
+            ("remember", t(lang, Text::NoteRemember).to_string()),
+        ] {
+            let n = sentences(&text);
+            assert!(
+                (1..=2).contains(&n),
+                "{lang:?} {name}: {n} sentences: {text}"
             );
         }
     }
@@ -3198,9 +3527,10 @@ fn the_menu_shows_its_shortcuts_and_the_keys_that_drive_it() {
 fn a_hint_under_the_filter_says_what_the_bar_and_the_tint_mean_and_how_to_open_the_menu() {
     for lang in Lang::ALL {
         let h = disk0(lang);
-        assert!(
-            count_label(&h, t(lang, Text::RowHint)) >= 1,
-            "{lang:?}: the hint line is there"
+        assert_eq!(
+            count_label(&h, t(lang, Text::RowHint)),
+            1,
+            "{lang:?}: one hint line under the filter, not one per pane"
         );
         assert!(t(lang, Text::RowHint).contains("Shift+F10"), "{lang:?}");
         assert!(t(lang, Text::RowHintTip).contains("Ctrl+C"), "{lang:?}");

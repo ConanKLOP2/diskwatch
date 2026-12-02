@@ -384,6 +384,8 @@ pub struct App {
     profile: ProfileState,
     /// The Settings sheet is open (or sliding in).
     settings_open: bool,
+    /// The sheet just closed: the gear button takes the keyboard focus back on its next draw.
+    focus_gear: bool,
     /// Light / dark choice, and the one last handed to egui.
     appearance: Appearance,
     applied_appearance: Option<Appearance>,
@@ -538,6 +540,7 @@ impl App {
             same_scale: false,
             profile: ProfileState::new(profile, demo),
             settings_open: false,
+            focus_gear: false,
             appearance: Appearance::System,
             applied_appearance: None,
             remember: Remember::new(None),
@@ -1062,8 +1065,6 @@ impl TabViewer for Viewer<'_> {
                 row_ui::applied_filter(ui, lang, st);
                 row_ui::notice(ui, lang, st);
                 row_ui::hint(ui, lang);
-                row_ui::hint(ui, lang);
-                row_ui::hint(ui, lang);
                 state_notice(ui, lang, &state, self.restart);
                 let empty = table_empty_text(lang, &state, &st.filter, window);
                 let Some(tb) = tables else {
@@ -1090,8 +1091,6 @@ impl TabViewer for Viewer<'_> {
                 row_ui::chips(ui, lang, st);
                 row_ui::applied_filter(ui, lang, st);
                 row_ui::notice(ui, lang, st);
-                row_ui::hint(ui, lang);
-                row_ui::hint(ui, lang);
                 row_ui::hint(ui, lang);
                 state_notice(ui, lang, &state, self.restart);
                 let empty = table_empty_text(lang, &state, &st.filter, window);
@@ -1503,6 +1502,7 @@ impl eframe::App for App {
             self.hint_dismissed = !tips;
             if out.close {
                 self.settings_open = false;
+                self.focus_gear = true;
             }
             match out.remember {
                 Some(true) => {
@@ -1750,6 +1750,7 @@ impl App {
                     &tip,
                     !self.alerts_on,
                     self.settings_open,
+                    std::mem::take(&mut self.focus_gear),
                 ) {
                     self.settings_open = !self.settings_open;
                 }
@@ -2447,8 +2448,6 @@ fn disk_body(
         row_ui::chips(ui, lang, st);
         row_ui::applied_filter(ui, lang, st);
         row_ui::notice(ui, lang, st);
-        row_ui::hint(ui, lang);
-        row_ui::hint(ui, lang);
         row_ui::hint(ui, lang);
 
         // The sections are always shown (empty when there is no data), so it is clear that
