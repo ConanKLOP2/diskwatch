@@ -164,13 +164,17 @@ impl Aggregator {
             let key = canonical_arc(vol);
             if let Some(v) = self.vols.get_mut(&key) {
                 put(&mut v.ring, ev, sec, cap, history, latest);
-            } else if sec.saturating_add(history) > latest {
+            } else {
                 let mut v = VolRing {
                     disk: ev.disk,
                     ring: VecDeque::new(),
                 };
                 put(&mut v.ring, ev, sec, cap, history, latest);
-                self.vols.insert(key, v);
+                // The disk took the event, so it is inside the history and the ring is not
+                // empty; the check keeps a volume with nothing in it from ever being listed.
+                if !v.ring.is_empty() {
+                    self.vols.insert(key, v);
+                }
             }
         }
     }

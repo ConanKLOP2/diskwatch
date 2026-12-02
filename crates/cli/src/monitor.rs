@@ -351,6 +351,24 @@ fn watch_loop(
     }
 }
 
+/// Keep one `LogicalDisk` result: a non-empty sample replaces the last one, an empty one (the
+/// first collection of a rate counter) leaves it alone, an error clears it. Returns false when
+/// the sampler has to be re-created.
+fn store_volume_samples<E>(st: &mut State, result: Result<Vec<VolumeSample>, E>) -> bool {
+    match result {
+        Ok(rows) => {
+            if !rows.is_empty() {
+                st.vol_latest = rows;
+            }
+            true
+        }
+        Err(_) => {
+            st.vol_latest.clear();
+            false
+        }
+    }
+}
+
 fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<DiskReadHistory>>) {
     let Ok(mut sampler) = Sampler::new() else {
         return;
@@ -359,19 +377,13 @@ fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<Di
     let mut vol_sampler = VolumeSampler::new().ok();
     while !stop.load(Ordering::Relaxed) {
         if let Some(v) = vol_sampler.as_mut() {
-            match v.sample() {
-                Ok(rows) if !rows.is_empty() => {
-                    if let Ok(mut st) = state.lock() {
-                        st.vol_latest = rows;
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    vol_sampler = None;
-                    if let Ok(mut st) = state.lock() {
-                        st.vol_latest.clear();
-                    }
-                }
+            let result = v.sample();
+            let keep = state
+                .lock()
+                .map(|mut st| store_volume_samples(&mut st, result))
+                .unwrap_or(true);
+            if !keep {
+                vol_sampler = None;
             }
         } else {
             vol_sampler = VolumeSampler::new().ok();
@@ -527,5 +539,28 @@ mod tests {
             let _ = c.get(&format!(r"Z:\no\such\{i}.bin"));
         }
         assert!(c.sizes.borrow().len() <= SIZE_CACHE_MAX);
+    }
+
+    #[test]
+    fn volume_samples_replace_keep_or_clear_the_last_result() {
+        let mut st = State::default();
+        let sample = |l: &str| VolumeSample::new(l.to_string());
+        // the first collection of a rate counter is empty: nothing to keep yet, still healthy
+        assert!(store_volume_samples::<()>(&mut st, Ok(vec![])));
+        assert!(st.vol_latest.is_empty());
+        assert!(store_volume_samples::<()>(&mut st, Ok(vec![sample("C:")])));
+        assert_eq!(st.vol_latest.len(), 1);
+        // an empty result later does not wipe the last good one
+        assert!(store_volume_samples::<()>(&mut st, Ok(vec![])));
+        assert_eq!(st.vol_latest.len(), 1);
+        // a new non-empty result replaces it
+        assert!(store_volume_samples::<()>(
+            &mut st,
+            Ok(vec![sample("D:"), sample("E:")])
+        ));
+        assert_eq!(st.vol_latest.len(), 2);
+        // an error clears it and asks for a new sampler
+        assert!(!store_volume_samples(&mut st, Err("boom")));
+        assert!(st.vol_latest.is_empty());
     }
 }

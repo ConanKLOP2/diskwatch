@@ -2696,3 +2696,73 @@ fn a_huge_report_sheds_volume_tables_before_the_disk_tables() {
         "{vol_rows} {disk_rows}"
     );
 }
+
+#[test]
+fn volume_caps_are_exact_boundaries() {
+    use crate::proto::clamp_caps;
+    let mk = |volumes: usize, rows: usize| {
+        let mut v = vrep("C:");
+        v.top_files = vec![frow(r"C:\a", 1, "a.exe", 1); rows];
+        v.top_processes = vec![prow(1, "a.exe", 1); rows];
+        let mut d = disk(0);
+        d.volumes = vec![v; volumes];
+        Report {
+            disks: vec![d],
+            ..Report::default()
+        }
+    };
+    // exactly at the caps: nothing is cut, nothing is flagged
+    let mut at = mk(MAX_VOLUMES, MAX_ROWS);
+    assert!(!clamp_caps(&mut at));
+    assert_eq!(at.disks[0].volumes.len(), MAX_VOLUMES);
+    assert_eq!(at.disks[0].volumes[0].top_files.len(), MAX_ROWS);
+    // one over each cap is cut and flagged, separately
+    let mut volumes = mk(MAX_VOLUMES + 1, 1);
+    assert!(clamp_caps(&mut volumes));
+    assert_eq!(volumes.disks[0].volumes.len(), MAX_VOLUMES);
+    let mut files = mk(1, MAX_ROWS + 1);
+    files.disks[0].volumes[0].top_processes.truncate(MAX_ROWS);
+    assert!(clamp_caps(&mut files));
+    assert_eq!(files.disks[0].volumes[0].top_files.len(), MAX_ROWS);
+    let mut procs = mk(1, MAX_ROWS + 1);
+    procs.disks[0].volumes[0].top_files.truncate(MAX_ROWS);
+    assert!(clamp_caps(&mut procs));
+    assert_eq!(procs.disks[0].volumes[0].top_processes.len(), MAX_ROWS);
+}
+
+#[test]
+fn shrink_halves_volume_files_then_volume_processes_before_the_disk_tables() {
+    use crate::proto::shrink;
+    let mut v = vrep("C:");
+    v.top_files = vec![frow(r"C:\a", 1, "a.exe", 1); 5];
+    v.top_processes = vec![prow(1, "a.exe", 1); 7];
+    let mut d = disk(0);
+    d.top_files = vec![frow(r"C:\a", 1, "a.exe", 1); 9];
+    d.top_processes = vec![prow(1, "a.exe", 1); 9];
+    d.volumes = vec![v];
+    let mut r = Report {
+        disks: vec![d],
+        ..Report::default()
+    };
+    let vol = |r: &Report| {
+        let v = &r.disks[0].volumes[0];
+        (v.top_files.len(), v.top_processes.len())
+    };
+    assert!(shrink(&mut r));
+    assert_eq!(vol(&r), (2, 7)); // 5 / 2, processes untouched yet
+    assert_eq!(r.disks[0].top_files.len(), 9);
+    assert!(shrink(&mut r));
+    assert_eq!(vol(&r), (1, 7));
+    assert!(shrink(&mut r));
+    assert_eq!(vol(&r), (0, 7));
+    assert!(shrink(&mut r));
+    assert_eq!(vol(&r), (0, 3)); // 7 / 2
+    assert_eq!(r.disks[0].top_processes.len(), 9);
+    assert!(shrink(&mut r));
+    assert!(shrink(&mut r));
+    assert_eq!(vol(&r), (0, 0));
+    // only now do the disk's own tables go
+    assert_eq!(r.disks[0].top_files.len(), 9);
+    assert!(shrink(&mut r));
+    assert_eq!(r.disks[0].top_files.len(), 4);
+}

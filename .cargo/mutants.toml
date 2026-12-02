@@ -3,12 +3,14 @@ exclude_re = [
   # Terminal event loop: needs a real terminal (Windows glue).
   'tui\.rs.*\brun\b',
   # `sec < n` vs `sec <= n` in Aggregator::record: the equal case lands in the same bucket either way.
-  'aggregate\.rs:115',
+  'aggregate\.rs:\d+:\d+: replace < with <= in put',
   # `v > 0.0` vs `v >= 0.0` in human_bytes: zero formats as "0 B" either way.
   'render\.rs:9:39',
   # `||` vs `&&` between the drive-letter checks in volume_space: GetDiskFreeSpaceExW itself
   # rejects "1:\" so the result is None either way.
   'space\.rs:10:51',
+  # Dropping the PDH query handle closes it; nothing observable is left behind to assert on.
+  'logical\.rs:\d+:\d+: replace <impl Drop for VolumeSampler>::drop with \(\)',
   # `x < requested` vs `x <= requested` in actual_bytes: x == requested gives the same size.
   'decode\.rs:243:26',
 
