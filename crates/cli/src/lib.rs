@@ -3,6 +3,7 @@
 pub mod duration;
 pub mod export;
 pub mod localtime;
+pub mod reconcile;
 pub mod render;
 pub mod volume;
 pub mod watch_config;

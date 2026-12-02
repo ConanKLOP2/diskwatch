@@ -77,11 +77,29 @@ struct VolumeOpt {
     volume: Option<String>,
 }
 
+#[derive(clap::Args)]
+struct ReconcileOpt {
+    /// Add a line per disk that sets what the file system was asked to move (ETW) against what
+    /// the physical disk moved (needs an elevated terminal; D67)
+    #[arg(long)]
+    reconcile: bool,
+    /// With --reconcile: also trace Kernel-Disk (DiskIo) events, so the disk bytes are measured
+    /// instead of sampled from performance counters (Administrator only; off by default)
+    #[arg(long, requires = "reconcile")]
+    disk_io: bool,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Per-disk totals, with the drive letters on each disk and their own rates, from
     /// performance counters (no administrator rights needed)
-    Disks,
+    Disks {
+        #[command(flatten)]
+        reconcile: ReconcileOpt,
+        /// With --reconcile: seconds to collect and compare (default 5)
+        #[arg(long, default_value_t = 5, requires = "reconcile")]
+        window: u64,
+    },
     /// Live top processes or files per disk (needs an elevated terminal)
     Top {
         /// Only this disk number (default: every disk, one block each)
@@ -89,6 +107,8 @@ enum Cmd {
         disk: Option<u32>,
         #[command(flatten)]
         volume: VolumeOpt,
+        #[command(flatten)]
+        reconcile: ReconcileOpt,
         #[arg(long, value_enum, default_value = "file")]
         by: By,
         #[arg(long, value_enum, default_value = "bytes")]
@@ -117,6 +137,10 @@ enum Cmd {
         /// Replace process names by process-1, process-2...
         #[arg(long)]
         hide_process_names: bool,
+        /// Also trace Kernel-Disk (DiskIo) events when this process collects locally, so
+        /// `reconcile` numbers are measured instead of sampled (Administrator only; off by default)
+        #[arg(long)]
+        disk_io: bool,
         /// Do not look for a running diskwatch app; collect locally only
         #[arg(long)]
         no_bridge: bool,
@@ -251,7 +275,7 @@ fn run(_: Cmd) -> i32 {
 #[cfg(windows)]
 fn run(cmd: Cmd) -> i32 {
     match cmd {
-        Cmd::Disks => disks(),
+        Cmd::Disks { reconcile, window } => disks(reconcile, window.clamp(1, 300)),
         Cmd::Tui => tui(),
         Cmd::Version => 0,
         Cmd::Watch {
@@ -291,12 +315,20 @@ fn run(cmd: Cmd) -> i32 {
         Cmd::Mcp {
             allow_full_paths,
             hide_process_names,
+            disk_io,
             no_bridge,
             profile,
-        } => mcp(allow_full_paths, hide_process_names, no_bridge, profile),
+        } => mcp(
+            allow_full_paths,
+            hide_process_names,
+            no_bridge,
+            disk_io,
+            profile,
+        ),
         Cmd::Top {
             disk,
             volume,
+            reconcile,
             by,
             sort,
             interval,
@@ -307,6 +339,7 @@ fn run(cmd: Cmd) -> i32 {
         } => top(
             disk,
             volume.volume,
+            reconcile,
             by,
             sort_by(sort),
             interval,
@@ -357,7 +390,7 @@ fn monitored_disks(choice: ProfileChoice) -> Vec<u32> {
 }
 
 #[cfg(windows)]
-fn disks() -> i32 {
+fn disks(reconcile: ReconcileOpt, window: u64) -> i32 {
     let mut s = match diskwatch_pdh::Sampler::new() {
         Ok(s) => s,
         Err(e) => {
@@ -397,6 +430,44 @@ fn disks() -> i32 {
         })
         .unwrap_or_default();
     print!("{}", diskwatch::volume::disks_table(&rows, &volumes));
+    if reconcile.reconcile {
+        let disks: Vec<u32> = rows.iter().map(|r| r.disk).collect();
+        return disks_reconcile(&disks, window, reconcile.disk_io);
+    }
+    0
+}
+
+/// `disks --reconcile`: collect for `window` seconds, then print one line per disk comparing the
+/// file-level bytes with the physical ones. Needs ETW, i.e. an elevated terminal.
+#[cfg(windows)]
+fn disks_reconcile(disks: &[u32], window: u64, disk_io: bool) -> i32 {
+    use diskwatch::live::{Live, LiveOptions};
+    use diskwatch::reconcile::PdhRecorder;
+    let stop = install_ctrlc();
+    let live = match Live::start_with(
+        Config {
+            history_secs: window,
+            ..Config::default()
+        },
+        LiveOptions { disk_io },
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            report_live_error(&e);
+            eprintln!("reconcile needs the file-level events, so it needs an elevated terminal");
+            return 1;
+        }
+    };
+    let rec = PdhRecorder::start();
+    eprintln!("collecting for {window} s...");
+    if !sleep_unless_stopped(Duration::from_secs(window), &stop) {
+        return 130;
+    }
+    let gaps: Vec<_> = disks
+        .iter()
+        .map(|d| (*d, live.gap(*d, window, &rec.history(*d))))
+        .collect();
+    print!("{}", diskwatch::render::reconcile_block(&gaps));
     0
 }
 
@@ -436,6 +507,7 @@ fn sleep_unless_stopped(total: Duration, stop: &std::sync::atomic::AtomicBool) -
 fn top(
     disk: Option<u32>,
     volume: Option<String>,
+    reconcile: ReconcileOpt,
     by: By,
     sort: SortBy,
     interval: Duration,
@@ -444,16 +516,26 @@ fn top(
     iterations: u64,
     filter: Filter,
 ) -> i32 {
+    use diskwatch::live::LiveOptions;
     use diskwatch::live::{disk_labels, Live};
     use std::sync::atomic::Ordering;
     let stop = install_ctrlc();
-    let live = match Live::start(Config::default()) {
+    let live = match Live::start_with(
+        Config::default(),
+        LiveOptions {
+            disk_io: reconcile.disk_io,
+        },
+    ) {
         Ok(l) => l,
         Err(e) => {
             report_live_error(&e);
             return 1;
         }
     };
+    // The PDH sampler only runs when the gap line was asked for.
+    let recorder = reconcile
+        .reconcile
+        .then(diskwatch::reconcile::PdhRecorder::start);
     let labels = disk_labels();
     let mut n = 0u64;
     while !stop.load(Ordering::SeqCst) {
@@ -462,6 +544,11 @@ fn top(
         }
         let text = live
             .with(|agg, now| {
+                // `gap_in`, not `gap`: the aggregator is already locked here.
+                let gap_of = |d: u32| {
+                    let r = recorder.as_ref()?;
+                    live.gap_in(agg, now, d, window, &r.history(d))
+                };
                 diskwatch::volume::top_text(
                     agg,
                     now,
@@ -473,6 +560,7 @@ fn top(
                         window,
                         count,
                         filter: &filter,
+                        gap: recorder.as_ref().map(|_| &gap_of as &dyn Fn(u32) -> _),
                     },
                     &labels,
                 )
@@ -695,6 +783,7 @@ fn mcp(
     allow_full_paths: bool,
     hide_process_names: bool,
     no_bridge: bool,
+    disk_io: bool,
     choice: ProfileChoice,
 ) -> i32 {
     use diskwatch::bridge_source::ChainSource;
@@ -706,7 +795,8 @@ fn mcp(
         profile.name(),
         choice.name()
     );
-    let source = ChainSource::new(!no_bridge, profile);
+    let source = ChainSource::new(!no_bridge, profile)
+        .with_live_options(diskwatch::live::LiveOptions { disk_io });
     eprintln!(
         "diskwatch mcp: {}",
         diskwatch_mcp::ReportSource::status(&source)
@@ -777,5 +867,61 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         let e = profile_of(&["diskwatch", "mcp", "--profile"]).unwrap_err();
         assert_eq!(e.exit_code(), 2);
+    }
+
+    // ---- reconcile flags (D67): opt-in, and DiskIo only together with --reconcile ----
+
+    fn reconcile_of(args: &[&str]) -> Result<(bool, bool), clap::Error> {
+        let cli = Cli::try_parse_from(args)?;
+        match cli.command {
+            Cmd::Top { reconcile, .. } | Cmd::Disks { reconcile, .. } => {
+                Ok((reconcile.reconcile, reconcile.disk_io))
+            }
+            _ => panic!("not a reconcile command"),
+        }
+    }
+
+    #[test]
+    fn reconcile_and_disk_io_are_off_by_default() {
+        assert_eq!(reconcile_of(&["diskwatch", "top"]).unwrap(), (false, false));
+        assert_eq!(
+            reconcile_of(&["diskwatch", "disks"]).unwrap(),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn reconcile_alone_does_not_turn_disk_io_on() {
+        for cmd in ["top", "disks"] {
+            assert_eq!(
+                reconcile_of(&["diskwatch", cmd, "--reconcile"]).unwrap(),
+                (true, false)
+            );
+            assert_eq!(
+                reconcile_of(&["diskwatch", cmd, "--reconcile", "--disk-io"]).unwrap(),
+                (true, true)
+            );
+        }
+    }
+
+    #[test]
+    fn disk_io_and_the_disks_window_need_reconcile() {
+        for cmd in ["top", "disks"] {
+            let e = reconcile_of(&["diskwatch", cmd, "--disk-io"]).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{cmd}");
+        }
+        let e = reconcile_of(&["diskwatch", "disks", "--window", "3"]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(reconcile_of(&["diskwatch", "disks", "--reconcile", "--window", "3"]).is_ok());
+    }
+
+    #[test]
+    fn mcp_disk_io_is_a_plain_opt_in_flag() {
+        let on = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Cmd::Mcp { disk_io, .. } => disk_io,
+            _ => panic!("not mcp"),
+        };
+        assert!(!on(&["diskwatch", "mcp"]));
+        assert!(on(&["diskwatch", "mcp", "--disk-io"]));
     }
 }

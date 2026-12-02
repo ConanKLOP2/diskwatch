@@ -451,6 +451,7 @@ mod bridge {
                 window_secs,
                 etw_available: true,
                 disks: vec![DiskReport {
+                    reconcile: None,
                     volumes: Vec::new(),
                     disk: 7,
                     label: "Z:".into(),

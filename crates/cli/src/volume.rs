@@ -73,6 +73,9 @@ pub struct TopView<'a> {
     pub window: u64,
     pub count: usize,
     pub filter: &'a Filter,
+    /// The disk's file-level versus physical comparison (`--reconcile`, D67): one extra line
+    /// under each disk header when it returns `Some`. Not used by the single-volume view.
+    pub gap: Option<&'a dyn Fn(u32) -> Option<diskwatch_core::reconcile::DiskGap>>,
 }
 
 /// The text of one `top` refresh: a block per disk (with a line per volume under its header),
@@ -117,6 +120,13 @@ pub fn top_text(
             human_bytes(rate(t.counters.write_bytes, w)),
             t.iops()
         ));
+        if let Some(g) = v.gap.and_then(|f| f(d)) {
+            out.push_str(&format!(
+                "   {}
+",
+                crate::render::reconcile_line(&g)
+            ));
+        }
         out.push_str(&volume_lines(agg, d, now_ms, w));
         if v.by_file {
             let rows = agg.top_files(d, now_ms, w, v.sort, v.count, v.filter);
@@ -385,7 +395,49 @@ mod tests {
             window: 4,
             count: 5,
             filter: f,
+            gap: None,
         }
+    }
+
+    fn a_gap() -> diskwatch_core::reconcile::DiskGap {
+        use diskwatch_core::reconcile::{DiskGap, Gap, PhysicalSource};
+        DiskGap {
+            window_secs: 4,
+            source: PhysicalSource::Pdh,
+            read: Gap::new(1_000, 400),
+            write: Gap::new(0, 0),
+            no_file_bytes: None,
+        }
+    }
+
+    #[test]
+    fn top_text_shows_the_reconcile_line_only_when_asked_and_known() {
+        let f = Filter::default();
+        let labels = HashMap::from([(0u32, "C: D:".to_string())]);
+        let plain = top_text(&agg(), 1500, &view(&f, None, None), &labels);
+        assert!(!plain.contains("reconcile"), "{plain}");
+        let some = |_: u32| Some(a_gap());
+        let mut v = view(&f, None, None);
+        v.gap = Some(&some);
+        let t = top_text(&agg(), 1500, &v, &labels);
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(lines[0].starts_with("== Disk 0"), "{t}");
+        assert!(
+            lines[1].trim_start().starts_with("reconcile (last 4s"),
+            "{t}"
+        );
+        assert!(
+            lines[2].contains("C:"),
+            "volumes follow the reconcile line: {t}"
+        );
+        // no data for the disk: no line at all
+        let none = |_: u32| None;
+        v.gap = Some(&none);
+        assert_eq!(top_text(&agg(), 1500, &v, &labels), plain);
+        // the single-volume view never prints it
+        let mut vv = view(&f, Some("D:"), None);
+        vv.gap = Some(&some);
+        assert!(!top_text(&agg(), 1500, &vv, &labels).contains("reconcile"));
     }
 
     #[test]
