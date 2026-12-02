@@ -221,6 +221,55 @@ fn disks_lists_at_least_one_physical_disk() {
 }
 
 #[test]
+fn invalid_volume_is_rejected_with_exit_code_2_before_anything_starts() {
+    for cmd in ["top", "export"] {
+        for bad in [r"C:\Users", "cd", "1", r"\\srv\share"] {
+            let o = run(&[cmd, "--volume", bad]);
+            assert_eq!(o.status.code(), Some(2), "{cmd} {bad}");
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(err.contains("invalid volume"), "{cmd} {bad}: {err}");
+        }
+    }
+}
+
+#[test]
+fn help_documents_the_volume_flag() {
+    for cmd in ["top", "export"] {
+        let h = String::from_utf8_lossy(&run(&[cmd, "--help"]).stdout).to_string();
+        assert!(h.contains("--volume"), "{cmd}: {h}");
+        assert!(h.contains("drive letter"), "{cmd}: {h}");
+    }
+}
+
+#[test]
+fn a_valid_volume_reaches_the_collector_start() {
+    if elevated() {
+        return; // it would really start tracing
+    }
+    for args in [
+        &["top", "--volume", "c", "--iterations", "1"][..],
+        &["export", "--volume", "C:", "--seconds", "1"][..],
+    ] {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("administrator"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn disks_shows_the_system_drive_as_a_volume_row_with_free_space() {
+    let o = run(&["disks"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.lines().next().unwrap().contains("FREE"), "{out}");
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    // one row on the disk line (VOLUMES column) and one volume row of its own
+    let rows = out.lines().filter(|l| l.contains(drive.as_str())).count();
+    assert!(rows >= 2, "no volume row for {drive}:\n{out}");
+}
+
+#[test]
 fn live_commands_explain_the_missing_administrator_rights() {
     if elevated() {
         return; // they would really start tracing
