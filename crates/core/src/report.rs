@@ -29,6 +29,38 @@ pub struct DiskReport {
     /// Empty when the ETW collector is not running (no administrator rights).
     pub top_processes: Vec<ProcessRow>,
     pub top_files: Vec<FileRow>,
+    /// The drive letters on this disk with their own numbers (empty when unknown). Their rows
+    /// are a subset of the disk's rows; redaction treats them exactly like the disk's.
+    pub volumes: Vec<VolumeReport>,
+}
+
+/// What one volume (drive letter) of a disk is doing over the report window.
+/// The name is a drive letter only (`C:`), never a path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolumeReport {
+    /// Canonical drive letter, e.g. `C:`.
+    pub volume: String,
+    pub read_bps: f64,
+    pub write_bps: f64,
+    /// PDH `LogicalDisk` queue length, `None` when the counter is not available.
+    pub queue: Option<f64>,
+    /// PDH `LogicalDisk` response time in milliseconds, `None` when not available.
+    pub latency_ms: Option<f64>,
+    pub free_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    /// Empty when the ETW collector is not running (no administrator rights).
+    pub top_processes: Vec<ProcessRow>,
+    pub top_files: Vec<FileRow>,
+}
+
+impl DiskReport {
+    /// The volume with this drive letter (any case, `C` or `C:`), if the disk has it.
+    pub fn volume(&self, letter: &str) -> Option<&VolumeReport> {
+        let want = crate::volume::parse_volume_arg(letter)?;
+        self.volumes
+            .iter()
+            .find(|v| v.volume.eq_ignore_ascii_case(&want))
+    }
 }
 
 /// Everything known at one instant.
@@ -817,23 +849,37 @@ fn merge_processes(rows: Vec<ProcessRow>) -> Vec<ProcessRow> {
     out
 }
 
+/// Every (processes, files) table of the report: each disk's, then its volumes'.
+fn row_sets(disks: &mut [DiskReport]) -> Vec<(&mut Vec<ProcessRow>, &mut Vec<FileRow>)> {
+    let mut sets = Vec::new();
+    for d in disks.iter_mut() {
+        sets.push((&mut d.top_processes, &mut d.top_files));
+        for v in d.volumes.iter_mut() {
+            sets.push((&mut v.top_processes, &mut v.top_files));
+        }
+    }
+    sets
+}
+
 fn anonymise_processes(disks: &mut [DiskReport]) {
     // Step 1: forget pids and merge, so that the renaming below is a plain relabelling and the
     // result is stable when redacted again.
-    for d in disks.iter_mut() {
-        for p in &mut d.top_processes {
+    for (procs, files) in row_sets(disks) {
+        for p in procs.iter_mut() {
             p.pid = 0;
         }
-        for f in &mut d.top_files {
+        for f in files.iter_mut() {
             f.pid = 0;
         }
-        d.top_processes = merge_processes(std::mem::take(&mut d.top_processes));
-        let mut files = merge_files(std::mem::take(&mut d.top_files));
-        sort_files(&mut files);
-        d.top_files = files;
+        *procs = merge_processes(std::mem::take(procs));
+        let mut merged = merge_files(std::mem::take(files));
+        sort_files(&mut merged);
+        *files = merged;
     }
-    // Step 2: number the names by first appearance, the processes of the whole report first.
+    // Step 2: number the names by first appearance: the processes of the whole report first,
+    // then its files, the disks' own tables before the volumes' (which repeat the same names).
     let mut numbers: HashMap<Arc<str>, Arc<str>> = HashMap::new();
+    let vols = || disks.iter().flat_map(|d| d.volumes.iter());
     let names = disks
         .iter()
         .flat_map(|d| d.top_processes.iter().map(|p| p.process.clone()))
@@ -841,20 +887,22 @@ fn anonymise_processes(disks: &mut [DiskReport]) {
             disks
                 .iter()
                 .flat_map(|d| d.top_files.iter().map(|f| f.process.clone())),
-        );
+        )
+        .chain(vols().flat_map(|v| v.top_processes.iter().map(|p| p.process.clone())))
+        .chain(vols().flat_map(|v| v.top_files.iter().map(|f| f.process.clone())));
     for n in names {
         if !numbers.contains_key(&n) {
             let label: Arc<str> = Arc::from(format!("process-{}", numbers.len().saturating_add(1)));
             numbers.insert(n, label);
         }
     }
-    for d in disks.iter_mut() {
-        for p in &mut d.top_processes {
+    for (procs, files) in row_sets(disks) {
+        for p in procs.iter_mut() {
             if let Some(n) = numbers.get(&p.process) {
                 p.process = n.clone();
             }
         }
-        for f in &mut d.top_files {
+        for f in files.iter_mut() {
             if let Some(n) = numbers.get(&f.process) {
                 f.process = n.clone();
             }
@@ -865,16 +913,16 @@ fn anonymise_processes(disks: &mut [DiskReport]) {
 /// A copy of the report that is safe to send elsewhere under `r`. Never adds information.
 pub fn redact(report: &Report, r: Redaction) -> Report {
     let mut out = report.clone();
-    for d in &mut out.disks {
+    for (_, files) in row_sets(&mut out.disks) {
         match r.paths {
-            PathDetail::None => d.top_files.clear(),
+            PathDetail::None => files.clear(),
             PathDetail::Extension => {
-                for f in &mut d.top_files {
+                for f in files.iter_mut() {
                     f.path = Arc::from(extension_path(&f.path));
                 }
-                let mut files = merge_files(std::mem::take(&mut d.top_files));
-                sort_files(&mut files);
-                d.top_files = files;
+                let mut merged = merge_files(std::mem::take(files));
+                sort_files(&mut merged);
+                *files = merged;
             }
             PathDetail::Full => {}
         }
@@ -895,6 +943,7 @@ mod tests {
 
     fn disk(n: u32) -> DiskReport {
         DiskReport {
+            volumes: vec![],
             disk: n,
             label: "C:".into(),
             read_bps: 0.0,
@@ -2401,6 +2450,131 @@ mod tests {
         assert!(
             !dbg.contains("secretproc") && !dbg.contains("secret.docx"),
             "{dbg}"
+        );
+    }
+
+    fn vol_report(letter: &str, files: Vec<FileRow>, procs: Vec<ProcessRow>) -> VolumeReport {
+        VolumeReport {
+            volume: letter.into(),
+            read_bps: 1.0,
+            write_bps: 2.0,
+            queue: None,
+            latency_ms: None,
+            free_bytes: None,
+            total_bytes: None,
+            top_processes: procs,
+            top_files: files,
+        }
+    }
+
+    #[test]
+    fn disk_report_finds_a_volume_by_any_spelling() {
+        let mut d = disk(0);
+        d.volumes = vec![
+            vol_report("C:", vec![], vec![]),
+            vol_report("D:", vec![], vec![]),
+        ];
+        for q in ["c", "C", "c:", "D:", "d"] {
+            assert!(d.volume(q).is_some(), "{q}");
+        }
+        assert_eq!(d.volume("d").unwrap().volume, "D:");
+        for q in ["", "E", "cd", "C:\\x", "1"] {
+            assert!(d.volume(q).is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn redaction_applies_the_path_limit_to_volume_rows_too() {
+        let mut d = disk(0);
+        d.top_files = vec![frow("C:\\Secret\\plan.docx", 1, "w.exe", 10)];
+        d.volumes = vec![vol_report(
+            "C:",
+            vec![frow("C:\\Secret\\plan.docx", 1, "w.exe", 10)],
+            vec![prow(1, "w.exe", 10)],
+        )];
+        let none = redact(
+            &report(d.clone()),
+            Redaction {
+                paths: PathDetail::None,
+                process_names: true,
+            },
+        );
+        assert!(none.disks[0].top_files.is_empty());
+        assert!(none.disks[0].volumes[0].top_files.is_empty());
+        assert_eq!(none.disks[0].volumes[0].top_processes.len(), 1);
+        let ext = redact(
+            &report(d.clone()),
+            Redaction {
+                paths: PathDetail::Extension,
+                process_names: true,
+            },
+        );
+        assert_eq!(&*ext.disks[0].volumes[0].top_files[0].path, "C:\\*.docx");
+        let full = redact(
+            &report(d),
+            Redaction {
+                paths: PathDetail::Full,
+                process_names: true,
+            },
+        );
+        assert_eq!(
+            &*full.disks[0].volumes[0].top_files[0].path,
+            "C:\\Secret\\plan.docx"
+        );
+    }
+
+    #[test]
+    fn anonymised_names_match_between_a_disk_and_its_volumes() {
+        let mut d = disk(0);
+        d.top_processes = vec![prow(7, "alpha.exe", 20), prow(8, "beta.exe", 10)];
+        // the volume lists beta first: the numbering must still follow the disk's order
+        d.volumes = vec![vol_report(
+            "C:",
+            vec![frow("C:\\f", 8, "beta.exe", 10)],
+            vec![prow(8, "beta.exe", 10), prow(7, "alpha.exe", 20)],
+        )];
+        let out = redact(
+            &report(d),
+            Redaction {
+                paths: PathDetail::Full,
+                process_names: false,
+            },
+        );
+        let disk0 = &out.disks[0];
+        assert_eq!(&*disk0.top_processes[0].process, "process-1");
+        assert_eq!(&*disk0.top_processes[1].process, "process-2");
+        let v = &disk0.volumes[0];
+        assert_eq!(&*v.top_processes[0].process, "process-2");
+        assert_eq!(&*v.top_processes[1].process, "process-1");
+        assert_eq!(&*v.top_files[0].process, "process-2");
+        assert!(v.top_processes.iter().all(|p| p.pid == 0));
+        assert_eq!(v.top_files[0].pid, 0);
+        // redacting twice changes nothing more
+        let again = redact(
+            &out,
+            Redaction {
+                paths: PathDetail::Full,
+                process_names: false,
+            },
+        );
+        assert_eq!(again, out);
+    }
+
+    #[test]
+    fn a_process_only_seen_on_a_volume_still_gets_a_number() {
+        let mut d = disk(0);
+        d.top_processes = vec![prow(1, "a.exe", 5)];
+        d.volumes = vec![vol_report("C:", vec![], vec![prow(2, "only-here.exe", 5)])];
+        let out = redact(
+            &report(d),
+            Redaction {
+                paths: PathDetail::Full,
+                process_names: false,
+            },
+        );
+        assert_eq!(
+            &*out.disks[0].volumes[0].top_processes[0].process,
+            "process-2"
         );
     }
 }
