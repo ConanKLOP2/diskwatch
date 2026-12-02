@@ -1,6 +1,7 @@
 //! Pure GUI model: sort state, row sorting and graph scaling (unit-tested, no egui).
 
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::Filter;
 
 /// Sort state of a table: the column and the direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,22 +85,32 @@ pub fn sort_files(rows: &mut [FileRow], s: Sort<FileCol>) {
     });
 }
 
-/// Case-insensitive substring match; an empty needle matches everything.
-pub fn matches(hay: &str, needle: &str) -> bool {
-    needle.is_empty() || hay.to_lowercase().contains(&needle.to_lowercase())
+/// The filter box text as a filter (D69: the language of `diskwatch_core::filter`). A text that
+/// does not parse filters nothing; `filter_error` says why.
+pub fn parse_or_all(text: &str) -> Filter {
+    Filter::parse(text).unwrap_or_default()
 }
 
-pub fn filter_processes(rows: &[ProcessRow], needle: &str) -> Vec<ProcessRow> {
+/// Why the filter box text is not applied, `None` when it is fine (or empty).
+pub fn filter_error(text: &str) -> Option<String> {
+    Filter::parse(text).err().map(|e| e.to_string())
+}
+
+/// Process rows the filter text keeps (a bare word looks at the process name only here, and
+/// `path` terms do not apply to a table without paths).
+pub fn filter_processes(rows: &[ProcessRow], text: &str) -> Vec<ProcessRow> {
+    let f = parse_or_all(text);
     rows.iter()
-        .filter(|r| matches(&r.process, needle))
+        .filter(|r| f.matches_process(r.pid, &r.process))
         .cloned()
         .collect()
 }
 
-/// Files match when the path or the process name contains the text.
-pub fn filter_files(rows: &[FileRow], needle: &str) -> Vec<FileRow> {
+/// Files match on their path, their pid and their process name (a bare word: path or process).
+pub fn filter_files(rows: &[FileRow], text: &str) -> Vec<FileRow> {
+    let f = parse_or_all(text);
     rows.iter()
-        .filter(|r| matches(&r.path, needle) || matches(&r.process, needle))
+        .filter(|r| f.matches_file(&r.path, r.pid, &r.process))
         .cloned()
         .collect()
 }
@@ -413,6 +424,60 @@ mod tests {
         assert_eq!(filter_files(&files, "cache").len(), 1);
         assert_eq!(filter_files(&files, "GAME").len(), 1);
         assert_eq!(filter_files(&files, "").len(), 2);
+    }
+
+    #[test]
+    fn filters_use_the_unified_language() {
+        let rows = vec![
+            p(10, "Chrome.exe", 1, 1),
+            p(11, "chrome.exe", 1, 1),
+            p(12, "svc.exe", 1, 1),
+        ];
+        let pids = |text: &str| -> Vec<u32> {
+            filter_processes(&rows, text)
+                .iter()
+                .map(|r| r.pid)
+                .collect()
+        };
+        assert_eq!(pids("pid=11"), vec![11]);
+        assert_eq!(pids("pid=10 pid=12"), vec![10, 12]);
+        assert_eq!(pids("pname=CHROME.EXE"), vec![10, 11]);
+        assert_eq!(pids("pname=chrome"), Vec::<u32>::new());
+        assert_eq!(pids("pname~chrom pid=10"), vec![10]);
+        // a path term does not apply to a table without paths
+        assert_eq!(pids("path~zzz"), vec![10, 11, 12]);
+        // a malformed text filters nothing
+        assert_eq!(pids("pid=abc"), vec![10, 11, 12]);
+        assert_eq!(pids("size~1"), vec![10, 11, 12]);
+        let f = |path: &str, pid: u32, proc_: &str| FileRow {
+            path: Arc::from(path),
+            pid,
+            process: Arc::from(proc_),
+            counters: Counters::default(),
+        };
+        let files = vec![
+            f("C:/Cache/a", 1, "chrome.exe"),
+            f("D:/x y/b", 2, "game.exe"),
+        ];
+        let n = |text: &str| filter_files(&files, text).len();
+        assert_eq!(n("pid=2"), 1);
+        assert_eq!(n("path~cache"), 1);
+        assert_eq!(n("path~cache pname=game.exe"), 0);
+        assert_eq!(n("\"x y\""), 1);
+        // two bare words are two conditions, both must be found (any order)
+        assert_eq!(n("y x"), 1);
+        assert_eq!(n("x zz"), 0);
+        assert_eq!(n("bad=1"), 2);
+    }
+
+    #[test]
+    fn filter_error_is_none_for_good_text_and_names_the_term_otherwise() {
+        assert_eq!(filter_error(""), None);
+        assert_eq!(filter_error("pid=1 pname~a"), None);
+        let e = filter_error("pid=1 size~5").unwrap();
+        assert!(e.contains("term 2") && e.contains("size"), "{e}");
+        assert!(parse_or_all("size~5").is_empty());
+        assert!(!parse_or_all("a").is_empty());
     }
 
     #[test]

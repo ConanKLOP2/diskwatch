@@ -2072,7 +2072,11 @@ fn filter_edit(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
         })
         .desired_width(filter_width(ui.available_width()))
         .show(ui);
-    let resp = out.response.on_hover_text(t(lang, Text::FilterShortcut));
+    let resp = out.response.on_hover_text(format!(
+        "{}\n{}",
+        t(lang, Text::FilterShortcut),
+        t(lang, Text::FilterSyntax)
+    ));
     // egui drops the focus at the start of the pass in which Esc is pressed, so the box that
     // just lost focus to Esc is the one to clear (and to give the focus back).
     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2128,10 +2132,23 @@ fn visible_files(
     rows
 }
 
+/// A small hint next to the box when the text is not a valid filter (D69). The tables then show
+/// everything; the full message and the syntax are in the tooltip.
+fn filter_error_hint(ui: &mut Ui, lang: Lang, text: &str) {
+    let Some(why) = crate::model::filter_error(text) else {
+        return;
+    };
+    let color = pal(ui).err;
+    let msg = states::fill(t(lang, Text::FilterInvalid), &[&why]);
+    ui.add(egui::Label::new(RichText::new(msg.clone()).small().color(color)).truncate())
+        .on_hover_text(format!("{msg}\n{}", t(lang, Text::FilterSyntax)));
+}
+
 fn filter_row(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
     ui.horizontal(|ui| {
         ui.label(t(lang, Text::Filter));
         filter_edit(ui, lang, st, id);
+        filter_error_hint(ui, lang, &st.filter);
     });
 }
 
@@ -2197,8 +2214,9 @@ fn show_on_disk(
     process: &str,
 ) -> Option<Pane> {
     let st = panels.entry(disk).or_default();
-    st.filter = process.to_string();
-    st.rows.show_filter = Some(process.to_string());
+    // Quoted when the name holds spaces or looks like `key=value`, so it is searched as text.
+    st.filter = diskwatch_core::filter::quote_word(process);
+    st.rows.show_filter = Some(st.filter.clone());
     for pane in [Pane::Disk(disk), Pane::Processes(disk)] {
         if dock.find_tab(&pane).is_some() {
             focus_or_add(dock, pane);
@@ -3662,6 +3680,27 @@ mod tests {
             .filter(|(_, p)| **p == Pane::Disk(1))
             .count();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn show_on_disk_quotes_a_name_that_would_read_as_filter_syntax() {
+        let mut dock = preset(Preset::Tabs, &[0]);
+        let mut panels: HashMap<u32, PanelState> = HashMap::new();
+        for (name, text) in [
+            ("svchost.exe", "svchost.exe"),
+            ("my app.exe", "\"my app.exe\""),
+            ("a=b.exe", "\"a=b.exe\""),
+            ("pid=7", "\"pid=7\""),
+        ] {
+            show_on_disk(&mut dock, &mut panels, &[], 0, name);
+            let st = &panels[&0];
+            assert_eq!(st.filter, text, "{name}");
+            assert_eq!(st.rows.show_filter.as_deref(), Some(text), "{name}");
+            // and the text really selects that process, with no parse error
+            assert_eq!(crate::model::filter_error(&st.filter), None, "{name}");
+            assert!(crate::model::parse_or_all(&st.filter).matches_process(1, name));
+            assert!(!crate::model::parse_or_all(&st.filter).matches_process(1, "other.exe"));
+        }
     }
 
     #[test]

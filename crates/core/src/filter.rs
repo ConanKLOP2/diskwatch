@@ -23,11 +23,11 @@
 use std::fmt;
 
 /// Longest filter text in bytes.
-pub const MAX_LEN: usize = 1024;
+pub const MAX_LEN: usize = 2048;
 /// Most terms in one filter.
 pub const MAX_TERMS: usize = 16;
 /// Longest value (after the quotes are removed) in bytes.
-pub const MAX_VALUE_LEN: usize = 256;
+pub const MAX_VALUE_LEN: usize = 512;
 /// Characters of the user's own text echoed back in an error message.
 const ECHO_CHARS: usize = 24;
 

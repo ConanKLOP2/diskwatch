@@ -393,11 +393,13 @@ pub enum Text {
     ExportPathBadChars,
     ExportPathExt,
     ExportPathLink,
+    FilterInvalid,
+    FilterSyntax,
 }
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 343] = [
+    pub const ALL: [Text; 345] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -741,6 +743,8 @@ impl Text {
         Text::ExportPathBadChars,
         Text::ExportPathExt,
         Text::ExportPathLink,
+        Text::FilterInvalid,
+        Text::FilterSyntax,
     ];
 }
 
@@ -1163,6 +1167,8 @@ fn en(k: Text) -> &'static str {
         ExportPathBadChars => "The path has characters Windows does not allow in a file name.",
         ExportPathExt => "The name must end with {}.",
         ExportPathLink => "That file is a link; choose a regular file.",
+        FilterInvalid => "Filter ignored: {}",
+        FilterSyntax => "Examples: chrome, pid=1234, pname=chrome.exe (exact), path~cache (contains). Keys: pid, pname, path; = is exact and ~ is contains, both ignoring case. Different keys must all match; repeat a key to allow either value. Plain words match the process name or the path. Put text with spaces in \"double quotes\".",
     }
 }
 
@@ -1512,6 +1518,8 @@ fn vi(k: Text) -> &'static str {
         ExportPathBadChars => "Đường dẫn có ký tự Windows không cho phép trong tên tệp.",
         ExportPathExt => "Tên phải kết thúc bằng {}.",
         ExportPathLink => "Tệp này là một liên kết; hãy chọn tệp thường.",
+        FilterInvalid => "Bộ lọc bị bỏ qua: {}",
+        FilterSyntax => "Ví dụ: chrome, pid=1234, pname=chrome.exe (khớp chính xác), path~cache (chứa). Khóa: pid, pname, path; = là khớp chính xác, ~ là chứa, đều không phân biệt hoa thường. Khác khóa thì phải khớp hết; lặp khóa để chấp nhận một trong các giá trị. Chữ thường khớp tên tiến trình hoặc đường dẫn. Đặt chữ có dấu cách trong \"dấu nháy kép\".",
     }
 }
 
@@ -1861,6 +1869,8 @@ fn zh(k: Text) -> &'static str {
         ExportPathBadChars => "路径中含有 Windows 不允许用于文件名的字符。",
         ExportPathExt => "名称必须以 {} 结尾。",
         ExportPathLink => "该文件是一个链接；请选择普通文件。",
+        FilterInvalid => "筛选已忽略：{}",
+        FilterSyntax => "示例：chrome、pid=1234、pname=chrome.exe（完全匹配）、path~cache（包含）。键：pid、pname、path；= 表示完全匹配，~ 表示包含，均不区分大小写。不同的键必须全部满足；重复同一个键表示任一值即可。普通文字匹配进程名或路径。含空格的文字请放在“双引号”中。",
     }
 }
 
@@ -2212,6 +2222,8 @@ fn ja(k: Text) -> &'static str {
         ExportPathBadChars => "パスに、ファイル名に使えない文字が含まれています。",
         ExportPathExt => "名前は {} で終わる必要があります。",
         ExportPathLink => "そのファイルはリンクです。通常のファイルを選んでください。",
+        FilterInvalid => "フィルター無効：{}",
+        FilterSyntax => "例：chrome、pid=1234、pname=chrome.exe（完全一致）、path~cache（含む）。キー：pid、pname、path。= は完全一致、~ は含む（大文字小文字は区別しません）。異なるキーはすべて一致が必要で、同じキーを繰り返すといずれかに一致します。ふつうの文字はプロセス名またはパスに一致します。空白を含む文字は「二重引用符」で囲みます。",
     }
 }
 

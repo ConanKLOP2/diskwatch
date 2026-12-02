@@ -3,7 +3,7 @@
 //! check on the path handed to Explorer, and where "Go to process" ends up. Pure logic and the
 //! per-disk state; the drawing is in `row_ui.rs` and `app.rs`.
 
-use crate::model::matches;
+use crate::model::parse_or_all;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use eframe::egui;
 
@@ -158,7 +158,7 @@ pub fn goto_process(
     let id = ProcId::of(row);
     if is_hidden(hidden, &id.image) {
         Goto::Hidden(id)
-    } else if !matches(&id.image, filter) {
+    } else if !parse_or_all(filter).matches_process(row.pid, &id.image) {
         Goto::Filtered(id)
     } else {
         Goto::Found(id)

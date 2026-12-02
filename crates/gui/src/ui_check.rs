@@ -4868,3 +4868,132 @@ fn the_export_path_box_takes_typed_text_and_stays_inside_the_card() {
     );
     assert!(!export_button(&h).is_disabled(), "the typed path is usable");
 }
+
+// ---------------------------------------------------------------------------------------------
+// unified filter syntax in the filter box (D69)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_filter_box_understands_pid_pname_and_path_terms() {
+    let mut h = disk0(Lang::En);
+    assert!(!label_rects(&h, "chrome.exe").is_empty());
+    assert!(!label_rects(&h, "svchost.exe").is_empty());
+    // exact pid keeps one process, and its files
+    panel0(&mut h).filter = "pid=4100".into();
+    h.run_steps(3);
+    assert!(!label_rects(&h, "chrome.exe").is_empty());
+    assert!(label_rects(&h, "svchost.exe").is_empty());
+    assert_eq!(count_contains(&h, "Filter ignored"), 0);
+    // repeating a key allows either, a different key must match as well
+    panel0(&mut h).filter = "pid=4100 pid=4360".into();
+    h.run_steps(3);
+    assert!(!label_rects(&h, "chrome.exe").is_empty());
+    assert!(!label_rects(&h, "svchost.exe").is_empty());
+    panel0(&mut h).filter = "pid=4100 pid=4360 pname=CHROME.EXE".into();
+    h.run_steps(3);
+    assert!(!label_rects(&h, "chrome.exe").is_empty());
+    assert!(label_rects(&h, "svchost.exe").is_empty());
+    // exact means exact: a part of the name matches nothing, `~` matches a part
+    panel0(&mut h).filter = "pname=chrome".into();
+    h.run_steps(3);
+    assert!(label_rects(&h, "chrome.exe").is_empty());
+    panel0(&mut h).filter = "pname~chrome".into();
+    h.run_steps(3);
+    assert!(!label_rects(&h, "chrome.exe").is_empty());
+    // a path term narrows the files and leaves the process table alone
+    panel0(&mut h).filter = "path~nothing-like-this".into();
+    h.run_steps(3);
+    assert!(!label_rects(&h, "chrome.exe").is_empty());
+    assert!(contains_rects(&h, "data_3").is_empty());
+    panel0(&mut h).filter = "path~cache".into();
+    h.run_steps(3);
+    assert!(!contains_rects(&h, "data_3").is_empty());
+}
+
+#[test]
+fn a_malformed_filter_term_shows_a_hint_and_never_hides_rows_in_every_language() {
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        panel0(&mut h).filter = "size~5".into();
+        h.run_steps(3);
+        let hint = t(lang, Text::FilterInvalid).replace("{}", "");
+        let hint = hint.trim();
+        let rects = contains_rects(&h, hint);
+        assert_eq!(rects.len(), 1, "{lang:?}: one hint");
+        assert!(
+            rects[0].right() <= BIG.0 && rects[0].left() >= 0.0,
+            "{lang:?}: hint inside the window: {:?}",
+            rects[0]
+        );
+        // everything is still listed
+        assert!(!label_rects(&h, "chrome.exe").is_empty(), "{lang:?}");
+        assert!(!label_rects(&h, "svchost.exe").is_empty(), "{lang:?}");
+        // a valid text removes the hint
+        panel0(&mut h).filter = "pid=4100".into();
+        h.run_steps(3);
+        assert_eq!(count_contains(&h, hint), 0, "{lang:?}");
+        // an empty box has no hint either
+        panel0(&mut h).filter.clear();
+        h.run_steps(3);
+        assert_eq!(count_contains(&h, hint), 0, "{lang:?}");
+    }
+}
+
+#[test]
+fn hostile_filter_text_in_the_box_never_crashes_the_window() {
+    let mut h = disk0(Lang::En);
+    for text in [
+        "\"",
+        "pid=",
+        "=",
+        "~",
+        "pid~1",
+        "pid=99999999999999999999",
+        "a\u{0}b",
+        "\u{202e}x",
+        "path~\"",
+        "'; DROP TABLE x; --",
+        ".*",
+    ] {
+        panel0(&mut h).filter = text.into();
+        h.run_steps(2);
+    }
+    let long = "x ".repeat(5000);
+    panel0(&mut h).filter = long;
+    h.run_steps(2);
+    assert_eq!(count_contains(&h, "Filter ignored"), 1);
+    panel0(&mut h).filter = "x".repeat(100_000);
+    h.run_steps(2);
+    assert_eq!(count_contains(&h, "Filter ignored"), 1);
+}
+
+#[test]
+fn the_x_clears_a_bad_filter_and_its_hint() {
+    let mut h = disk0(Lang::En);
+    panel0(&mut h).filter = "size~5".into();
+    h.run_steps(3);
+    assert_eq!(count_contains(&h, "Filter ignored"), 1);
+    click_exact(&mut h, "\u{d7}");
+    assert!(h.state().panels[&0].filter.is_empty());
+    assert_eq!(count_contains(&h, "Filter ignored"), 0);
+}
+
+#[test]
+fn filter_by_a_name_with_spaces_or_an_equals_sign_is_quoted_so_it_matches_as_text() {
+    let mut h = disk0(Lang::En);
+    let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Filter by this file");
+    // no spaces or quotes in this path: used as it is
+    assert_eq!(h.state().panels[&0].filter, CHROME_FILE);
+    assert_eq!(count_contains(&h, "Filter ignored"), 0);
+    assert!(!contains_rects(&h, "data_3").is_empty());
+    // a path with spaces is quoted and still lists its own row, no hint
+    let quoted = diskwatch_core::filter::quote_word(WARP_FILE);
+    assert_eq!(quoted, format!("\"{WARP_FILE}\""));
+    panel0(&mut h).filter = quoted;
+    h.run_steps(3);
+    assert_eq!(count_contains(&h, "Filter ignored"), 0);
+    assert!(!contains_rects(&h, "warp-svc.exe").is_empty());
+    assert!(contains_rects(&h, "data_3").is_empty());
+}
