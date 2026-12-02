@@ -138,10 +138,12 @@ impl VolumeSample {
     /// Store one counter value in the right field. Unknown counters are ignored.
     pub fn set(&mut self, counter: u8, value: f64) {
         match counter {
-            VCOUNTER_READ => self.read_bytes_per_sec = value,
-            VCOUNTER_WRITE => self.write_bytes_per_sec = value,
-            VCOUNTER_QUEUE => self.queue_length = Some(value),
-            VCOUNTER_LATENCY => self.sec_per_transfer = Some(value),
+            // A rate that is not a finite non-negative number is no rate: 0, never NaN or a
+            // negative value that would reach a chart or a sum.
+            VCOUNTER_READ => self.read_bytes_per_sec = finite_rate(value),
+            VCOUNTER_WRITE => self.write_bytes_per_sec = finite_rate(value),
+            VCOUNTER_QUEUE => self.queue_length = finite_rate_opt(value),
+            VCOUNTER_LATENCY => self.sec_per_transfer = finite_rate_opt(value),
             VCOUNTER_FREE_MB => self.free_bytes = megabytes_to_bytes(value),
             VCOUNTER_FREE_PCT => {
                 self.free_percent = value.is_finite().then(|| value.clamp(0.0, 100.0));
@@ -149,6 +151,18 @@ impl VolumeSample {
             _ => {}
         }
     }
+}
+
+fn finite_rate(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn finite_rate_opt(v: f64) -> Option<f64> {
+    (v.is_finite() && v >= 0.0).then_some(v)
 }
 
 /// Free and total bytes summed over the volumes of one disk.
@@ -294,6 +308,26 @@ mod tests {
         v.set(77, 9.0); // unknown counter: nothing changes
         assert_eq!(v.read_bytes_per_sec, 1.0);
         assert_eq!(v.volume, "C:");
+    }
+
+    #[test]
+    fn junk_rates_become_zero_and_junk_queue_and_latency_become_none() {
+        let mut v = VolumeSample::new("C:".into());
+        for junk in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            v.set(VCOUNTER_READ, 5.0);
+            v.set(VCOUNTER_WRITE, 6.0);
+            v.set(VCOUNTER_QUEUE, 1.0);
+            v.set(VCOUNTER_LATENCY, 0.1);
+            v.set(VCOUNTER_READ, junk);
+            v.set(VCOUNTER_WRITE, junk);
+            v.set(VCOUNTER_QUEUE, junk);
+            v.set(VCOUNTER_LATENCY, junk);
+            assert_eq!((v.read_bytes_per_sec, v.write_bytes_per_sec), (0.0, 0.0));
+            assert_eq!((v.queue_length, v.sec_per_transfer), (None, None));
+        }
+        v.set(VCOUNTER_READ, 0.0);
+        v.set(VCOUNTER_QUEUE, 0.0);
+        assert_eq!((v.read_bytes_per_sec, v.queue_length), (0.0, Some(0.0)));
     }
 
     #[test]

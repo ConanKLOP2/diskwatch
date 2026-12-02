@@ -96,8 +96,16 @@ mod tests {
     fn live_sample_returns_drive_letters_with_sane_values() {
         let mut s = VolumeSampler::new().expect("open PDH");
         s.sample().expect("first sample");
-        std::thread::sleep(std::time::Duration::from_millis(1000));
-        let vols = s.sample().expect("second sample");
+        // Rate counters need a second collection: poll until they report, within a bound.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let vols = loop {
+            let vols = s.sample().expect("next sample");
+            if !vols.is_empty() || std::time::Instant::now() >= deadline {
+                break vols;
+            }
+            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
         assert!(!vols.is_empty(), "no drive letters reported");
         for v in &vols {
             assert!(parse_logical_instance(&v.volume).is_some(), "{}", v.volume);
