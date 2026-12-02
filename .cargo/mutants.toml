@@ -73,6 +73,11 @@ exclude_re = [
   # finite); the writing side turning NaN/inf into null is tested separately.
   'wire\.rs:187:24',
 
+  # --- GUI entry point (gui/src/main.rs) ---
+  # main(): opens the real eframe window, which no test may do (it would take the screen).
+  # What it decides (`parse_profile_arg`, `parse_disk_io_arg`) is unit tested.
+  'main\.rs:\d+:\d+: replace main -> eframe::Result',
+
   # --- bridge panel (gui/src/bridge_panel.rs) ---
   # <Source as BridgeSource>::alerts_now: a one-line adapter over the watchdog; killing it needs
   # a Source with a live alert, which only the private demo constructor can produce (60 s of the
