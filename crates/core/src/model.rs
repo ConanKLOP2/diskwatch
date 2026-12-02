@@ -21,6 +21,9 @@ pub struct IoEvent {
     pub bytes: u64,
     /// Response time of the operation in microseconds, when the collector could measure it.
     pub latency_us: Option<u64>,
+    /// Drive letter (`C:`) or device key of the volume the file lives on; `None` when the
+    /// collector could not tell (network, virtual or unmapped path). Still counted at disk level.
+    pub volume: Option<Arc<str>>,
 }
 
 /// Read/write bytes and operation counts.

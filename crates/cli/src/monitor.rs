@@ -11,7 +11,7 @@ use diskwatch_core::{Config, Filter, SortBy};
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
 use diskwatch_mcp::ReportSource;
-use diskwatch_pdh::{DiskSample, Sampler};
+use diskwatch_pdh::{DiskSample, Sampler, VolumeSample, VolumeSampler};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,6 +101,10 @@ struct State {
     latest: Vec<DiskSample>,
     history: BTreeMap<u32, VecDeque<(f64, f64)>>,
     space: BTreeMap<u32, Option<(u64, u64)>>,
+    /// Latest `LogicalDisk` samples (empty when the counters are not available).
+    vol_latest: Vec<VolumeSample>,
+    /// Free and total bytes per drive letter (`C:`).
+    vol_space: BTreeMap<String, Option<(u64, u64)>>,
 }
 
 /// Live report source. ETW is optional: without administrator rights only per-disk totals exist.
@@ -238,12 +242,50 @@ impl ReportSource for LiveSource {
                 Err(_) => (Vec::new(), Vec::new()),
             }
         };
+        let vol_tables = |letter: &str| -> (Vec<ProcessRow>, Vec<FileRow>) {
+            match &self.live {
+                Ok(l) => l
+                    .with(|agg, now| {
+                        let f = Filter::default();
+                        (
+                            agg.top_processes_volume(
+                                letter,
+                                now,
+                                window_secs,
+                                SortBy::Bytes,
+                                REPORT_ROWS,
+                                &f,
+                            ),
+                            agg.top_files_volume(
+                                letter,
+                                now,
+                                window_secs,
+                                SortBy::Bytes,
+                                REPORT_ROWS,
+                                &f,
+                            ),
+                        )
+                    })
+                    .unwrap_or_default(),
+                Err(_) => (Vec::new(), Vec::new()),
+            }
+        };
         let mut disks = Vec::new();
         if let Ok(st) = self.state.lock() {
+            // A letter PDH lists under two disks is shown under the first one only.
+            let owned = diskwatch_pdh::owned_letters(
+                st.latest.iter().map(|s| (s.disk, s.volumes.as_slice())),
+            );
             for s in &st.latest {
                 let (top_processes, top_files) = tables(s.disk);
                 let space = st.space.get(&s.disk).copied().flatten();
                 disks.push(DiskReport {
+                    volumes: crate::volume::volume_reports(
+                        owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
+                        &st.vol_latest,
+                        &st.vol_space,
+                        vol_tables,
+                    ),
                     disk: s.disk,
                     label: s.volumes.join(" "),
                     read_bps: s.read_bytes_per_sec,
@@ -313,11 +355,49 @@ fn watch_loop(
     }
 }
 
+/// Keep one `LogicalDisk` result: a non-empty sample replaces the last one; an empty one keeps
+/// the old value only while the sampler is warming up (the first collection of a rate counter
+/// is always empty) and clears it later, when the volumes really vanished; an error clears it.
+/// Returns false when the sampler has to be re-created.
+fn store_volume_samples<E>(
+    st: &mut State,
+    result: Result<Vec<VolumeSample>, E>,
+    warming_up: bool,
+) -> bool {
+    match result {
+        Ok(rows) => {
+            if !rows.is_empty() || !warming_up {
+                st.vol_latest = rows;
+            }
+            true
+        }
+        Err(_) => {
+            st.vol_latest.clear();
+            false
+        }
+    }
+}
+
 fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<DiskReadHistory>>) {
     let Ok(mut sampler) = Sampler::new() else {
         return;
     };
+    // Optional: without the LogicalDisk counters the report simply has no volume numbers.
+    let mut vol_sampler = VolumeSampler::new().ok();
+    let mut vol_warming = true;
     while !stop.load(Ordering::Relaxed) {
+        if let Some(v) = vol_sampler.as_mut() {
+            let result = v.sample();
+            let keep = state
+                .lock()
+                .map(|mut st| store_volume_samples(&mut st, result, vol_warming))
+                .unwrap_or(true);
+            vol_warming = false;
+            vol_sampler = vol_sampler.take().filter(|_| keep);
+        } else {
+            vol_sampler = VolumeSampler::new().ok();
+            vol_warming = true;
+        }
         if let Ok(rows) = sampler.sample() {
             if !rows.is_empty() {
                 if let Ok(mut r) = reads.lock() {
@@ -362,7 +442,9 @@ fn space_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>) {
             std::thread::sleep(Duration::from_millis(300));
             continue;
         }
-        for (disk, vols) in volumes {
+        let owned = diskwatch_pdh::owned_letters(volumes.iter().map(|(d, v)| (*d, v.as_slice())));
+        for (disk, _) in volumes {
+            let vols = owned.get(&disk).cloned().unwrap_or_default();
             let each: Vec<_> = vols
                 .iter()
                 .map(|v| diskwatch_pdh::volume_space(v))
@@ -370,6 +452,11 @@ fn space_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>) {
             let sum = diskwatch_pdh::sum_space(&each);
             if let Ok(mut st) = state.lock() {
                 st.space.insert(disk, sum);
+                for (letter, space) in vols.iter().zip(&each) {
+                    if let Some(key) = diskwatch_core::parse_volume_arg(letter) {
+                        st.vol_space.insert(key, *space);
+                    }
+                }
             }
         }
         let mut waited = Duration::ZERO;
@@ -464,5 +551,37 @@ mod tests {
             let _ = c.get(&format!(r"Z:\no\such\{i}.bin"));
         }
         assert!(c.sizes.borrow().len() <= SIZE_CACHE_MAX);
+    }
+
+    #[test]
+    fn volume_samples_replace_keep_or_clear_the_last_result() {
+        let mut st = State::default();
+        let sample = |l: &str| VolumeSample::new(l.to_string());
+        // the first collection of a rate counter is empty: nothing to keep yet, still healthy
+        assert!(store_volume_samples::<()>(&mut st, Ok(vec![]), true));
+        assert!(st.vol_latest.is_empty());
+        assert!(store_volume_samples::<()>(
+            &mut st,
+            Ok(vec![sample("C:")]),
+            false
+        ));
+        assert_eq!(st.vol_latest.len(), 1);
+        // an empty warm-up result (a re-created sampler) does not wipe the last good one
+        assert!(store_volume_samples::<()>(&mut st, Ok(vec![]), true));
+        assert_eq!(st.vol_latest.len(), 1);
+        // a new non-empty result replaces it
+        assert!(store_volume_samples::<()>(
+            &mut st,
+            Ok(vec![sample("D:"), sample("E:")]),
+            false
+        ));
+        assert_eq!(st.vol_latest.len(), 2);
+        // an empty result after warm-up means the volumes are gone: clear, sampler stays
+        assert!(store_volume_samples::<()>(&mut st, Ok(vec![]), false));
+        assert!(st.vol_latest.is_empty());
+        // an error clears it and asks for a new sampler
+        st.vol_latest = vec![sample("C:")];
+        assert!(!store_volume_samples(&mut st, Err("boom"), false));
+        assert!(st.vol_latest.is_empty());
     }
 }

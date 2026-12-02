@@ -43,6 +43,8 @@ pub struct DiskInfo {
     pub space: Option<(u64, u64)>,
     /// `(read, write)` bytes per second, oldest first.
     pub history: Vec<(f64, f64)>,
+    /// The drive letters on this disk with their own rates (`crate::volumes`).
+    pub volumes: Vec<crate::volumes::VolumeInfo>,
 }
 
 /// Process and file rows of one disk (unfiltered; the UI filters and sorts).
@@ -351,6 +353,10 @@ struct PdhShared {
     space: BTreeMap<u32, Option<(u64, u64)>>,
     /// Drive letters per disk, for the space thread.
     volumes: BTreeMap<u32, Vec<String>>,
+    /// Latest `LogicalDisk` samples (one per drive letter); empty when the counters are missing.
+    vol_latest: Vec<diskwatch_pdh::VolumeSample>,
+    /// Free and total bytes per drive letter (`C:`), from the space thread.
+    vol_space: BTreeMap<String, Option<(u64, u64)>>,
     error: Option<String>,
 }
 
@@ -670,9 +676,17 @@ impl Source {
         let Ok(g) = self.pdh.lock() else {
             return Vec::new();
         };
+        // A letter PDH lists under two disks is shown under the first one only.
+        let owned =
+            diskwatch_pdh::owned_letters(g.latest.iter().map(|s| (s.disk, s.volumes.as_slice())));
         g.latest
             .iter()
             .map(|s| DiskInfo {
+                volumes: crate::volumes::infos(
+                    owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
+                    &g.vol_latest,
+                    &g.vol_space,
+                ),
                 disk: s.disk,
                 label: if s.volumes.is_empty() {
                     self.labels.get(&s.disk).cloned().unwrap_or_default()
@@ -795,12 +809,37 @@ impl PdhRecovery {
 }
 
 impl PdhShared {
+    /// Keep one `LogicalDisk` result: a non-empty sample replaces the last one; an empty one
+    /// keeps the old value only while the sampler is warming up (the first collection of a rate
+    /// counter is always empty) and clears it later; an error clears it. Returns false when the
+    /// sampler has to be re-created.
+    fn store_volume_samples<E>(
+        &mut self,
+        result: Result<Vec<diskwatch_pdh::VolumeSample>, E>,
+        warming_up: bool,
+    ) -> bool {
+        match result {
+            Ok(rows) => {
+                if !rows.is_empty() || !warming_up {
+                    self.vol_latest = rows;
+                }
+                true
+            }
+            Err(_) => {
+                self.vol_latest.clear();
+                false
+            }
+        }
+    }
+
     /// Forget per-disk numbers so the UI does not show frozen values as live.
     fn clear_stale(&mut self) {
         self.latest.clear();
         self.hist.clear();
         self.space.clear();
         self.volumes.clear();
+        self.vol_latest.clear();
+        self.vol_space.clear();
     }
 }
 
@@ -810,6 +849,8 @@ fn pdh_loop(
     reads: Arc<Mutex<DiskReadHistory>>,
 ) {
     let mut sampler: Option<Sampler> = None;
+    let mut vol_sampler: Option<diskwatch_pdh::VolumeSampler> = None;
+    let mut vol_warming = true;
     let mut recovery = PdhRecovery::default();
     while !stop.load(Ordering::Relaxed) {
         if sampler.is_none() {
@@ -875,6 +916,7 @@ fn pdh_loop(
                 }
             }
         }
+        sample_volumes(&shared, &mut vol_sampler, &mut vol_warming);
         // Sleep in small steps so Drop does not wait a whole second.
         for _ in 0..10 {
             if stop.load(Ordering::Relaxed) {
@@ -885,6 +927,42 @@ fn pdh_loop(
     }
 }
 
+/// One `LogicalDisk` sample per drive letter, stored for the Storage table. The counters are
+/// optional: a machine without them just shows no volume rows (the error is logged once).
+fn sample_volumes(
+    shared: &Mutex<PdhShared>,
+    sampler: &mut Option<diskwatch_pdh::VolumeSampler>,
+    warming_up: &mut bool,
+) {
+    if sampler.is_none() {
+        match diskwatch_pdh::VolumeSampler::new() {
+            Ok(s) => {
+                *sampler = Some(s);
+                *warming_up = true;
+            }
+            Err(e) => {
+                diskwatch_core::error_log::log_error("gui-pdh-volume", &e.to_string());
+                return;
+            }
+        }
+    }
+    let Some(sm) = sampler.as_mut() else {
+        return;
+    };
+    let result = sm.sample();
+    if let Err(e) = &result {
+        diskwatch_core::error_log::log_error("gui-pdh-volume", &e.to_string());
+    }
+    // An error drops the sampler: it is re-created next second (sleep/wake can invalidate the
+    // counters).
+    let keep = shared
+        .lock()
+        .map(|mut g| g.store_volume_samples(result, *warming_up))
+        .unwrap_or(true);
+    *warming_up = false;
+    *sampler = sampler.take().filter(|_| keep);
+}
+
 /// Refresh free/total space every few seconds, OUTSIDE the shared lock: the syscall may block.
 fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
     const EVERY: Duration = Duration::from_secs(5);
@@ -893,7 +971,9 @@ fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
             Ok(g) => g.volumes.iter().map(|(d, v)| (*d, v.clone())).collect(),
             Err(_) => return,
         };
-        for (disk, vols) in volumes {
+        let owned = diskwatch_pdh::owned_letters(volumes.iter().map(|(d, v)| (*d, v.as_slice())));
+        for (disk, _) in volumes {
+            let vols = owned.get(&disk).cloned().unwrap_or_default();
             let each: Vec<Option<(u64, u64)>> = vols
                 .iter()
                 .map(|v| diskwatch_pdh::volume_space(v))
@@ -901,6 +981,11 @@ fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
             let sum = diskwatch_pdh::sum_space(&each);
             if let Ok(mut g) = shared.lock() {
                 g.space.insert(disk, sum);
+                for (letter, space) in vols.iter().zip(&each) {
+                    if let Some(key) = diskwatch_core::parse_volume_arg(letter) {
+                        g.vol_space.insert(key, *space);
+                    }
+                }
             }
         }
         // Sleep in small steps so the thread notices `stop` promptly.
@@ -1035,6 +1120,8 @@ impl Demo {
                 // 0.3 ms .. 12 ms, slower on the disks that are busier
                 let latency = 300 + self.next() % (4_000 + u64::from(disk) * 4_000);
                 self.agg.record(&IoEvent {
+                    // the drive letter of the path, as the real collector reports it
+                    volume: diskwatch_core::split_volume(file).map(|(k, _)| Arc::from(k.as_str())),
                     latency_us: Some(latency),
                     ts_ms: sec * 1000 + 500,
                     disk,
@@ -1060,6 +1147,7 @@ impl Demo {
                     .collect();
                 let last = hist.last().copied().unwrap_or((0.0, 0.0));
                 DiskInfo {
+                    volumes: crate::volumes::from_aggregator(&self.agg, *d, now_ms),
                     disk: *d,
                     label: (*label).to_string(),
                     read_bps: last.0,
@@ -1164,6 +1252,28 @@ mod tests {
     }
 
     #[test]
+    fn volume_samples_replace_keep_or_clear_the_last_result() {
+        let mut g = PdhShared::default();
+        let sample = |l: &str| diskwatch_pdh::VolumeSample::new(l.to_string());
+        assert!(g.store_volume_samples::<()>(Ok(vec![]), true));
+        assert!(g.vol_latest.is_empty());
+        assert!(g.store_volume_samples::<()>(Ok(vec![sample("C:")]), false));
+        assert_eq!(g.vol_latest.len(), 1);
+        // an empty warm-up result (a re-created sampler) does not wipe the last good one
+        assert!(g.store_volume_samples::<()>(Ok(vec![]), true));
+        assert_eq!(g.vol_latest.len(), 1);
+        assert!(g.store_volume_samples::<()>(Ok(vec![sample("D:"), sample("E:")]), false));
+        assert_eq!(g.vol_latest.len(), 2);
+        // an empty result after warm-up means the volumes are gone: clear, sampler stays
+        assert!(g.store_volume_samples::<()>(Ok(vec![]), false));
+        assert!(g.vol_latest.is_empty());
+        // an error clears it and asks for a new sampler
+        g.vol_latest = vec![sample("C:")];
+        assert!(!g.store_volume_samples(Err("boom"), false));
+        assert!(g.vol_latest.is_empty());
+    }
+
+    #[test]
     fn pdh_clear_stale_empties_per_disk_data_but_keeps_error() {
         let mut g = PdhShared::default();
         g.latest
@@ -1171,10 +1281,14 @@ mod tests {
         g.hist.entry(0).or_default().push_back((1.0, 2.0));
         g.space.insert(0, Some((1, 2)));
         g.volumes.insert(0, vec!["C:".into()]);
+        g.vol_latest
+            .push(diskwatch_pdh::VolumeSample::new("C:".into()));
+        g.vol_space.insert("C:".into(), Some((1, 2)));
         g.error = Some("boom".into());
         g.clear_stale();
         assert!(g.latest.is_empty() && g.hist.is_empty());
         assert!(g.space.is_empty() && g.volumes.is_empty());
+        assert!(g.vol_latest.is_empty() && g.vol_space.is_empty());
         assert_eq!(g.error.as_deref(), Some("boom"));
     }
 

@@ -1126,6 +1126,7 @@ mod tests {
         bytes: u64,
     ) -> IoEvent {
         IoEvent {
+            volume: None,
             ts_ms: 0,
             disk,
             pid,

@@ -162,6 +162,7 @@ mod tests {
 
     fn disk(read: f64, write: f64) -> DiskInfo {
         DiskInfo {
+            volumes: Vec::new(),
             disk: 0,
             label: String::new(),
             read_bps: read,

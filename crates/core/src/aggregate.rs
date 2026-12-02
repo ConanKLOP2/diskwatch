@@ -1,6 +1,7 @@
 //! Per-disk ring buffers of one-second buckets with per-process and per-file counters.
 
 use crate::model::{Counters, IoEvent, Totals};
+use crate::volume::{canonical_volume, is_canonical_volume};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -85,12 +86,40 @@ struct Bucket {
     files: HashMap<FileKey, Counters>,
 }
 
-/// Collects `IoEvent`s and answers window queries per disk.
+/// What a query looks at: a whole disk, or one volume (drive letter) on it.
+#[derive(Debug, Clone, Copy)]
+enum Scope<'a> {
+    Disk(u32),
+    Volume(&'a str),
+}
+
+/// History of one volume plus the disk its events are attributed to (it follows the volume
+/// when its events move to another disk).
+struct VolRing {
+    disk: u32,
+    ring: VecDeque<Bucket>,
+}
+
+/// One volume with its rates over a window (a snapshot row).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolumeRow {
+    pub volume: Arc<str>,
+    pub disk: u32,
+    pub totals: Totals,
+}
+
+/// Collects `IoEvent`s and answers window queries per disk and per volume.
 pub struct Aggregator {
     cfg: Config,
     disks: HashMap<u32, VecDeque<Bucket>>,
+    /// Per-volume rings (key: canonical volume name such as `C:`). Events without a volume only
+    /// reach `disks`. A volume's events are always also in its disk's ring.
+    vols: HashMap<Arc<str>, VolRing>,
     lost: u64,
     late: u64,
+    /// Events a volume ring could not keep although the disk ring took them (older than the
+    /// volume's own history, or from a disk the volume has since left). Never in `late`.
+    vol_late: u64,
     /// Newest second seen on any disk, and the second the rings were last pruned at.
     latest_sec: u64,
     pruned_sec: u64,
@@ -101,8 +130,10 @@ impl Aggregator {
         Self {
             cfg,
             disks: HashMap::new(),
+            vols: HashMap::new(),
             lost: 0,
             late: 0,
+            vol_late: 0,
             latest_sec: 0,
             pruned_sec: 0,
         }
@@ -128,36 +159,41 @@ impl Aggregator {
             return;
         }
         let ring = self.disks.entry(ev.disk).or_default();
-
-        let newest = ring.back().map(|b| b.sec);
-        match newest {
-            None if sec.saturating_add(history) <= latest => {
-                // Older than the whole kept history: same as a late event.
-                self.late = self.late.saturating_add(1);
-                return;
-            }
-            Some(n) if sec < n => {
-                // Late event: find its bucket, or drop it.
-                match ring.iter_mut().rev().find(|b| b.sec == sec) {
-                    Some(b) => add_to_bucket(b, ev, cap),
-                    None => self.late = self.late.saturating_add(1),
+        if put(ring, ev, sec, cap, history, latest, false) == Put::Late {
+            self.late = self.late.saturating_add(1);
+            return;
+        }
+        // The disk accepted the event, so the volume ring (if any) sees the same event. A late
+        // volume event is not counted again in `late_dropped`: it counts events, not rings.
+        if let Some(vol) = &ev.volume {
+            let key = canonical_arc(vol);
+            // A volume lives on one disk at a time (D66): when its events show up on another
+            // disk the ring starts over there, so the volume rings of a disk never sum to more
+            // than the disk itself. An older event of the disk it left is not mixed in.
+            let moved_from = self.vols.get(&key).filter(|v| v.disk != ev.disk);
+            if let Some(v) = moved_from {
+                if v.ring.back().is_some_and(|b| sec < b.sec) {
+                    self.vol_late = self.vol_late.saturating_add(1);
+                    return;
                 }
-                return;
+                self.vols.remove(&key);
             }
-            Some(n) if sec == n => {}
-            _ => ring.push_back(Bucket {
-                sec,
-                ..Bucket::default()
-            }),
-        }
-        if let Some(b) = ring.back_mut() {
-            add_to_bucket(b, ev, cap);
-        }
-        while ring
-            .front()
-            .is_some_and(|b| b.sec.saturating_add(history) <= sec)
-        {
-            ring.pop_front();
+            if let Some(v) = self.vols.get_mut(&key) {
+                if put(&mut v.ring, ev, sec, cap, history, latest, true) == Put::Late {
+                    self.vol_late = self.vol_late.saturating_add(1);
+                }
+            } else {
+                let mut v = VolRing {
+                    disk: ev.disk,
+                    ring: VecDeque::new(),
+                };
+                put(&mut v.ring, ev, sec, cap, history, latest, true);
+                // The disk took the event, so it is inside the history and the ring is not
+                // empty; the check keeps a volume with nothing in it from ever being listed.
+                if !v.ring.is_empty() {
+                    self.vols.insert(key, v);
+                }
+            }
         }
     }
 
@@ -174,7 +210,11 @@ impl Aggregator {
 
     fn prune_secs(&mut self, now: u64) {
         let history = self.cfg.history_secs.max(1);
-        for ring in self.disks.values_mut() {
+        let rings = self
+            .disks
+            .values_mut()
+            .chain(self.vols.values_mut().map(|v| &mut v.ring));
+        for ring in rings {
             while ring
                 .front()
                 .is_some_and(|b| b.sec.saturating_add(history) <= now)
@@ -198,6 +238,11 @@ impl Aggregator {
         self.late
     }
 
+    /// Events the disk kept but a volume ring could not (see `vol_late`).
+    pub fn volume_late_dropped(&self) -> u64 {
+        self.vol_late
+    }
+
     /// Disk numbers seen so far, sorted.
     pub fn disks(&self) -> Vec<u32> {
         let mut v: Vec<u32> = self.disks.keys().copied().collect();
@@ -205,24 +250,112 @@ impl Aggregator {
         v
     }
 
+    fn ring(&self, scope: Scope<'_>) -> Option<&VecDeque<Bucket>> {
+        match scope {
+            Scope::Disk(d) => self.disks.get(&d),
+            Scope::Volume(v) => self.vols.get(canonical_volume(v).as_str()).map(|r| &r.ring),
+        }
+    }
+
     fn window<'a>(
         &'a self,
-        disk: u32,
+        scope: Scope<'a>,
         now_ms: u64,
         secs: u64,
     ) -> impl Iterator<Item = &'a Bucket> + 'a {
         let now = now_ms / 1000;
-        self.disks
-            .get(&disk)
+        self.ring(scope)
             .into_iter()
             .flatten()
             .filter(move |b| b.sec <= now && b.sec.saturating_add(secs) > now)
     }
 
+    /// Volumes seen so far (canonical names such as `C:`), sorted.
+    pub fn volumes(&self) -> Vec<Arc<str>> {
+        let mut v: Vec<Arc<str>> = self.vols.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// The disk a volume is attributed to (the latest one its events came from),
+    /// case-insensitive on the name.
+    pub fn volume_disk(&self, volume: &str) -> Option<u32> {
+        self.vols
+            .get(canonical_volume(volume).as_str())
+            .map(|v| v.disk)
+    }
+
+    /// Volumes attributed to a disk, sorted.
+    pub fn volumes_of_disk(&self, disk: u32) -> Vec<Arc<str>> {
+        let mut v: Vec<Arc<str>> = self
+            .vols
+            .iter()
+            .filter(|(_, r)| r.disk == disk)
+            .map(|(k, _)| k.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Every volume with its totals over the last `secs` seconds, sorted by disk then name.
+    pub fn volume_snapshot(&self, now_ms: u64, secs: u64) -> Vec<VolumeRow> {
+        let mut rows: Vec<VolumeRow> = self
+            .vols
+            .iter()
+            .map(|(name, v)| VolumeRow {
+                volume: name.clone(),
+                disk: v.disk,
+                totals: self.volume_totals(name, now_ms, secs),
+            })
+            .collect();
+        rows.sort_by(|a, b| a.disk.cmp(&b.disk).then_with(|| a.volume.cmp(&b.volume)));
+        rows
+    }
+
+    /// Totals of a volume over the last `secs` seconds ending at `now_ms`.
+    pub fn volume_totals(&self, volume: &str, now_ms: u64, secs: u64) -> Totals {
+        self.totals(Scope::Volume(volume), now_ms, secs)
+    }
+
+    /// Per-second history of a volume (same shape as `history`).
+    pub fn volume_history(&self, volume: &str, now_ms: u64, secs: u64) -> Vec<(u64, Counters)> {
+        self.history_of(Scope::Volume(volume), now_ms, secs)
+    }
+
+    /// Top `n` processes of a volume in the window.
+    pub fn top_processes_volume(
+        &self,
+        volume: &str,
+        now_ms: u64,
+        secs: u64,
+        by: SortBy,
+        n: usize,
+        filter: &Filter,
+    ) -> Vec<ProcessRow> {
+        self.procs(Scope::Volume(volume), now_ms, secs, by, n, filter)
+    }
+
+    /// Top `n` (file, process) pairs of a volume in the window.
+    pub fn top_files_volume(
+        &self,
+        volume: &str,
+        now_ms: u64,
+        secs: u64,
+        by: SortBy,
+        n: usize,
+        filter: &Filter,
+    ) -> Vec<FileRow> {
+        self.files(Scope::Volume(volume), now_ms, secs, by, n, filter)
+    }
+
     /// Totals of a disk over the last `secs` seconds ending at `now_ms`.
     pub fn disk_totals(&self, disk: u32, now_ms: u64, secs: u64) -> Totals {
+        self.totals(Scope::Disk(disk), now_ms, secs)
+    }
+
+    fn totals(&self, scope: Scope<'_>, now_ms: u64, secs: u64) -> Totals {
         let mut c = Counters::default();
-        for b in self.window(disk, now_ms, secs) {
+        for b in self.window(scope, now_ms, secs) {
             c.merge(&b.disk);
         }
         Totals { counters: c, secs }
@@ -230,6 +363,10 @@ impl Aggregator {
 
     /// One entry per second (oldest first) for the last `secs` seconds, empty seconds included.
     pub fn history(&self, disk: u32, now_ms: u64, secs: u64) -> Vec<(u64, Counters)> {
+        self.history_of(Scope::Disk(disk), now_ms, secs)
+    }
+
+    fn history_of(&self, scope: Scope<'_>, now_ms: u64, secs: u64) -> Vec<(u64, Counters)> {
         if secs == 0 {
             // Same as `window`: a zero-second window holds nothing.
             return Vec::new();
@@ -237,7 +374,7 @@ impl Aggregator {
         let now = now_ms / 1000;
         let start = now.saturating_sub(secs.saturating_sub(1));
         let by_sec: HashMap<u64, Counters> = self
-            .window(disk, now_ms, secs)
+            .window(scope, now_ms, secs)
             .map(|b| (b.sec, b.disk))
             .collect();
         (start..=now)
@@ -255,8 +392,20 @@ impl Aggregator {
         n: usize,
         filter: &Filter,
     ) -> Vec<ProcessRow> {
+        self.procs(Scope::Disk(disk), now_ms, secs, by, n, filter)
+    }
+
+    fn procs(
+        &self,
+        scope: Scope<'_>,
+        now_ms: u64,
+        secs: u64,
+        by: SortBy,
+        n: usize,
+        filter: &Filter,
+    ) -> Vec<ProcessRow> {
         let mut acc: HashMap<ProcKey, Counters> = HashMap::new();
-        for b in self.window(disk, now_ms, secs) {
+        for b in self.window(scope, now_ms, secs) {
             for (k, c) in &b.procs {
                 if filter.proc_ok(&k.1) {
                     acc.entry(k.clone()).or_default().merge(c);
@@ -291,8 +440,20 @@ impl Aggregator {
         n: usize,
         filter: &Filter,
     ) -> Vec<FileRow> {
+        self.files(Scope::Disk(disk), now_ms, secs, by, n, filter)
+    }
+
+    fn files(
+        &self,
+        scope: Scope<'_>,
+        now_ms: u64,
+        secs: u64,
+        by: SortBy,
+        n: usize,
+        filter: &Filter,
+    ) -> Vec<FileRow> {
         let mut acc: HashMap<FileKey, Counters> = HashMap::new();
-        for b in self.window(disk, now_ms, secs) {
+        for b in self.window(scope, now_ms, secs) {
             for (k, c) in &b.files {
                 if filter.path_ok(&k.0) && filter.proc_ok(&k.2) {
                     acc.entry(k.clone()).or_default().merge(c);
@@ -316,6 +477,78 @@ impl Aggregator {
         });
         rows.truncate(n);
         rows
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Put {
+    Stored,
+    Late,
+}
+
+/// Add an event to one ring: the newest bucket, a late bucket, or a new bucket; evict old ones.
+fn put(
+    ring: &mut VecDeque<Bucket>,
+    ev: &IoEvent,
+    sec: u64,
+    cap: usize,
+    history: u64,
+    latest: u64,
+    insert_missing: bool,
+) -> Put {
+    match ring.back().map(|b| b.sec) {
+        None if sec.saturating_add(history) <= latest => {
+            // Older than the whole kept history.
+            return Put::Late;
+        }
+        Some(n) if sec < n => {
+            // Late event: find its bucket. A volume ring is sparser than its disk ring, so with
+            // `insert_missing` the bucket is created in sorted position when still in history.
+            if let Some(b) = ring.iter_mut().rev().find(|b| b.sec == sec) {
+                add_to_bucket(b, ev, cap);
+                return Put::Stored;
+            }
+            if insert_missing && sec.saturating_add(history) > latest {
+                let pos = ring.partition_point(|b| b.sec < sec);
+                ring.insert(
+                    pos,
+                    Bucket {
+                        sec,
+                        ..Bucket::default()
+                    },
+                );
+                if let Some(b) = ring.get_mut(pos) {
+                    add_to_bucket(b, ev, cap);
+                }
+                return Put::Stored;
+            }
+            return Put::Late;
+        }
+        Some(n) if sec == n => {}
+        _ => ring.push_back(Bucket {
+            sec,
+            ..Bucket::default()
+        }),
+    }
+    if let Some(b) = ring.back_mut() {
+        add_to_bucket(b, ev, cap);
+    }
+    while ring
+        .front()
+        .is_some_and(|b| b.sec.saturating_add(history) <= sec)
+    {
+        ring.pop_front();
+    }
+    Put::Stored
+}
+
+/// The volume name as stored: the event's own `Arc` when it is already canonical (the collector
+/// interns it), otherwise a canonical copy.
+fn canonical_arc(v: &Arc<str>) -> Arc<str> {
+    if is_canonical_volume(v) {
+        v.clone()
+    } else {
+        Arc::from(canonical_volume(v).as_str())
     }
 }
 
@@ -369,6 +602,7 @@ mod tests {
         bytes: u64,
     ) -> IoEvent {
         IoEvent {
+            volume: None,
             latency_us: None,
             ts_ms: ms,
             disk,
@@ -677,6 +911,7 @@ mod tests {
 
     fn ev_lat(ms: u64, pid: u32, file: &str, us: Option<u64>) -> IoEvent {
         IoEvent {
+            volume: None,
             latency_us: us,
             ts_ms: ms,
             disk: 0,
@@ -742,5 +977,412 @@ mod tests {
         assert_eq!(a.late_dropped(), 0);
         a.record(&ev);
         assert_eq!(a.late_dropped(), 1, "older than the pruned time");
+    }
+
+    fn vev(
+        ms: u64,
+        disk: u32,
+        vol: Option<&str>,
+        pid: u32,
+        file: &str,
+        kind: IoKind,
+        bytes: u64,
+    ) -> IoEvent {
+        let mut e = ev(ms, disk, pid, "p.exe", Some(file), kind, bytes);
+        e.volume = vol.map(Arc::from);
+        e
+    }
+
+    #[test]
+    fn volumes_are_counted_separately_and_roll_up_into_the_disk() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(1000, 0, Some("C:"), 1, "C:\\a", IoKind::Read, 100));
+        a.record(&vev(1100, 0, Some("D:"), 2, "D:\\b", IoKind::Write, 300));
+        a.record(&vev(1200, 0, Some("C:"), 1, "C:\\a", IoKind::Write, 50));
+        assert_eq!(a.volumes(), vec![Arc::from("C:"), Arc::from("D:")]);
+        let c = a.volume_totals("C:", 1500, 10).counters;
+        assert_eq!(
+            (c.read_bytes, c.write_bytes, c.read_ops, c.write_ops),
+            (100, 50, 1, 1)
+        );
+        let d = a.volume_totals("D:", 1500, 10).counters;
+        assert_eq!((d.read_bytes, d.write_bytes), (0, 300));
+        // the disk still holds everything
+        let disk = a.disk_totals(0, 1500, 10).counters;
+        assert_eq!((disk.read_bytes, disk.write_bytes), (100, 350));
+    }
+
+    #[test]
+    fn events_without_a_volume_only_count_at_disk_level() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(
+            1000,
+            0,
+            None,
+            1,
+            "\\\\srv\\share\\f",
+            IoKind::Read,
+            70,
+        ));
+        a.record(&vev(1000, 0, Some("C:"), 1, "C:\\f", IoKind::Read, 30));
+        assert_eq!(a.volumes().len(), 1);
+        assert_eq!(a.disk_totals(0, 1500, 10).counters.read_bytes, 100);
+        assert_eq!(a.volume_totals("C:", 1500, 10).counters.read_bytes, 30);
+        // nothing at all without any volume event
+        let mut b = Aggregator::new(Config::default());
+        b.record(&vev(1000, 0, None, 1, "x", IoKind::Read, 5));
+        assert!(b.volumes().is_empty());
+        assert!(b.volume_snapshot(1500, 10).is_empty());
+    }
+
+    #[test]
+    fn volume_lookup_is_case_insensitive_and_unknown_is_empty() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(1000, 0, Some("c:"), 1, "C:\\a", IoKind::Read, 10));
+        a.record(&vev(1000, 0, Some("C:"), 1, "C:\\a", IoKind::Read, 20));
+        assert_eq!(a.volumes(), vec![Arc::from("C:")]);
+        assert_eq!(a.volume_totals("c:", 1500, 10).counters.read_bytes, 30);
+        assert_eq!(a.volume_totals("C:", 1500, 10).counters.read_bytes, 30);
+        assert_eq!(a.volume_disk("c:"), Some(0));
+        let z = a.volume_totals("Z:", 1500, 10);
+        assert_eq!(z.counters, Counters::default());
+        assert_eq!(a.volume_disk("Z:"), None);
+        assert!(a
+            .volume_history("Z:", 1500, 3)
+            .iter()
+            .all(|(_, c)| c.bytes() == 0));
+        assert!(a
+            .top_processes_volume("Z:", 1500, 10, SortBy::Bytes, 5, &Filter::default())
+            .is_empty());
+        assert!(a
+            .top_files_volume("", 1500, 10, SortBy::Bytes, 5, &Filter::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn device_style_volume_keys_are_lower_case() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(
+            1000,
+            3,
+            Some("\\Device\\HarddiskVolume9"),
+            1,
+            "x",
+            IoKind::Read,
+            10,
+        ));
+        a.record(&vev(
+            1000,
+            3,
+            Some("\\device\\harddiskvolume9"),
+            1,
+            "x",
+            IoKind::Read,
+            5,
+        ));
+        assert_eq!(a.volumes().len(), 1);
+        assert_eq!(&*a.volumes()[0], "\\device\\harddiskvolume9");
+        assert_eq!(
+            a.volume_totals("\\DEVICE\\HarddiskVolume9", 1500, 10)
+                .counters
+                .read_bytes,
+            15
+        );
+    }
+
+    #[test]
+    fn top_processes_and_files_can_be_limited_to_a_volume() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(1000, 0, Some("C:"), 1, "C:\\a", IoKind::Read, 100));
+        a.record(&vev(1000, 0, Some("D:"), 2, "D:\\b", IoKind::Read, 900));
+        a.record(&vev(1000, 0, Some("D:"), 3, "D:\\c", IoKind::Write, 10));
+        let f = Filter::default();
+        let c = a.top_processes_volume("C:", 1500, 10, SortBy::Bytes, 5, &f);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].pid, 1);
+        let d = a.top_processes_volume("d:", 1500, 10, SortBy::Bytes, 5, &f);
+        assert_eq!(d.iter().map(|r| r.pid).collect::<Vec<_>>(), vec![2, 3]);
+        let files = a.top_files_volume("D:", 1500, 10, SortBy::Bytes, 5, &f);
+        assert_eq!(
+            files.iter().map(|r| &*r.path).collect::<Vec<_>>(),
+            vec!["D:\\b", "D:\\c"]
+        );
+        // the disk view still ranks all three
+        assert_eq!(a.top_processes(0, 1500, 10, SortBy::Bytes, 5, &f).len(), 3);
+        // process filter applies inside the volume
+        let only = Filter {
+            process: Some("zzz".into()),
+            path: None,
+        };
+        assert!(a
+            .top_processes_volume("D:", 1500, 10, SortBy::Bytes, 5, &only)
+            .is_empty());
+    }
+
+    #[test]
+    fn volume_history_has_one_entry_per_second() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(2000, 0, Some("C:"), 1, "x", IoKind::Read, 10));
+        a.record(&vev(4000, 0, Some("C:"), 1, "x", IoKind::Write, 20));
+        let h = a.volume_history("C:", 4500, 4);
+        assert_eq!(
+            h.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(h[1].1.read_bytes, 10);
+        assert_eq!(h[3].1.write_bytes, 20);
+        assert!(a.volume_history("C:", 4500, 0).is_empty());
+    }
+
+    #[test]
+    fn volume_ring_evicts_with_the_history_and_survives_empty() {
+        let mut a = Aggregator::new(Config {
+            history_secs: 3,
+            max_keys_per_bucket: 10,
+        });
+        for s in 0..6u64 {
+            a.record(&vev(s * 1000, 0, Some("C:"), 1, "x", IoKind::Read, 1));
+        }
+        // only seconds 3,4,5 are kept
+        assert_eq!(a.volume_totals("C:", 5500, 100).counters.read_bytes, 3);
+        // idle: prune drops everything but the volume stays listed
+        a.prune(60_000);
+        assert_eq!(a.volume_totals("C:", 60_000, 100).counters.read_bytes, 0);
+        assert_eq!(a.volumes().len(), 1);
+    }
+
+    #[test]
+    fn late_volume_events_follow_the_disk_and_are_counted_once() {
+        let mut a = Aggregator::new(Config {
+            history_secs: 3,
+            max_keys_per_bucket: 10,
+        });
+        a.record(&vev(10_000, 0, Some("C:"), 1, "x", IoKind::Read, 1));
+        // older than the whole history: dropped, counted once as late, no ring side effects
+        a.record(&vev(1_000, 0, Some("C:"), 1, "x", IoKind::Read, 99));
+        assert_eq!(a.late_dropped(), 1);
+        assert_eq!(a.volume_totals("C:", 10_500, 100).counters.read_bytes, 1);
+        // a first event for a new volume that is already too old creates nothing
+        a.record(&vev(1_000, 0, Some("E:"), 1, "x", IoKind::Read, 5));
+        assert!(!a.volumes().iter().any(|v| &**v == "E:"));
+        // a late-but-kept event lands in the right bucket of both rings
+        a.record(&vev(11_000, 0, Some("C:"), 1, "x", IoKind::Read, 2));
+        a.record(&vev(10_200, 0, Some("C:"), 1, "x", IoKind::Read, 4));
+        assert_eq!(a.volume_totals("C:", 11_500, 100).counters.read_bytes, 7);
+        assert_eq!(a.disk_totals(0, 11_500, 100).counters.read_bytes, 7);
+        assert_eq!(a.late_dropped(), 2);
+    }
+
+    #[test]
+    fn volume_counters_saturate_instead_of_overflowing() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(1000, 0, Some("C:"), 1, "x", IoKind::Read, u64::MAX));
+        a.record(&vev(1000, 0, Some("C:"), 1, "x", IoKind::Read, 10));
+        let c = a.volume_totals("C:", 1500, 10).counters;
+        assert_eq!((c.read_bytes, c.read_ops), (u64::MAX, 2));
+        let d = a.disk_totals(0, 1500, 10).counters;
+        assert_eq!((d.read_bytes, d.read_ops), (u64::MAX, 2));
+        // a far-future event evicts the old bucket and is the only thing left in the window
+        a.record(&vev(u64::MAX, 0, Some("C:"), 1, "x", IoKind::Read, 1));
+        let c = a.volume_totals("C:", u64::MAX, u64::MAX).counters;
+        assert_eq!((c.read_bytes, c.read_ops), (1, 1));
+    }
+
+    #[test]
+    fn volume_snapshot_lists_disk_and_rate_and_sorts() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(1000, 1, Some("E:"), 1, "x", IoKind::Read, 400));
+        a.record(&vev(1000, 0, Some("D:"), 1, "x", IoKind::Write, 200));
+        a.record(&vev(1000, 0, Some("C:"), 1, "x", IoKind::Read, 100));
+        let snap = a.volume_snapshot(1999, 4);
+        let names: Vec<_> = snap.iter().map(|r| (&*r.volume, r.disk)).collect();
+        assert_eq!(names, vec![("C:", 0), ("D:", 0), ("E:", 1)]);
+        assert_eq!(snap[2].totals.bytes_per_sec(), 100.0);
+        assert_eq!(a.volumes_of_disk(0), vec![Arc::from("C:"), Arc::from("D:")]);
+        assert_eq!(a.volumes_of_disk(1), vec![Arc::from("E:")]);
+        assert!(a.volumes_of_disk(7).is_empty());
+    }
+
+    #[test]
+    fn a_volume_follows_its_events_to_another_disk_and_never_exceeds_its_disk() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(1000, 2, Some("C:"), 1, "x", IoKind::Read, 1));
+        a.record(&vev(2000, 5, Some("C:"), 1, "x", IoKind::Read, 10));
+        assert_eq!(a.volume_disk("C:"), Some(5));
+        assert!(a.volumes_of_disk(2).is_empty());
+        assert_eq!(a.volumes_of_disk(5), vec![Arc::from("C:")]);
+        // the ring started over on disk 5: only what disk 5 saw
+        assert_eq!(a.volume_totals("C:", 2500, 10).counters.read_bytes, 10);
+        assert_eq!(a.disk_totals(5, 2500, 10).counters.read_bytes, 10);
+        // an older event of the disk it left is not mixed in, and is counted separately
+        a.record(&vev(1500, 2, Some("C:"), 1, "x", IoKind::Read, 100));
+        assert_eq!(a.volume_disk("C:"), Some(5));
+        assert_eq!(a.volume_totals("C:", 2500, 10).counters.read_bytes, 10);
+        assert_eq!(a.volume_late_dropped(), 1);
+        assert_eq!(a.late_dropped(), 0);
+        for d in [2u32, 5] {
+            let sum: u64 = a
+                .volumes_of_disk(d)
+                .iter()
+                .map(|v| a.volume_totals(v, 2500, 10).counters.read_bytes)
+                .sum();
+            assert!(sum <= a.disk_totals(d, 2500, 10).counters.read_bytes);
+        }
+    }
+
+    #[test]
+    fn a_late_event_the_disk_keeps_reaches_a_sparser_volume_ring() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(8_000, 0, Some("D:"), 1, "x", IoKind::Read, 8));
+        a.record(&vev(9_000, 0, Some("D:"), 1, "x", IoKind::Read, 2));
+        a.record(&vev(10_000, 0, Some("C:"), 1, "x", IoKind::Read, 1));
+        // disk has seconds 8, 9 and 10; C: only has 10. The late C: event for second 9 must count.
+        a.record(&vev(9_500, 0, Some("C:"), 1, "x", IoKind::Read, 4));
+        assert_eq!(a.volume_totals("C:", 10_500, 100).counters.read_bytes, 5);
+        let h = a.volume_history("C:", 10_500, 3);
+        assert_eq!(
+            h.iter()
+                .map(|(s, c)| (*s, c.read_bytes))
+                .collect::<Vec<_>>(),
+            vec![(8, 0), (9, 4), (10, 1)]
+        );
+        assert_eq!(a.disk_totals(0, 10_500, 100).counters.read_bytes, 15);
+        assert_eq!(a.volume_late_dropped(), 0);
+        assert_eq!(a.late_dropped(), 0);
+        // a bucket older than the first one is inserted at the front, order stays sorted
+        a.record(&vev(8_100, 0, Some("C:"), 1, "x", IoKind::Read, 16));
+        let h = a.volume_history("C:", 10_500, 3);
+        assert_eq!(
+            h.iter()
+                .map(|(s, c)| (*s, c.read_bytes))
+                .collect::<Vec<_>>(),
+            vec![(8, 16), (9, 4), (10, 1)]
+        );
+    }
+
+    #[test]
+    fn a_late_bucket_goes_between_the_volume_buckets_around_it() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(8_000, 0, Some("C:"), 1, "x", IoKind::Read, 1));
+        a.record(&vev(9_000, 0, Some("D:"), 1, "x", IoKind::Read, 2));
+        a.record(&vev(10_000, 0, Some("C:"), 1, "x", IoKind::Read, 4));
+        a.record(&vev(9_500, 0, Some("C:"), 1, "x", IoKind::Read, 8));
+        let h = a.volume_history("C:", 10_500, 3);
+        assert_eq!(
+            h.iter()
+                .map(|(s, c)| (*s, c.read_bytes))
+                .collect::<Vec<_>>(),
+            vec![(8, 1), (9, 8), (10, 4)]
+        );
+        // a later event for the newest second still lands in the newest bucket
+        a.record(&vev(10_900, 0, Some("C:"), 1, "x", IoKind::Read, 16));
+        assert_eq!(a.volume_totals("C:", 10_950, 100).counters.read_bytes, 29);
+        assert_eq!(a.volume_late_dropped(), 0);
+    }
+
+    #[test]
+    fn an_inserted_late_bucket_keeps_the_volume_ring_sorted_for_eviction() {
+        let mut a = Aggregator::new(Config {
+            history_secs: 5,
+            max_keys_per_bucket: 4,
+        });
+        a.record(&vev(8_000, 0, Some("C:"), 1, "x", IoKind::Read, 1));
+        a.record(&vev(9_000, 0, Some("D:"), 1, "x", IoKind::Read, 2));
+        a.record(&vev(10_000, 0, Some("C:"), 1, "x", IoKind::Read, 4));
+        a.record(&vev(11_000, 0, Some("D:"), 1, "x", IoKind::Read, 2));
+        a.record(&vev(12_000, 0, Some("C:"), 1, "x", IoKind::Read, 32));
+        // C: has seconds 8, 10, 12; the late seconds 9 and 11 go in the middle
+        a.record(&vev(9_500, 0, Some("C:"), 1, "x", IoKind::Read, 8));
+        a.record(&vev(11_500, 0, Some("C:"), 1, "x", IoKind::Read, 64));
+        // second 14 evicts seconds 8 and 9 only; an unsorted ring would keep one of them behind a newer front
+        a.record(&vev(14_000, 0, Some("D:"), 1, "x", IoKind::Read, 16));
+        assert_eq!(a.volume_totals("C:", 14_500, 100).counters.read_bytes, 100);
+    }
+
+    #[test]
+    fn the_disk_ring_still_drops_a_late_event_without_a_bucket() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(5_000, 0, Some("C:"), 1, "x", IoKind::Read, 1));
+        a.record(&vev(10_000, 0, Some("C:"), 1, "x", IoKind::Read, 2));
+        // second 7 is inside the history but the disk has no bucket for it: counted late
+        a.record(&vev(7_000, 0, Some("C:"), 1, "x", IoKind::Read, 4));
+        assert_eq!(a.late_dropped(), 1);
+        assert_eq!(a.volume_late_dropped(), 0);
+        assert_eq!(a.disk_totals(0, 10_500, 100).counters.read_bytes, 3);
+        assert_eq!(a.volume_totals("C:", 10_500, 100).counters.read_bytes, 3);
+    }
+
+    #[test]
+    fn a_volume_event_from_the_same_second_on_another_disk_restarts_the_ring() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&vev(2_000, 2, Some("C:"), 1, "x", IoKind::Read, 1));
+        a.record(&vev(2_400, 5, Some("C:"), 1, "x", IoKind::Read, 10));
+        assert_eq!(a.volume_disk("C:"), Some(5));
+        assert_eq!(a.volume_totals("C:", 2_500, 10).counters.read_bytes, 10);
+        assert_eq!(a.volume_late_dropped(), 0);
+    }
+
+    #[test]
+    fn volume_totals_of_a_disk_sum_exactly_when_every_event_has_a_volume() {
+        // deterministic xorshift, no clock
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let vols = ["C:", "D:", "E:"];
+        let mut a = Aggregator::new(Config {
+            history_secs: 20,
+            max_keys_per_bucket: 4,
+        });
+        for _ in 0..600 {
+            let r = next();
+            let sec = 100 + (r % 15);
+            let vi = usize::try_from((r >> 16) % 3).unwrap_or(0);
+            // each volume sticks to one disk so the sum is exact
+            let disk = u32::from(vi == 2);
+            let kind = if (r >> 24) % 2 == 0 {
+                IoKind::Read
+            } else {
+                IoKind::Write
+            };
+            let pid = u32::try_from((r >> 32) % 7).unwrap_or(0);
+            a.record(&vev(
+                sec * 1000 + (r >> 40) % 1000,
+                disk,
+                Some(vols[vi]),
+                pid,
+                "p",
+                kind,
+                (r >> 48) % 4096,
+            ));
+        }
+        let now = 115_000;
+        for d in a.disks() {
+            let disk = a.disk_totals(d, now, 20).counters;
+            assert!(disk.bytes() > 0);
+            let mut sum = Counters::default();
+            for v in a.volumes_of_disk(d) {
+                sum.merge(&a.volume_totals(&v, now, 20).counters);
+            }
+            assert_eq!(sum, disk, "disk {d}");
+        }
+        // the disk ring may refuse an event with no bucket; the volume never refuses one the
+        // disk took
+        assert_eq!(a.volume_late_dropped(), 0);
+    }
+
+    #[test]
+    fn volume_bucket_key_cap_folds_into_other() {
+        let mut a = Aggregator::new(Config {
+            history_secs: 10,
+            max_keys_per_bucket: 1,
+        });
+        a.record(&vev(1000, 0, Some("C:"), 1, "a", IoKind::Read, 1));
+        a.record(&vev(1000, 0, Some("C:"), 2, "b", IoKind::Read, 1));
+        let rows = a.top_processes_volume("C:", 1500, 10, SortBy::Bytes, 5, &Filter::default());
+        assert!(rows.iter().any(|r| &*r.process == OTHER));
     }
 }

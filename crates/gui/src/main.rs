@@ -28,6 +28,7 @@ mod settings_ui;
 mod source;
 mod states;
 mod theme;
+mod volumes;
 
 const USAGE: &str = "usage: diskwatch-gui [--demo] [--tabs|--monitor] [--open-window N] \
 [--lang en|vi|zh|ja] [--profile auto|standard|nvme] [--no-error-log]";

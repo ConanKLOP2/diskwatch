@@ -5,7 +5,7 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
 use diskwatch_core::report::{
     analyze_with, limit_finding_params, redact, DiskReport, FindingParams, PathDetail, Redaction,
-    Report, Severity,
+    Report, Severity, VolumeReport,
 };
 use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
 use serde_json::{json, Map, Value};
@@ -33,6 +33,12 @@ fn window_prop(what: &str) -> Value {
 fn disk_prop() -> Value {
     json!({"type": "integer", "minimum": 0,
         "description": "Disk number as returned by list_disks (the `disk` field)."})
+}
+
+fn volume_prop() -> Value {
+    json!({"type": "string", "pattern": "^[A-Za-z]:?$",
+        "description": "Optional drive letter such as C or C: (a `volume` listed under `volumes` \
+of that disk in list_disks). Limits the rows to that volume. Letters only, never a path."})
 }
 
 fn limit_prop() -> Value {
@@ -69,7 +75,9 @@ pub(crate) fn definitions() -> Value {
     write_bps / total_bps (bytes per second averaged over the window), queue (average queue length), \
     latency_ms (PHYSICAL disk response time per transfer in milliseconds, from performance \
     counters), active_percent (percentage of time busy, null if unknown), free_bytes and total_bytes \
-    (null if unknown). Works without administrator rights.",
+    (null if unknown), and `volumes`: the drive letters on that disk, each with its own read_bps / \
+    write_bps / total_bps, queue and latency_ms (LogicalDisk counters, null when unavailable) and \
+    free_bytes / total_bytes. Works without administrator rights.",
             "inputSchema": schema(json!({"window_secs": window_prop("the rates")}), &[])
         },
         {
@@ -94,6 +102,7 @@ pub(crate) fn definitions() -> Value {
     process-1, process-2... when the user chose to hide them.",
             "inputSchema": schema(json!({
                 "disk": disk_prop(),
+                "volume": volume_prop(),
                 "window_secs": window_prop("the rates"),
                 "limit": limit_prop(),
                 "sort_by": sort_prop()
@@ -109,6 +118,7 @@ pub(crate) fn definitions() -> Value {
     `full` is refused unless the user started the server with full-path permission.",
             "inputSchema": schema(json!({
                 "disk": disk_prop(),
+                "volume": volume_prop(),
                 "window_secs": window_prop("the rates"),
                 "limit": limit_prop(),
                 "sort_by": sort_prop(),
@@ -198,6 +208,26 @@ fn enum_arg<'a>(
     }
 }
 
+/// The optional `volume` argument as a canonical drive letter (`C:`). Anything that is not a
+/// plain drive letter (a path, a UNC name, several letters) is refused.
+fn volume_arg(args: &Map<String, Value>) -> Result<Option<String>, RpcError> {
+    let Some(v) = args.get("volume") else {
+        return Ok(None);
+    };
+    let text = v
+        .as_str()
+        .ok_or_else(|| RpcError::invalid_params("volume must be a string"))?;
+    // A trailing separator is not accepted here: the schema says letter or letter and colon.
+    let canon = diskwatch_core::parse_volume_arg(text).filter(|c| {
+        text.trim()
+            .trim_end_matches(':')
+            .eq_ignore_ascii_case(c.trim_end_matches(':'))
+    });
+    canon
+        .map(Some)
+        .ok_or_else(|| RpcError::invalid_params("volume must be a drive letter such as C or C:"))
+}
+
 fn disk_arg(args: &Map<String, Value>) -> Result<u32, RpcError> {
     let n = int_arg(args, "disk", 0..=u64::from(u32::MAX), None)?;
     u32::try_from(n).map_err(|_| RpcError::invalid_params("disk out of range"))
@@ -268,8 +298,35 @@ pub(crate) fn finish(mut obj: Map<String, Value>, list_key: &str, max: usize) ->
     text_result(text, false)
 }
 
+fn volume_json(v: &VolumeReport) -> Value {
+    json!({
+        "volume": v.volume,
+        "read_bps": num(v.read_bps),
+        "write_bps": num(v.write_bps),
+        "total_bps": num(v.read_bps + v.write_bps),
+        "queue": v.queue.map_or(Value::Null, num),
+        "latency_ms": v.latency_ms.map_or(Value::Null, num),
+        "free_bytes": v.free_bytes,
+        "total_bytes": v.total_bytes,
+    })
+}
+
+fn unknown_volume(d: &DiskReport, volume: &str) -> Value {
+    let valid: Vec<&str> = d.volumes.iter().map(|v| v.volume.as_str()).collect();
+    let list = if valid.is_empty() {
+        "none".to_string()
+    } else {
+        valid.join(", ")
+    };
+    tool_error(&format!(
+        "unknown volume {volume} on disk {}; valid volumes: {list}",
+        d.disk
+    ))
+}
+
 fn disk_json(d: &DiskReport) -> Value {
     json!({
+        "volumes": d.volumes.iter().map(volume_json).collect::<Vec<_>>(),
         "disk": d.disk,
         "label": d.label,
         "read_bps": num(d.read_bps),
@@ -420,6 +477,15 @@ pub(crate) fn anonymise_process_names(report: &mut Report) {
             f.process = alias(&f.process);
         }
     }
+    // The volume tables repeat the disk's rows: they are named after the disks' own tables.
+    for v in report.disks.iter_mut().flat_map(|d| d.volumes.iter_mut()) {
+        for p in &mut v.top_processes {
+            p.process = alias(&p.process);
+        }
+        for f in &mut v.top_files {
+            f.process = alias(&f.process);
+        }
+    }
 }
 
 fn file_json(f: &FileRow, window: u64, paths: PathDetail) -> Value {
@@ -481,8 +547,9 @@ pub(crate) fn call(
             Ok(disk_history(src, disk, secs))
         }
         "top_processes" => {
-            reject_unknown(args, &["disk", "window_secs", "limit", "sort_by"])?;
+            reject_unknown(args, &["disk", "volume", "window_secs", "limit", "sort_by"])?;
             let disk = disk_arg(args)?;
+            let volume = volume_arg(args)?;
             let w = int_arg(
                 args,
                 "window_secs",
@@ -496,11 +563,23 @@ pub(crate) fn call(
                 &["bytes", "iops", "latency"],
                 "bytes",
             )?);
-            Ok(top_processes(src, options, disk, w, limit, sort))
+            Ok(top_processes(
+                src,
+                options,
+                disk,
+                volume.as_deref(),
+                w,
+                limit,
+                sort,
+            ))
         }
         "top_files" => {
-            reject_unknown(args, &["disk", "window_secs", "limit", "sort_by", "paths"])?;
+            reject_unknown(
+                args,
+                &["disk", "volume", "window_secs", "limit", "sort_by", "paths"],
+            )?;
             let disk = disk_arg(args)?;
+            let volume = volume_arg(args)?;
             let w = int_arg(
                 args,
                 "window_secs",
@@ -520,7 +599,16 @@ pub(crate) fn call(
                 "full" => PathDetail::Full,
                 _ => PathDetail::Extension,
             };
-            Ok(top_files(src, options, disk, w, limit, sort, paths))
+            Ok(top_files(
+                src,
+                options,
+                disk,
+                volume.as_deref(),
+                w,
+                limit,
+                sort,
+                paths,
+            ))
         }
         "find_anomalies" => {
             reject_unknown(args, &["window_secs"])?;
@@ -625,6 +713,10 @@ fn redacted(
     (report, r)
 }
 
+/// Said when a volume was asked for, its tables are empty and the disk's are not: the source
+/// (for example the GUI bridge) fills only the disk tables.
+const NO_VOLUME_TABLES_NOTE: &str = "per-volume tables are not available from this source";
+
 fn effective_window(report: &Report, requested: u64) -> u64 {
     if report.window_secs == 0 {
         requested
@@ -637,6 +729,7 @@ fn top_processes(
     src: &dyn ReportSource,
     options: &ServerOptions,
     disk: u32,
+    volume: Option<&str>,
     window: u64,
     limit: u64,
     sort: Sort,
@@ -645,27 +738,42 @@ fn top_processes(
     let Some(d) = report.disks.iter().find(|d| d.disk == disk) else {
         return unknown_disk(&report, disk);
     };
+    let vol = match volume {
+        Some(v) => match d.volume(v) {
+            Some(x) => Some(x),
+            None => return unknown_volume(d, v),
+        },
+        None => None,
+    };
     let win = effective_window(&report, window);
     let take = usize::try_from(limit).unwrap_or(usize::MAX);
-    let rows: Vec<Value> = sorted(&d.top_processes, sort, |p| &p.counters)
+    let table = vol.map_or(&d.top_processes, |v| &v.top_processes);
+    let rows: Vec<Value> = sorted(table, sort, |p| &p.counters)
         .into_iter()
         .take(take)
         .map(|p| process_json(p, win))
         .collect();
     let mut m = Map::new();
     m.insert("disk".into(), json!(disk));
+    if let Some(v) = vol {
+        m.insert("volume".into(), json!(v.volume));
+    }
     m.insert("window_secs".into(), json!(win));
-    if rows.is_empty() && !report.etw_available {
+    if vol.is_some_and(|v| v.top_processes.is_empty()) && !d.top_processes.is_empty() {
+        m.insert("note".into(), json!(NO_VOLUME_TABLES_NOTE));
+    } else if rows.is_empty() && !report.etw_available {
         m.insert("note".into(), json!(ETW_NOTE));
     }
     m.insert("processes".into(), Value::Array(rows));
     finish(m, "processes", MAX_TOOL_OUTPUT_BYTES)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn top_files(
     src: &dyn ReportSource,
     options: &ServerOptions,
     disk: u32,
+    volume: Option<&str>,
     window: u64,
     limit: u64,
     sort: Sort,
@@ -681,13 +789,21 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
     let Some(d) = report.disks.iter().find(|d| d.disk == disk) else {
         return unknown_disk(&report, disk);
     };
+    let vol = match volume {
+        Some(v) => match d.volume(v) {
+            Some(x) => Some(x),
+            None => return unknown_volume(d, v),
+        },
+        None => None,
+    };
     let win = effective_window(&report, window);
     let take = usize::try_from(limit).unwrap_or(usize::MAX);
+    let table = vol.map_or(&d.top_files, |v| &v.top_files);
     let rows: Vec<Value> = if paths == PathDetail::None {
         // No file rows at all, whatever the report holds.
         Vec::new()
     } else {
-        sorted(&d.top_files, sort, |f| &f.counters)
+        sorted(table, sort, |f| &f.counters)
             .into_iter()
             .take(take)
             .map(|f| file_json(f, win, paths))
@@ -695,6 +811,9 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
     };
     let mut m = Map::new();
     m.insert("disk".into(), json!(disk));
+    if let Some(v) = vol {
+        m.insert("volume".into(), json!(v.volume));
+    }
     m.insert("window_secs".into(), json!(win));
     m.insert(
         "paths".into(),
@@ -709,6 +828,8 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
             "note".into(),
             json!("paths is none: file rows are withheld."),
         );
+    } else if vol.is_some_and(|v| v.top_files.is_empty()) && !d.top_files.is_empty() {
+        m.insert("note".into(), json!(NO_VOLUME_TABLES_NOTE));
     } else if rows.is_empty() && !report.etw_available {
         m.insert("note".into(), json!(ETW_NOTE));
     }

@@ -3,7 +3,8 @@
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use diskwatch::duration::parse_interval;
 use diskwatch::export::{to_csv, to_json, ExportOptions};
-use diskwatch::render::{file_table, human_bytes, process_table};
+
+use diskwatch::volume::parse_volume;
 use diskwatch::watch_config::parse_profile_choice;
 use diskwatch_core::profile::ProfileChoice;
 use diskwatch_core::{Config, Filter, SortBy};
@@ -69,15 +70,25 @@ struct Filters {
     path: Option<String>,
 }
 
+#[derive(clap::Args)]
+struct VolumeOpt {
+    /// Only this drive letter, such as C or C: (default: whole disks; letters only, no paths)
+    #[arg(long, value_name = "LETTER", value_parser = parse_volume)]
+    volume: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
-    /// Per-disk totals from performance counters (no administrator rights needed)
+    /// Per-disk totals, with the drive letters on each disk and their own rates, from
+    /// performance counters (no administrator rights needed)
     Disks,
     /// Live top processes or files per disk (needs an elevated terminal)
     Top {
         /// Only this disk number (default: every disk, one block each)
         #[arg(long)]
         disk: Option<u32>,
+        #[command(flatten)]
+        volume: VolumeOpt,
         #[arg(long, value_enum, default_value = "file")]
         by: By,
         #[arg(long, value_enum, default_value = "bytes")]
@@ -169,6 +180,8 @@ enum Cmd {
         /// Only this disk number (default: every disk)
         #[arg(long)]
         disk: Option<u32>,
+        #[command(flatten)]
+        volume: VolumeOpt,
         #[command(flatten)]
         filters: Filters,
     },
@@ -283,6 +296,7 @@ fn run(cmd: Cmd) -> i32 {
         } => mcp(allow_full_paths, hide_process_names, no_bridge, profile),
         Cmd::Top {
             disk,
+            volume,
             by,
             sort,
             interval,
@@ -292,6 +306,7 @@ fn run(cmd: Cmd) -> i32 {
             filters,
         } => top(
             disk,
+            volume.volume,
             by,
             sort_by(sort),
             interval,
@@ -307,6 +322,7 @@ fn run(cmd: Cmd) -> i32 {
             sort,
             output,
             disk,
+            volume,
             filters,
         } => export(
             format,
@@ -315,6 +331,7 @@ fn run(cmd: Cmd) -> i32 {
             sort_by(sort),
             output,
             disk,
+            volume.volume,
             filter(filters),
         ),
     }
@@ -348,7 +365,20 @@ fn disks() -> i32 {
             return 1;
         }
     };
+    // Drive letters with their own rates. Without the LogicalDisk counters the disk rows are
+    // still printed, with a note on stderr.
+    let mut v = match diskwatch_pdh::VolumeSampler::new() {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!("per-volume counters unavailable: {e}");
+            None
+        }
+    };
+    // Rate counters need two collections: prime both, wait once, read both.
     let _ = s.sample();
+    if let Some(v) = v.as_mut() {
+        let _ = v.sample();
+    }
     std::thread::sleep(Duration::from_secs(1));
     let rows = match s.sample() {
         Ok(r) => r,
@@ -357,21 +387,16 @@ fn disks() -> i32 {
             return 1;
         }
     };
-    println!(
-        "{:>4}  {:<14} {:>12} {:>12} {:>8} {:>10}",
-        "DISK", "VOLUMES", "READ", "WRITE", "QUEUE", "LATENCY"
-    );
-    for r in rows {
-        println!(
-            "{:>4}  {:<14} {:>12} {:>12} {:>8.2} {:>8.1} ms",
-            r.disk,
-            r.volumes.join(" "),
-            format!("{}/s", human_bytes(r.read_bytes_per_sec)),
-            format!("{}/s", human_bytes(r.write_bytes_per_sec)),
-            r.queue_length,
-            r.sec_per_transfer * 1000.0
-        );
-    }
+    let volumes = v
+        .as_mut()
+        .map(|v| {
+            v.sample().unwrap_or_else(|e| {
+                eprintln!("per-volume counters unavailable: {e}");
+                Vec::new()
+            })
+        })
+        .unwrap_or_default();
+    print!("{}", diskwatch::volume::disks_table(&rows, &volumes));
     0
 }
 
@@ -410,6 +435,7 @@ fn sleep_unless_stopped(total: Duration, stop: &std::sync::atomic::AtomicBool) -
 #[allow(clippy::too_many_arguments)]
 fn top(
     disk: Option<u32>,
+    volume: Option<String>,
     by: By,
     sort: SortBy,
     interval: Duration,
@@ -436,33 +462,20 @@ fn top(
         }
         let text = live
             .with(|agg, now| {
-                let mut out = String::new();
-                for d in agg.disks() {
-                    if disk.is_some_and(|x| x != d) {
-                        continue;
-                    }
-                    let t = agg.disk_totals(d, now, window);
-                    out.push_str(&format!(
-                        "== Disk {d} ({}) read {}/s write {}/s {:.0} IOPS (last {window}s)\n",
-                        labels.get(&d).map(String::as_str).unwrap_or("?"),
-                        human_bytes(t.counters.read_bytes as f64 / window as f64),
-                        human_bytes(t.counters.write_bytes as f64 / window as f64),
-                        t.iops()
-                    ));
-                    match by {
-                        By::File => out.push_str(&file_table(
-                            &agg.top_files(d, now, window, sort, count, &filter),
-                            window,
-                            50,
-                        )),
-                        By::Process => out.push_str(&process_table(
-                            &agg.top_processes(d, now, window, sort, count, &filter),
-                            window,
-                        )),
-                    }
-                    out.push('\n');
-                }
-                out
+                diskwatch::volume::top_text(
+                    agg,
+                    now,
+                    &diskwatch::volume::TopView {
+                        disk,
+                        volume: volume.as_deref(),
+                        by_file: matches!(by, By::File),
+                        sort,
+                        window,
+                        count,
+                        filter: &filter,
+                    },
+                    &labels,
+                )
             })
             .unwrap_or_default();
         let stats = live.stats();
@@ -490,6 +503,7 @@ fn stats_line(s: Option<&diskwatch_etw::session::CollectorStats>) -> String {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn export(
     format: Format,
     seconds: u64,
@@ -497,6 +511,7 @@ fn export(
     sort: SortBy,
     output: Option<std::path::PathBuf>,
     disk: Option<u32>,
+    volume: Option<String>,
     filter: Filter,
 ) -> i32 {
     use diskwatch::live::Live;
@@ -525,6 +540,7 @@ fn export(
                 by: sort,
                 filter,
                 disk,
+                volume,
             };
             match format {
                 Format::Csv => to_csv(agg, &o),

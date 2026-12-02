@@ -607,6 +607,7 @@ mod tests {
             window_secs: 5,
             etw_available: true,
             disks: vec![DiskReport {
+                volumes: Vec::new(),
                 disk: 0,
                 label: "C:".into(),
                 read_bps: 1.0,

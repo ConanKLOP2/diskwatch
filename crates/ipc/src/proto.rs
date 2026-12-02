@@ -3,7 +3,9 @@
 //! response, whatever the request contains.
 
 use crate::limit::limit_alerts;
-use crate::wire::{alerts_to_json, report_to_json, MAX_ALERTS, MAX_DISKS, MAX_HISTORY, MAX_ROWS};
+use crate::wire::{
+    alerts_to_json, report_to_json, MAX_ALERTS, MAX_DISKS, MAX_HISTORY, MAX_ROWS, MAX_VOLUMES,
+};
 use crate::{BridgeLimits, BridgeProvider, MAX_LINE_BYTES};
 use diskwatch_core::report::{redact, Redaction, Report};
 use serde_json::{json, Value};
@@ -59,6 +61,20 @@ pub(crate) fn clamp_caps(r: &mut Report) -> bool {
             d.top_files.truncate(MAX_ROWS);
             cut = true;
         }
+        if d.volumes.len() > MAX_VOLUMES {
+            d.volumes.truncate(MAX_VOLUMES);
+            cut = true;
+        }
+        for v in &mut d.volumes {
+            if v.top_processes.len() > MAX_ROWS {
+                v.top_processes.truncate(MAX_ROWS);
+                cut = true;
+            }
+            if v.top_files.len() > MAX_ROWS {
+                v.top_files.truncate(MAX_ROWS);
+                cut = true;
+            }
+        }
     }
     cut
 }
@@ -66,6 +82,25 @@ pub(crate) fn clamp_caps(r: &mut Report) -> bool {
 /// Drop about half of the largest remaining category (files, then processes, then history,
 /// then disks). False when there is nothing left to drop.
 pub(crate) fn shrink(r: &mut Report) -> bool {
+    // The volume tables repeat rows of their disk, so they go first.
+    if r.disks
+        .iter()
+        .any(|d| d.volumes.iter().any(|v| !v.top_files.is_empty()))
+    {
+        for v in r.disks.iter_mut().flat_map(|d| d.volumes.iter_mut()) {
+            v.top_files.truncate(v.top_files.len() / 2);
+        }
+        return true;
+    }
+    if r.disks
+        .iter()
+        .any(|d| d.volumes.iter().any(|v| !v.top_processes.is_empty()))
+    {
+        for v in r.disks.iter_mut().flat_map(|d| d.volumes.iter_mut()) {
+            v.top_processes.truncate(v.top_processes.len() / 2);
+        }
+        return true;
+    }
     if r.disks.iter().any(|d| !d.top_files.is_empty()) {
         for d in &mut r.disks {
             d.top_files.truncate(d.top_files.len() / 2);

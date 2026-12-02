@@ -15,4 +15,6 @@ pub mod watch;
 
 pub use aggregate::{Aggregator, Config, Filter, SortBy};
 pub use model::{Counters, IoEvent, IoKind, Totals};
-pub use volume::{split_volume, VolumeMap};
+pub use volume::{
+    canonical_volume, is_canonical_volume, parse_volume_arg, split_volume, VolumeMap,
+};
