@@ -1080,10 +1080,18 @@ fn a_misbehaving_server_is_a_fixed_fault() {
     ];
     for (i, (reply, fault)) in cases.into_iter().enumerate() {
         let args = new_launch_args().unwrap();
-        let (server, stop) = fake_server(&args.pipe_name(), reply);
-        let got = client_against(&args, &client_policy(), helper(pid, RUNNING), quick);
+        let (server, _stop) = fake_server(&args.pipe_name(), reply);
+        // only the silent server is meant to run into the deadline: on a loaded machine the
+        // others (one sends megabytes) need longer than that
+        let timing = if fault == Fault::TimedOut {
+            quick
+        } else {
+            client_timing()
+        };
+        let got = client_against(&args, &client_policy(), helper(pid, RUNNING), timing);
         assert_eq!(got, Some(fault), "case {i}");
-        stop.set();
+        // the client has closed the pipe, so the server ends by itself, after reading what
+        // was sent to it
         let lines = server.join().unwrap();
         assert_eq!(lines[0], hello_line().into_bytes(), "case {i}");
     }

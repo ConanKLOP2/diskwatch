@@ -1508,10 +1508,21 @@ mod pipe {
             drop(Raw::open(&r.name));
             assert!(create_instance(&w, true, &sec).is_err());
         }
-        let mut raw = Raw::open(&r.name);
-        raw.send(&vec![b'x'; 70 * 1024]);
-        assert_eq!(raw.json()["ok"], false);
-        drop(raw);
+        // The slots of those dead connections free up at their own pace: until one is free the
+        // server turns a newcomer away and closes, perhaps in the middle of the write.
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut raw = Raw::open(&r.name);
+            let sent = write_all(&raw.pipe, &vec![b'x'; 70 * 1024], None, end).is_ok();
+            if sent {
+                let v = raw.json();
+                assert_eq!(v["ok"], false);
+                if v["error"].as_str().unwrap().contains("long") {
+                    break;
+                }
+            }
+            assert!(Instant::now() < end, "never got a slot");
+        }
         assert!(create_instance(&w, true, &sec).is_err());
         assert_eq!(client(&r).status().unwrap(), "ETW running");
     }
