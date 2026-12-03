@@ -4,7 +4,7 @@
 use crate::clock::now_ms;
 use crate::cumulative::{DiskTotals, TotalRows};
 use diskwatch::export::{self, ExportFormat};
-use diskwatch::live::{disk_labels, Live};
+use diskwatch::live::{disk_labels, HelperPlan, Link, Live, LiveOptions};
 use diskwatch_core::activity::{active_files, active_processes};
 pub use diskwatch_core::activity::{ActiveKeys, ACTIVE_SECS};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
@@ -32,6 +32,8 @@ pub enum EtwState {
     Running,
     NeedsAdmin,
     Failed(String),
+    /// Not elevated, and the data comes (or came) from the elevated helper (D75).
+    Helper(Link),
     Demo,
 }
 
@@ -417,6 +419,29 @@ fn history_export_options(now_ms: u64, include_paths: bool) -> export::ExportOpt
 pub struct SourceOptions {
     /// Also trace Kernel-Disk events so the physical bytes are measured, not sampled.
     pub disk_io: bool,
+    /// `--connect-collector` (D75): never trace in this process, the data is to come from the
+    /// elevated helper.
+    pub helper_only: bool,
+}
+
+/// This process's own collector, or why there is none. With `helper_only` nothing is started.
+fn local_collector<T>(
+    options: SourceOptions,
+    start: impl FnOnce(LiveOptions) -> Result<T, EtwError>,
+) -> Result<T, EtwState> {
+    if options.helper_only {
+        return Err(EtwState::NeedsAdmin);
+    }
+    match start(LiveOptions {
+        disk_io: options.disk_io,
+    }) {
+        Ok(l) => Ok(l),
+        Err(EtwError::NotElevated) => Err(EtwState::NeedsAdmin),
+        Err(e) => {
+            diskwatch_core::error_log::log_error("gui-etw", &e.to_string());
+            Err(EtwState::Failed(e.to_string()))
+        }
+    }
 }
 
 enum Mode {
@@ -433,6 +458,10 @@ pub struct Source {
     thread: Option<JoinHandle<()>>,
     labels: HashMap<u32, String>,
     mode: Mode,
+    /// The connection to the elevated helper (D75), once the user asked for it. Only ever set
+    /// when this process has no collector of its own. Shared, so no reader holds the lock while
+    /// it looks at the data.
+    helper: Mutex<Option<Arc<Live>>>,
     watch: Mutex<Box<dyn AlertEngine + Send>>,
     sizes: Arc<Mutex<SizeBook>>,
     labeler: Box<dyn ProcessLabeler + Send + Sync>,
@@ -460,21 +489,9 @@ impl Source {
         }
         let pdh = Arc::new(Mutex::new(PdhShared::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let mode = Mode::Real(Box::new(
-            match Live::start_with(
-                live_config(),
-                diskwatch::live::LiveOptions {
-                    disk_io: options.disk_io,
-                },
-            ) {
-                Ok(l) => Ok(l),
-                Err(EtwError::NotElevated) => Err(EtwState::NeedsAdmin),
-                Err(e) => {
-                    diskwatch_core::error_log::log_error("gui-etw", &e.to_string());
-                    Err(EtwState::Failed(e.to_string()))
-                }
-            },
-        ));
+        let mode = Mode::Real(Box::new(local_collector(options, |o| {
+            Live::start_with(live_config(), o)
+        })));
         let reads = Arc::new(Mutex::new(DiskReadHistory::new()));
         let (p, s, rd) = (Arc::clone(&pdh), Arc::clone(&stop), Arc::clone(&reads));
         let thread = std::thread::spawn(move || pdh_loop(p, s, rd));
@@ -493,6 +510,7 @@ impl Source {
             thread: Some(thread),
             labels: disk_labels(),
             mode,
+            helper: Mutex::default(),
             watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
             sizes,
             labeler: Box::new(ServiceLabeler::new()),
@@ -510,6 +528,7 @@ impl Source {
             thread: None,
             labels: HashMap::new(),
             mode: Mode::Demo(Box::new(Mutex::new(Demo::new()))),
+            helper: Mutex::default(),
             watch: Mutex::new(make(demo_watch_config())),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
@@ -536,6 +555,7 @@ impl Source {
             thread: None,
             labels: HashMap::new(),
             mode: Mode::Real(Box::new(Err(state))),
+            helper: Mutex::default(),
             watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
@@ -580,9 +600,41 @@ impl Source {
             Mode::Demo(_) => EtwState::Demo,
             Mode::Real(live) => match live.as_ref() {
                 Ok(_) => EtwState::Running,
-                Err(state) => state.clone(),
+                Err(state) => self
+                    .helper_live()
+                    .and_then(|l| l.helper())
+                    .map_or_else(|| state.clone(), |h| EtwState::Helper(h.link)),
             },
         }
+    }
+
+    fn helper_live(&self) -> Option<Arc<Live>> {
+        self.helper.lock().ok().and_then(|h| h.clone())
+    }
+
+    /// Get the data from an elevated helper (D75): this raises its prompt. `Ok(false)` when
+    /// there is nothing to do: this process traces itself, it is the demo, or a helper is
+    /// already starting or running. After a loss a new helper starts a new history.
+    pub fn connect_helper(&self, plan: HelperPlan) -> std::io::Result<bool> {
+        if !matches!(&self.mode, Mode::Real(live) if live.is_err()) {
+            return Ok(false);
+        }
+        let Ok(mut slot) = self.helper.lock() else {
+            return Ok(false);
+        };
+        let busy = slot
+            .as_ref()
+            .and_then(|l| l.helper())
+            .is_some_and(|h| !matches!(h.link, Link::Lost(_)));
+        if busy {
+            return Ok(false);
+        }
+        let live = Live::connect(live_config(), plan, Box::new(|_| {}))?;
+        *slot = Some(Arc::new(live));
+        if let Ok(mut totals) = self.totals.lock() {
+            totals.values_mut().for_each(DiskTotals::reset);
+        }
+        Ok(true)
     }
 
     /// Run `f` on the aggregator and the current time, read-only: the history export (D68) must
@@ -594,7 +646,10 @@ impl Source {
                 let d = d.lock().ok()?;
                 Some(f(&d.agg, now_ms()))
             }
-            Mode::Real(live) => live.as_ref().as_ref().ok()?.with(f),
+            Mode::Real(live) => match live.as_ref() {
+                Ok(l) => l.with(f),
+                Err(_) => self.helper_live()?.with(f),
+            },
         }
     }
 
@@ -701,71 +756,83 @@ impl Source {
                 }
             }
             Mode::Real(live) => {
-                let mut disks = self.pdh_disks();
+                let disks = self.pdh_disks();
                 match live.as_ref() {
-                    Ok(l) => {
-                        let (tables, alerts, new_alerts) = l
-                            .with(|agg, n| {
-                                let (a, na) = self.alerts_for(agg, n, tick);
-                                // `gap_in`, not `gap`: the aggregator is already locked here.
-                                for d in &mut disks {
-                                    d.gap = l.gap_in(agg, n, d.disk, window, &d.history);
-                                }
-                                let mut tables = all_tables(agg, &disks, n, window);
-                                if tick {
-                                    self.add_totals(&mut tables, agg, n);
-                                }
-                                (tables, a, na)
-                            })
-                            .unwrap_or_default();
-                        let cs = l.stats();
-                        let (lost_events, unnamed_events, unmapped_events) =
-                            cs.as_ref().map_or((0, 0, 0), |s| {
-                                (
-                                    s.etw_lost.unwrap_or(0).saturating_add(s.backpressure_drops),
-                                    s.decode.unnamed,
-                                    s.decode.unmapped,
-                                )
-                            });
-                        let not_attributable = cs
-                            .as_ref()
-                            .map(|s| s.decode.not_attributable.clone())
-                            .unwrap_or_default();
-                        let stats = cs.map(|s| {
-                            (
-                                s.etw_lost,
-                                s.backpressure_drops,
-                                s.decode.unnamed,
-                                s.decode.unmapped,
-                            )
-                        });
-                        Snapshot {
-                            disks,
-                            tables,
-                            etw: EtwState::Running,
-                            stats,
-                            lost_events,
-                            unnamed_events,
-                            unmapped_events,
-                            not_attributable,
-                            alerts,
-                            new_alerts,
+                    Ok(l) => self.live_snapshot(l, disks, EtwState::Running, window, tick),
+                    Err(state) => {
+                        // What a helper sent is for this window only: the other readers (the
+                        // bridge, `tick` false) never see it.
+                        let helper = self.helper_live().filter(|_| tick);
+                        let link = helper.as_ref().and_then(|l| l.helper()).map(|h| h.link);
+                        match (helper, link) {
+                            (Some(l), Some(link)) => {
+                                self.live_snapshot(&l, disks, EtwState::Helper(link), window, tick)
+                            }
+                            _ => Snapshot {
+                                disks,
+                                ..empty(state.clone())
+                            },
                         }
                     }
-                    Err(state) => Snapshot {
-                        disks,
-                        tables: HashMap::new(),
-                        etw: state.clone(),
-                        stats: None,
-                        lost_events: 0,
-                        unnamed_events: 0,
-                        unmapped_events: 0,
-                        not_attributable: KindTally::default(),
-                        alerts: Vec::new(),
-                        new_alerts: Vec::new(),
-                    },
                 }
             }
+        }
+    }
+
+    /// The snapshot of a collector, here or behind the helper.
+    fn live_snapshot(
+        &self,
+        l: &Live,
+        mut disks: Vec<DiskInfo>,
+        etw: EtwState,
+        window: u64,
+        tick: bool,
+    ) -> Snapshot {
+        let (tables, alerts, new_alerts) = l
+            .with(|agg, n| {
+                let (a, na) = self.alerts_for(agg, n, tick);
+                // `gap_in`, not `gap`: the aggregator is already locked here.
+                for d in &mut disks {
+                    d.gap = l.gap_in(agg, n, d.disk, window, &d.history);
+                }
+                let mut tables = all_tables(agg, &disks, n, window);
+                if tick {
+                    self.add_totals(&mut tables, agg, n);
+                }
+                (tables, a, na)
+            })
+            .unwrap_or_default();
+        let cs = l.stats();
+        let (lost_events, unnamed_events, unmapped_events) = cs.as_ref().map_or((0, 0, 0), |s| {
+            (
+                s.etw_lost.unwrap_or(0).saturating_add(s.backpressure_drops),
+                s.decode.unnamed,
+                s.decode.unmapped,
+            )
+        });
+        let not_attributable = cs
+            .as_ref()
+            .map(|s| s.decode.not_attributable.clone())
+            .unwrap_or_default();
+        let stats = cs.map(|s| {
+            (
+                s.etw_lost,
+                s.backpressure_drops,
+                s.decode.unnamed,
+                s.decode.unmapped,
+            )
+        });
+        Snapshot {
+            disks,
+            tables,
+            etw,
+            stats,
+            lost_events,
+            unnamed_events,
+            unmapped_events,
+            not_attributable,
+            alerts,
+            new_alerts,
         }
     }
 
@@ -1601,8 +1668,52 @@ mod tests {
         let mut b = SizeBook::default();
         assert_eq!(b.lookup(r"\\nas\share\f.bin", 0), None);
         assert_eq!(b.lookup(r"\\?\UNC\nas\share\f.bin", 0), None);
+        // names a helper could send (D75)
+        assert_eq!(b.lookup(r"\\?\C:\f.bin", 0), None);
+        assert_eq!(b.lookup(r"\\.\PhysicalDrive0", 0), None);
+        assert_eq!(b.lookup(r"\Device\HarddiskVolume3\f.bin", 0), None);
         assert!(b.pending.is_empty());
         assert_eq!(b.cache.len(), 0);
+    }
+
+    #[test]
+    fn with_helper_only_nothing_is_traced_here() {
+        let options = SourceOptions {
+            helper_only: true,
+            ..SourceOptions::default()
+        };
+        let got = local_collector::<()>(options, |_| panic!("must not start"));
+        assert_eq!(got, Err(EtwState::NeedsAdmin));
+    }
+
+    #[test]
+    fn the_local_collector_passes_the_options_and_names_the_failures() {
+        assert!(!SourceOptions::default().helper_only);
+        for disk_io in [false, true] {
+            let options = SourceOptions {
+                disk_io,
+                helper_only: false,
+            };
+            assert_eq!(local_collector(options, |o| Ok(o.disk_io)), Ok(disk_io));
+        }
+        let fail = |e: EtwError| local_collector::<()>(SourceOptions::default(), |_| Err(e));
+        assert_eq!(fail(EtwError::NotElevated), Err(EtwState::NeedsAdmin));
+        let trace = EtwError::Trace("boom".into());
+        let text = trace.to_string();
+        assert_eq!(fail(trace), Err(EtwState::Failed(text)));
+    }
+
+    #[test]
+    fn a_process_with_its_own_data_never_gets_a_helper() {
+        let src = Source::new(true);
+        let plan = HelperPlan {
+            args: diskwatch_ipc::collector::new_launch_args().unwrap(),
+            launcher: Box::new(|_| panic!("never started")),
+            policy: diskwatch_ipc::collector::ClientPolicy::strict(std::path::Path::new("C:\\x")),
+            timing: Default::default(),
+        };
+        assert!(!src.connect_helper(plan).unwrap());
+        assert_eq!(src.etw_state(), EtwState::Demo);
     }
 
     #[test]

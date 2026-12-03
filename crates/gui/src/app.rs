@@ -41,6 +41,7 @@ use crate::theme::{pal, secondary};
 use crate::view_opts::{
     compact_count, empty_message, switches, totals_note, view_tables, ViewChoice,
 };
+use diskwatch::live::{HelperPlan, Link as HelperLink};
 use diskwatch::render::human_bytes;
 use diskwatch_core::alert_log::{self, AlertLog};
 use diskwatch_core::profile::ProfileChoice;
@@ -346,6 +347,9 @@ pub struct App {
     disk_io: bool,
     /// Starts the elevated copy; a field so that tests never raise a UAC prompt.
     elevate: fn(bool) -> Relaunch,
+    /// Makes the plan for the elevated helper (D75). Only `main` gives the real one, whose
+    /// launcher raises the Windows prompt; without it nothing can be started.
+    helper_plan: HelperMaker,
     snap: Snapshot,
     /// Freeze the live view (in memory only, off at every start).
     paused: bool,
@@ -548,6 +552,7 @@ impl App {
             source,
             disk_io: false,
             elevate: relaunch_as_admin,
+            helper_plan: Box::new(|| Err(std::io::Error::other("no helper launcher"))),
             snap,
             paused: false,
             dock: DockState::new(vec![Pane::Storage]),
@@ -595,6 +600,34 @@ impl App {
             export: crate::export_ui::ExportState::default(),
             open_folder: open_in_explorer,
             reveal: row_ui::reveal_in_explorer,
+        }
+    }
+
+    /// How the elevated helper is started (D75).
+    pub fn with_helper(mut self, make: HelperMaker) -> Self {
+        self.helper_plan = make;
+        self
+    }
+
+    /// Start the helper (the user pressed the button, or `--connect-collector`). From here on
+    /// the app may hold data a program without elevation could not read: the bridge to AI
+    /// agents is stopped for the rest of the run.
+    pub fn start_helper(&mut self, ctx: &egui::Context) {
+        let source = Arc::clone(&self.source);
+        let started = (self.helper_plan)().and_then(|plan| source.connect_helper(plan));
+        match started {
+            Ok(true) => {
+                self.bridge.block();
+                if !self.paused {
+                    self.snap = self.source.snapshot(self.window);
+                }
+            }
+            // already starting or running
+            Ok(false) => {}
+            Err(e) => {
+                diskwatch_core::error_log::log_error("gui", &format!("helper: {e}"));
+                note(ctx, Text::HelperNotStarted, now_ms());
+            }
         }
     }
 
@@ -831,9 +864,45 @@ fn relaunch_note_id() -> egui::Id {
 /// Remember why a relaunch did not start (nothing for a successful one).
 fn note_relaunch(ctx: &egui::Context, outcome: Relaunch, now: u64) {
     if let Some(text) = feedback_text(outcome) {
-        let until = now.saturating_add(RELAUNCH_NOTE_MS);
-        ctx.data_mut(|d| d.insert_temp(relaunch_note_id(), (text, until)));
+        note(ctx, text, now);
     }
+}
+
+/// Show `text` next to the administrator buttons for a while.
+fn note(ctx: &egui::Context, text: Text, now: u64) {
+    let until = now.saturating_add(RELAUNCH_NOTE_MS);
+    ctx.data_mut(|d| d.insert_temp(relaunch_note_id(), (text, until)));
+}
+
+/// Makes the plan for one start of the elevated helper (D75).
+pub type HelperMaker = Box<dyn FnMut() -> std::io::Result<HelperPlan>>;
+
+fn helper_request_id() -> egui::Id {
+    egui::Id::new("helper-request")
+}
+
+/// A button that asks for the elevated helper; what it means is in its tooltip (and, in the
+/// panels, written under it). Handled at the end of the frame, wherever the button was.
+fn helper_button(ui: &mut Ui, lang: Lang, label: Text) {
+    if ui
+        .button(t(lang, label))
+        .on_hover_text(t(lang, Text::HelperWarning))
+        .clicked()
+    {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(helper_request_id(), true));
+    }
+}
+
+/// The button with the warning written under it.
+fn helper_offer(ui: &mut Ui, lang: Lang, label: Text) {
+    helper_button(ui, lang, label);
+    ui.add(egui::Label::new(RichText::new(t(lang, Text::HelperWarning))).wrap());
+}
+
+fn take_helper_request(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(helper_request_id()))
+        .unwrap_or(false)
 }
 
 /// The note to show now, if the last relaunch did not start and the note has not expired.
@@ -1724,6 +1793,9 @@ impl eframe::App for App {
         if window_restart {
             self.relaunch(ctx);
         }
+        if take_helper_request(ctx) {
+            self.start_helper(ctx);
+        }
         self.sync_views(ctx);
     }
 }
@@ -1898,6 +1970,24 @@ impl App {
                     if ui.button(t(self.lang, Text::RestartAdmin)).clicked() {
                         self.relaunch(ctx);
                     }
+                    helper_button(ui, self.lang, Text::HelperButton);
+                }
+                EtwState::Helper(HelperLink::Connecting) => {
+                    ui.colored_label(pal(ui).warn, t(self.lang, Text::HelperStarting))
+                        .on_hover_text(t(self.lang, Text::HelperConnecting));
+                }
+                EtwState::Helper(HelperLink::Connected) => {
+                    ui.colored_label(pal(ui).ok, t(self.lang, Text::HelperRunning))
+                        .on_hover_text(t(self.lang, Text::HelperWarning));
+                }
+                EtwState::Helper(HelperLink::Lost(fault)) => {
+                    ui.colored_label(pal(ui).err, t(self.lang, Text::HelperNoData))
+                        .on_hover_text(format!(
+                            "{}\n({})",
+                            t(self.lang, states::helper_fault_text(*fault)),
+                            fault.text()
+                        ));
+                    helper_button(ui, self.lang, Text::HelperAgain);
                 }
                 EtwState::Failed(e) => {
                     ui.colored_label(
@@ -2057,12 +2147,31 @@ fn state_notice(ui: &mut Ui, lang: Lang, state: &DataState, restart: &mut bool) 
                     if ui.button(t(lang, Text::RestartAdmin)).clicked() {
                         *restart = true;
                     }
-                    if let Some(note) = relaunch_note(ui.ctx(), now_ms()) {
-                        ui.add(
-                            egui::Label::new(RichText::new(t(lang, note)).color(pal(ui).err))
-                                .wrap(),
-                        );
-                    }
+                    helper_offer(ui, lang, Text::HelperButton);
+                    note_line(ui, lang);
+                });
+        }
+        DataState::HelperConnecting => {
+            egui::Frame::group(ui.style())
+                .fill(pal(ui).warn_fill)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(t(lang, Text::HelperConnecting)).color(pal(ui).warn_text),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
+        DataState::HelperLost(fault) => {
+            egui::Frame::group(ui.style())
+                .fill(pal(ui).err_fill)
+                .show(ui, |ui| {
+                    let why = t(lang, states::helper_fault_text(*fault));
+                    ui.add(egui::Label::new(RichText::new(why).color(pal(ui).err)).wrap())
+                        .on_hover_text(fault.text());
+                    helper_offer(ui, lang, Text::HelperAgain);
+                    note_line(ui, lang);
                 });
         }
         DataState::EtwFailed(e) => {
@@ -2081,18 +2190,23 @@ fn state_notice(ui: &mut Ui, lang: Lang, state: &DataState, restart: &mut bool) 
                     );
                     ui.add(egui::Label::new(states::etw_advice(lang, e)).wrap());
                     ui.add(egui::Label::new(t(lang, Text::StateEtwFailedNext)).wrap());
+                    let needs_admin = states::etw_error_kind(e) == states::EtwErrorKind::NeedsAdmin;
                     ui.horizontal_wrapped(|ui| {
                         if crate::alerts::recovery_btn(ui, t(lang, Text::StateCopyError)).clicked()
                         {
                             ui.ctx().copy_text(e.clone());
                         }
-                        if states::etw_error_kind(e) == states::EtwErrorKind::NeedsAdmin
+                        if needs_admin
                             && crate::alerts::recovery_btn(ui, t(lang, Text::RestartAdmin))
                                 .clicked()
                         {
                             *restart = true;
                         }
                     });
+                    if needs_admin {
+                        helper_offer(ui, lang, Text::HelperButton);
+                        note_line(ui, lang);
+                    }
                 });
         }
         DataState::Stale(age) => {
@@ -2105,6 +2219,13 @@ fn state_notice(ui: &mut Ui, lang: Lang, state: &DataState, restart: &mut bool) 
             );
         }
         DataState::Starting | DataState::Idle | DataState::Active => {}
+    }
+}
+
+/// Why the last administrator button did nothing, while that is still news.
+fn note_line(ui: &mut Ui, lang: Lang) {
+    if let Some(text) = relaunch_note(ui.ctx(), now_ms()) {
+        ui.add(egui::Label::new(RichText::new(t(lang, text)).color(pal(ui).err)).wrap());
     }
 }
 
@@ -4411,7 +4532,10 @@ mod tests {
                 Vec::new(),
                 Lang::En,
                 ProfileChoice::Auto,
-                crate::source::SourceOptions { disk_io },
+                crate::source::SourceOptions {
+                    disk_io,
+                    ..Default::default()
+                },
             );
             app.elevate = fake;
             let ctx = egui::Context::default();

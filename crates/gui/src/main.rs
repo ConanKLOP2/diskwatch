@@ -35,7 +35,8 @@ mod view_opts;
 mod volumes;
 
 const USAGE: &str = "usage: diskwatch-gui [--demo] [--tabs|--monitor] [--open-window N] \
-[--lang en|vi|zh|ja] [--profile auto|standard|nvme] [--disk-io] [--no-error-log]";
+[--lang en|vi|zh|ja] [--profile auto|standard|nvme] [--disk-io] [--connect-collector] \
+[--no-error-log]";
 
 /// The value of `--profile`: `None` when the flag is absent, `Err` when it is missing its value
 /// or the value is not `auto`, `standard` or `nvme`.
@@ -52,6 +53,18 @@ fn parse_profile_arg(args: &[String]) -> Result<Option<ProfileChoice>, ()> {
 /// `--disk-io`: opt in to the Kernel-Disk provider (D67); absent means off.
 fn parse_disk_io_arg(args: &[String]) -> bool {
     args.iter().any(|a| a == "--disk-io")
+}
+
+/// `--connect-collector` (D75): run without tracing here and get the data from the elevated
+/// helper, started at once with the Windows prompt. It makes no sense with `--demo` (no real
+/// data) or `--disk-io` (the helper has no Kernel-Disk events): that is an error.
+fn parse_connect_arg(args: &[String]) -> Result<bool, ()> {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let connect = has("--connect-collector");
+    if connect && (has("--demo") || has("--disk-io")) {
+        return Err(());
+    }
+    Ok(connect)
 }
 
 fn main() -> eframe::Result {
@@ -101,8 +114,13 @@ fn main() -> eframe::Result {
     };
     // `--disk-io` (off by default): also trace Kernel-Disk events, so the disk bytes of the
     // reconcile line are measured instead of sampled (Administrator only, D67).
+    let Ok(connect) = parse_connect_arg(&args) else {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    };
     let source_options = source::SourceOptions {
         disk_io: parse_disk_io_arg(&args),
+        helper_only: connect,
     };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -120,17 +138,21 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             app::install_fonts(&cc.egui_ctx);
-            Ok(Box::new(
-                app::App::new_with_options(
-                    demo,
-                    preset,
-                    open.clone(),
-                    lang,
-                    profile,
-                    source_options,
-                )
-                .with_settings(settings::Store::default_dir(), given),
-            ))
+            let mut app = app::App::new_with_options(
+                demo,
+                preset,
+                open.clone(),
+                lang,
+                profile,
+                source_options,
+            )
+            .with_settings(settings::Store::default_dir(), given)
+            // The only place that can raise the helper's prompt.
+            .with_helper(Box::new(diskwatch::live::HelperPlan::elevated));
+            if connect {
+                app.start_helper(&cc.egui_ctx);
+            }
+            Ok(Box::new(app))
         }),
     )
 }
@@ -155,6 +177,22 @@ mod tests {
             "--disk-io",
             "--tabs"
         ])));
+    }
+
+    #[test]
+    fn the_helper_flag_is_off_by_default_and_excludes_demo_and_disk_io() {
+        assert_eq!(parse_connect_arg(&args(&["gui"])), Ok(false));
+        assert_eq!(parse_connect_arg(&args(&["gui", "--demo"])), Ok(false));
+        assert_eq!(parse_connect_arg(&args(&["gui", "--disk-io"])), Ok(false));
+        assert_eq!(
+            parse_connect_arg(&args(&["gui", "--connect-collector", "--tabs"])),
+            Ok(true)
+        );
+        for other in ["--demo", "--disk-io"] {
+            let a = args(&["gui", "--connect-collector", other]);
+            assert_eq!(parse_connect_arg(&a), Err(()), "{other}");
+        }
+        assert!(USAGE.contains("--connect-collector"));
     }
 
     #[test]

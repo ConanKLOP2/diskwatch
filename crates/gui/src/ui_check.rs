@@ -376,7 +376,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 40] = [
+const SCENES: [&str; 42] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -417,6 +417,8 @@ const SCENES: [&str; 40] = [
     "view-active-only",
     "view-cumulative",
     "view-cumulative-panes",
+    "helper-connecting",
+    "helper-lost",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -482,6 +484,18 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             h
         }
         "no-admin" => without_collector(lang, size, EtwState::NeedsAdmin),
+        "helper-connecting" => without_collector(
+            lang,
+            size,
+            EtwState::Helper(diskwatch::live::Link::Connecting),
+        ),
+        "helper-lost" => without_collector(
+            lang,
+            size,
+            EtwState::Helper(diskwatch::live::Link::Lost(
+                diskwatch_ipc::collector::proto::Fault::DifferentAccount,
+            )),
+        ),
         "etw-error" => without_collector(
             lang,
             size,
@@ -5386,4 +5400,285 @@ fn the_view_choices_are_remembered_only_with_remember_settings() {
         assert!(totals(&again, disk).is_some(), "counting from the start");
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// the elevated helper (D75). No helper process and no Windows prompt: the launcher is a fake.
+// ---------------------------------------------------------------------------------------------
+
+mod helper {
+    use super::*;
+    use diskwatch::live::HelperPlan;
+    use diskwatch::live::Link::{Connected, Connecting, Lost};
+    use diskwatch_core::{Counters, DeltaRow};
+    use diskwatch_ipc::collector::machine::{Batch, Feed};
+    use diskwatch_ipc::collector::proto::{ExitReason, Fault};
+    use diskwatch_ipc::collector::wire::WireStats;
+    use diskwatch_ipc::collector::{
+        current_user_sid, new_launch_args, serve, ClientPolicy, ClientTiming, Helper, Launcher,
+        ServerPolicy, ServerStatus, ServerTiming, StopSignal,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    fn plan_with(launcher: Launcher) -> HelperPlan {
+        let me = std::env::current_exe().unwrap();
+        HelperPlan {
+            args: new_launch_args().unwrap(),
+            launcher,
+            policy: ClientPolicy {
+                owners: vec![current_user_sid().unwrap()],
+                server_image: me,
+            },
+            timing: ClientTiming {
+                poll: Duration::from_millis(50),
+                ..ClientTiming::default()
+            },
+        }
+    }
+
+    /// An app without Administrator rights whose helper plans come from `launcher`; the count
+    /// says how often a helper was asked for.
+    fn app_with(launcher: impl Fn() -> Launcher + 'static) -> (H, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&asked);
+        let mut h = without_collector(Lang::En, BIG, EtwState::NeedsAdmin);
+        h.state_mut().helper_plan = Box::new(move || {
+            n.fetch_add(1, Ordering::SeqCst);
+            Ok(plan_with(launcher()))
+        });
+        (h, asked)
+    }
+
+    /// Take a new snapshot until `done`, then draw it.
+    #[track_caller]
+    fn refresh_until(h: &mut H, done: impl Fn(&Snapshot) -> bool) {
+        let end = Instant::now() + LONG;
+        loop {
+            let app = h.state_mut();
+            app.snap = app.source.snapshot(app.window);
+            if done(&app.snap) {
+                break;
+            }
+            assert!(Instant::now() < end, "the state never came");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.run_steps(3);
+    }
+
+    fn button() -> &'static str {
+        t(Lang::En, Text::HelperButton)
+    }
+
+    #[test]
+    fn the_button_appears_only_next_to_restart_as_administrator() {
+        let h = without_collector(Lang::En, BIG, EtwState::NeedsAdmin);
+        assert!(count_label(&h, button()) >= 2, "toolbar and panel");
+        assert!(count_label(&h, t(Lang::En, Text::HelperWarning)) >= 1);
+        assert!(!h.state().bridge.blocked());
+        let denied = EtwState::Failed("Access is denied. (os error 5)".into());
+        let h = without_collector(Lang::En, BIG, denied);
+        assert!(count_label(&h, button()) >= 1);
+        let other = EtwState::Failed("The system cannot find the file specified.".into());
+        let h = without_collector(Lang::En, BIG, other);
+        assert_eq!(count_label(&h, button()), 0);
+        let h = demo(Lang::En, BIG, Preset::Tabs);
+        assert_eq!(count_label(&h, button()), 0);
+    }
+
+    #[test]
+    fn without_a_launcher_nothing_starts_and_the_ui_says_so() {
+        // the default of every app that `main` did not make: no test can raise a prompt
+        let mut h = without_collector(Lang::En, BIG, EtwState::NeedsAdmin);
+        click_exact(&mut h, button());
+        assert!(count_label(&h, t(Lang::En, Text::HelperNotStarted)) >= 1);
+        assert_eq!(h.state().source.etw_state(), EtwState::NeedsAdmin);
+        assert!(!h.state().bridge.blocked());
+    }
+
+    #[test]
+    fn while_the_prompt_is_open_the_ui_says_connecting_and_offers_no_second_helper() {
+        let (release, prompt) = channel::<()>();
+        let prompt = Arc::new(std::sync::Mutex::new(prompt));
+        let (mut h, asked) = app_with(move || {
+            let prompt = Arc::clone(&prompt);
+            Box::new(move |_| {
+                let _ = prompt.lock().unwrap().recv();
+                Err(Fault::LaunchCancelled)
+            })
+        });
+        click_exact(&mut h, button());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(h.state().snap.etw, EtwState::Helper(Connecting));
+        assert!(count_label(&h, t(Lang::En, Text::HelperConnecting)) >= 1);
+        assert!(count_label(&h, t(Lang::En, Text::HelperStarting)) >= 1);
+        assert_eq!(count_label(&h, button()), 0);
+        assert!(h.state().bridge.blocked());
+        // asking again while it connects starts nothing
+        let ctx = h.ctx.clone();
+        h.state_mut().start_helper(&ctx);
+        assert_eq!(h.state().snap.etw, EtwState::Helper(Connecting));
+        // the prompt is denied
+        release.send(()).unwrap();
+        refresh_until(&mut h, |s| s.etw != EtwState::Helper(Connecting));
+        assert_eq!(
+            h.state().snap.etw,
+            EtwState::Helper(Lost(Fault::LaunchCancelled))
+        );
+        assert!(count_label(&h, t(Lang::En, Text::HelperCancelled)) >= 1);
+        let again = t(Lang::En, Text::HelperAgain);
+        assert!(count_label(&h, again) >= 2, "toolbar and panel");
+        let before = asked.load(Ordering::SeqCst);
+        release.send(()).unwrap();
+        click_exact(&mut h, again);
+        assert_eq!(asked.load(Ordering::SeqCst), before + 1, "a new prompt");
+    }
+
+    #[test]
+    fn every_lost_state_is_explained_in_every_language() {
+        for lang in Lang::ALL {
+            for fault in [
+                Fault::LaunchCancelled,
+                Fault::MissingExe,
+                Fault::DifferentAccount,
+                Fault::Unverified,
+                Fault::Version(Some(9)),
+                Fault::EtwFailed,
+                Fault::Gone,
+            ] {
+                let h = without_collector(lang, BIG, EtwState::Helper(Lost(fault)));
+                let why = t(lang, states::helper_fault_text(fault));
+                assert!(count_label(&h, why) >= 1, "{lang:?} {fault:?}");
+                assert!(count_label(&h, t(lang, Text::HelperNoData)) >= 1);
+                assert!(count_label(&h, t(lang, Text::HelperAgain)) >= 1);
+                assert!(count_label(&h, t(lang, Text::HelperWarning)) >= 1);
+                assert_eq!(count_label(&h, t(lang, Text::RestartAdmin)), 0);
+            }
+        }
+        let h = without_collector(Lang::En, BIG, EtwState::Helper(Connected));
+        assert!(count_label(&h, t(Lang::En, Text::HelperRunning)) >= 1);
+        assert_eq!(count_label(&h, t(Lang::En, Text::HelperAgain)), 0);
+    }
+
+    #[test]
+    fn the_bridge_pane_says_why_it_is_off_once_a_helper_was_asked_for() {
+        let (mut h, _) = app_with(|| Box::new(|_| Err(Fault::LaunchCancelled)));
+        let why = t(Lang::En, Text::BridgeBlockedByHelper);
+        show_pane(&mut h, Pane::Bridge);
+        assert_eq!(count_label(&h, why), 0);
+        click_exact(&mut h, button());
+        assert_eq!(count_label(&h, why), 1);
+        h.state_mut().bridge.set_enabled(true);
+        assert!(!h.state().bridge.enabled());
+    }
+
+    /// One row of the present second every time it is asked.
+    struct Rows;
+
+    impl Feed for Rows {
+        fn start(&mut self) -> bool {
+            true
+        }
+
+        fn healthy(&mut self) -> bool {
+            true
+        }
+
+        fn take(&mut self, _: usize, fits: &mut dyn FnMut(&DeltaRow) -> bool) -> Option<Batch> {
+            let row = DeltaRow {
+                sec: diskwatch_core::clock::now_ms() / 1000,
+                disk: 0,
+                volume: Some(Arc::from("C:")),
+                pid: 4321,
+                process: Arc::from("fromhelper.exe"),
+                file: Some(Arc::from("C:\\data\\from-helper.bin")),
+                counters: Counters {
+                    read_bytes: 4096,
+                    read_ops: 1,
+                    ..Counters::default()
+                },
+            };
+            fits(&row);
+            Some(Batch {
+                rows: vec![row],
+                more: false,
+                stats: WireStats::default(),
+            })
+        }
+    }
+
+    struct Running;
+
+    impl Helper for Running {
+        fn pid(&self) -> u32 {
+            std::process::id()
+        }
+
+        fn exit_code(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    type Served = (StopSignal, Receiver<ExitReason>);
+
+    /// A "helper" that is the real pipe server on a thread of this process.
+    fn in_process(tell: std::sync::mpsc::Sender<Served>) -> Launcher {
+        let me = std::env::current_exe().unwrap();
+        let policy = ServerPolicy::for_this_user(&current_user_sid().unwrap(), vec![me]).unwrap();
+        Box::new(move |args| {
+            let stop = StopSignal::new().unwrap();
+            let (ended, end) = channel();
+            let (waiting, ready) = channel();
+            let (a, s) = (args.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let reason = serve(
+                    &a,
+                    &policy,
+                    ServerTiming::default(),
+                    Rows,
+                    "test",
+                    &s,
+                    &|st| {
+                        if st == ServerStatus::Waiting {
+                            let _ = waiting.send(());
+                        }
+                    },
+                );
+                let _ = ended.send(reason);
+            });
+            ready.recv_timeout(LONG).expect("the pipe");
+            tell.send((stop, end)).unwrap();
+            Ok(Box::new(Running) as Box<dyn Helper>)
+        })
+    }
+
+    #[test]
+    fn rows_of_the_helper_fill_the_tables_and_stay_when_it_is_gone() {
+        let (tell, served) = channel();
+        let (mut h, _) = app_with(move || in_process(tell.clone()));
+        click_exact(&mut h, button());
+        let (stop, end) = served.recv_timeout(LONG).unwrap();
+        refresh_until(&mut h, |s| {
+            s.etw == EtwState::Helper(Connected)
+                && s.tables.get(&0).is_some_and(|t| !t.procs.is_empty())
+        });
+        assert!(count_contains(&h, "fromhelper.exe") >= 1);
+        assert!(count_label(&h, t(Lang::En, Text::HelperRunning)) >= 1);
+        let source = Arc::clone(&h.state().source);
+        assert!(source.has_history());
+        // the other readers (the bridge) never get what the helper sent
+        let other = source.snapshot_readonly(30);
+        assert_eq!(other.etw, EtwState::NeedsAdmin);
+        assert!(other.tables.is_empty());
+        stop.set();
+        assert_eq!(end.recv_timeout(LONG), Ok(ExitReason::Stopped));
+        refresh_until(&mut h, |s| matches!(s.etw, EtwState::Helper(Lost(_))));
+        assert_eq!(h.state().snap.etw, EtwState::Helper(Lost(Fault::Gone)));
+        assert!(count_label(&h, t(Lang::En, Text::HelperGone)) >= 1);
+        assert!(source.has_history(), "what was collected stays");
+    }
 }

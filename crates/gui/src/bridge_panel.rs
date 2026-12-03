@@ -13,7 +13,7 @@ use crate::theme::secondary;
 use diskwatch_core::report::{PathDetail, Report};
 use diskwatch_core::watch::Alert;
 use diskwatch_ipc::{BridgeLimits, BridgeProvider, BridgeServer, PIPE_NAME};
-use eframe::egui::Ui;
+use eframe::egui::{self, Ui};
 use std::io;
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
@@ -46,7 +46,7 @@ pub fn status_text(state: &EtwState) -> &'static str {
     match state {
         EtwState::Running => "diskwatch app: ETW running",
         EtwState::Demo => "demo data",
-        EtwState::NeedsAdmin | EtwState::Failed(_) => {
+        EtwState::NeedsAdmin | EtwState::Failed(_) | EtwState::Helper(_) => {
             "per-disk totals only (no administrator rights)"
         }
     }
@@ -244,6 +244,8 @@ pub struct BridgeState {
     limits: Arc<Mutex<BridgeLimits>>,
     server: Option<Box<dyn Running>>,
     error: Option<String>,
+    /// The data comes from the elevated helper (D75): nothing of it is passed on.
+    blocked: bool,
 }
 
 impl BridgeState {
@@ -256,7 +258,19 @@ impl BridgeState {
             limits: Arc::new(Mutex::new(settings.limits())),
             server: None,
             error: None,
+            blocked: false,
         }
+    }
+
+    /// Stop the bridge for the rest of this run: the app now shows what an elevated helper
+    /// sends (D75).
+    pub fn block(&mut self) {
+        self.set_enabled(false);
+        self.blocked = true;
+    }
+
+    pub fn blocked(&self) -> bool {
+        self.blocked
     }
 
     /// True while a server runs. A failed start leaves this false.
@@ -272,7 +286,7 @@ impl BridgeState {
             self.server = None;
             return;
         }
-        if self.server.is_some() {
+        if self.blocked || self.server.is_some() {
             return;
         }
         self.sync_limits();
@@ -307,8 +321,15 @@ impl BridgeState {
 /// The bridge pane.
 pub fn bridge_ui(ui: &mut Ui, lang: Lang, st: &mut BridgeState) {
     let mut on = st.enabled();
-    if ui.checkbox(&mut on, t(lang, Text::BridgeAllow)).changed() {
+    let allow = egui::Checkbox::new(&mut on, t(lang, Text::BridgeAllow));
+    if ui.add_enabled(!st.blocked(), allow).changed() {
         st.set_enabled(on);
+    }
+    if st.blocked() {
+        ui.colored_label(
+            crate::theme::pal(ui).warn,
+            t(lang, Text::BridgeBlockedByHelper),
+        );
     }
     ui.colored_label(crate::theme::pal(ui).warn, t(lang, Text::BridgeWarning));
     ui.label(secondary(ui, t(lang, Text::BridgeNotSaved)));
@@ -609,6 +630,20 @@ mod tests {
         st.set_enabled(false);
         assert_eq!(st.status(), BridgeStatus::Off);
         assert!(!p.alive.load(Ordering::SeqCst), "the server was dropped");
+    }
+
+    #[test]
+    fn blocking_stops_the_server_for_good() {
+        let (mut st, p) = fake_state(None);
+        assert!(!st.blocked());
+        st.set_enabled(true);
+        st.block();
+        assert!(st.blocked());
+        assert!(!p.alive.load(Ordering::SeqCst), "the server was dropped");
+        assert_eq!(st.status(), BridgeStatus::Off);
+        st.set_enabled(true);
+        assert!(!st.enabled(), "it cannot be switched on again");
+        assert_eq!(p.starts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
