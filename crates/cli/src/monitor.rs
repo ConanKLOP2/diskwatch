@@ -129,11 +129,8 @@ pub struct LiveSource {
 }
 
 impl LiveSource {
-    pub fn start(profile: Profile) -> Self {
-        Self::start_with(profile, LiveOptions::default())
-    }
-
-    /// `start` with live options (`--disk-io`, D67); the default options change nothing.
+    /// Start sampling and, when elevated, tracing, with the watchdog thresholds of `profile`.
+    /// `options` are the live options (`--disk-io`, D67); the default ones change nothing.
     pub fn start_with(profile: Profile, options: LiveOptions) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));

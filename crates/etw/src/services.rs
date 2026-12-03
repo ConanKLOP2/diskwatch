@@ -57,12 +57,8 @@ impl ServiceLabeler {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Names of the services running in process `pid`, e.g. `["camsvc"]` (sorted, may be empty).
-    pub fn services_of(&self, pid: u32) -> Vec<String> {
-        self.services_of_at(pid, self.now_ms(), enumerate_services)
-    }
-
-    /// Same as `services_of` with an injected clock and enumerator (for tests).
+    /// Names of the services running in process `pid`, e.g. `["camsvc"]` (sorted, may be empty),
+    /// with an injected clock and enumerator. The cached list is refreshed once it is old.
     fn services_of_at(
         &self,
         pid: u32,

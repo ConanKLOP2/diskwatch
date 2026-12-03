@@ -9,7 +9,7 @@
 //! (never an API key); file names the OS puts in its own error text are not filtered.
 
 use crate::alert_log::{append_rotating, log_dir, push_json_str};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -68,7 +68,8 @@ impl ErrorLog {
         self
     }
 
-    pub fn path(&self) -> &Path {
+    #[cfg(test)]
+    fn path(&self) -> &std::path::Path {
         &self.path
     }
 

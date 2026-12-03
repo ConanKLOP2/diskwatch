@@ -2,7 +2,7 @@
 //!
 //! Privacy rules (the whole point of this crate): nothing is sent unless the caller calls
 //! `analyze`; the request is built from an already redacted `Report` and can be previewed with
-//! `preview_text` before sending; the API key is never logged, never part of `Debug` output and
+//! `preview_for` before sending; the API key is never logged, never part of `Debug` output and
 //! never written to disk by this crate.
 
 mod prompt;
@@ -78,8 +78,6 @@ pub fn normalize_key(raw: Option<String>) -> Option<String> {
 pub enum AiError {
     /// No API key.
     NoKey,
-    /// Too soon after the previous request.
-    RateLimited,
     /// Network or TLS failure (message never contains the key).
     Transport(String),
     /// The API answered with an error status.
@@ -92,7 +90,6 @@ impl std::fmt::Display for AiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AiError::NoKey => write!(f, "no API key"),
-            AiError::RateLimited => write!(f, "too many requests, wait a moment"),
             AiError::Transport(m) => write!(f, "network error: {m}"),
             AiError::Api { status, message } => write!(f, "API error {status}: {message}"),
             AiError::BadResponse(m) => write!(f, "unexpected response: {m}"),
@@ -168,17 +165,9 @@ pub fn build_request(cfg: &ApiConfig, report: &Report, findings: &[Finding], lan
     })
 }
 
-/// Exactly what would be sent, as readable text for the preview dialog (never contains the key).
-pub fn preview_text(request: &Value) -> String {
-    preview_with_endpoint(request, "POST <base_url>/v1/messages")
-}
-
-/// Like `preview_text`, naming the real endpoint of `cfg`.
+/// Exactly what would be sent to the endpoint of `cfg`, as readable text for the preview dialog
+/// (never contains the key).
 pub fn preview_for(cfg: &ApiConfig, request: &Value) -> String {
-    preview_with_endpoint(request, &format!("POST {}", endpoint(&cfg.base_url)))
-}
-
-fn preview_with_endpoint(request: &Value, target: &str) -> String {
     let field = |v: &Value| v.as_str().unwrap_or("").to_string();
     let user = request["messages"]
         .as_array()
@@ -190,7 +179,8 @@ fn preview_with_endpoint(request: &Value, target: &str) -> String {
         })
         .unwrap_or_default();
     format!(
-        "Endpoint: {target}\nModel: {}\nMax tokens: {}\n\n--- System prompt ---\n{}\n\n--- User message ---\n{}\n",
+        "Endpoint: POST {}\nModel: {}\nMax tokens: {}\n\n--- System prompt ---\n{}\n\n--- User message ---\n{}\n",
+        endpoint(&cfg.base_url),
         field(&request["model"]),
         request["max_tokens"],
         field(&request["system"]),

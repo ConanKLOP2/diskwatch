@@ -35,10 +35,6 @@ impl<K: Clone + Eq + Hash + Ord> Capped<K> {
         self.merged
     }
 
-    pub fn contains(&self, key: &K) -> bool {
-        self.map.contains_key(key)
-    }
-
     /// Every entry, `other` included, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &Counters)> {
         self.map.iter()
@@ -119,7 +115,7 @@ mod tests {
         assert_eq!(rows(&t), vec![(1, 1), (2, 12), (3, 3), (4, 4)]);
         assert!(!t.merged());
         assert_eq!(t.cap(), 4);
-        assert!(t.contains(&1) && !t.contains(&OTHER));
+        assert!(t.iter().all(|(k, _)| *k != OTHER));
     }
 
     #[test]

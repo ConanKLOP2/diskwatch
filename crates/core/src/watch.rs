@@ -35,19 +35,10 @@ pub const MAX_CATCHUP_SECS: u64 = 60;
 pub const TOP_ROWS: usize = 50;
 
 /// Gives a human label to a process, e.g. `svchost.exe` -> `camsvc` (the services it hosts).
-/// Implemented by the Windows layer; `NoLabels` is the neutral implementation.
+/// Implemented by the Windows layer.
 pub trait ProcessLabeler {
     /// `Some("camsvc")` when there is something more precise than the image name.
     fn label(&self, pid: u32, image: &str) -> Option<String>;
-}
-
-/// A labeler that never has anything to add.
-pub struct NoLabels;
-
-impl ProcessLabeler for NoLabels {
-    fn label(&self, _pid: u32, _image: &str) -> Option<String> {
-        None
-    }
 }
 
 /// Thresholds. The defaults are the product defaults; every value is a named, documented knob.
@@ -1112,6 +1103,15 @@ mod tests {
     use super::*;
     use crate::aggregate::Config;
     use crate::model::{IoEvent, IoKind};
+
+    /// A labeler that never has anything to add.
+    struct NoLabels;
+
+    impl ProcessLabeler for NoLabels {
+        fn label(&self, _pid: u32, _image: &str) -> Option<String> {
+            None
+        }
+    }
     use std::sync::Arc;
 
     const MIB: u64 = 1024 * 1024;
@@ -2179,12 +2179,6 @@ mod tests {
         wd.observe(999, &agg, &NoLabels, &|_| None);
         assert_eq!(wd.observed, 0);
         assert!(wd.alerts().is_empty());
-    }
-
-    #[test]
-    fn no_labels_says_nothing() {
-        assert_eq!(NoLabels.label(4, "svchost.exe"), None);
-        assert_eq!(NoLabels.label(0, ""), None);
     }
 
     fn nvme_like_cfg60() -> WatchConfig {

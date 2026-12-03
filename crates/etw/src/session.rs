@@ -38,9 +38,6 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-/// Prefix of every session name (the bare prefix is the legacy fixed name); each collector's own
-/// name is built by `sessions::next_session_name`.
-pub const SESSION_NAME: &str = "diskwatch-kernel-file";
 const KERNEL_FILE_GUID: &str = "edd08927-9cc4-4e65-b970-c2560fb5c289";
 /// Keywords: FILENAME 0x10 | OP_END 0x40 | CREATE 0x80 | READ 0x100 | WRITE 0x200.
 /// OP_END gives the end of each operation, whose distance from the start is the response time.

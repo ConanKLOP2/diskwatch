@@ -112,18 +112,9 @@ pub struct BridgeServer {
 }
 
 impl BridgeServer {
-    /// Start serving on `PIPE_NAME`. `limits` can be changed while running (the user edits the
-    /// setting). Fails (never panics) when the pipe cannot be created, e.g. another process
-    /// already owns the name.
-    #[cfg(windows)]
-    pub fn start(
-        provider: Arc<dyn BridgeProvider>,
-        limits: Arc<Mutex<BridgeLimits>>,
-    ) -> std::io::Result<BridgeServer> {
-        Self::start_named(PIPE_NAME, provider, limits)
-    }
-
-    /// Like `start` on another pipe name (`\\.\pipe\...`), for tests.
+    /// Start serving on the pipe `name` (the app uses `PIPE_NAME`). `limits` can be changed
+    /// while running (the user edits the setting). Fails (never panics) when the pipe cannot be
+    /// created, e.g. another process already owns the name.
     #[cfg(windows)]
     pub fn start_named(
         name: &str,
@@ -174,11 +165,6 @@ impl BridgeError {
         match self {
             BridgeError::Server(m) | BridgeError::Io(m) => m,
         }
-    }
-
-    /// Is this an error answer of the app (the connection still works)?
-    pub fn is_server(&self) -> bool {
-        matches!(self, BridgeError::Server(_))
     }
 }
 
