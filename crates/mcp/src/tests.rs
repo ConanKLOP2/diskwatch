@@ -2941,3 +2941,93 @@ fn finding_keys_reads_the_limited_params() {
         (None, None, None)
     );
 }
+
+#[test]
+fn a_filtered_answer_says_that_only_the_top_rows_were_searched() {
+    for (tool, key) in [("top_processes", "processes"), ("top_files", "files")] {
+        // an empty answer and one with rows both carry the note
+        for text in ["pid=999999", "pid=2"] {
+            let r = filtered(tool, json!({"disk": 0, "filter": text}));
+            let note = r["note"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool} {text}: {r}"));
+            assert!(note.contains("top rows by bytes"), "{note}");
+            assert!(note.contains("does not mean there was none"), "{note}");
+        }
+        assert_eq!(
+            filtered(tool, json!({"disk": 0, "filter": "pid=999999"}))[key],
+            json!([])
+        );
+        // no filter, no note
+        for args in [json!({"disk": 0}), json!({"disk": 0, "filter": "  "})] {
+            let r = filtered(tool, args);
+            assert!(r.get("note").is_none(), "{tool}: {r}");
+        }
+    }
+    // the stronger notes win: withheld rows, and no ETW at all
+    let r = filtered(
+        "top_files",
+        json!({"disk": 0, "filter": "pid=2", "paths": "none"}),
+    );
+    assert!(r["note"].as_str().unwrap().contains("withheld"), "{r}");
+    let mut off = fake();
+    off.report.etw_available = false;
+    off.report.disks[0].top_processes.clear();
+    off.report.disks[0].top_files.clear();
+    for tool in ["top_processes", "top_files"] {
+        let r = tool_json(&call_with(
+            &off,
+            &ServerOptions::default(),
+            tool,
+            json!({"disk": 0, "filter": "pid=2"}),
+        ));
+        assert!(r["note"].as_str().unwrap().contains("administrator"), "{r}");
+    }
+    // the schema says it too
+    let r = send(
+        &fake(),
+        &ServerOptions::default(),
+        &rpc("tools/list", json!({})),
+    )
+    .unwrap();
+    for t in r["result"]["tools"].as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        if ["top_processes", "top_files"].contains(&name) {
+            let d = t["inputSchema"]["properties"]["filter"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(d.contains("ranked highest by bytes"), "{d}");
+            assert!(d.contains("does not prove"), "{d}");
+        }
+    }
+}
+
+#[test]
+fn no_tool_description_has_a_run_of_spaces_from_a_lost_line_continuation() {
+    fn walk(v: &Value, seen: &mut usize) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m {
+                    if k == "description" {
+                        if let Some(d) = x.as_str() {
+                            *seen += 1;
+                            assert!(!d.contains("  ") && !d.contains('\n'), "{d:?}");
+                        }
+                    }
+                    walk(x, seen);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, seen)),
+            _ => {}
+        }
+    }
+    let r = send(
+        &fake(),
+        &ServerOptions::default(),
+        &rpc("tools/list", json!({})),
+    )
+    .unwrap();
+    let mut seen = 0;
+    walk(&r["result"], &mut seen);
+    assert!(seen >= 7, "{seen}");
+}

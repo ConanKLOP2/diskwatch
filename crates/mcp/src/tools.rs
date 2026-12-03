@@ -20,6 +20,11 @@ const MAX_HISTORY_SECS: u64 = 300;
 const DEFAULT_LIMIT: u64 = 10;
 const MAX_LIMIT: u64 = 100;
 
+/// Said when rows were filtered: the filter only sees what the source ranked into the report.
+const FILTER_SCOPE_NOTE: &str = "filter searched only the data source's top rows by bytes (about \
+50 per table when collected locally, 20 through the running app): activity below them is not \
+found, so no match does not mean there was none";
+
 const ETW_NOTE: &str = "No per-process or per-file data: the ETW collector is not running \
 (diskwatch needs administrator rights for it). Only per-disk totals are available.";
 
@@ -52,8 +57,10 @@ must all match, repeat a key to allow either value (`pname=a.exe pname=b.exe`). 
 matches the process name or the path. Put text with spaces in double quotes. Matching is done \
 on what this tool is allowed to show: names that are hidden or paths reduced to drive and \
 extension (`C:\\*.mkv`) can only be matched in that reduced form, so a filter never reveals \
-more than the privacy options allow. At most {} terms and {} bytes; no regular \
-expressions.", diskwatch_core::filter::MAX_TERMS, diskwatch_core::filter::MAX_LEN)})
+more than the privacy options allow. In top_processes and top_files only the rows the data \
+source already ranked highest by bytes are searched (about 50 per table when collected locally, \
+20 through the running app), so an empty result does not prove there was no activity. At most \
+{} terms and {} bytes; no regular expressions.", diskwatch_core::filter::MAX_TERMS, diskwatch_core::filter::MAX_LEN)})
 }
 
 fn limit_prop() -> Value {
@@ -81,7 +88,9 @@ pub(crate) fn definitions() -> Value {
     per-file data (ETW, needs administrator rights) is available, how many disks are seen, counts of \
     events the collector lost or could not attribute, how many watchdog alerts are active \
     (active_alerts; details in get_alerts), which privacy options the user granted, and which \
-    build answers (build: version, git commit, built_ms), and `reconcile` (only when known): how     many disks have a file-level versus physical byte comparison and from which sources. Call     this first.",
+    build answers (build: version, git commit, built_ms), and `reconcile` (only when known): how \
+    many disks have a file-level versus physical byte comparison and from which sources. Call \
+    this first.",
             "inputSchema": schema(json!({}), &[])
         },
         {
@@ -94,7 +103,15 @@ pub(crate) fn definitions() -> Value {
     write_bps / total_bps, queue and latency_ms (LogicalDisk counters, null when unavailable), \
     free_bytes / total_bytes and `kind` (local, network, virtual, removable or unknown; a volume that \
     spans several disks also has `spans_disks`, and its I/O is attributed to its first disk only). \
-    Works without administrator rights. When ETW runs, each disk may     also carry `reconcile`: over `window_secs` the bytes the FILE SYSTEM was asked to move     (file_bytes, ETW, includes reads the OS cache answered) against the bytes the PHYSICAL disk     moved (physical_bytes), for read, write and total: gap_bytes = physical - file (negative:     the cache or a different window; positive: metadata, paging or other callers), gap_percent     (of file_bytes, null when there are none) and not_attributable_bytes (physical bytes no file     event explains). `source` says where physical_bytes came from: `diskio` (measured,     Kernel-Disk events, opt-in) or `pdh` (sampled once a second); with `diskio`, no_file_bytes     counts disk transfers that name no file. Numbers only.",
+    Works without administrator rights. When ETW runs, each disk may also carry `reconcile`: \
+    over `window_secs` the bytes the FILE SYSTEM was asked to move (file_bytes, ETW, includes \
+    reads the OS cache answered) against the bytes the PHYSICAL disk moved (physical_bytes), for \
+    read, write and total: gap_bytes = physical - file (negative: the cache or a different \
+    window; positive: metadata, paging or other callers), gap_percent (of file_bytes, null when \
+    there are none) and not_attributable_bytes (physical bytes no file event explains). `source` \
+    says where physical_bytes came from: `diskio` (measured, Kernel-Disk events, opt-in) or \
+    `pdh` (sampled once a second); with `diskio`, no_file_bytes counts disk transfers that name \
+    no file. Numbers only.",
             "inputSchema": schema(json!({"window_secs": window_prop("the rates")}), &[])
         },
         {
@@ -874,6 +891,8 @@ fn top_processes(
         m.insert("note".into(), json!(NO_VOLUME_TABLES_NOTE));
     } else if rows.is_empty() && !report.etw_available {
         m.insert("note".into(), json!(ETW_NOTE));
+    } else if !filter.is_empty() {
+        m.insert("note".into(), json!(FILTER_SCOPE_NOTE));
     }
     m.insert("processes".into(), Value::Array(rows));
     finish(m, "processes", MAX_TOOL_OUTPUT_BYTES)
@@ -954,6 +973,8 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
         m.insert("note".into(), json!(NO_VOLUME_TABLES_NOTE));
     } else if rows.is_empty() && !report.etw_available {
         m.insert("note".into(), json!(ETW_NOTE));
+    } else if !filter.is_empty() {
+        m.insert("note".into(), json!(FILTER_SCOPE_NOTE));
     }
     m.insert("files".into(), Value::Array(rows));
     finish(m, "files", MAX_TOOL_OUTPUT_BYTES)
