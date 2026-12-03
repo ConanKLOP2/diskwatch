@@ -1783,6 +1783,33 @@ mod tests {
     }
 
     #[test]
+    fn the_real_watchdog_takes_the_settling_time_through_the_engine() {
+        let alerts_after = |settle: u64| {
+            let mut engine: Box<dyn AlertEngine> = Box::new(Watchdog::new(demo_watch_config()));
+            engine.set_settle_secs(settle);
+            let mut agg = Aggregator::new(live_config());
+            for sec in 1000..1200 {
+                agg.record(&IoEvent {
+                    ts_ms: sec * 1000,
+                    disk: 0,
+                    pid: 1,
+                    process: "a.exe".into(),
+                    file: None,
+                    kind: IoKind::Write,
+                    bytes: 64 * 1024 * 1024,
+                    latency_us: None,
+                    volume: None,
+                });
+                engine.observe((sec + 1) * 1000, &agg, &DemoLabeler, &|_| None);
+            }
+            engine.alerts().len()
+        };
+        assert!(alerts_after(0) > 0);
+        // nothing is old enough to be read yet
+        assert_eq!(alerts_after(10_000), 0);
+    }
+
+    #[test]
     fn size_book_miss_queues_once_and_never_blocks() {
         let mut b = SizeBook::default();
         assert_eq!(b.lookup(r"C:\a", 0), None);

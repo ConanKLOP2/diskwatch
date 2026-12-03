@@ -3651,6 +3651,21 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    #[test]
+    fn the_running_helper_tip_adds_what_arrived_late() {
+        let warning = t(Lang::En, Text::HelperWarning);
+        assert_eq!(helper_running_tip(Lang::En, 0), warning);
+        let tip = helper_running_tip(Lang::En, 12);
+        assert!(tip.starts_with(warning), "{tip}");
+        assert!(
+            tip.contains(
+                "
+12 operations"
+            ),
+            "{tip}"
+        );
+    }
+
     /// A snapshot with one disk whose average queue is `queue`.
     fn snap_with_queue(queue: f64) -> Snapshot {
         let mut snap = placeholder_snapshot();
