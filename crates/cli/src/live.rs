@@ -590,6 +590,45 @@ mod tests {
     }
 
     #[test]
+    fn no_refresh_starts_while_a_value_is_still_pending() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ev_tx, ev_rx) = channel::<u32>();
+        let (late_tx, late_rx) = sync_channel::<u32>(1);
+        let (seen_tx, seen) = channel();
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = Arc::clone(&stop);
+        let b = Arc::clone(&builds);
+        let worker = std::thread::spawn(move || {
+            let build: Arc<dyn Fn() -> u32 + Send + Sync> = Arc::new(move || {
+                b.fetch_add(1, Ordering::SeqCst);
+                0
+            });
+            let refresh = Refresh {
+                build,
+                every_ms: 0,
+                pending: Some(late_rx),
+            };
+            drain_loop(
+                &ev_rx,
+                &s,
+                refresh,
+                || 0,
+                |_| {},
+                |e| seen_tx.send(e).unwrap(),
+            );
+        });
+        // several turns of the loop, each of them due for a refresh
+        for i in 0..3 {
+            ev_tx.send(i).unwrap();
+            assert_eq!(seen.recv_timeout(Duration::from_secs(10)), Ok(i));
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        drop(late_tx);
+    }
+
+    #[test]
     fn shutdown_stops_collector_before_joining_worker() {
         let stop = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(Vec::new()));
