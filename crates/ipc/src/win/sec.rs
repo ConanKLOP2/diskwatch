@@ -9,7 +9,7 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -19,11 +19,11 @@ pub(crate) const CLIENT_ACCESS: u32 = 0x0012_019F & !0x4;
 /// `CLIENT_ACCESS` plus `FILE_CREATE_PIPE_INSTANCE`: what the server needs to add instances.
 pub(crate) const SERVER_ACCESS: u32 = 0x0012_019F;
 
-/// A token user record is a few dozen bytes; refuse anything absurd.
-const MAX_TOKEN_USER_BYTES: u32 = 4096;
+/// The token records read here are a few dozen bytes; refuse anything absurd.
+const MAX_TOKEN_INFO_BYTES: u32 = 4096;
 
 /// Free a `LocalAlloc` block (SID strings, security descriptors).
-fn local_free(p: *mut core::ffi::c_void) {
+pub(crate) fn local_free(p: *mut core::ffi::c_void) {
     if !p.is_null() {
         // SAFETY: `p` was allocated by the system with LocalAlloc (documented for the
         // Convert* functions) and is freed exactly once by the caller.
@@ -40,31 +40,37 @@ pub(crate) fn current_user_sid_string() -> io::Result<String> {
         .map_err(io::Error::from)?;
     // SAFETY: OpenProcessToken just returned this handle; the guard closes it once.
     let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
-    let th = super::io::raw(&token);
+    token_user_sid(&token)
+}
 
+/// One token information record, in a buffer aligned like `u64`.
+pub(crate) fn token_info(
+    token: &OwnedHandle,
+    class: TOKEN_INFORMATION_CLASS,
+) -> io::Result<Vec<u64>> {
+    let th = super::io::raw(token);
     let mut needed: u32 = 0;
     // SAFETY: a size query: no buffer, `needed` is a valid out slot. The call is expected to
     // fail with "insufficient buffer" and report the size.
-    let _ = unsafe { GetTokenInformation(th, TokenUser, None, 0, &mut needed) };
-    if needed == 0 || needed > MAX_TOKEN_USER_BYTES {
-        return Err(io::Error::other("unexpected token user size"));
+    let _ = unsafe { GetTokenInformation(th, class, None, 0, &mut needed) };
+    // A fixed-size class does not report its size from a null buffer on every system.
+    let needed = needed.max(4);
+    if needed > MAX_TOKEN_INFO_BYTES {
+        return Err(io::Error::other("unexpected token information size"));
     }
     let words = usize::try_from(needed.div_ceil(8)).map_err(io::Error::other)?;
-    // u64 elements: the TOKEN_USER record needs pointer alignment.
     let mut buf = vec![0u64; words];
     let mut got: u32 = 0;
     // SAFETY: `buf` is at least `needed` bytes (words * 8 >= needed), properly aligned, and
     // outlives the call.
-    unsafe {
-        GetTokenInformation(
-            th,
-            TokenUser,
-            Some(buf.as_mut_ptr().cast()),
-            needed,
-            &mut got,
-        )
-    }
-    .map_err(io::Error::from)?;
+    unsafe { GetTokenInformation(th, class, Some(buf.as_mut_ptr().cast()), needed, &mut got) }
+        .map_err(io::Error::from)?;
+    Ok(buf)
+}
+
+/// The user SID of a token, in string form.
+pub(crate) fn token_user_sid(token: &OwnedHandle) -> io::Result<String> {
+    let buf = token_info(token, TokenUser)?;
     // SAFETY: the call above filled `buf` with a TOKEN_USER; its alignment is that of u64.
     let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     let mut s = PWSTR::null();
@@ -126,6 +132,27 @@ pub(crate) fn sddl_for(sid: &str, elevated: bool) -> io::Result<String> {
     })
 }
 
+/// The descriptor of the collector pipe (D75), as SDDL.
+///
+/// * Owner given explicitly (`BA` in the product): it is what the client verifies.
+/// * Protected DACL: the user may read and write, never add an instance or rewrite the DACL;
+///   OWNER RIGHTS is `READ_CONTROL` only.
+/// * An explicit medium integrity label that forbids reading as well as writing up, so a low
+///   integrity process of the same user cannot even open the pipe for reading.
+pub(crate) fn collector_sddl(owner: &str, sid: &str) -> io::Result<String> {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b == b'S' || b == b'-' || b.is_ascii_digit())
+    };
+    if !plain(sid) || !(owner == "BA" || plain(owner)) {
+        return Err(io::Error::other("unexpected SID text"));
+    }
+    Ok(format!(
+        "O:{owner}D:P(A;;0x{CLIENT_ACCESS:08x};;;{sid})(A;;0x00020000;;;OW)S:(ML;;NWNR;;;ME)"
+    ))
+}
+
 /// The security attributes handed to `CreateNamedPipeW`: a DACL that grants the current user
 /// read and write (see [`sddl_for`]). Nobody else (not Everyone, not Authenticated Users, not
 /// ANONYMOUS) can open the pipe, and nobody can rewrite the DACL.
@@ -147,10 +174,12 @@ impl PipeSecurity {
     /// `elevated` picks the SDDL, see [`sddl_for`]. Tests force it to model an elevated server.
     pub(crate) fn build(elevated: bool) -> io::Result<Self> {
         let sid = current_user_sid_string()?;
-        let sddl: Vec<u16> = sddl_for(&sid, elevated)?
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        Self::from_sddl(&sddl_for(&sid, elevated)?)
+    }
+
+    /// The descriptor an SDDL string describes.
+    pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `sddl` is NUL-terminated and outlives the call; `sd` is a valid out slot.
         unsafe {
