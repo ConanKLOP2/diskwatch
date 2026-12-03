@@ -213,6 +213,23 @@ fn wait_ready(ready: impl Fn() -> bool, limit: Duration, step: Duration, failed:
     }
 }
 
+#[cfg(test)]
+impl LiveSource {
+    /// A source over `live`, without sampling threads and so without disks.
+    pub(crate) fn over(live: Live) -> Self {
+        Self {
+            state: Arc::default(),
+            stop: Arc::default(),
+            thread: None,
+            watch_thread: None,
+            watchdog: Arc::new(Mutex::new(Watchdog::new(Profile::default().watch_config()))),
+            live: Ok(Arc::new(live)),
+            // never wait for a first sample: none will come
+            wait_failed: AtomicBool::new(true),
+        }
+    }
+}
+
 impl Drop for LiveSource {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -330,7 +347,7 @@ impl ReportSource for LiveSource {
             window_secs,
             disks,
             etw_available: self.live.is_ok(),
-            lost_events: stats.as_ref().and_then(|s| s.etw_lost).unwrap_or(0),
+            lost_events: stats.as_ref().map_or(0, |s| s.lost_events()),
             unnamed_events: stats.as_ref().map_or(0, |s| s.decode.unnamed),
             unmapped_events: stats.as_ref().map_or(0, |s| s.decode.unmapped),
         }

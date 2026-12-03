@@ -120,7 +120,8 @@ pub struct CollectorStats {
 
 impl CollectorStats {
     /// Events that never reached the consumer: dropped by the kernel (when ETW can tell) or by
-    /// the full channel. This is what the views and the exports call lost.
+    /// the full channel. This is what the views and the reports call lost; an export taken
+    /// through a helper adds what the helper connection left out.
     pub fn lost_events(&self) -> u64 {
         self.etw_lost
             .unwrap_or(0)

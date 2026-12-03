@@ -11,6 +11,7 @@ use diskwatch_ipc::collector::proto::Fault;
 use diskwatch_ipc::collector::{
     current_user_sid, new_launch_args, ClientPolicy, ClientTiming, Helper, Launcher,
 };
+use diskwatch_mcp::ReportSource;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
@@ -324,7 +325,11 @@ fn json_export(live: &Live) -> serde_json::Value {
 #[test]
 fn what_the_collector_lost_is_in_the_export() {
     let (tx, rx) = channel();
-    let rows = vec![row(3, "a.exe", 100)];
+    let outside = DeltaRow {
+        sec: 0,
+        ..row(3, "old.exe", 1)
+    };
+    let rows = vec![row(3, "a.exe", 100), outside];
     let live = Live::connect(
         Config::default(),
         plan(rows, Duration::ZERO, tx),
@@ -333,11 +338,12 @@ fn what_the_collector_lost_is_in_the_export() {
     .unwrap();
     let server = rx.recv_timeout(LONG).unwrap();
     until("the rows", || live.stats().is_some());
-    // 4 lost by ETW and 3 by the full channel; the counters are running totals, so a second
-    // export says the same
+    assert_eq!(live.helper().map(|h| h.skipped), Some(1));
+    // 4 lost by ETW, 3 by the full channel, 6 dropped by the helper and 1 row outside the
+    // history; the counters are running totals, so a second export says the same
     for _ in 0..2 {
         let v = json_export(&live);
-        assert_eq!(v["lost_events"], 7);
+        assert_eq!(v["lost_events"], 14);
         assert_eq!(v["disks"][0]["disk"], 3);
     }
     drop(live);
@@ -353,6 +359,24 @@ fn a_collector_that_never_answered_has_lost_nothing() {
     )
     .unwrap();
     assert_eq!(json_export(&live)["lost_events"], 0);
+}
+
+#[test]
+fn a_report_counts_the_drops_of_the_full_channel_as_lost() {
+    let (tx, rx) = channel();
+    let live = Live::connect(
+        Config::default(),
+        plan(vec![row(3, "a.exe", 100)], Duration::ZERO, tx),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    let server = rx.recv_timeout(LONG).unwrap();
+    until("the rows", || live.stats().is_some());
+    let source = crate::monitor::LiveSource::over(live);
+    // 4 lost by ETW and 3 by the full channel
+    assert_eq!(source.report(5).lost_events, 7);
+    drop(source);
+    assert_eq!(server.end.recv_timeout(LONG), Ok(ExitReason::Bye));
 }
 
 fn refused_plan(launcher: Launcher) -> HelperPlan {

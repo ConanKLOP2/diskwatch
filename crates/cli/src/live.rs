@@ -349,14 +349,19 @@ impl Live {
     }
 
     /// The history as the text of an export (D68). `options` gets the current time; the events
-    /// the collector lost so far are filled in here, replacing what `options` set.
+    /// lost so far are filled in here, replacing what `options` set: those of the collector and,
+    /// with a helper, the operations it dropped and the rows left out here.
     pub fn export(
         &self,
         format: ExportFormat,
         options: impl FnOnce(u64) -> ExportOptions,
     ) -> Option<String> {
         // Asked before the aggregator is locked.
-        let lost_events = self.stats().map_or(0, |s| s.lost_events());
+        let collector = self.stats().map_or(0, |s| s.lost_events());
+        let helper = self
+            .helper()
+            .map_or(0, |h| h.dropped.saturating_add(h.skipped));
+        let lost_events = collector.saturating_add(helper);
         self.with(|agg, now| {
             let o = ExportOptions {
                 lost_events,

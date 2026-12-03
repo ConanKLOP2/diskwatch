@@ -25,8 +25,8 @@ pub struct ExportOptions {
     pub include_paths: bool,
     /// Totals only: no per-second history rows (the end-of-run summary of `--summary`).
     pub summary: bool,
-    /// Events the collector lost since it started (`CollectorStats::lost_events`), added to
-    /// what the aggregator itself was told about. JSON only.
+    /// Events lost since the collector started (see `Live::export`), added to what the
+    /// aggregator itself was told about. JSON only.
     pub lost_events: u64,
 }
 
