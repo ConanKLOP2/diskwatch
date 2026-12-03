@@ -1397,6 +1397,32 @@ mod tests {
     }
 
     #[test]
+    fn pdh_disks_give_each_letter_the_note_of_the_volume_map() {
+        use diskwatch_core::{VolumeKind, VolumeNote};
+        let disk = diskwatch_pdh::DiskSample::new(1, vec!["D:".into(), "E:".into()]);
+        let src = Source::fixed_state(EtwState::Demo, vec![disk]);
+        let note = VolumeNote {
+            kind: VolumeKind::Removable,
+            spans: 1,
+        };
+        src.pdh
+            .lock()
+            .unwrap()
+            .vol_notes
+            .insert("E:".to_string(), note);
+        let snap = src.snapshot_readonly(5);
+        assert_eq!(snap.disks.len(), 1);
+        let v = &snap.disks[0].volumes;
+        assert_eq!(
+            (v[0].letter.as_str(), v[0].note),
+            ("D:", VolumeNote::default())
+        );
+        assert_eq!((v[1].letter.as_str(), v[1].note), ("E:", note));
+        // without a collector nothing is counted as not attributable
+        assert_eq!(snap.not_attributable, KindTally::default());
+    }
+
+    #[test]
     fn volume_samples_replace_keep_or_clear_the_last_result() {
         let mut g = PdhShared::default();
         let sample = |l: &str| diskwatch_pdh::VolumeSample::new(l.to_string());
