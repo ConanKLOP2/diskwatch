@@ -44,6 +44,8 @@ mod tests {
         assert_eq!(volume_space(""), None);
         assert_eq!(volume_space("C"), None);
         assert_eq!(volume_space("1:"), None);
+        // a letter without the colon is not that drive
+        assert_eq!(volume_space(&format!("{}x", &drive[..1])), None);
         assert_eq!(volume_space(r"\\server\share"), None);
     }
 }
