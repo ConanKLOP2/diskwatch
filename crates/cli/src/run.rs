@@ -3,7 +3,7 @@
 //! command is accepted, which events count, what the summary says); the process, job and ETW
 //! glue is in the binary. Nothing is written to disk and no shell sees the arguments.
 
-use crate::cumulative::{Cumulative, Scope};
+use crate::cumulative::{Cumulative, Scope, FOLDED_NOTE};
 use crate::proctree::{Change, ProcessTree, LATE_MS};
 use crate::render::{file_totals_table, human_bytes, process_totals_table};
 use diskwatch_core::{Counters, Filter, IoEvent, SortBy};
@@ -167,6 +167,9 @@ pub fn summary(
                 &s.totals.files(Scope::Disk(d), SortBy::Bytes, rows, &filter),
                 50,
             ));
+            if s.totals.merged(Scope::Disk(d)) {
+                out.push_str(&format!("   {FOLDED_NOTE}\n"));
+            }
         }
     }
     out
@@ -300,6 +303,21 @@ mod tests {
         // no rows: totals only, no file name
         let t = summary(&s, Outcome::Abandoned, 15_000, 0, &labels);
         assert!(t.contains("not killed") && !t.contains("out.bin"), "{t}");
+    }
+
+    #[test]
+    fn a_summary_whose_small_names_were_folded_says_so() {
+        let mut s = session();
+        s.event(&ev(10, 10_500, r"C:\one", 1));
+        let t = summary(&s, Outcome::Exited(0), 15_000, 5, &HashMap::new());
+        assert!(!t.contains(FOLDED_NOTE), "{t}");
+        for i in 0..crate::cumulative::KEY_CAP {
+            s.event(&ev(10, 10_500, &format!(r"C:\f{i}"), 1));
+        }
+        let t = summary(&s, Outcome::Exited(0), 15_000, 5, &HashMap::new());
+        assert!(t.contains(FOLDED_NOTE) && t.contains("<other>"), "{t}");
+        let t = summary(&s, Outcome::Exited(0), 15_000, 0, &HashMap::new());
+        assert!(!t.contains(FOLDED_NOTE), "{t}");
     }
 
     #[test]

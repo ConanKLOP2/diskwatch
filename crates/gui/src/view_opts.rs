@@ -8,6 +8,7 @@ use crate::i18n::{t, Lang, Text};
 use crate::source::{DiskTables, ACTIVE_SECS};
 use crate::states::{fill, table_empty_text, DataState};
 use crate::theme::secondary;
+use diskwatch_core::activity::{active_files, active_processes};
 use eframe::egui::{self, Ui};
 use std::borrow::Cow;
 
@@ -28,28 +29,24 @@ pub fn view_tables(all: &DiskTables, view: ViewChoice) -> Cow<'_, DiskTables> {
         return Cow::Borrowed(all);
     }
     let (procs, files) = match (view.cumulative, &all.totals) {
+        // window rows: the CLI's rule (`core::activity`)
+        (false, _) if view.active_only => (
+            active_processes(all.procs.clone(), &all.active.procs, usize::MAX),
+            active_files(all.files.clone(), &all.active.files, usize::MAX),
+        ),
         (false, _) => (all.procs.clone(), all.files.clone()),
+        // the totals picked their active rows before they were cut for display
+        (true, Some(t)) if view.active_only => (t.active_procs.clone(), t.active_files.clone()),
         (true, Some(t)) => (t.procs.clone(), t.files.clone()),
         // switched on just now: nothing is counted yet
         (true, None) => (Vec::new(), Vec::new()),
     };
-    let mut shown = DiskTables {
+    Cow::Owned(DiskTables {
         procs,
         files,
         active: all.active.clone(),
         totals: all.totals.clone(),
-    };
-    if view.active_only {
-        let a = &all.active;
-        shown
-            .procs
-            .retain(|r| a.procs.contains(&(r.pid, r.process.clone())));
-        shown.files.retain(|r| {
-            a.files
-                .contains(&(r.path.clone(), r.pid, r.process.clone()))
-        });
-    }
-    Cow::Owned(shown)
+    })
 }
 
 /// The message under an empty table. `all` is what the disk has before the two switches.
@@ -205,6 +202,7 @@ mod tests {
             totals: Some(Arc::new(TotalRows {
                 procs: vec![proc_(1), proc_(3), proc_(4)],
                 files: vec![file("old")],
+                active_procs: vec![proc_(3)],
                 secs: 90,
                 ..TotalRows::default()
             })),

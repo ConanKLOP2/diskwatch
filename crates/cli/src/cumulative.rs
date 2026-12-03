@@ -2,22 +2,27 @@
 //! `run` summary, D72). The aggregator only keeps a window of seconds; this keeps one running
 //! counter per disk, volume, process and file instead.
 //!
-//! Memory is bounded: every table holds at most `cap` keys, later keys fold into `<other>`
-//! (the same rule as the aggregator's per-bucket cap, D5), and every counter saturates.
-//! Nothing here is written anywhere.
+//! Memory is bounded: every table holds at most `cap` names and folds the smallest into
+//! `<other>` past that (`core::capped`, the same rule as the GUI's totals, D73), and every
+//! counter saturates. Which rows "active only" keeps is `core::activity`. Nothing here is
+//! written anywhere.
 
+use diskwatch_core::activity::{FileKey, ProcKey};
 use diskwatch_core::aggregate::{FileRow, ProcessRow, OTHER, UNKNOWN_FILE};
+use diskwatch_core::capped::Capped;
 use diskwatch_core::{canonical_volume, Counters, Filter, IoEvent, SortBy};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Distinct processes, and distinct (file, process) pairs, kept per disk and per volume.
+/// Distinct processes, and distinct (file, process) pairs, kept by name per disk and volume.
 pub const KEY_CAP: usize = 20_000;
 /// Disks and volumes tracked at most (their numbers come from the system, not trusted blindly).
 const MAX_SCOPES: usize = 256;
 
-type ProcKey = (u32, Arc<str>);
-type FileKey = (Arc<str>, u32, Arc<str>);
+/// What a view says under totals whose small names were folded.
+pub const FOLDED_NOTE: &str =
+    "more names than are kept: the smallest were folded into <other>, so a row can be lower \
+     than reality";
 
 /// A whole disk, or one volume (canonical `C:`).
 #[derive(Debug, Clone, Copy)]
@@ -26,31 +31,30 @@ pub enum Scope<'a> {
     Volume(&'a str),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Table {
     total: Counters,
-    procs: HashMap<ProcKey, Counters>,
-    files: HashMap<FileKey, Counters>,
+    procs: Capped<ProcKey>,
+    files: Capped<FileKey>,
 }
 
 impl Table {
-    fn record(&mut self, ev: &IoEvent, cap: usize) {
+    fn new(cap: usize) -> Self {
+        let other: Arc<str> = Arc::from(OTHER);
+        Self {
+            total: Counters::default(),
+            procs: Capped::new(cap, (0, other.clone())),
+            files: Capped::new(cap, (other.clone(), 0, other)),
+        }
+    }
+
+    fn record(&mut self, ev: &IoEvent) {
         count(&mut self.total, ev);
         let pk: ProcKey = (ev.pid, ev.process.clone());
-        let pk = if self.procs.contains_key(&pk) || self.procs.len() < cap {
-            pk
-        } else {
-            (0, Arc::from(OTHER))
-        };
-        count(self.procs.entry(pk).or_default(), ev);
+        self.procs.add_with(pk, |c| count(c, ev));
         let path: Arc<str> = ev.file.clone().unwrap_or_else(|| Arc::from(UNKNOWN_FILE));
         let fk: FileKey = (path, ev.pid, ev.process.clone());
-        let fk = if self.files.contains_key(&fk) || self.files.len() < cap {
-            fk
-        } else {
-            (Arc::from(OTHER), 0, Arc::from(OTHER))
-        };
-        count(self.files.entry(fk).or_default(), ev);
+        self.files.add_with(fk, |c| count(c, ev));
     }
 }
 
@@ -105,7 +109,11 @@ impl Cumulative {
         if !self.disks.contains_key(&ev.disk) && self.disks.len() >= MAX_SCOPES {
             return;
         }
-        self.disks.entry(ev.disk).or_default().record(ev, self.cap);
+        let cap = self.cap;
+        self.disks
+            .entry(ev.disk)
+            .or_insert_with(|| Table::new(cap))
+            .record(ev);
         let Some(volume) = &ev.volume else {
             return;
         };
@@ -116,12 +124,18 @@ impl Cumulative {
         let entry = self
             .volumes
             .entry(name)
-            .or_insert_with(|| (ev.disk, Table::default()));
+            .or_insert_with(|| (ev.disk, Table::new(cap)));
         // As in the aggregator (D66): a volume that moves to another disk starts over there.
         if entry.0 != ev.disk {
-            *entry = (ev.disk, Table::default());
+            *entry = (ev.disk, Table::new(cap));
         }
-        entry.1.record(ev, self.cap);
+        entry.1.record(ev);
+    }
+
+    /// Some names of the scope were folded into `<other>`: a row can be lower than reality.
+    pub fn merged(&self, scope: Scope<'_>) -> bool {
+        self.table(scope)
+            .is_some_and(|t| t.procs.merged() || t.files.merged())
     }
 
     /// Disk numbers seen, sorted.
@@ -210,36 +224,6 @@ impl Cumulative {
     }
 }
 
-/// Of the totals rows `all`, those that also appear in `window` (`--active-only` with
-/// `--cumulative`): the totals stay, rows with no I/O in the window are hidden. The `<other>`
-/// row stays when something in the window has no row of its own among the totals.
-pub fn active_processes(
-    all: Vec<ProcessRow>,
-    window: &[ProcessRow],
-    count: usize,
-) -> Vec<ProcessRow> {
-    let key = |r: &ProcessRow| (r.pid, r.process.clone());
-    let known: std::collections::HashSet<ProcKey> = all.iter().map(key).collect();
-    let live: std::collections::HashSet<ProcKey> = window.iter().map(key).collect();
-    let folded = live.iter().any(|k| !known.contains(k));
-    all.into_iter()
-        .filter(|r| live.contains(&key(r)) || (folded && &*r.process == OTHER))
-        .take(count)
-        .collect()
-}
-
-/// `active_processes` for the (file, process) rows.
-pub fn active_files(all: Vec<FileRow>, window: &[FileRow], count: usize) -> Vec<FileRow> {
-    let key = |r: &FileRow| (r.path.clone(), r.pid, r.process.clone());
-    let known: std::collections::HashSet<FileKey> = all.iter().map(key).collect();
-    let live: std::collections::HashSet<FileKey> = window.iter().map(key).collect();
-    let folded = live.iter().any(|k| !known.contains(k));
-    all.into_iter()
-        .filter(|r| live.contains(&key(r)) || (folded && &*r.path == OTHER))
-        .take(count)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +294,29 @@ mod tests {
     }
 
     #[test]
+    fn a_late_heavy_user_keeps_its_name_and_the_folding_is_told() {
+        let mut c = Cumulative::with_cap(0, 4);
+        for pid in 1..=4u32 {
+            c.record(&ev(0, pid, &format!("C:\\f{pid}"), u64::from(pid)));
+        }
+        assert!(!c.merged(Scope::Disk(0)) && !c.merged(Scope::Volume("C:")));
+        c.record(&ev(0, 9, "C:\\late", 1000));
+        let p = c.processes(Scope::Disk(0), SortBy::Bytes, 1, &Filter::default());
+        assert_eq!(p[0].pid, 9);
+        assert!(c.merged(Scope::Disk(0)) && c.merged(Scope::Volume("C:")));
+        assert!(!c.merged(Scope::Disk(1)));
+        // either table folding is enough: one process, many files
+        let mut c = Cumulative::with_cap(0, 1);
+        c.record(&ev(0, 1, "C:\\a", 1));
+        c.record(&ev(0, 1, "C:\\b", 1));
+        assert!(c.merged(Scope::Disk(0)));
+        let mut c = Cumulative::with_cap(0, 1);
+        c.record(&ev(0, 1, "C:\\a", 1));
+        c.record(&ev(0, 2, "C:\\a", 1));
+        assert!(c.merged(Scope::Disk(0)));
+    }
+
+    #[test]
     fn the_number_of_disks_is_capped() {
         let mut c = Cumulative::new(0);
         for d in 0..1000 {
@@ -349,57 +356,5 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(&*rows[0].path, "C:\\many");
         assert!(c.files(Scope::Disk(7), SortBy::Bytes, 9, &all).is_empty());
-    }
-
-    #[test]
-    fn active_rows_are_those_seen_in_the_window_with_their_totals() {
-        let mut c = Cumulative::new(0);
-        c.record(&ev(0, 1, "C:\\idle", 500));
-        c.record(&ev(0, 2, "C:\\busy", 100));
-        c.record(&ev(0, 3, "C:\\busy2", 50));
-        let all = Filter::default();
-        let totals = || c.processes(Scope::Disk(0), SortBy::Bytes, usize::MAX, &all);
-        let window: Vec<ProcessRow> = totals().into_iter().filter(|r| r.pid != 1).collect();
-        let got = active_processes(totals(), &window, 10);
-        assert_eq!(got.iter().map(|r| r.pid).collect::<Vec<_>>(), vec![2, 3]);
-        // the count applies after hiding, so an idle heavy row does not use up a slot
-        assert_eq!(active_processes(totals(), &window, 1)[0].pid, 2);
-        assert!(active_processes(totals(), &[], 10).is_empty());
-
-        let files = || c.files(Scope::Disk(0), SortBy::Bytes, usize::MAX, &all);
-        let window: Vec<FileRow> = files().into_iter().filter(|r| r.pid == 3).collect();
-        let got = active_files(files(), &window, 10);
-        assert_eq!(got.len(), 1);
-        assert_eq!(&*got[0].path, "C:\\busy2");
-    }
-
-    #[test]
-    fn the_other_row_stays_only_when_a_folded_key_is_active() {
-        let mut c = Cumulative::with_cap(0, 1);
-        c.record(&ev(0, 1, "C:\\a", 10));
-        c.record(&ev(0, 2, "C:\\b", 5)); // folded
-        let all = Filter::default();
-        let totals = || c.processes(Scope::Disk(0), SortBy::Bytes, usize::MAX, &all);
-        let row = |pid: u32| ProcessRow {
-            pid,
-            process: Arc::from(format!("p{pid}.exe")),
-            counters: Counters::default(),
-        };
-        let got = active_processes(totals(), &[row(2)], 10);
-        assert_eq!(got.len(), 1);
-        assert_eq!(&*got[0].process, OTHER);
-        let got = active_processes(totals(), &[row(1)], 10);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].pid, 1);
-        let files = c.files(Scope::Disk(0), SortBy::Bytes, usize::MAX, &all);
-        let window = [FileRow {
-            path: Arc::from("C:\\b"),
-            pid: 2,
-            process: Arc::from("p2.exe"),
-            counters: Counters::default(),
-        }];
-        let got = active_files(files, &window, 10);
-        assert_eq!(got.len(), 1);
-        assert_eq!(&*got[0].path, OTHER);
     }
 }

@@ -169,11 +169,11 @@ enum Cmd {
         /// Stop after N refreshes (0 = until Ctrl+C)
         #[arg(short = 'n', long, default_value_t = 0)]
         iterations: u64,
-        /// Hide disks, volumes and rows with no I/O in the averaging window
+        /// Hide disks, volumes and rows with no I/O in the last 3 seconds
         #[arg(long)]
         active_only: bool,
         /// Show totals since the start (bytes and operations) instead of rates over the window;
-        /// with --active-only, only the rows that also had I/O in the window
+        /// with --active-only, only the rows that also had I/O in the last 3 seconds
         #[arg(long)]
         cumulative: bool,
         #[command(flatten)]
@@ -237,7 +237,7 @@ enum Cmd {
     },
     /// Interactive terminal UI with one tab per disk (needs an elevated terminal)
     Tui {
-        /// Hide rows, and the tabs of other disks, with no I/O in the window (key: a)
+        /// Hide rows, and the tabs of other disks, with no I/O in the last 3 seconds (key: a)
         #[arg(long)]
         active_only: bool,
         /// Also keep totals since the start and show them (key t switches back and forth)

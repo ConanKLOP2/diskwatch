@@ -5,6 +5,7 @@ use crate::clock::now_ms;
 use crate::cumulative::{DiskTotals, TotalRows};
 use diskwatch::export::{self, ExportFormat};
 use diskwatch::live::{disk_labels, Live};
+pub use diskwatch_core::activity::{ActiveKeys, ACTIVE_SECS};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
@@ -13,7 +14,7 @@ use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, KindTally, Sor
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
 use diskwatch_pdh::Sampler;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -24,8 +25,6 @@ pub const HISTORY_SECS: usize = 120;
 /// Seconds of per-disk rates kept for the graphs alone: the longest time range (D73). Numbers
 /// only; no process or file name is kept longer because of it.
 pub const GRAPH_SECS: usize = 300;
-/// "Active only" (D73) keeps the rows with I/O in this many seconds, the running one included.
-pub const ACTIVE_SECS: u64 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EtwState {
@@ -69,13 +68,6 @@ pub struct DiskTables {
     pub active: Arc<ActiveKeys>,
     /// "Cumulative since start" totals; `None` unless the user switched it on for this disk.
     pub totals: Option<Arc<TotalRows>>,
-}
-
-/// The processes and (file, process) pairs of a disk with I/O right now.
-#[derive(Debug, Default)]
-pub struct ActiveKeys {
-    pub procs: HashSet<(u32, Arc<str>)>,
-    pub files: HashSet<(Arc<str>, u32, Arc<str>)>,
 }
 
 pub struct Snapshot {
@@ -931,29 +923,12 @@ fn all_tables(
                 DiskTables {
                     procs: agg.top_processes(d.disk, now, window, SortBy::Bytes, 500, &none),
                     files: agg.top_files(d.disk, now, window, SortBy::Bytes, 500, &none),
-                    active: Arc::new(active_keys(agg, d.disk, now)),
+                    active: Arc::new(ActiveKeys::of_disk(agg, d.disk, now, &none)),
                     totals: None,
                 },
             )
         })
         .collect()
-}
-
-/// Every process and file of a disk with I/O in the last `ACTIVE_SECS` seconds.
-fn active_keys(agg: &Aggregator, disk: u32, now: u64) -> ActiveKeys {
-    let all = Filter::default();
-    ActiveKeys {
-        procs: agg
-            .top_processes(disk, now, ACTIVE_SECS, SortBy::Bytes, usize::MAX, &all)
-            .into_iter()
-            .map(|r| (r.pid, r.process))
-            .collect(),
-        files: agg
-            .top_files(disk, now, ACTIVE_SECS, SortBy::Bytes, usize::MAX, &all)
-            .into_iter()
-            .map(|r| (r.path, r.pid, r.process))
-            .collect(),
-    }
 }
 
 /// Add one second of rates to a disk's graph ring, which keeps `GRAPH_SECS` of them.
@@ -2241,13 +2216,14 @@ mod tests {
         put(97, 2, "edge-out");
         put(98, 3, "edge-in");
         put(100, 4, "now");
-        let a = active_keys(&agg, 0, 100_500);
+        let a = ActiveKeys::of_disk(&agg, 0, 100_500, &Filter::default());
         let mut pids: Vec<u32> = a.procs.iter().map(|k| k.0).collect();
         pids.sort_unstable();
         assert_eq!(pids, vec![3, 4]);
         assert_eq!(a.files.len(), 2);
         assert!(a.files.contains(&(Arc::from("now"), 4, Arc::from("p"))));
-        assert!(active_keys(&agg, 7, 100_500).procs.is_empty());
+        let other = ActiveKeys::of_disk(&agg, 7, 100_500, &Filter::default());
+        assert!(other.procs.is_empty());
     }
 
     #[test]

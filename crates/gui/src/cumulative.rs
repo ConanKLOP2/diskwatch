@@ -2,9 +2,10 @@
 //! from the one-second history while the user has the switch on. Memory only, a hard cap on the
 //! number of names, every sum saturating. Pure: the caller passes the aggregator and the time.
 
+use diskwatch_core::activity::{active_files, active_processes, ActiveKeys, FileKey, ProcKey};
 use diskwatch_core::aggregate::{FileRow, ProcessRow, OTHER};
+use diskwatch_core::capped::Capped;
 use diskwatch_core::{Aggregator, Counters, Filter, SortBy};
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -20,75 +21,11 @@ const MAX_HISTORY_SECS: u64 = 3600;
 /// Rows handed to the tables (the largest by bytes), as many as the window tables hold.
 pub const SHOWN_ROWS: usize = 500;
 
-type ProcKey = (u32, Arc<str>);
-type FileKey = (Arc<str>, u32, Arc<str>);
-
-/// Counters by key with a hard cap: when it is passed, the smallest quarter is folded into the
-/// `other` key, so no byte is lost and the big users keep their names.
-#[derive(Clone, Debug)]
-struct Capped<K> {
-    map: HashMap<K, Counters>,
-    cap: usize,
-    other: K,
-    merged: bool,
-}
-
-impl<K: Clone + Eq + Hash + Ord> Capped<K> {
-    fn new(cap: usize, other: K) -> Self {
-        Self {
-            map: HashMap::new(),
-            cap,
-            other,
-            merged: false,
-        }
-    }
-
-    /// Names kept, the `other` entry not counted.
-    fn named(&self) -> usize {
-        self.map
-            .len()
-            .saturating_sub(usize::from(self.map.contains_key(&self.other)))
-    }
-
-    fn add(&mut self, key: K, c: &Counters) {
-        let new = !self.map.contains_key(&key);
-        self.map.entry(key).or_default().merge(c);
-        if new && self.named() > self.cap {
-            self.fold();
-        }
-    }
-
-    /// Keep the largest three quarters of the cap by name; the rest becomes `other`.
-    fn fold(&mut self) {
-        let keep = self.cap - self.cap / 4;
-        let mut named: Vec<(u64, u64, K)> = self
-            .map
-            .iter()
-            .filter(|(k, _)| **k != self.other)
-            .map(|(k, c)| (c.bytes(), c.ops(), k.clone()))
-            .collect();
-        named.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-        let mut rest = Counters::default();
-        for (_, _, k) in named.into_iter().skip(keep) {
-            if let Some(c) = self.map.remove(&k) {
-                rest.merge(&c);
-                self.merged = true;
-            }
-        }
-        self.map.entry(self.other.clone()).or_default().merge(&rest);
-    }
-
-    /// The `n` largest entries by bytes, ties by key.
-    fn top(&self, n: usize) -> Vec<(K, Counters)> {
-        let mut v: Vec<(K, Counters)> = self.map.iter().map(|(k, c)| (k.clone(), *c)).collect();
-        v.sort_by(|a, b| b.1.bytes().cmp(&a.1.bytes()).then_with(|| a.0.cmp(&b.0)));
-        v.truncate(n);
-        v
-    }
+/// Every entry of a table, the largest by bytes first, ties by key.
+fn ranked<K: Clone + Eq + Hash + Ord>(table: &Capped<K>) -> Vec<(K, Counters)> {
+    let mut v: Vec<(K, Counters)> = table.iter().map(|(k, c)| (k.clone(), *c)).collect();
+    v.sort_by(|a, b| b.1.bytes().cmp(&a.1.bytes()).then_with(|| a.0.cmp(&b.0)));
+    v
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +64,10 @@ impl Sums {
 pub struct TotalRows {
     pub procs: Vec<ProcessRow>,
     pub files: Vec<FileRow>,
+    /// The rows "Active only" shows: the totals of what is active now (`core::activity`, the
+    /// same rule as the CLI's `--active-only --cumulative`).
+    pub active_procs: Vec<ProcessRow>,
+    pub active_files: Vec<FileRow>,
     /// Seconds the totals span.
     pub secs: u64,
     /// Seconds in that span that had left the history before they could be added.
@@ -170,7 +111,7 @@ impl DiskTotals {
 
     /// Forget everything; the totals start again from the next call.
     pub fn reset(&mut self) {
-        self.sums = Sums::new(self.sums.procs.cap, self.sums.files.cap);
+        self.sums = Sums::new(self.sums.procs.cap(), self.sums.files.cap());
         self.mark = Mark::Reset;
         self.missed = 0;
     }
@@ -224,31 +165,37 @@ impl DiskTotals {
         } else {
             &self.sums
         };
+        let mut procs: Vec<ProcessRow> = ranked(&view.procs)
+            .into_iter()
+            .map(|((pid, process), counters)| ProcessRow {
+                pid,
+                process,
+                counters,
+            })
+            .collect();
+        let mut files: Vec<FileRow> = ranked(&view.files)
+            .into_iter()
+            .map(|((path, pid, process), counters)| FileRow {
+                path,
+                pid,
+                process,
+                counters,
+            })
+            .collect();
+        // "Active only" picks from every total kept, before the cut to `SHOWN_ROWS`
+        let running = ActiveKeys::of_disk(agg, disk, now_ms, &Filter::default());
+        let active_procs = active_processes(procs.clone(), &running.procs, SHOWN_ROWS);
+        let active_files = active_files(files.clone(), &running.files, SHOWN_ROWS);
+        procs.truncate(SHOWN_ROWS);
+        files.truncate(SHOWN_ROWS);
         TotalRows {
-            procs: view
-                .procs
-                .top(SHOWN_ROWS)
-                .into_iter()
-                .map(|((pid, process), counters)| ProcessRow {
-                    pid,
-                    process,
-                    counters,
-                })
-                .collect(),
-            files: view
-                .files
-                .top(SHOWN_ROWS)
-                .into_iter()
-                .map(|((path, pid, process), counters)| FileRow {
-                    path,
-                    pid,
-                    process,
-                    counters,
-                })
-                .collect(),
+            procs,
+            files,
+            active_procs,
+            active_files,
             secs: now.saturating_add(1).saturating_sub(since),
             missed_secs: self.missed,
-            merged: view.procs.merged || view.files.merged,
+            merged: view.procs.merged() || view.files.merged(),
         }
     }
 }
@@ -408,6 +355,43 @@ mod tests {
             all
         );
         assert!(got.files.iter().any(|r| &*r.path == OTHER));
+    }
+
+    #[test]
+    fn active_rows_are_picked_from_every_total_before_the_cut() {
+        let mut a = agg();
+        let mut t = DiskTotals::default();
+        // more heavy, stopped users than a table shows, then one light running one
+        let n = u32::try_from(SHOWN_ROWS).unwrap();
+        for pid in 1..=n {
+            put(&mut a, 1000, pid, &format!("f{pid}"), 1_000);
+        }
+        put(&mut a, 1010, 9_999, "light", 1);
+        let got = at(&mut t, &a, 1010);
+        assert_eq!((got.procs.len(), got.files.len()), (SHOWN_ROWS, SHOWN_ROWS));
+        assert_eq!(bytes_of(&got, 9_999), 0, "cut from the plain table");
+        assert_eq!(got.active_procs.len(), 1);
+        assert_eq!(got.active_procs[0].pid, 9_999);
+        assert_eq!(got.active_files.len(), 1);
+        assert_eq!(&*got.active_files[0].path, "light");
+        // quiet again: nothing is active, the totals stay
+        let later = at(&mut t, &a, 1013);
+        assert!(later.active_procs.is_empty() && later.active_files.is_empty());
+        assert_eq!(later.procs.len(), SHOWN_ROWS);
+    }
+
+    #[test]
+    fn a_running_name_folded_into_other_keeps_the_other_row_active() {
+        let mut a = agg();
+        let mut t = DiskTotals::with_caps(1, 1);
+        put(&mut a, 1000, 1, "big", 1_000);
+        put(&mut a, 1010, 2, "small", 1);
+        let got = at(&mut t, &a, 1010);
+        assert!(got.merged);
+        assert_eq!(got.active_procs.len(), 1);
+        assert_eq!(&*got.active_procs[0].process, OTHER);
+        assert_eq!(got.active_files.len(), 1);
+        assert_eq!(&*got.active_files[0].path, OTHER);
     }
 
     #[test]

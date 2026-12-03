@@ -1,8 +1,11 @@
 //! Terminal UI: one tab per disk. State, snapshot and drawing are pure (unit-tested with
 //! ratatui's `TestBackend`); the event loop at the bottom is Windows-only glue.
 
-use crate::cumulative::{active_files, active_processes, Cumulative, Scope};
+use crate::cumulative::{Cumulative, Scope};
 use crate::render::{human_bytes, shorten_path};
+use diskwatch_core::activity::{
+    active_files, active_processes, disk_is_active, ActiveKeys, ACTIVE_SECS,
+};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::{Aggregator, Counters, Filter, SortBy};
 use ratatui::crossterm::event::KeyCode;
@@ -31,7 +34,8 @@ pub struct App {
     pub quit: bool,
     /// Snapshot refresh is frozen (Space); keys still work and redraw the frozen data.
     pub paused: bool,
-    /// Hide rows, and the tabs of other disks, with no I/O in the window (`a`, D72).
+    /// Hide rows, and the tabs of other disks, with no I/O in the last `ACTIVE_SECS` seconds
+    /// (`a`, D72; `core::activity`, as in the GUI).
     pub active_only: bool,
     /// Totals since the start are being collected (`--cumulative`), so `t` can show them.
     pub has_totals: bool,
@@ -126,6 +130,8 @@ pub struct DiskView {
     /// Totals since the start and the seconds they cover, when the view shows totals; the
     /// rows then hold totals too.
     pub totals: Option<(Counters, u64)>,
+    /// Small names of those totals were folded into `<other>`.
+    pub folded: bool,
 }
 
 pub struct Snapshot {
@@ -171,20 +177,10 @@ pub fn build_snapshot_with(
     let disks = numbers
         .into_iter()
         // The selected tab stays while idle, so the screen does not jump away from it.
-        .filter(|d| {
-            !app.active_only
-                || app.selected == Some(*d)
-                || agg.disk_totals(*d, now_ms, w).counters.ops() > 0
-        })
+        .filter(|d| !app.active_only || app.selected == Some(*d) || disk_is_active(agg, *d, now_ms))
         .map(|d| {
             let t = agg.disk_totals(d, now_ms, w);
-            let (procs, files) = match totals {
-                Some(c) => totals_rows(agg, c, d, now_ms, app, &filter, rows),
-                None => (
-                    agg.top_processes(d, now_ms, w, app.sort, rows, &filter),
-                    agg.top_files(d, now_ms, w, app.sort, rows, &filter),
-                ),
-            };
+            let (procs, files) = disk_rows(agg, totals, d, now_ms, app, &filter, rows);
             DiskView {
                 disk: d,
                 label: labels.get(&d).cloned().unwrap_or_default(),
@@ -199,6 +195,7 @@ pub fn build_snapshot_with(
                 procs,
                 files,
                 totals: totals.map(|c| (c.totals(Scope::Disk(d)), c.elapsed_secs(now_ms))),
+                folded: totals.is_some_and(|c| c.merged(Scope::Disk(d))),
             }
         })
         .collect();
@@ -209,26 +206,33 @@ pub fn build_snapshot_with(
     }
 }
 
-/// The process and file rows of one disk in the totals view. With `active_only` only the
-/// rows that also had I/O in the window stay.
-fn totals_rows(
+/// The process and file rows of one disk: rates over the window, or the totals since the start.
+/// With `active_only` only the rows of `core::activity` stay (D72), hidden before the cut.
+fn disk_rows(
     agg: &Aggregator,
-    c: &Cumulative,
+    totals: Option<&Cumulative>,
     disk: u32,
     now_ms: u64,
     app: &App,
     filter: &Filter,
     rows: usize,
 ) -> (Vec<ProcessRow>, Vec<FileRow>) {
-    let (w, all) = (app.window.max(1), usize::MAX);
-    let n = if app.active_only { all } else { rows };
-    let mut procs = c.processes(Scope::Disk(disk), app.sort, n, filter);
-    let mut files = c.files(Scope::Disk(disk), app.sort, n, filter);
+    let w = app.window.max(1);
+    let n = if app.active_only { usize::MAX } else { rows };
+    let (mut procs, mut files) = match totals {
+        Some(c) => (
+            c.processes(Scope::Disk(disk), app.sort, n, filter),
+            c.files(Scope::Disk(disk), app.sort, n, filter),
+        ),
+        None => (
+            agg.top_processes(disk, now_ms, w, app.sort, n, filter),
+            agg.top_files(disk, now_ms, w, app.sort, n, filter),
+        ),
+    };
     if app.active_only {
-        let seen = agg.top_processes(disk, now_ms, w, app.sort, all, filter);
-        procs = active_processes(procs, &seen, rows);
-        let seen = agg.top_files(disk, now_ms, w, app.sort, all, filter);
-        files = active_files(files, &seen, rows);
+        let live = ActiveKeys::of_disk(agg, disk, now_ms, filter);
+        procs = active_processes(procs, &live.procs, rows);
+        files = active_files(files, &live.files, rows);
     }
     (procs, files)
 }
@@ -302,9 +306,9 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
 
     let Some(dv) = snap.disks.get(idx) else {
         let text = if app.active_only {
-            "No disk had I/O in the window (active only: press a to show everything)"
+            format!("No disk had I/O in the last {ACTIVE_SECS}s (active only: press a to show all)")
         } else {
-            "Waiting for disk activity..."
+            "Waiting for disk activity...".to_string()
         };
         f.render_widget(Paragraph::new(text), table_a);
         f.render_widget(Paragraph::new(snap.status.as_str()), foot_a);
@@ -317,9 +321,14 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
         "iops"
     };
     let active = if app.active_only { ", active only" } else { "" };
+    let folded = if dv.folded {
+        ", small names in <other>"
+    } else {
+        ""
+    };
     let summary = match &dv.totals {
         Some((c, secs)) => format!(
-            "total read {}   write {}   {} ops   (since start {secs}s, sort {sort}{active})",
+            "total read {}   write {}   {} ops   (since start {secs}s, sort {sort}{active}{folded})",
             human_bytes(c.read_bytes as f64),
             human_bytes(c.write_bytes as f64),
             c.ops(),
@@ -888,7 +897,42 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(text.contains("No disk had I/O in the window"), "{text}");
+        assert!(text.contains("No disk had I/O in the last 3s"), "{text}");
+    }
+
+    #[test]
+    fn active_in_the_tui_means_the_last_seconds_not_the_window() {
+        let mut a = Aggregator::new(Config::default());
+        let mut c = Cumulative::with_cap(0, 1);
+        for e in [
+            event(0, 90_000, 1, "C:\\stopped.bin", 5 * 1_048_576),
+            event(2, 90_000, 3, "E:\\gone.bin", 1024),
+            event(0, 100_000, 2, "C:\\running.bin", 1024),
+        ] {
+            a.record(&e);
+            c.record(&e);
+        }
+        let mut app = App {
+            window: 60,
+            has_totals: true,
+            ..App::default()
+        };
+        let s = render_at(&app, &a, &c);
+        assert!(s.contains("stopped.bin") && s.contains("Disk 2"), "{s}");
+        app.active_only = true;
+        let s = render_at(&app, &a, &c);
+        assert!(
+            s.contains("running.bin") && !s.contains("stopped.bin"),
+            "{s}"
+        );
+        assert!(!s.contains("Disk 2") && !s.contains("<other>"), "{s}");
+        // the running file was folded in the totals: the <other> row stands for it
+        app.totals = true;
+        let s = render_at(&app, &a, &c);
+        assert!(s.contains("<other>") && !s.contains("stopped.bin"), "{s}");
+        assert!(s.contains("small names in <other>"), "{s}");
+        let (a, c) = old_and_new();
+        assert!(!render_at(&app, &a, &c).contains("small names"));
     }
 
     #[test]

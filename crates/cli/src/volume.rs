@@ -1,9 +1,12 @@
 //! Per-volume (drive letter) text for `diskwatch disks` and `diskwatch top`, and the `--volume`
 //! argument parser. Pure functions, so every line is testable without a collector.
 
-use crate::cumulative::{active_files, active_processes, Cumulative, Scope};
+use crate::cumulative::{Cumulative, Scope, FOLDED_NOTE};
 use crate::render::{
     file_table, file_totals_table, human_bytes, process_table, process_totals_table,
+};
+use diskwatch_core::activity::{
+    active_files, active_processes, disk_is_active, volume_is_active, ActiveKeys, ACTIVE_SECS,
 };
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::report::VolumeReport;
@@ -36,7 +39,7 @@ pub fn volume_lines(agg: &Aggregator, disk: u32, now_ms: u64, window: u64) -> St
     volume_lines_with(agg, disk, now_ms, window, false)
 }
 
-/// `volume_lines`, leaving out the volumes with no I/O in the window when `active_only`.
+/// `volume_lines`, leaving out the volumes that are not active (D72) when `active_only`.
 fn volume_lines_with(
     agg: &Aggregator,
     disk: u32,
@@ -47,7 +50,7 @@ fn volume_lines_with(
     let mut out = String::new();
     for v in agg.volumes_of_disk(disk) {
         let t = agg.volume_totals(&v, now_ms, window);
-        if active_only && t.counters.ops() == 0 {
+        if active_only && !volume_is_active(agg, &v, now_ms) {
             continue;
         }
         out.push_str(&format!(
@@ -96,10 +99,11 @@ pub struct TopView<'a> {
     /// The disk's file-level versus physical comparison (`--reconcile`, D67): one extra line
     /// under each disk header when it returns `Some`. Not used by the single-volume view.
     pub gap: Option<&'a dyn Fn(u32) -> Option<diskwatch_core::reconcile::DiskGap>>,
-    /// Hide disks, volumes and rows with no I/O in the window (`--active-only`, D72).
+    /// Hide disks, volumes and rows with no I/O in the last `ACTIVE_SECS` seconds
+    /// (`--active-only`, D72; `core::activity`, as in the GUI).
     pub active_only: bool,
     /// Show totals since the start instead of rates over the window (`--cumulative`, D72).
-    /// `active_only` still judges activity by the window.
+    /// `active_only` then hides idle rows and keeps their totals.
     pub cumulative: Option<&'a Cumulative>,
 }
 
@@ -117,23 +121,17 @@ pub fn top_text(
     let w = v.window;
     let mut out = String::new();
     if let Some(vol) = v.volume {
-        let idle = v.active_only && agg.volume_totals(vol, now_ms, w).counters.ops() == 0;
+        let idle = v.active_only && !volume_is_active(agg, vol, now_ms);
         if idle && agg.volume_disk(vol).is_some() {
             return format!(
-                "== Volume {} no I/O in the last {w}s\n\n",
+                "== Volume {} no I/O in the last {ACTIVE_SECS}s\n\n",
                 canonical_volume(vol)
             );
         }
         match volume_header(agg, vol, v.disk, now_ms, w) {
             Some(h) => {
                 out.push_str(&h);
-                if v.by_file {
-                    let rows = agg.top_files_volume(vol, now_ms, w, v.sort, v.count, v.filter);
-                    out.push_str(&file_table(&rows, w, 50));
-                } else {
-                    let rows = agg.top_processes_volume(vol, now_ms, w, v.sort, v.count, v.filter);
-                    out.push_str(&process_table(&rows, w));
-                }
+                out.push_str(&rate_table(agg, Scope::Volume(vol), now_ms, v));
                 out.push('\n');
             }
             None => out.push_str(&format!(
@@ -148,7 +146,7 @@ pub fn top_text(
             continue;
         }
         let t = agg.disk_totals(d, now_ms, w);
-        if v.active_only && t.counters.ops() == 0 {
+        if v.active_only && !disk_is_active(agg, d, now_ms) {
             continue;
         }
         out.push_str(&format!(
@@ -166,17 +164,11 @@ pub fn top_text(
             ));
         }
         out.push_str(&volume_lines_with(agg, d, now_ms, w, v.active_only));
-        if v.by_file {
-            let rows = agg.top_files(d, now_ms, w, v.sort, v.count, v.filter);
-            out.push_str(&file_table(&rows, w, 50));
-        } else {
-            let rows = agg.top_processes(d, now_ms, w, v.sort, v.count, v.filter);
-            out.push_str(&process_table(&rows, w));
-        }
+        out.push_str(&rate_table(agg, Scope::Disk(d), now_ms, v));
         out.push('\n');
     }
     if v.active_only && out.is_empty() {
-        out.push_str(&format!("no disk had I/O in the last {w}s\n\n"));
+        out.push_str(&format!("no disk had I/O in the last {ACTIVE_SECS}s\n\n"));
     }
     out
 }
@@ -190,7 +182,43 @@ fn totals_text(c: &diskwatch_core::Counters) -> String {
     )
 }
 
-/// The rows of one block of totals, as a table.
+/// The processes and files of a scope that are active (D72), under the view's filter.
+fn live_keys(agg: &Aggregator, scope: Scope<'_>, now_ms: u64, filter: &Filter) -> ActiveKeys {
+    match scope {
+        Scope::Disk(d) => ActiveKeys::of_disk(agg, d, now_ms, filter),
+        Scope::Volume(n) => ActiveKeys::of_volume(agg, n, now_ms, filter),
+    }
+}
+
+/// The rows of one block of rates over the window, as a table.
+fn rate_table(agg: &Aggregator, scope: Scope<'_>, now_ms: u64, v: &TopView<'_>) -> String {
+    let w = v.window;
+    // "active only" hides rows before the cut to `count`
+    let n = if v.active_only { usize::MAX } else { v.count };
+    if v.by_file {
+        let mut rows = match scope {
+            Scope::Disk(d) => agg.top_files(d, now_ms, w, v.sort, n, v.filter),
+            Scope::Volume(x) => agg.top_files_volume(x, now_ms, w, v.sort, n, v.filter),
+        };
+        if v.active_only {
+            let live = live_keys(agg, scope, now_ms, v.filter);
+            rows = active_files(rows, &live.files, v.count);
+        }
+        file_table(&rows, w, 50)
+    } else {
+        let mut rows = match scope {
+            Scope::Disk(d) => agg.top_processes(d, now_ms, w, v.sort, n, v.filter),
+            Scope::Volume(x) => agg.top_processes_volume(x, now_ms, w, v.sort, n, v.filter),
+        };
+        if v.active_only {
+            let live = live_keys(agg, scope, now_ms, v.filter);
+            rows = active_processes(rows, &live.procs, v.count);
+        }
+        process_table(&rows, w)
+    }
+}
+
+/// The rows of one block of totals, as a table, and a note when small names were folded.
 fn totals_table(
     agg: &Aggregator,
     c: &Cumulative,
@@ -198,29 +226,26 @@ fn totals_table(
     now_ms: u64,
     v: &TopView<'_>,
 ) -> String {
-    let (w, all) = (v.window, usize::MAX);
-    let count = if v.active_only { all } else { v.count };
-    if v.by_file {
-        let mut rows = c.files(scope, v.sort, count, v.filter);
+    let n = if v.active_only { usize::MAX } else { v.count };
+    let mut out = if v.by_file {
+        let mut rows = c.files(scope, v.sort, n, v.filter);
         if v.active_only {
-            let seen = match scope {
-                Scope::Disk(d) => agg.top_files(d, now_ms, w, v.sort, all, v.filter),
-                Scope::Volume(n) => agg.top_files_volume(n, now_ms, w, v.sort, all, v.filter),
-            };
-            rows = active_files(rows, &seen, v.count);
+            let live = live_keys(agg, scope, now_ms, v.filter);
+            rows = active_files(rows, &live.files, v.count);
         }
         file_totals_table(&rows, 50)
     } else {
-        let mut rows = c.processes(scope, v.sort, count, v.filter);
+        let mut rows = c.processes(scope, v.sort, n, v.filter);
         if v.active_only {
-            let seen = match scope {
-                Scope::Disk(d) => agg.top_processes(d, now_ms, w, v.sort, all, v.filter),
-                Scope::Volume(n) => agg.top_processes_volume(n, now_ms, w, v.sort, all, v.filter),
-            };
-            rows = active_processes(rows, &seen, v.count);
+            let live = live_keys(agg, scope, now_ms, v.filter);
+            rows = active_processes(rows, &live.procs, v.count);
         }
         process_totals_table(&rows)
+    };
+    if c.merged(scope) {
+        out.push_str(&format!("   {FOLDED_NOTE}\n"));
     }
+    out
 }
 
 /// `top_text` with `--cumulative`: the same blocks, holding totals since the start.
@@ -231,15 +256,16 @@ fn cumulative_text(
     v: &TopView<'_>,
     labels: &HashMap<u32, String>,
 ) -> String {
-    let w = v.window;
     let since = format!("(since start, {}s)", c.elapsed_secs(now_ms));
     let mut out = String::new();
     if let Some(vol) = v.volume {
         let name = canonical_volume(vol);
         match c.volume_disk(vol) {
             Some(d) if v.disk.is_none_or(|x| x == d) => {
-                if v.active_only && agg.volume_totals(vol, now_ms, w).counters.ops() == 0 {
-                    out.push_str(&format!("== Volume {name} no I/O in the last {w}s\n\n"));
+                if v.active_only && !volume_is_active(agg, vol, now_ms) {
+                    out.push_str(&format!(
+                        "== Volume {name} no I/O in the last {ACTIVE_SECS}s\n\n"
+                    ));
                 } else {
                     let t = c.totals(Scope::Volume(vol));
                     out.push_str(&format!(
@@ -258,7 +284,7 @@ fn cumulative_text(
         if v.disk.is_some_and(|x| x != d) {
             continue;
         }
-        if v.active_only && agg.disk_totals(d, now_ms, w).counters.ops() == 0 {
+        if v.active_only && !disk_is_active(agg, d, now_ms) {
             continue;
         }
         out.push_str(&format!(
@@ -270,7 +296,7 @@ fn cumulative_text(
             out.push_str(&format!("   {}\n", crate::render::reconcile_line(&g)));
         }
         for vol in c.volumes_of_disk(d) {
-            if v.active_only && agg.volume_totals(&vol, now_ms, w).counters.ops() == 0 {
+            if v.active_only && !volume_is_active(agg, &vol, now_ms) {
                 continue;
             }
             out.push_str(&format!(
@@ -282,7 +308,7 @@ fn cumulative_text(
         out.push('\n');
     }
     if v.active_only && out.is_empty() {
-        out.push_str(&format!("no disk had I/O in the last {w}s\n\n"));
+        out.push_str(&format!("no disk had I/O in the last {ACTIVE_SECS}s\n\n"));
     }
     out
 }
@@ -862,13 +888,86 @@ mod tests {
         assert!(!active.contains("== Disk 1"), "{active}");
         assert!(!active.contains("D:"), "{active}");
         let none = text(&a, 200_000, true, None, None, false);
-        assert_eq!(none, "no disk had I/O in the last 5s\n\n");
+        assert_eq!(none, "no disk had I/O in the last 3s\n\n");
         assert_eq!(
             text(&a, 100_000, true, None, Some("D:"), false),
-            "== Volume D: no I/O in the last 5s\n\n"
+            "== Volume D: no I/O in the last 3s\n\n"
         );
         assert!(text(&a, 100_000, true, None, Some("C:"), false).contains("p2.exe"));
         assert!(text(&a, 100_000, true, None, Some("Z:"), false).contains("no activity seen"));
+    }
+
+    /// A heavy writer that stopped 10 s ago and a light one still writing, on one volume.
+    fn stopped_and_running() -> (Aggregator, Cumulative) {
+        let mut a = Aggregator::new(Config::default());
+        let mut c = Cumulative::with_cap(0, 1);
+        for e in [
+            io(0, "C:", 90_000, 1, 5 * 1_048_576),
+            io(0, "C:", 100_000, 2, 1024),
+        ] {
+            a.record(&e);
+            c.record(&e);
+        }
+        (a, c)
+    }
+
+    fn one_row(
+        a: &Aggregator,
+        cumulative: Option<&Cumulative>,
+        volume: Option<&str>,
+        by_file: bool,
+        filter: &str,
+    ) -> String {
+        let filter = Filter::parse(filter).unwrap();
+        top_text(
+            a,
+            100_000,
+            &TopView {
+                disk: None,
+                volume,
+                by_file,
+                sort: SortBy::Bytes,
+                window: 60,
+                count: 1,
+                filter: &filter,
+                gap: None,
+                active_only: true,
+                cumulative,
+            },
+            &HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn active_means_the_last_seconds_not_the_whole_window() {
+        let (a, _) = stopped_and_running();
+        for volume in [None, Some("C:")] {
+            for by_file in [false, true] {
+                let s = one_row(&a, None, volume, by_file, "");
+                // the heavy row is in the window but idle: it does not use up the only place
+                assert!(s.contains("p2.exe") && !s.contains("p1.exe"), "{s}");
+                assert!(!s.contains("<other>"), "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn folded_totals_are_told_and_a_filter_does_not_fake_an_other_row() {
+        let (a, c) = stopped_and_running();
+        for volume in [None, Some("C:")] {
+            for by_file in [false, true] {
+                // the running writer was the smaller one: it is inside <other>, which stays
+                let s = one_row(&a, Some(&c), volume, by_file, "");
+                assert!(s.contains("<other>") && !s.contains("p1.exe"), "{s}");
+                assert!(s.contains(crate::cumulative::FOLDED_NOTE), "{s}");
+                // a filter that hides everything running leaves no row behind
+                let s = one_row(&a, Some(&c), volume, by_file, "pname~p1");
+                assert!(!s.contains("p1.exe") && !s.contains("p2.exe"), "{s}");
+            }
+        }
+        let (a, c) = old_and_new();
+        let s = text(&a, 100_000, false, Some(&c), None, false);
+        assert!(!s.contains(crate::cumulative::FOLDED_NOTE), "{s}");
     }
 
     #[test]
@@ -909,11 +1008,11 @@ mod tests {
         );
         assert_eq!(
             text(&a, 200_000, true, Some(&c), None, false),
-            "no disk had I/O in the last 5s\n\n"
+            "no disk had I/O in the last 3s\n\n"
         );
         assert_eq!(
             text(&a, 100_000, true, Some(&c), Some("D:"), false),
-            "== Volume D: no I/O in the last 5s\n\n"
+            "== Volume D: no I/O in the last 3s\n\n"
         );
     }
 }
