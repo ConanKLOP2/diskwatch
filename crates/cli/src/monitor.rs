@@ -129,11 +129,8 @@ pub struct LiveSource {
 }
 
 impl LiveSource {
-    pub fn start(profile: Profile) -> Self {
-        Self::start_with(profile, LiveOptions::default())
-    }
-
-    /// `start` with live options (`--disk-io`, D67); the default options change nothing.
+    /// Start sampling and, when elevated, tracing, with the watchdog thresholds of `profile`.
+    /// `options` are the live options (`--disk-io`, D67); the default ones change nothing.
     pub fn start_with(profile: Profile, options: LiveOptions) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -213,6 +210,23 @@ fn wait_ready(ready: impl Fn() -> bool, limit: Duration, step: Duration, failed:
     }
     if !ready() {
         failed.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl LiveSource {
+    /// A source over `live`, without sampling threads and so without disks.
+    pub(crate) fn over(live: Live) -> Self {
+        Self {
+            state: Arc::default(),
+            stop: Arc::default(),
+            thread: None,
+            watch_thread: None,
+            watchdog: Arc::new(Mutex::new(Watchdog::new(Profile::default().watch_config()))),
+            live: Ok(Arc::new(live)),
+            // never wait for a first sample: none will come
+            wait_failed: AtomicBool::new(true),
+        }
     }
 }
 
@@ -333,7 +347,7 @@ impl ReportSource for LiveSource {
             window_secs,
             disks,
             etw_available: self.live.is_ok(),
-            lost_events: stats.as_ref().and_then(|s| s.etw_lost).unwrap_or(0),
+            lost_events: stats.as_ref().map_or(0, |s| s.lost_events()),
             unnamed_events: stats.as_ref().map_or(0, |s| s.decode.unnamed),
             unmapped_events: stats.as_ref().map_or(0, |s| s.decode.unmapped),
         }

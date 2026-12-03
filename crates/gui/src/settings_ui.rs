@@ -1,6 +1,6 @@
 //! The Settings sheet (D59): an iOS-style grouped list that slides in from the right, and the
 //! small custom widgets it is made of (switch, segmented control, checkmark rows). Presentation
-//! only: every control edits the same state the toolbar checkboxes used to edit.
+//! only: every control edits state that the app owns.
 //!
 //! The widgets paint themselves, so each one tells egui what it is (`widget_info`) for the
 //! accessibility tree: the headless UI checks find them by their label, and a screen reader or
@@ -817,7 +817,6 @@ fn profile_rows(ui: &mut Ui, p: &Palette, lang: Lang, profile: &mut ProfileState
 
 fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
     let lang = *m.lang;
-    // Display
     caption(ui, p, t(lang, Text::SecDisplay));
     card(ui, p, |ui| {
         let langs: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_string()).collect();
@@ -851,7 +850,6 @@ fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
     });
     footnote(ui, p, t(lang, Text::NoteDisplay));
 
-    // Alerts
     caption(ui, p, t(lang, Text::SecAlerts));
     card(ui, p, |ui| {
         toggle_row(ui, p, t(lang, Text::AlertsSwitch), m.alerts_on, true);
@@ -881,7 +879,6 @@ fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
     });
     footnote(ui, p, profile_ui::summary(lang));
 
-    // Privacy & storage
     caption(ui, p, t(lang, Text::SecPrivacy));
     card(ui, p, |ui| {
         let mut on = m.remember_on;
@@ -927,7 +924,6 @@ fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
     caption(ui, p, t(lang, Text::SecExport));
     out.export_path = export_rows(ui, p, lang, m.export, m.export_has_data);
 
-    // About
     caption(ui, p, t(lang, Text::SecAbout));
     card(ui, p, |ui| {
         for (i, line) in m.about.full.lines().enumerate() {

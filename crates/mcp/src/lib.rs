@@ -3,17 +3,6 @@
 //!
 //! Transport: line-delimited JSON-RPC 2.0 (one message per line), tools only. Batches are accepted only after protocol 2025-03-26 was negotiated.
 //!
-//! Final public signatures (the caller wires them):
-//!
-//! ```ignore
-//! pub struct ServerOptions { pub allow_full_paths: bool, pub process_names: bool, pub profile: Profile }
-//! // Default: allow_full_paths = false, process_names = true, profile = Standard.
-//! pub fn handle_message(src: &dyn ReportSource, line: &str, options: &ServerOptions)
-//!     -> Option<String>;
-//! pub fn serve<R: BufRead, W: Write>(src: &dyn ReportSource, input: R, output: W,
-//!     options: &ServerOptions) -> std::io::Result<()>;
-//! ```
-//!
 //! Privacy is enforced in one place: every tool that returns process or file data runs the
 //! report through `diskwatch_core::report::redact` first.
 

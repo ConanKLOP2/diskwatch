@@ -31,7 +31,7 @@ pub const FILE_NAME: &str = "settings.json";
 /// Largest section height accepted from a file (px): anything else is ignored.
 const MAX_HEIGHT: f64 = 4000.0;
 
-/// Light / dark choice: `System` follows the Windows setting (what the app always did).
+/// Light / dark choice: `System`, the default, follows the Windows setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Appearance {
     #[default]

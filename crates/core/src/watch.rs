@@ -35,19 +35,10 @@ pub const MAX_CATCHUP_SECS: u64 = 60;
 pub const TOP_ROWS: usize = 50;
 
 /// Gives a human label to a process, e.g. `svchost.exe` -> `camsvc` (the services it hosts).
-/// Implemented by the Windows layer; `NoLabels` is the neutral implementation.
+/// Implemented by the Windows layer.
 pub trait ProcessLabeler {
     /// `Some("camsvc")` when there is something more precise than the image name.
     fn label(&self, pid: u32, image: &str) -> Option<String>;
-}
-
-/// A labeler that never has anything to add.
-pub struct NoLabels;
-
-impl ProcessLabeler for NoLabels {
-    fn label(&self, _pid: u32, _image: &str) -> Option<String> {
-        None
-    }
 }
 
 /// Thresholds. The defaults are the product defaults; every value is a named, documented knob.
@@ -1112,6 +1103,15 @@ mod tests {
     use super::*;
     use crate::aggregate::Config;
     use crate::model::{IoEvent, IoKind};
+
+    /// A labeler that never has anything to add.
+    struct NoLabels;
+
+    impl ProcessLabeler for NoLabels {
+        fn label(&self, _pid: u32, _image: &str) -> Option<String> {
+            None
+        }
+    }
     use std::sync::Arc;
 
     const MIB: u64 = 1024 * 1024;
@@ -1373,8 +1373,8 @@ mod tests {
         assert_eq!(repeated(1000, small).unwrap().severity, Severity::Warning);
         assert_eq!(repeated(3999, small).unwrap().severity, Severity::Warning);
         assert_eq!(repeated(4000, small).unwrap().severity, Severity::Critical);
-        // Unknown size: the old test expected an alert from 1x, which was the bug (it raised
-        // false alarms before the size was resolved). Now only from 4x.
+        // Unknown size: only from 4x, because an alert from 1x raises false alarms before the
+        // size is resolved.
         assert!(repeated(3999, None).is_none());
         assert_eq!(repeated(4000, None).unwrap().severity, Severity::Critical);
     }
@@ -1384,8 +1384,7 @@ mod tests {
         // 60_000 bytes read; ratio 10 => alert only when the file is at most 6_000 bytes.
         assert!(repeated(1000, Some(6001)).is_none());
         assert!(repeated(1000, Some(6000)).is_some());
-        // A zero size counts as unknown: 1x the threshold is not enough (old behaviour was the
-        // bug), 4x is.
+        // A zero size counts as unknown: 1x the threshold is not enough, 4x is.
         assert!(repeated(1000, Some(0)).is_none());
         assert!(repeated(4000, Some(0)).is_some());
     }
@@ -1742,9 +1741,9 @@ mod tests {
             "{s}"
         );
         assert!(!s.contains("Restart-Service"), "{s}");
-        // one sentence with single spaces (a source line break once leaked runs of spaces)
+        // one sentence with single spaces: a line break in the source must not leave a run of them
         assert!(!s.contains("  "), "{s}");
-        // a data file, or the reader's own image, keeps the old advice
+        // a data file, or the reader's own image, gets the general advice
         let data = suggestion(
             "repeated_read",
             "svchost.exe",
@@ -2181,12 +2180,6 @@ mod tests {
         assert!(wd.alerts().is_empty());
     }
 
-    #[test]
-    fn no_labels_says_nothing() {
-        assert_eq!(NoLabels.label(4, "svchost.exe"), None);
-        assert_eq!(NoLabels.label(0, ""), None);
-    }
-
     fn nvme_like_cfg60() -> WatchConfig {
         WatchConfig {
             window_secs: 60,
@@ -2492,7 +2485,7 @@ mod tests {
         let mut r = Rig::new(small_read_cfg());
         assert_eq!(size_run(&mut r, 60, 1000, Some(1000)).len(), 1);
         // The size is really 100_000 B: 60_000 B read is far below 70 % of the 1_000_000 B
-        // limit, so the alert clears after CLEAR_SECS (it was Zone before, and never cleared).
+        // limit, so the alert clears after CLEAR_SECS.
         let n = u64::from(CLEAR_SECS);
         assert_eq!(size_run(&mut r, n - 1, 1000, Some(100_000)).len(), 1);
         assert!(size_run(&mut r, 1, 1000, Some(100_000)).is_empty());

@@ -38,9 +38,6 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-/// Prefix of every session name (the bare prefix is the legacy fixed name); each collector's own
-/// name is built by `sessions::next_session_name`.
-pub const SESSION_NAME: &str = "diskwatch-kernel-file";
 const KERNEL_FILE_GUID: &str = "edd08927-9cc4-4e65-b970-c2560fb5c289";
 /// Keywords: FILENAME 0x10 | OP_END 0x40 | CREATE 0x80 | READ 0x100 | WRITE 0x200.
 /// OP_END gives the end of each operation, whose distance from the start is the response time.
@@ -119,6 +116,17 @@ pub struct CollectorStats {
     pub etw_lost: Option<u64>,
     /// Kind and span of every volume the decoder knows (D70); empty if the lock is poisoned.
     pub volume_notes: VolumeNotes,
+}
+
+impl CollectorStats {
+    /// Events that never reached the consumer: dropped by the kernel (when ETW can tell) or by
+    /// the full channel. This is what the views and the reports call lost; an export taken
+    /// through a helper adds what the helper connection left out.
+    pub fn lost_events(&self) -> u64 {
+        self.etw_lost
+            .unwrap_or(0)
+            .saturating_add(self.backpressure_drops)
+    }
 }
 
 pub struct Collector {
@@ -584,6 +592,18 @@ mod tests {
     use super::*;
     use crate::sessions::{list_session_names, parse_session_owner, SessionOwner};
     use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn lost_events_are_those_of_etw_plus_those_of_the_full_channel() {
+        let stats = |etw_lost, backpressure_drops| CollectorStats {
+            etw_lost,
+            backpressure_drops,
+            ..CollectorStats::default()
+        };
+        assert_eq!(stats(Some(4), 3).lost_events(), 7);
+        assert_eq!(stats(None, 3).lost_events(), 3);
+        assert_eq!(stats(Some(u64::MAX), 3).lost_events(), u64::MAX);
+    }
 
     fn fake_collector(name: &str, log: Arc<Mutex<Vec<String>>>) -> Collector {
         let (tx, _rx) = sync_channel(1);

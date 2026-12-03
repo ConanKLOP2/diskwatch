@@ -29,8 +29,8 @@ const SMALL: (f32, f32) = (760.0, 700.0);
 // ---------------------------------------------------------------------------------------------
 
 /// One wgpu instance, adapter, device and queue for the whole test process. Every harness gets
-/// its own fresh `RenderState` (renderer and textures) on top of them, so creating a harness no
-/// longer creates a device: many harnesses in one process (and several test threads) stay well
+/// its own fresh `RenderState` (renderer and textures) on top of them, so creating a harness
+/// creates no device: many harnesses in one process (and several test threads) stay well
 /// inside the limits of the software adapter.
 fn shared_wgpu() -> eframe::egui_wgpu::WgpuSetup {
     use eframe::egui_wgpu::{wgpu, WgpuSetupExisting};
@@ -801,7 +801,7 @@ fn ignore_lists_the_process_and_watch_again_removes_it() {
     click_contains(&mut h, "Ignore ");
     // The banner button ignores the process of the alert it shows. Which alert that is depends on
     // the alert set of the frame that handled the click, so read the answer instead of assuming
-    // `alerts[0]` (the old assumption).
+    // `alerts[0]`.
     let ignored = h.state().source.ignored_processes();
     assert_eq!(ignored.len(), 1, "exactly one process ignored: {ignored:?}");
     let process = ignored[0].clone();
@@ -877,7 +877,7 @@ fn show_on_disk_sets_the_filter_and_focuses_the_disk_tab() {
 fn copy_all_copies_the_full_text_and_the_redacted_copy_has_no_paths() {
     let mut h = alerted(Lang::En, BIG, Preset::Tabs);
     // The file-path alert (repeated_read) is raised a few ticks after the first alert; wait for it
-    // instead of assuming it is there (this test failed on a slow CI runner without the wait).
+    // instead of assuming it is there.
     wait_for(&mut h, |a| a.code == "repeated_read");
     show_pane(&mut h, Pane::Findings);
 
@@ -1741,7 +1741,7 @@ fn settings_scene(lang: Lang, size: (f32, f32), look: Appearance, points: f32) -
 #[test]
 fn the_toolbar_is_short_and_the_gear_opens_and_closes_the_sheet() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
-    // what moved into the sheet is no longer in the toolbar
+    // the switches of the sheet are not in the toolbar
     for gone in [
         "Show alerts",
         "Same scale for all disks",
@@ -3754,7 +3754,7 @@ fn shift_f10_opens_the_menu_of_the_selected_row_and_the_arrows_enter_and_esc_dri
     press_key(&mut h, egui::Key::Escape);
     assert!(rows_of(&h, 0).menu.is_none());
     assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
-    // Enter chooses the entry under the cursor: Down, Down is "Copy name"? No: entry 1 is Hide
+    // Enter chooses the entry under the cursor: one Down moves to entry 1, Hide.
     press_with(&mut h, egui::Key::F10, shift());
     h.run_steps(2);
     press_key(&mut h, egui::Key::ArrowDown);
@@ -5621,7 +5621,11 @@ mod helper {
             Some(Batch {
                 rows: vec![row],
                 more: false,
-                stats: WireStats::default(),
+                stats: WireStats {
+                    etw_lost: Some(7),
+                    channel_drops: 2,
+                    ..WireStats::default()
+                },
             })
         }
     }
@@ -5711,5 +5715,7 @@ mod helper {
             kept.contains("fromhelper.exe"),
             "the history still has them"
         );
+        let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(kept["lost_events"], 9, "lost by ETW plus the full channel");
     }
 }

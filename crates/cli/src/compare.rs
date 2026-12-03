@@ -518,6 +518,7 @@ mod tests {
                 volume: volume.map(str::to_string),
                 include_paths,
                 summary: false,
+                lost_events: 0,
             },
         )
     }

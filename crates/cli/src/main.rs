@@ -2,7 +2,7 @@
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use diskwatch::duration::parse_interval;
-use diskwatch::export::{to_csv, to_json, ExportOptions};
+use diskwatch::export::{ExportFormat, ExportOptions};
 
 use diskwatch::filter_args::{combine, parse_filter, parse_path, parse_process};
 use diskwatch::presets::parse_preset;
@@ -987,6 +987,8 @@ impl ExportArgs {
             volume: self.volume,
             include_paths: self.include_paths,
             summary: self.summary,
+            // filled in from the collector by `Live::export`
+            lost_events: 0,
         }
     }
 }
@@ -1011,14 +1013,12 @@ fn export(format: Format, args: ExportArgs, output: Option<std::path::PathBuf>) 
     while std::time::Instant::now() < end && !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
     }
+    let format = match format {
+        Format::Csv => ExportFormat::Csv,
+        Format::Json => ExportFormat::Json,
+    };
     let text = live
-        .with(|agg, now| {
-            let o = args.options(now);
-            match format {
-                Format::Csv => to_csv(agg, &o),
-                Format::Json => to_json(agg, &o),
-            }
-        })
+        .export(format, |now| args.options(now))
         .unwrap_or_default();
     if let Some(s) = live.stats() {
         eprint!("{}", stats_line(Some(&s)));

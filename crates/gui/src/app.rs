@@ -2466,7 +2466,6 @@ fn scrolled(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
         .show(ui, add);
 }
 
-/// Every disk in one table; the button asks for a window of its own.
 /// The worst severity among the visible alerts of `disk` and how many there are (`None` when
 /// the disk has none).
 fn disk_alert_summary(
@@ -2503,6 +2502,7 @@ fn severity_mark(ui: &mut Ui, sev: diskwatch_core::report::Severity) -> egui::Re
     ))
 }
 
+/// Every disk in one table; the button asks for a window of its own.
 fn storage_table(
     ui: &mut Ui,
     lang: Lang,
@@ -2697,14 +2697,14 @@ fn volume_row(row: &mut egui_extras::TableRow<'_, '_>, lang: Lang, v: &crate::vo
     row.col(|_| {});
 }
 
-/// `62.4` -> `62 %` (halves round to even, as Rust formats them). Out-of-range values are
-/// clamped, non-finite ones count as 0, and `None` (no data yet) shows `-`.
 /// `5s`, or `5 giây` in Vietnamese where the unit is a separate word.
 fn window_label(lang: Lang, secs: u64) -> String {
     let sep = if lang == Lang::Vi { " " } else { "" };
     format!("{secs}{sep}{}", t(lang, Text::Seconds))
 }
 
+/// `62.4` -> `62 %` (halves round to even, as Rust formats them). Out-of-range values are
+/// clamped, non-finite ones count as 0, and `None` (no data yet) shows `-`.
 fn percent(v: Option<f64>) -> String {
     let Some(v) = v else {
         return "-".to_string();
@@ -2961,7 +2961,6 @@ fn disk_body(
     }
 }
 
-/// One cell of the per-disk summary: label, value (with its unit) and the tooltip explaining it.
 /// Which of the two I/O colours a summary value uses.
 #[derive(Clone, Copy)]
 enum Tint {
@@ -2969,6 +2968,7 @@ enum Tint {
     Write,
 }
 
+/// One cell of the per-disk summary: label, value (with its unit) and the tooltip explaining it.
 struct StatusCell {
     label: &'static str,
     value: String,
@@ -3142,7 +3142,6 @@ fn header_cell_tip<C: Copy + PartialEq>(
     }
 }
 
-/// Columns of the storage table that hold numbers (Read .. Total) and are right-aligned.
 /// Minimum width of the last Storage column (the button that opens a disk window).
 const STORAGE_ACTION_MIN: f32 = 60.0;
 /// Starting widths of the nine data columns (Disk .. Total). They fit the header and a typical
@@ -3722,8 +3721,6 @@ mod tests {
             .collect()
     }
 
-    /// Startup bug: with a squeezed last column the "open window" button text wrapped letter by
-    /// letter, one row grew a few hundred pixels tall and the other disks fell out of the pane.
     /// All text the Storage table draws in its settled frame, for `lang`.
     fn storage_texts(
         lang: Lang,

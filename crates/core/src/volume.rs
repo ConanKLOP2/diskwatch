@@ -176,13 +176,6 @@ impl VolumeMap {
         }
         notes
     }
-
-    /// True when the volume spans more than one disk (attribution is approximate).
-    pub fn is_multi_disk(&self, path: &str) -> bool {
-        split_volume(path)
-            .and_then(|(k, _)| self.map.get(&normalise(&k)).map(|d| d.len() > 1))
-            .unwrap_or(false)
-    }
 }
 
 fn normalise(k: &str) -> String {
@@ -279,15 +272,16 @@ mod tests {
     }
 
     #[test]
-    fn maps_to_first_disk_and_flags_multi() {
+    fn maps_to_first_disk_and_notes_the_span() {
         let mut m = VolumeMap::new();
         m.insert("C:", vec![0]);
         m.insert("\\Device\\HarddiskVolume5", vec![2, 3]);
         assert_eq!(m.disk_for_path("C:\\Windows"), Some(0));
         assert_eq!(m.disk_for_path("c:\\x"), Some(0));
         assert_eq!(m.disk_for_path("\\Device\\HarddiskVolume5\\a"), Some(2));
-        assert!(m.is_multi_disk("\\device\\harddiskvolume5\\a"));
-        assert!(!m.is_multi_disk("C:\\x"));
+        let notes = m.notes();
+        assert_eq!(notes["\\device\\harddiskvolume5"].spans, 2);
+        assert_eq!(notes["C:"].spans, 1);
         assert_eq!(m.disk_for_path("D:\\x"), None);
     }
 

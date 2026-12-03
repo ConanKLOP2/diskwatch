@@ -1105,7 +1105,7 @@ mod tests {
             ..Thresholds::default()
         };
         let mut d = disk(0);
-        d.queue = 21.8; // the real reading from the user's NVMe: Critical by default
+        d.queue = 21.8; // Critical by default
         d.latency_ms = 71.3; // Warning by default, still Warning here
         assert_eq!(
             codes(&report(d.clone())),

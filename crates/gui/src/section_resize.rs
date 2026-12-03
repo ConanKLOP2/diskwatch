@@ -77,8 +77,8 @@ pub enum Split {
     Reset,
 }
 
-/// The heights the user chose, per section. `None` = the default behaviour of before D55
-/// (the section fits its content).
+/// The heights the user chose, per section. `None` = the default: the section fits its
+/// content.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SectionHeights {
     pub graph: Option<f32>,

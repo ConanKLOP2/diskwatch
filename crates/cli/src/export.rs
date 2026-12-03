@@ -25,6 +25,9 @@ pub struct ExportOptions {
     pub include_paths: bool,
     /// Totals only: no per-second history rows (the end-of-run summary of `--summary`).
     pub summary: bool,
+    /// Events lost since the collector started (see `Live::export`), added to what the
+    /// aggregator itself was told about. JSON only.
+    pub lost_events: u64,
 }
 
 /// The two text formats.
@@ -136,7 +139,7 @@ pub fn to_json(agg: &Aggregator, o: &ExportOptions) -> String {
         "paths_included": o.include_paths,
         "summary": o.summary,
         "disks": disks,
-        "lost_events": agg.lost(),
+        "lost_events": agg.lost().saturating_add(o.lost_events),
         "late_dropped": agg.late_dropped(),
     });
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into())
@@ -269,6 +272,7 @@ mod tests {
             volume: None,
             include_paths: true,
             summary: false,
+            lost_events: 0,
         }
     }
 
@@ -365,6 +369,15 @@ mod tests {
         assert_eq!((a.lost(), a.late_dropped()), (5, 2));
         let v: Value = serde_json::from_str(&to_json(&a, &opts())).unwrap();
         assert_eq!(v["lost_events"], 5);
+        // what the collector counted comes on top, and never wraps
+        for (collector, all) in [(7, 12), (u64::MAX, u64::MAX)] {
+            let o = ExportOptions {
+                lost_events: collector,
+                ..opts()
+            };
+            let v: Value = serde_json::from_str(&to_json(&a, &o)).unwrap();
+            assert_eq!(v["lost_events"], all);
+        }
         assert_eq!(v["late_dropped"], 2);
     }
 

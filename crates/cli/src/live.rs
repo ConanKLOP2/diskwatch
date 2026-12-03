@@ -2,6 +2,7 @@
 //! elevated helper (D75), and PDH disk labels.
 
 use crate::collector::collector_stats;
+use crate::export::{self, ExportFormat, ExportOptions};
 use diskwatch_core::delta::SETTLE_SECS;
 use diskwatch_core::reconcile::{DiskGap, PhysicalHistory};
 use diskwatch_core::{Aggregator, Config, DeltaRow, IoEvent, VolumeNotes};
@@ -345,6 +346,29 @@ impl Live {
                 Some(stats)
             }
         }
+    }
+
+    /// The history as the text of an export (D68). `options` gets the current time; the events
+    /// lost so far are filled in here, replacing what `options` set: those of the collector and,
+    /// with a helper, the operations it dropped and the rows left out here.
+    pub fn export(
+        &self,
+        format: ExportFormat,
+        options: impl FnOnce(u64) -> ExportOptions,
+    ) -> Option<String> {
+        // Asked before the aggregator is locked.
+        let collector = self.stats().map_or(0, |s| s.lost_events());
+        let helper = self
+            .helper()
+            .map_or(0, |h| h.dropped.saturating_add(h.skipped));
+        let lost_events = collector.saturating_add(helper);
+        self.with(|agg, now| {
+            let o = ExportOptions {
+                lost_events,
+                ..options(now)
+            };
+            export::render(agg, &o, format)
+        })
     }
 
     /// The Kernel-Disk history, when started with `LiveOptions::disk_io`.

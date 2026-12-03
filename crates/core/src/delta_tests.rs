@@ -77,10 +77,14 @@ fn through_the_buffer_and_directly_give_the_same_tables_histories_and_volumes() 
         assert_eq!(files(&direct), files(&remote));
     }
     assert_eq!(direct.disks(), remote.disks());
-    assert_eq!(
-        direct.volume_snapshot(now, 20),
-        remote.volume_snapshot(now, 20)
-    );
+    assert_eq!(direct.volumes(), remote.volumes());
+    for v in direct.volumes() {
+        assert_eq!(direct.volume_disk(&v), remote.volume_disk(&v));
+        assert_eq!(
+            direct.volume_totals(&v, now, 20),
+            remote.volume_totals(&v, now, 20)
+        );
+    }
 }
 
 #[test]

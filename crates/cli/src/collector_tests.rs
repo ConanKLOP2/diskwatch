@@ -3,13 +3,15 @@
 //! process with a made-up data source.
 
 use super::*;
+use crate::export::{ExportFormat, ExportOptions};
 use crate::live::{HelperPlan, Link, Live, RowObserver};
 use diskwatch_core::delta::DeltaLimits;
-use diskwatch_core::{Config, Counters, IoKind, KindTally, Tally};
+use diskwatch_core::{Config, Counters, Filter, IoKind, KindTally, SortBy, Tally};
 use diskwatch_ipc::collector::proto::Fault;
 use diskwatch_ipc::collector::{
     current_user_sid, new_launch_args, ClientPolicy, ClientTiming, Helper, Launcher,
 };
+use diskwatch_mcp::ReportSource;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
@@ -145,6 +147,7 @@ impl Feed for FakeFeed {
             more: false,
             stats: WireStats {
                 etw_lost: Some(4),
+                channel_drops: 3,
                 folded: 5,
                 dropped: 6,
                 ..WireStats::default()
@@ -301,6 +304,79 @@ fn closing_the_console_stops_the_source_before_the_handler_returns() {
     // the view says the data ended, and keeps what it has
     until("the loss", || link(&live) == Link::Lost(Fault::Gone));
     assert_eq!(live.with(|a, _| a.disks()), Some(vec![1]));
+}
+
+fn json_export(live: &Live) -> serde_json::Value {
+    let text = live.export(ExportFormat::Json, |now_ms| ExportOptions {
+        now_ms,
+        secs: 3600,
+        top: 5,
+        by: SortBy::Bytes,
+        filter: Filter::default(),
+        disk: None,
+        volume: None,
+        include_paths: false,
+        summary: true,
+        lost_events: 0,
+    });
+    serde_json::from_str(&text.expect("an export")).unwrap()
+}
+
+#[test]
+fn what_the_collector_lost_is_in_the_export() {
+    let (tx, rx) = channel();
+    let outside = DeltaRow {
+        sec: 0,
+        ..row(3, "old.exe", 1)
+    };
+    let rows = vec![row(3, "a.exe", 100), outside];
+    let live = Live::connect(
+        Config::default(),
+        plan(rows, Duration::ZERO, tx),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    let server = rx.recv_timeout(LONG).unwrap();
+    until("the rows", || live.stats().is_some());
+    assert_eq!(live.helper().map(|h| h.skipped), Some(1));
+    // 4 lost by ETW, 3 by the full channel, 6 dropped by the helper and 1 row outside the
+    // history; the counters are running totals, so a second export says the same
+    for _ in 0..2 {
+        let v = json_export(&live);
+        assert_eq!(v["lost_events"], 14);
+        assert_eq!(v["disks"][0]["disk"], 3);
+    }
+    drop(live);
+    assert_eq!(server.end.recv_timeout(LONG), Ok(ExitReason::Bye));
+}
+
+#[test]
+fn a_collector_that_never_answered_has_lost_nothing() {
+    let live = Live::connect(
+        Config::default(),
+        refused_plan(Box::new(|_| Err(Fault::LaunchCancelled))),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    assert_eq!(json_export(&live)["lost_events"], 0);
+}
+
+#[test]
+fn a_report_counts_the_drops_of_the_full_channel_as_lost() {
+    let (tx, rx) = channel();
+    let live = Live::connect(
+        Config::default(),
+        plan(vec![row(3, "a.exe", 100)], Duration::ZERO, tx),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    let server = rx.recv_timeout(LONG).unwrap();
+    until("the rows", || live.stats().is_some());
+    let source = crate::monitor::LiveSource::over(live);
+    // 4 lost by ETW and 3 by the full channel
+    assert_eq!(source.report(5).lost_events, 7);
+    drop(source);
+    assert_eq!(server.end.recv_timeout(LONG), Ok(ExitReason::Bye));
 }
 
 fn refused_plan(launcher: Launcher) -> HelperPlan {

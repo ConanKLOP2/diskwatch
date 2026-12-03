@@ -344,15 +344,13 @@ fn preview_shows_what_is_sent_but_never_the_key() {
     let r = report(vec![disk(0, 2, 5)]);
     let c = cfg();
     let req = build_request(&c, &r, &[finding(1)], "vi");
-    for p in [preview_text(&req), preview_for(&c, &req)] {
-        assert!(!p.contains(KEY));
-        assert!(!p.contains("FAKEKEY"));
-        assert!(p.contains("claude-sonnet-5-5"));
-        assert!(p.contains(req["system"].as_str().unwrap()));
-        assert!(p.contains(req["messages"][0]["content"].as_str().unwrap()));
-        assert!(p.contains("/v1/messages"));
-    }
-    assert!(preview_for(&c, &req).contains("POST https://api.anthropic.com/v1/messages"));
+    let p = preview_for(&c, &req);
+    assert!(!p.contains(KEY));
+    assert!(!p.contains("FAKEKEY"));
+    assert!(p.contains("claude-sonnet-5-5"));
+    assert!(p.contains(req["system"].as_str().unwrap()));
+    assert!(p.contains(req["messages"][0]["content"].as_str().unwrap()));
+    assert!(p.contains("POST https://api.anthropic.com/v1/messages"));
 }
 
 #[test]
@@ -900,7 +898,6 @@ fn rate_limiter_huge_values_do_not_overflow() {
 fn error_display_never_panics_and_is_readable() {
     for e in [
         AiError::NoKey,
-        AiError::RateLimited,
         AiError::Transport("t".into()),
         AiError::Api {
             status: 500,

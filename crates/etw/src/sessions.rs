@@ -118,21 +118,8 @@ pub fn parse_session_owner(name: &str) -> SessionOwner {
 /// * names without the diskwatch prefix and malformed names are never returned;
 /// * `-<pid>-<n>` names are returned when `is_live_diskwatch_pid(pid)` is false (the process is
 ///   gone, or the pid was reused by another program);
-/// * the legacy fixed name is returned only when no listed instance session has a live owner
-///   (an old-version diskwatch may still use it; the OS-level caller uses
-///   [`stale_session_names_with`] with a real process check instead).
-pub fn stale_session_names<S: AsRef<str>>(
-    names: &[S],
-    is_live_diskwatch_pid: impl Fn(u32) -> bool,
-) -> Vec<String> {
-    let any_live = names.iter().any(|n| {
-        matches!(parse_session_owner(n.as_ref()), SessionOwner::Instance(p) if is_live_diskwatch_pid(p))
-    });
-    stale_session_names_with(names, is_live_diskwatch_pid, any_live)
-}
-
-/// Like [`stale_session_names`], with the "a diskwatch process is running" fact given by the
-/// caller; it decides the legacy name.
+/// * the legacy fixed name is returned only when `diskwatch_running` is false (an old-version
+///   diskwatch may still use it).
 pub fn stale_session_names_with<S: AsRef<str>>(
     names: &[S],
     is_live_diskwatch_pid: impl Fn(u32) -> bool,
@@ -319,7 +306,7 @@ fn offset_of_logger_name() -> Option<usize> {
     std::mem::offset_of!(EVENT_TRACE_PROPERTIES, LoggerNameOffset).into()
 }
 
-/// Stop every stale diskwatch session (see [`stale_session_names`]) through `stop`.
+/// Stop every stale diskwatch session (see [`stale_session_names_with`]) through `stop`.
 /// Returns the names handed to `stop`.
 pub fn cleanup_stale_sessions(stop: &mut dyn FnMut(&str)) -> Vec<String> {
     let names = list_session_names();
@@ -408,21 +395,21 @@ mod tests {
     fn live_pid_kept_dead_pid_stopped() {
         let names = ["diskwatch-kernel-file-10-1", "diskwatch-kernel-file-20-1"];
         assert_eq!(
-            stale_session_names(&names, live(&[10])),
+            stale_session_names_with(&names, live(&[10]), false),
             vec!["diskwatch-kernel-file-20-1".to_string()]
         );
         assert_eq!(
-            stale_session_names(&names, live(&[10, 20])),
+            stale_session_names_with(&names, live(&[10, 20]), false),
             Vec::<String>::new()
         );
-        assert_eq!(stale_session_names(&names, live(&[])).len(), 2);
+        assert_eq!(stale_session_names_with(&names, live(&[]), false).len(), 2);
     }
 
     #[test]
     fn pid_reuse_counts_as_dead() {
         // The closure is false for a pid whose image is not diskwatch: the session is stale.
         let names = ["diskwatch-kernel-file-777-1"];
-        assert_eq!(stale_session_names(&names, |_| false).len(), 1);
+        assert_eq!(stale_session_names_with(&names, |_| false, false).len(), 1);
     }
 
     #[test]
@@ -430,20 +417,15 @@ mod tests {
         let legacy = "diskwatch-kernel-file";
         // No diskwatch process anywhere: removed.
         assert_eq!(
-            stale_session_names(&[legacy], live(&[])),
+            stale_session_names_with(&[legacy], |_| false, false),
             vec![legacy.to_string()]
         );
-        // A live instance session proves a diskwatch process runs: kept.
-        let names = [legacy, "diskwatch-kernel-file-5-1"];
-        assert!(stale_session_names(&names, live(&[5])).is_empty());
-        // Only dead instances: legacy goes with them.
-        assert_eq!(stale_session_names(&names, live(&[])).len(), 2);
-        // Explicit fact from the OS-level caller.
+        // A diskwatch process runs: kept, and so is its live instance session.
         assert!(stale_session_names_with(&[legacy], |_| false, true).is_empty());
-        assert_eq!(
-            stale_session_names_with(&[legacy], |_| false, false).len(),
-            1
-        );
+        let names = [legacy, "diskwatch-kernel-file-5-1"];
+        assert!(stale_session_names_with(&names, live(&[5]), true).is_empty());
+        // Only dead instances and nothing running: legacy goes with them.
+        assert_eq!(stale_session_names_with(&names, live(&[]), false).len(), 2);
     }
 
     #[test]
@@ -456,7 +438,6 @@ mod tests {
             "diskwatch-kernel-fileX",
             "",
         ];
-        assert!(stale_session_names(&names, |_| false).is_empty());
         assert!(stale_session_names_with(&names, |_| false, false).is_empty());
     }
 

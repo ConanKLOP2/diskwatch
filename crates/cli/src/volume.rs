@@ -33,13 +33,9 @@ fn rate(bytes: u64, secs: u64) -> f64 {
     }
 }
 
-/// `   C:  read 1.0 KB/s write 2.0 KB/s 3 IOPS` for every volume of `disk`, one per line.
-/// Empty when the disk has no volume with a known drive letter.
-pub fn volume_lines(agg: &Aggregator, disk: u32, now_ms: u64, window: u64) -> String {
-    volume_lines_with(agg, disk, now_ms, window, false)
-}
-
-/// `volume_lines`, leaving out the volumes that are not active (D72) when `active_only`.
+/// `   C:  read 1.0 KB/s write 2.0 KB/s 3 IOPS` for every volume of `disk`, one per line, leaving
+/// out the volumes that are not active (D72) when `active_only`. Empty when the disk has no
+/// volume with a known drive letter.
 fn volume_lines_with(
     agg: &Aggregator,
     disk: u32,
@@ -646,7 +642,7 @@ mod tests {
     #[test]
     fn top_lines_show_each_volume_of_the_disk() {
         let a = agg();
-        let s = volume_lines(&a, 0, 1500, 4);
+        let s = volume_lines_with(&a, 0, 1500, 4, false);
         let lines: Vec<&str> = s.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(
@@ -657,9 +653,9 @@ mod tests {
             lines[1].contains("D:") && lines[1].contains("read 2.0 KB/s"),
             "{s}"
         );
-        assert_eq!(volume_lines(&a, 9, 1500, 4), "");
+        assert_eq!(volume_lines_with(&a, 9, 1500, 4, false), "");
         // a zero window never divides by zero
-        assert!(volume_lines(&a, 0, 1500, 0).contains("read 0 B/s"));
+        assert!(volume_lines_with(&a, 0, 1500, 0, false).contains("read 0 B/s"));
     }
 
     #[test]

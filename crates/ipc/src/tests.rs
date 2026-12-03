@@ -1361,7 +1361,7 @@ mod pipe {
         assert!(!first.to_string().is_empty() && !second.to_string().is_empty());
         // A broken connection is an Io error, never a Server one.
         assert!(
-            !first.is_server() && !second.is_server(),
+            matches!(first, BridgeError::Io(_)) && matches!(second, BridgeError::Io(_)),
             "{first:?} {second:?}"
         );
         assert!(matches!(c.status(), Err(BridgeError::Io(_))));
@@ -1387,7 +1387,6 @@ mod pipe {
             .unwrap();
         let mut c = BridgeClient::connect_named(&n, false).unwrap();
         let e = c.report(5).unwrap_err();
-        assert!(e.is_server(), "{e:?}");
         assert!(matches!(&e, BridgeError::Server(m) if !m.is_empty()));
         assert_eq!(e.to_string(), e.message());
         assert_eq!(c.status().unwrap(), "fine");

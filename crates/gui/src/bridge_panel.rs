@@ -518,6 +518,36 @@ mod tests {
         )
     }
 
+    /// A watchdog with one active alert and nothing else.
+    struct OneAlert;
+
+    impl crate::source::AlertEngine for OneAlert {
+        fn observe(
+            &mut self,
+            _: u64,
+            _: &diskwatch_core::Aggregator,
+            _: &dyn diskwatch_core::watch::ProcessLabeler,
+            _: &dyn Fn(&str) -> Option<u64>,
+        ) {
+        }
+        fn alerts(&self) -> Vec<Alert> {
+            vec![alert("live")]
+        }
+        fn take_new(&mut self) -> Vec<Alert> {
+            Vec::new()
+        }
+        fn dismiss(&mut self, _: &str, _: u64) {}
+        fn ignore_process(&mut self, _: &str) {}
+    }
+
+    #[test]
+    fn the_bridge_reads_the_alerts_of_the_source() {
+        let src = Source::demo(|_| Box::new(OneAlert));
+        let alerts = BridgeSource::alerts_now(&src);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].key, "live");
+    }
+
     // --- settings -> limits ---
 
     #[test]

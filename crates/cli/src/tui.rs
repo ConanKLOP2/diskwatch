@@ -141,19 +141,8 @@ pub struct Snapshot {
     pub filter_error: Option<String>,
 }
 
-/// Build what the screen needs from the aggregator (no I/O).
-pub fn build_snapshot(
-    agg: &Aggregator,
-    now_ms: u64,
-    app: &App,
-    labels: &HashMap<u32, String>,
-    rows: usize,
-    status: String,
-) -> Snapshot {
-    build_snapshot_with(agg, None, now_ms, app, labels, rows, status)
-}
-
-/// `build_snapshot` with the totals since the start, shown when `app.totals`.
+/// Build what the screen needs from the aggregator (no I/O). `cumulative` holds the totals
+/// since the start, shown when `app.totals`.
 pub fn build_snapshot_with(
     agg: &Aggregator,
     cumulative: Option<&Cumulative>,
@@ -573,7 +562,7 @@ mod tests {
 
     fn render(app: &App, a: &Aggregator) -> String {
         let labels = HashMap::from([(0, "C:".to_string()), (2, "E:".to_string())]);
-        let snap = build_snapshot(a, 10_000, app, &labels, 20, "status-line".into());
+        let snap = build_snapshot_with(a, None, 10_000, app, &labels, 20, "status-line".into());
         let mut t = Terminal::new(TestBackend::new(110, 24)).unwrap();
         t.draw(|f| draw(f, app, &snap)).unwrap();
         let buf = t.backend().buffer().clone();
@@ -585,7 +574,7 @@ mod tests {
         let a = agg();
         let labels = HashMap::new();
         let narrow = |app: &App| {
-            let snap = build_snapshot(&a, 10_000, app, &labels, 20, String::new());
+            let snap = build_snapshot_with(&a, None, 10_000, app, &labels, 20, String::new());
             let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
             t.draw(|f| draw(f, app, &snap)).unwrap();
             let buf = t.backend().buffer().clone();
@@ -834,7 +823,7 @@ mod tests {
     fn snapshot_rates_are_bytes_over_window() {
         let a = agg();
         let app = App::default(); // window 5 s
-        let snap = build_snapshot(&a, 10_000, &app, &HashMap::new(), 5, String::new());
+        let snap = build_snapshot_with(&a, None, 10_000, &app, &HashMap::new(), 5, String::new());
         let d0 = &snap.disks[0];
         assert!((d0.read_bps - 1_048_576.0 / 5.0).abs() < 1e-6);
         assert_eq!(d0.write_bps, 0.0);
@@ -858,7 +847,7 @@ mod tests {
             });
         }
         let app = App::default();
-        let snap = build_snapshot(&a, 10_000, &app, &HashMap::new(), 5, String::new());
+        let snap = build_snapshot_with(&a, None, 10_000, &app, &HashMap::new(), 5, String::new());
         assert!((snap.disks[0].write_bps - 3_145_728.0 / 5.0).abs() < 1e-6);
         let s = render(&app, &a);
         assert!(s.contains("409.6 KB/s"), "row a missing");
@@ -956,7 +945,7 @@ mod tests {
         // window view: an aggregator with nothing recent says why nothing is listed
         app.selected = None;
         app.totals = false;
-        let snap = build_snapshot(&a, 200_000, &app, &HashMap::new(), 5, String::new());
+        let snap = build_snapshot_with(&a, None, 200_000, &app, &HashMap::new(), 5, String::new());
         assert!(snap.disks.is_empty());
         let mut t = Terminal::new(TestBackend::new(110, 24)).unwrap();
         t.draw(|f| draw(f, &app, &snap)).unwrap();

@@ -154,7 +154,8 @@ impl Session {
         self.cutoff_ms = Some(at_ms.saturating_add(LATE_MS));
     }
 
-    pub fn tree(&self) -> &ProcessTree {
+    #[cfg(test)]
+    fn tree(&self) -> &ProcessTree {
         &self.tree
     }
 

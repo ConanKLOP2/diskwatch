@@ -2,17 +2,16 @@
 exclude_re = [
   # Terminal event loop: needs a real terminal (Windows glue).
   'tui\.rs.*\brun\b',
-  # `sec < n` vs `sec <= n` in Aggregator::record: the equal case lands in the same bucket either way.
+  # put(): `<` -> `<=`. In the late-event guard `sec < n` the equal case lands in the same bucket
+  # either way; in `partition_point` no bucket of that second exists, so both give the same place.
   'aggregate\.rs:\d+:\d+: replace < with <= in put',
   # `sec + history > latest` vs `>=` in put's late branch: only a volume ring reaches it with
   # insert_missing, and an event the disk kept is always inside the history (the disk prunes
   # buckets with sec + history <= latest), so the boundary second never gets here.
   'aggregate\.rs:\d+:\d+: replace > with >= in put',
-  # `v > 0.0` vs `v >= 0.0` in human_bytes: zero formats as "0 B" either way.
-  'render\.rs:9:39',
-  # `||` vs `&&` between the drive-letter checks in volume_space: GetDiskFreeSpaceExW itself
-  # rejects "1:\" so the result is None either way.
-  'space\.rs:10:51',
+  # record_counters(): `latest_sec > pruned_sec` -> `>=` prunes again within a second that was
+  # already pruned, which removes nothing: no ring can have gained an older bucket since.
+  'aggregate\.rs:\d+:\d+: replace > with >= in Aggregator::record_counters',
   # Dropping the PDH query handle closes it; nothing observable is left behind to assert on.
   'logical\.rs:\d+:\d+: replace <impl Drop for VolumeSampler>::drop with \(\)',
   # sample_volumes(): thread glue around the live LogicalDisk counters; the decision it takes
@@ -23,7 +22,7 @@ exclude_re = [
   # loops themselves need a real machine. Replacing one with () hangs (timeout) or is unseen.
   'source\.rs:\d+:\d+: replace (pdh_loop|space_loop) with \(\)',
   # `x < requested` vs `x <= requested` in actual_bytes: x == requested gives the same size.
-  'decode\.rs:243:26',
+  'decode\.rs:\d+:\d+: replace < with <= in actual_bytes',
 
   # --- reconcile (core/src/reconcile.rs) ---
   # to_bytes(): `rate > 0.0` -> `>=`: a rate of exactly 0.0 casts to 0 either way.
@@ -42,47 +41,44 @@ exclude_re = [
   'live\.rs:\d+:\d+: replace Live::(physical|gap|gap_in) ->',
 
   # --- watchdog (core/src/watch.rs) ---
-  # observe(): the guard `target <= last` -> false: the fall-through arm yields an empty range.
-  'watch\.rs:234:27',
+  # observe_with_disk_reads(): the guard `target <= last` -> false: the fall-through arm yields
+  # an empty range.
+  'watch\.rs:\d+:\d+: replace match guard target <= last with false in Watchdog::observe_with_disk_reads',
   # ingest(): `>` -> `==` / `<` on the heaviest-row comparison of PROCESS series: rows arrive
-  # sorted by bytes descending, so the first row already holds the heaviest pid.
-  'watch\.rs:275:26: replace > with (==|<) in',
+  # sorted by bytes descending, so the first row already holds the heaviest pid. Column 26 is
+  # the process comparison; the file one (column 25) is tested.
+  'watch\.rs:\d+:26: replace > with (==|<) in Watchdog::ingest',
   # evict_and_cap(): `len > cap` -> `>=`: at len == cap nothing is removed, only a sort is wasted.
-  'watch\.rs:349:26',
+  'watch\.rs:\d+:\d+: replace > with >= in Watchdog::evict_and_cap',
 
   # --- report rules (core/src/report.rs) ---
   # dominant(): a tie for the maximum would need two processes that each hold >= 80%.
-  'report\.rs:236:31',
+  'report\.rs:\d+:\d+: replace > with >= in dominant$',
   # analyze_disk(): total == 0 gives no severity either way (free*100 is never < 0).
-  'report\.rs:331:18',
+  'report\.rs:\d+:\d+: replace > with >= in analyze_disk$',
 
   # --- MCP (mcp/src/lib.rs) ---
   # ReportSource::alerts default `Vec::new()` -> `vec![]` is the same empty vector.
-  'lib\.rs:53:9: replace ReportSource::alerts -> Vec<diskwatch_core::watch::Alert> with vec!\[\]',
+  'mcp/src/lib\.rs:\d+:\d+: replace ReportSource::alerts -> Vec<diskwatch_core::watch::Alert> with vec!\[\]',
 
   # --- AI prompt (ai/src/prompt.rs) ---
   # bps(): `>` -> `>=` differ only at 0.0 and both branches give 0.
-  'prompt\.rs:80:27: replace > with >= in bps',
-  # render(): `>` -> `>=`: the extra "(0 disks omitted)" line is the first one the truncation removes.
-  'prompt\.rs:247:27: replace > with >= in render',
-  # user_message_capped(): the `if` only guards a loop with the same condition.
-  'prompt\.rs:339:19: replace > with >= in user_message_capped',
+  'prompt\.rs:\d+:\d+: replace > with >= in bps$',
+  # render(): `>` -> `>=`: the extra "(0 disks omitted)" line is the first one the truncation
+  # removes. Column 27 is the disk comparison; the other `>` of render is tested.
+  'prompt\.rs:\d+:27: replace > with >= in render$',
+  # user_message_capped(): the `if` (column 19) only guards a loop with the same condition.
+  'prompt\.rs:\d+:19: replace > with >= in user_message_capped',
 
   # --- bridge (ipc/src/wire.rs) ---
   # f64_value(): the `is_finite` guard is unreachable for a parsed serde_json number (it is always
   # finite); the writing side turning NaN/inf into null is tested separately.
-  'wire\.rs:187:24',
+  'wire\.rs:\d+:\d+: replace match guard f\.is_finite\(\) with true in f64_value',
 
   # --- GUI entry point (gui/src/main.rs) ---
   # main(): opens the real eframe window, which no test may do (it would take the screen).
   # What it decides (`parse_profile_arg`, `parse_disk_io_arg`) is unit tested.
   'main\.rs:\d+:\d+: replace main -> eframe::Result',
-
-  # --- bridge panel (gui/src/bridge_panel.rs) ---
-  # <Source as BridgeSource>::alerts_now: a one-line adapter over the watchdog; killing it needs
-  # a Source with a live alert, which only the private demo constructor can produce (60 s of the
-  # real clock). The adapter is covered through the provider tests with a fake BridgeSource.
-  'bridge_panel\.rs:36:9',
 
   # --- D72 live glue (cli/src/main.rs, cli/src/job.rs) ---
   # run_command(): the wait loop and the late-event grace of `run` need
@@ -90,10 +86,11 @@ exclude_re = [
   # without rights is tested end to end.
   'main\.rs:\d+:\d+: replace (>=|\+|&&|<) with .* in run_command',
   # watch --preset: PresetSampler reads the live PDH counters (the rules are tested in
-  # `core::watch_presets`, the conversion in `presets`); the duration check of the watch loop
-  # needs a running ETW session.
+  # `core::watch_presets`, the conversion in `presets`).
   'main\.rs:\d+:\d+: replace PresetSampler::(start|tick) ->',
   'main\.rs:\d+:\d+: delete ! in PresetSampler::tick',
+  # watch(): its loop needs a running ETW session. This covers its three `>=`: the
+  # `--min-severity` filter of new alerts, the status line timer and the `--duration` end.
   'main\.rs:\d+:\d+: replace >= with < in watch$',
   # tui(): starts the ETW session and the terminal; its start state is `tui_app`.
   'main\.rs:\d+:\d+: replace tui -> i32',
