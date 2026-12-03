@@ -5226,21 +5226,8 @@ fn with_a_quiet_process() -> H {
     let mut h = disk0(Lang::En);
     h.state_mut().paused = true;
     let tb = h.state_mut().snap.tables.get_mut(&0).expect("tables");
-    let procs = tb
-        .active
-        .procs
-        .iter()
-        .filter(|k| &*k.1 != "svchost.exe")
-        .cloned()
-        .collect();
-    let files = tb
-        .active
-        .files
-        .iter()
-        .filter(|k| &*k.2 != "svchost.exe")
-        .cloned()
-        .collect();
-    tb.active = Arc::new(crate::source::ActiveKeys { procs, files });
+    tb.active_procs.retain(|r| &*r.process != "svchost.exe");
+    tb.active_files.retain(|r| &*r.process != "svchost.exe");
     h.run_steps(2);
     h
 }
@@ -5257,7 +5244,9 @@ fn active_only_leaves_out_the_quiet_processes_and_files() {
     assert!(contains_rects(&h, "warp-svc").is_empty(), "its files too");
     assert!(count_label(&h, "chrome.exe") >= 1);
     // nothing active at all: the panel says why it is empty
-    h.state_mut().snap.tables.get_mut(&0).unwrap().active = Arc::default();
+    let tb = h.state_mut().snap.tables.get_mut(&0).unwrap();
+    tb.active_procs.clear();
+    tb.active_files.clear();
     h.run_steps(3);
     assert_eq!(
         count_label(&h, "No process or file had I/O in the last 3 s."),

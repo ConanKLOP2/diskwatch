@@ -424,7 +424,8 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
         format!("filter: {}_   (Enter/Esc to finish)", app.filter)
     } else {
         format!(
-            "{}←/→ disk  f files  p processes  s sort  / filter{}  +/- window  a active{}  space pause  q quit",
+            // what matters most comes first: an 80 column terminal cuts the end
+            "{}q quit  space pause  ←→ disk  f/p view  s sort  / filter{}  a active{}  +- window",
             if app.paused { "[PAUSED]  " } else { "" },
             if app.filter.is_empty() {
                 String::new()
@@ -541,6 +542,39 @@ mod tests {
         t.draw(|f| draw(f, app, &snap)).unwrap();
         let buf = t.backend().buffer().clone();
         buf.content().iter().map(|c| c.symbol()).collect::<String>()
+    }
+
+    #[test]
+    fn an_80_column_terminal_still_shows_how_to_quit_and_pause() {
+        let a = agg();
+        let labels = HashMap::new();
+        let narrow = |app: &App| {
+            let snap = build_snapshot(&a, 10_000, app, &labels, 20, String::new());
+            let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            t.draw(|f| draw(f, app, &snap)).unwrap();
+            let buf = t.backend().buffer().clone();
+            buf.content().iter().map(|c| c.symbol()).collect::<String>()
+        };
+        let s = narrow(&App::default());
+        for key in ["q quit", "space pause", "a active", "+- window"] {
+            assert!(s.contains(key), "{key}: {s}");
+        }
+        let busy = App {
+            has_totals: true,
+            paused: true,
+            filter: "a-rather-long-filter-text".into(),
+            ..App::default()
+        };
+        let s = narrow(&busy);
+        assert!(s.contains("[PAUSED]") && s.contains("q quit"), "{s}");
+        assert!(s.contains("space pause"), "{s}");
+        // with totals and no filter the key for them fits too
+        let totals = App {
+            has_totals: true,
+            ..App::default()
+        };
+        let s = narrow(&totals);
+        assert!(s.contains("t totals"), "{s}");
     }
 
     #[test]

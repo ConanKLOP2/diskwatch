@@ -707,6 +707,7 @@ fn run_starts_the_command_only_with_administrator_rights_and_passes_its_exit_cod
         assert!(out.contains("low-free-space"), "{out}");
         let err = stderr_of(&ok);
         assert!(err.contains("== diskwatch run"), "{err}");
+        assert!(err.contains("runs with Administrator rights"), "{err}");
         assert_eq!(failing.status.code(), Some(2), "{}", stderr_of(&failing));
     } else {
         for o in [&ok, &failing] {
@@ -733,6 +734,33 @@ fn run_rejects_a_missing_command_and_batch_files_before_anything_starts() {
         assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr_of(&o));
         assert!(!stderr_of(&o).contains("administrator"), "{args:?}");
     }
+}
+
+#[test]
+fn run_help_warns_about_administrator_rights() {
+    let o = run(&["run", "--help"]);
+    let help = String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        help.contains("every process it starts run with Administrator rights"),
+        "{help}"
+    );
+}
+
+#[test]
+fn run_does_not_look_for_a_bare_name_next_to_diskwatch() {
+    // `diskwatch.exe` is in the folder of the binary under test and in no folder of this PATH.
+    // The lookup comes before tracing, so the answer is the same with and without rights.
+    let o = Command::new(EXE)
+        .args(["run", "--", "diskwatch", "version"])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(127), "{}", stderr_of(&o));
+    let err = stderr_of(&o);
+    assert!(err.contains("not found in System32 or PATH"), "{err}");
 }
 
 /// A folder of its own for one test, removed at the end.

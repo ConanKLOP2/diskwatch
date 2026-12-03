@@ -5,6 +5,7 @@ use crate::clock::now_ms;
 use crate::cumulative::{DiskTotals, TotalRows};
 use diskwatch::export::{self, ExportFormat};
 use diskwatch::live::{disk_labels, Live};
+use diskwatch_core::activity::{active_files, active_processes};
 pub use diskwatch_core::activity::{ActiveKeys, ACTIVE_SECS};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
@@ -64,8 +65,11 @@ pub struct DiskInfo {
 pub struct DiskTables {
     pub procs: Vec<ProcessRow>,
     pub files: Vec<FileRow>,
-    /// Which of them did I/O in the last `ACTIVE_SECS` seconds.
-    pub active: Arc<ActiveKeys>,
+    /// The rows "Active only" shows (`core::activity`): those with I/O in the last
+    /// `ACTIVE_SECS` seconds, picked from every row of the window before the cut to
+    /// `TABLE_ROWS`.
+    pub active_procs: Vec<ProcessRow>,
+    pub active_files: Vec<FileRow>,
     /// "Cumulative since start" totals; `None` unless the user switched it on for this disk.
     pub totals: Option<Arc<TotalRows>>,
 }
@@ -914,21 +918,37 @@ fn all_tables(
     now: u64,
     window: u64,
 ) -> HashMap<u32, DiskTables> {
-    let none = Filter::default();
     disks
         .iter()
-        .map(|d| {
-            (
-                d.disk,
-                DiskTables {
-                    procs: agg.top_processes(d.disk, now, window, SortBy::Bytes, 500, &none),
-                    files: agg.top_files(d.disk, now, window, SortBy::Bytes, 500, &none),
-                    active: Arc::new(ActiveKeys::of_disk(agg, d.disk, now, &none)),
-                    totals: None,
-                },
-            )
-        })
+        .map(|d| (d.disk, disk_tables(agg, d.disk, now, window)))
         .collect()
+}
+
+/// Most rows a table of a disk holds.
+pub(crate) const TABLE_ROWS: usize = 500;
+
+fn disk_tables(agg: &Aggregator, disk: u32, now: u64, window: u64) -> DiskTables {
+    let none = Filter::default();
+    let mut procs = agg.top_processes(disk, now, window, SortBy::Bytes, usize::MAX, &none);
+    let mut files = agg.top_files(disk, now, window, SortBy::Bytes, usize::MAX, &none);
+    let running = ActiveKeys::of_disk(agg, disk, now, &none);
+    // the rule needs the uncut lists: a light row that is running now may rank below the cut
+    let mut active_procs = active_processes(procs.clone(), &running.procs, TABLE_ROWS);
+    let mut active_files = active_files(files.clone(), &running.files, TABLE_ROWS);
+    procs.truncate(TABLE_ROWS);
+    files.truncate(TABLE_ROWS);
+    // the snapshot is kept: do not keep the room of the full lists with it
+    procs.shrink_to_fit();
+    files.shrink_to_fit();
+    active_procs.shrink_to_fit();
+    active_files.shrink_to_fit();
+    DiskTables {
+        procs,
+        files,
+        active_procs,
+        active_files,
+        totals: None,
+    }
 }
 
 /// Add one second of rates to a disk's graph ring, which keeps `GRAPH_SECS` of them.
@@ -1401,6 +1421,7 @@ impl Default for Demo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diskwatch_core::aggregate::OTHER;
 
     #[test]
     fn the_volume_notes_are_rebuilt_on_the_first_round_and_then_every_n() {
@@ -2176,6 +2197,90 @@ mod tests {
         let short: VecDeque<(f64, f64)> = (0..3).map(|_| (1.0, 1.0)).collect();
         let (older, history) = split_history(&short);
         assert_eq!((older.len(), history.len()), (0, 3));
+    }
+
+    #[test]
+    fn active_only_picks_from_every_row_of_the_window_before_the_cut() {
+        const HEAVY: usize = TABLE_ROWS + 100;
+        let mut agg = Aggregator::new(Config {
+            // the last names of the heavy second fold into a heavy `<other>`
+            max_keys_per_bucket: HEAVY,
+            ..live_config()
+        });
+        let put = |agg: &mut Aggregator, sec: u64, pid: u32, bytes: u64| {
+            agg.record(&IoEvent {
+                ts_ms: sec * 1000,
+                disk: 0,
+                pid,
+                process: Arc::from("p"),
+                file: Some(Arc::from(format!("C:\\f{pid}"))),
+                kind: IoKind::Write,
+                bytes,
+                latency_us: None,
+                volume: None,
+            });
+        };
+        let heavy = u32::try_from(HEAVY).unwrap();
+        for pid in 1..=heavy + 50 {
+            put(&mut agg, 70, pid, 1_000_000);
+        }
+        put(&mut agg, 100, 9_999, 1);
+        let t = disk_tables(&agg, 0, 100_500, 60);
+        assert_eq!((t.procs.len(), t.files.len()), (TABLE_ROWS, TABLE_ROWS));
+        // the stopped `<other>` ranks first, the running row below the cut
+        assert!(t.procs.iter().any(|r| &*r.process == OTHER));
+        assert!(t.files.iter().any(|r| &*r.path == OTHER));
+        assert!(t.procs.iter().all(|r| r.pid != 9_999));
+        assert!(t.files.iter().all(|r| r.pid != 9_999));
+        let view = crate::view_opts::ViewChoice {
+            active_only: true,
+            ..Default::default()
+        };
+        let shown = crate::view_opts::view_tables(&t, view);
+        let procs: Vec<u32> = shown.procs.iter().map(|r| r.pid).collect();
+        let files: Vec<u32> = shown.files.iter().map(|r| r.pid).collect();
+        assert_eq!((procs, files), (vec![9_999], vec![9_999]));
+        // more running rows than a table holds: cut like any table
+        for pid in 1..=heavy {
+            put(&mut agg, 100, pid, 10);
+        }
+        let t = disk_tables(&agg, 0, 100_500, 60);
+        assert_eq!(
+            (t.active_procs.len(), t.active_files.len()),
+            (TABLE_ROWS, TABLE_ROWS)
+        );
+    }
+
+    #[test]
+    fn the_demo_older_seconds_are_the_ones_before_the_history() {
+        let mut demo = Demo::new();
+        let now = 1_000_000u64;
+        for sec in now - 310..=now {
+            demo.step(sec * 1000);
+        }
+        // a peak at the oldest second of the graph, and a different one further in
+        for (age, bytes) in [(299u64, 1u64 << 50), (200, 1 << 52)] {
+            demo.long.record(&IoEvent {
+                ts_ms: (now - age) * 1000,
+                disk: 0,
+                pid: 1,
+                process: Arc::from("peak"),
+                file: None,
+                kind: IoKind::Read,
+                bytes,
+                latency_us: None,
+                volume: None,
+            });
+        }
+        let disks = demo.disks(now * 1000);
+        let older = &disks[0].older;
+        let peaks: Vec<(usize, bool)> = older
+            .iter()
+            .enumerate()
+            .filter(|(_, (r, _))| *r >= (1u64 << 50) as f64)
+            .map(|(i, (r, _))| (i, *r >= (1u64 << 52) as f64))
+            .collect();
+        assert_eq!(peaks, vec![(0, false), (99, true)]);
     }
 
     #[test]

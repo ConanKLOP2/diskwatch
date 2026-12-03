@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Largest accepted capture file.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -19,6 +20,9 @@ const MAX_DISKS: usize = 1024;
 const MAX_ROWS: usize = 100_000;
 /// Longest process name or path (the Windows limit is 32767).
 const MAX_NAME: usize = 32_768;
+/// Longest volume name; diskwatch writes `C:` or `\Device\HarddiskVolumeN`. A volume is part of
+/// the key of every row of its disk and of every printed line, so it must stay short.
+const MAX_VOLUME: usize = 260;
 
 /// Read and written bytes of one thing in one capture.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -35,7 +39,7 @@ impl Io {
 }
 
 /// A disk, or one volume of a disk when the capture was made with `--volume`.
-type Scope = (u32, Option<String>);
+type Scope = (u32, Option<Arc<str>>);
 /// A scope and a lower-cased name (process image or file path).
 type NameKey = (Scope, String);
 
@@ -102,10 +106,23 @@ fn flag(o: &Map<String, Value>, name: &str, at: &str) -> Result<bool, String> {
 }
 
 fn text<'a>(o: &'a Map<String, Value>, name: &str, at: &str) -> Result<&'a str, String> {
+    short_text(o, name, MAX_NAME, at)
+}
+
+fn short_text<'a>(
+    o: &'a Map<String, Value>,
+    name: &str,
+    max: usize,
+    at: &str,
+) -> Result<&'a str, String> {
     field(o, name, at)?
         .as_str()
-        .filter(|s| s.len() <= MAX_NAME)
-        .ok_or_else(|| format!("{at}.{name}: not a text of at most {MAX_NAME} bytes"))
+        .filter(|s| s.len() <= max)
+        .ok_or_else(|| format!("{at}.{name}: not a text of at most {max} bytes"))
+}
+
+fn volume_text(o: &Map<String, Value>, at: &str) -> Result<String, String> {
+    Ok(short_text(o, "volume", MAX_VOLUME, at)?.to_uppercase())
 }
 
 fn list<'a>(
@@ -190,7 +207,7 @@ pub fn parse(content: &[u8]) -> Result<Capture, String> {
             u32::try_from(number(d, "disk", &at)?).map_err(|_| format!("{at}.disk: too large"))?;
         let volume = match field(d, "volume", &at)? {
             Value::Null => None,
-            _ => Some(text(d, "volume", &at)?.to_uppercase()),
+            _ => Some(Arc::<str>::from(volume_text(d, &at)?)),
         };
         let scope: Scope = (disk, volume);
         let totals = io(d, "totals", &at)?;
@@ -198,12 +215,12 @@ pub fn parse(content: &[u8]) -> Result<Capture, String> {
             return Err(format!("{at}: this disk is listed twice"));
         }
         if let Some(v) = &scope.1 {
-            c.volumes.insert((disk, v.clone()), totals);
+            c.volumes.insert((disk, v.to_string()), totals);
         }
         for (j, v) in list(d, "volumes", MAX_DISKS, &at)?.iter().enumerate() {
             let at = format!("{at}.volumes[{j}]");
             let v = object(v, &at)?;
-            let name = text(v, "volume", &at)?.to_uppercase();
+            let name = volume_text(v, &at)?;
             let totals = io(v, "totals", &at)?;
             c.volumes.entry((disk, name)).or_default().add(totals);
         }
@@ -303,7 +320,7 @@ fn join<K: Ord + Clone>(
 
 fn scope_text((disk, volume): &Scope) -> String {
     match volume {
-        Some(v) => format!("disk {disk} {v}"),
+        Some(v) => format!("disk {disk} {}", printable(v, false)),
         None => format!("disk {disk}"),
     }
 }
@@ -312,10 +329,11 @@ fn join_named(
     a: &BTreeMap<NameKey, (String, Io)>,
     b: &BTreeMap<NameKey, (String, Io)>,
 ) -> Vec<Line> {
-    let plain = |m: &BTreeMap<NameKey, (String, Io)>| -> BTreeMap<NameKey, Io> {
-        m.iter().map(|(k, v)| (k.clone(), v.1)).collect()
-    };
-    join(&plain(a), &plain(b), |k| {
+    // Borrowed keys: a capture may hold many long names.
+    fn plain(m: &BTreeMap<NameKey, (String, Io)>) -> BTreeMap<&NameKey, Io> {
+        m.iter().map(|(k, v)| (k, v.1)).collect()
+    }
+    join(&plain(a), &plain(b), |&k| {
         let shown = b.get(k).or_else(|| a.get(k)).map_or("", |v| v.0.as_str());
         format!("{}  {}", scope_text(&k.0), printable(shown, false))
     })
@@ -778,6 +796,55 @@ mod tests {
         let x = export(&events, 10, true, None);
         let t = compared(&x, &x, &TOTALS);
         assert!(!t.contains('\u{1b}') && !t.contains('\u{7}'), "{t:?}");
+    }
+
+    #[test]
+    fn a_volume_name_that_is_too_long_is_rejected() {
+        let rows = [("a.exe", 1, 0), ("b.exe", 1, 0)];
+        let scoped = |v: &str| {
+            disk_with(0, &rows).replace("\"volume\":null", &format!("\"volume\":\"{v}\""))
+        };
+        let inner = |v: &str| {
+            disk_with(0, &[]).replace(
+                "\"volumes\":[]",
+                &format!(
+                    "\"volumes\":[{{\"volume\":\"{v}\",\"totals\":{{\"read_bytes\":1,\"write_bytes\":1}}}}]"
+                ),
+            )
+        };
+        let longest = "v".repeat(MAX_VOLUME);
+        let too_long = "v".repeat(MAX_VOLUME + 1);
+        assert_eq!(MAX_VOLUME, 260);
+        for (disk, place) in [
+            (scoped(&too_long), "disks[0].volume"),
+            (inner(&too_long), "disks[0].volumes[0].volume"),
+        ] {
+            let e = error(&document(1, 0, 0, &disk));
+            assert!(e.contains(place) && e.contains("at most 260 bytes"), "{e}");
+        }
+        assert!(parse(document(1, 0, 0, &inner(&longest)).as_bytes()).is_ok());
+        let c = parse(document(1, 0, 0, &scoped(&longest)).as_bytes()).unwrap();
+        // the rows of one disk share its name instead of copying it
+        let keys: Vec<&NameKey> = c.processes.keys().collect();
+        assert_eq!(keys.len(), 2);
+        let volume = |k: &NameKey| k.0 .1.clone().unwrap();
+        assert!(Arc::ptr_eq(&volume(keys[0]), &volume(keys[1])));
+    }
+
+    #[test]
+    fn volume_names_cannot_drive_the_terminal_or_forge_lines() {
+        let disk = disk_with(0, &[("a.exe", 1, 0)]).replace(
+            "\"volume\":null",
+            "\"volume\":\"\\u001b]0;x\\u0007\\nforged\"",
+        );
+        let x = document(1, 0, 0, &disk);
+        let t = compared(&x, &x, &TOTALS);
+        assert!(!t.contains('\u{1b}') && !t.contains('\u{7}'), "{t:?}");
+        assert!(!t.lines().any(|l| l.starts_with("FORGED")), "{t}");
+        // in the disk, volume and process sections alike
+        for section in ["Disks", "Volumes", "Processes"] {
+            assert!(row(&t, section, "FORGED").contains("?]0;X??FORGED"), "{t}");
+        }
     }
 
     /// A capture document with the given head values and disk entries.

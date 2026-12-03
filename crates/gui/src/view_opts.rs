@@ -8,7 +8,6 @@ use crate::i18n::{t, Lang, Text};
 use crate::source::{DiskTables, ACTIVE_SECS};
 use crate::states::{fill, table_empty_text, DataState};
 use crate::theme::secondary;
-use diskwatch_core::activity::{active_files, active_processes};
 use eframe::egui::{self, Ui};
 use std::borrow::Cow;
 
@@ -29,12 +28,9 @@ pub fn view_tables(all: &DiskTables, view: ViewChoice) -> Cow<'_, DiskTables> {
         return Cow::Borrowed(all);
     }
     let (procs, files) = match (view.cumulative, &all.totals) {
-        // window rows (past the early return this means "active only"): the CLI's rule
-        // (`core::activity`)
-        (false, _) => (
-            active_processes(all.procs.clone(), &all.active.procs, usize::MAX),
-            active_files(all.files.clone(), &all.active.files, usize::MAX),
-        ),
+        // window rows (past the early return this means "active only"), like the totals below
+        // picked before they were cut for display
+        (false, _) => (all.active_procs.clone(), all.active_files.clone()),
         // the totals picked their active rows before they were cut for display
         (true, Some(t)) if view.active_only => (t.active_procs.clone(), t.active_files.clone()),
         (true, Some(t)) => (t.procs.clone(), t.files.clone()),
@@ -44,8 +40,8 @@ pub fn view_tables(all: &DiskTables, view: ViewChoice) -> Cow<'_, DiskTables> {
     Cow::Owned(DiskTables {
         procs,
         files,
-        active: all.active.clone(),
         totals: all.totals.clone(),
+        ..DiskTables::default()
     })
 }
 
@@ -168,7 +164,6 @@ pub fn totals_note(ui: &mut Ui, lang: Lang, view: ViewChoice, tables: Option<&Di
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::ActiveKeys;
     use diskwatch_core::aggregate::{FileRow, ProcessRow};
     use diskwatch_core::Counters;
     use std::sync::Arc;
@@ -191,14 +186,11 @@ mod tests {
     }
 
     fn tables() -> DiskTables {
-        let mut active = ActiveKeys::default();
-        active.procs.insert((2, Arc::from("p")));
-        active.procs.insert((3, Arc::from("p")));
-        active.files.insert((Arc::from("b"), 1, Arc::from("p")));
         DiskTables {
             procs: vec![proc_(1), proc_(2)],
             files: vec![file("a"), file("b")],
-            active: Arc::new(active),
+            active_procs: vec![proc_(2)],
+            active_files: vec![file("b")],
             totals: Some(Arc::new(TotalRows {
                 procs: vec![proc_(1), proc_(3), proc_(4)],
                 files: vec![file("old")],
@@ -240,6 +232,8 @@ mod tests {
         let total = view_tables(&all, view(false, true));
         assert_eq!(pids(&total), vec![1, 3, 4]);
         assert_eq!(&*total.files[0].path, "old");
+        // the line under the switches reads how long the totals span from the shown tables
+        assert_eq!(total.totals.as_ref().map(|t| t.secs), Some(90));
         let both = view_tables(&all, view(true, true));
         assert_eq!(pids(&both), vec![3]);
         assert!(both.files.is_empty());

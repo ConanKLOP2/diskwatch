@@ -5,10 +5,12 @@
 
 use crate::cumulative::{Cumulative, Scope, FOLDED_NOTE};
 use crate::proctree::{Change, ProcessTree, LATE_MS};
-use crate::render::{file_totals_table, human_bytes, process_totals_table};
+use crate::render::{file_totals_table, human_bytes, printable, process_totals_table};
 use diskwatch_core::{Config, Counters, Filter, IoEvent, SortBy};
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Most rows a summary table may be asked for.
 pub const MAX_ROWS: usize = 1_000;
@@ -27,6 +29,74 @@ pub fn reject_batch_file(program: &OsStr) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// The program to start. A name with a folder or drive in it is taken as typed. A bare name is
+/// looked up in `system_dir`, then in the absolute folders of `path_var`, with `.exe` added when
+/// it has no extension. The folder of diskwatch itself and the current folder are not searched
+/// (`std::process::Command` would try the former first, and a downloaded diskwatch may sit next
+/// to somebody else's `ping.exe`).
+pub fn resolve_program(
+    program: &OsStr,
+    system_dir: Option<&Path>,
+    path_var: Option<&OsStr>,
+    is_program: impl Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
+    let name = program.to_string_lossy();
+    if name.contains(['\\', '/', ':']) {
+        return Ok(PathBuf::from(program));
+    }
+    let not_found = || {
+        format!(
+            "cannot start {}: not found in System32 or PATH; give the full path",
+            printable(&name, false)
+        )
+    };
+    if name.is_empty() {
+        return Err(not_found());
+    }
+    let mut file = program.to_os_string();
+    if !name.contains('.') {
+        file.push(".exe");
+    }
+    let path_dirs = path_var.into_iter().flat_map(std::env::split_paths);
+    system_dir
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(path_dirs)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(&file))
+        .find(|p| is_program(p))
+        .ok_or_else(not_found)
+}
+
+/// Whether something that can be started is at `path`. Links are not followed, so that the app
+/// execution aliases of the Store are found too.
+pub fn program_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
+}
+
+/// The exit code when diskwatch was interrupted.
+pub const INTERRUPTED: i32 = 130;
+
+/// The last step before the command exists: nothing is started when Ctrl+C was pressed while
+/// tracing was starting (the command could not have received it); otherwise the user is told
+/// what rights it gets, then `spawn` runs. `None`: not started.
+pub fn launch<T>(
+    program: &Path,
+    interrupts: &AtomicU32,
+    mut say: impl FnMut(&str),
+    spawn: impl FnOnce() -> T,
+) -> Option<T> {
+    if interrupts.load(Ordering::SeqCst) > 0 {
+        say("interrupted: the command was not started");
+        return None;
+    }
+    say(&format!(
+        "warning: {} runs with Administrator rights, and so does every process it starts",
+        printable(&program.to_string_lossy(), false)
+    ));
+    Some(spawn())
 }
 
 /// The aggregator of `run` only has to exist: the summary counts through `Session`, so it
@@ -206,6 +276,100 @@ mod tests {
         for ok in ["cmd", "cmd.exe", "build", "a.bat.exe", "bat", r"C:\x.cmd\y"] {
             assert!(reject_batch_file(OsStr::new(ok)).is_ok(), "{ok}");
         }
+    }
+
+    #[cfg(windows)]
+    fn resolved(program: &str, path_var: &str, there: &[&str]) -> Result<PathBuf, String> {
+        resolve_program(
+            OsStr::new(program),
+            Some(Path::new(r"C:\Windows\System32")),
+            Some(OsStr::new(path_var)),
+            |p| there.iter().any(|t| Path::new(t) == p),
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bare_names_come_from_system32_then_the_path() {
+        let there = [
+            r"C:\Windows\System32\ping.exe",
+            r"C:\tools\ping.exe",
+            r"C:\tools\git.exe",
+            r"C:\more\git.exe",
+            r"C:\more\a.com",
+            r"rel\only.exe",
+            r"\rooted\only.exe",
+        ];
+        let path = r#"rel;.;;\rooted;"C:\tools";C:\more"#;
+        let ok = |name: &str| resolved(name, path, &there).unwrap();
+        assert_eq!(ok("ping"), Path::new(r"C:\Windows\System32\ping.exe"));
+        assert_eq!(ok("git"), Path::new(r"C:\tools\git.exe"));
+        assert_eq!(ok("git.exe"), Path::new(r"C:\tools\git.exe"));
+        assert_eq!(ok("a.com"), Path::new(r"C:\more\a.com"));
+        // relative folders of PATH depend on where the user stands: not searched
+        for missing in ["only", "nothing", "", "a"] {
+            let e = resolved(missing, path, &there).unwrap_err();
+            assert!(
+                e.contains("not found in System32 or PATH"),
+                "{missing}: {e}"
+            );
+        }
+        // a location the user typed is used as it is, found or not
+        for typed in [r".\x", r"sub\x.exe", "sub/x", r"C:\x\y.exe", "C:y"] {
+            assert_eq!(ok(typed), Path::new(typed));
+        }
+    }
+
+    #[test]
+    fn a_missing_program_name_cannot_drive_the_terminal() {
+        let e = resolve_program(OsStr::new("a\u{1b}[2J"), None, None, |_| false).unwrap_err();
+        assert!(!e.contains('\u{1b}'), "{e:?}");
+    }
+
+    #[test]
+    fn folders_and_missing_files_are_not_programs() {
+        let exe = std::env::current_exe().unwrap();
+        assert!(program_exists(&exe));
+        assert!(!program_exists(exe.parent().unwrap()));
+        assert!(!program_exists(&exe.with_file_name("no-such-program.exe")));
+    }
+
+    #[test]
+    fn the_rights_are_said_before_the_command_starts() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let got = launch(
+            Path::new("tool\u{7}.exe"),
+            &AtomicU32::new(0),
+            |m| log.borrow_mut().push(m.to_string()),
+            || {
+                log.borrow_mut().push("spawn".to_string());
+                7
+            },
+        );
+        assert_eq!(got, Some(7));
+        let log = log.into_inner();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(
+            log[0].contains("tool?.exe runs with Administrator rights"),
+            "{log:?}"
+        );
+        assert_eq!(log[1], "spawn");
+    }
+
+    #[test]
+    fn ctrl_c_during_start_up_means_the_command_never_starts() {
+        for pressed in [1, 2] {
+            let mut said = String::new();
+            let got = launch(
+                Path::new("tool.exe"),
+                &AtomicU32::new(pressed),
+                |m| said.push_str(m),
+                || panic!("the command was started"),
+            );
+            assert_eq!(got, None::<()>);
+            assert_eq!(said, "interrupted: the command was not started");
+        }
+        assert_eq!(INTERRUPTED, 130);
     }
 
     fn ev(pid: u32, ts_ms: u64, file: &str, bytes: u64) -> IoEvent {

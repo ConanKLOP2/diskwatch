@@ -228,6 +228,9 @@ impl Series {
             if self.calm >= CLEAR_SECS {
                 self.active = None;
                 self.calm = 0;
+                // A new alert needs a new window: the old one is still mostly hot when
+                // it is much longer than the calm time.
+                self.samples.clear();
             }
             return None;
         }
@@ -524,6 +527,27 @@ mod tests {
         let mut at = 0;
         assert!(feed(&mut w, &mut at, 200, &disk(100.0, 100.0)).is_empty());
         assert!(feed(&mut w, &mut at, 10, &volume(Some(0.0))).is_empty());
+    }
+
+    #[test]
+    fn a_cleared_alert_does_not_come_back_from_its_old_window() {
+        // the window is ten times the calm time: it is still mostly hot when the alert clears
+        let o = Overrides {
+            sustain_secs: Some(600),
+            ..Overrides::default()
+        };
+        let mut w = PresetWatch::new(rules(&[Preset::LongQueue, Preset::BusyDisk], o));
+        let mut at = 0;
+        let hot = disk(100.0, 100.0);
+        assert!(!feed(&mut w, &mut at, 600, &hot).is_empty());
+        assert_eq!(w.active(), 2);
+        let idle = feed(&mut w, &mut at, 200, &disk(0.0, 0.0));
+        assert!(idle.is_empty(), "{idle:?}");
+        assert_eq!(w.active(), 0);
+        // a disk that gets hot again is judged on a new window, and does raise again
+        let again = feed(&mut w, &mut at, 600, &hot);
+        assert!(!again.is_empty());
+        assert_eq!(w.active(), 2);
     }
 
     #[test]

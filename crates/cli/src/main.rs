@@ -246,7 +246,8 @@ enum Cmd {
     },
     /// Start a program, count the file I/O of it and its child processes while it runs, print a
     /// summary on stderr and exit with its exit code (needs an elevated terminal). No shell is
-    /// involved
+    /// involved. WARNING: the program and every process it starts run with Administrator rights.
+    /// A bare name is looked up in System32, then PATH (not in diskwatch's own folder)
     Run {
         /// Rows per disk in the process and file tables (0: totals only; at most 1000)
         #[arg(long, default_value_t = 10)]
@@ -772,7 +773,10 @@ fn run_command(count: usize, command: &[std::ffi::OsString]) -> i32 {
     use diskwatch::job::JobWatch;
     use diskwatch::live::{disk_labels, now_ms, Live, LiveOptions};
     use diskwatch::proctree::{Change, LATE_MS};
-    use diskwatch::run::{reject_batch_file, summary, Outcome, Session};
+    use diskwatch::run::{
+        launch, program_exists, reject_batch_file, resolve_program, summary, Outcome, Session,
+        INTERRUPTED,
+    };
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Instant;
@@ -784,6 +788,22 @@ fn run_command(count: usize, command: &[std::ffi::OsString]) -> i32 {
         eprintln!("{e}");
         return 2;
     }
+    let system_dir =
+        std::env::var_os("SystemRoot").map(|root| std::path::PathBuf::from(root).join("System32"));
+    let path_var = std::env::var_os("PATH");
+    let program = match resolve_program(
+        program,
+        system_dir.as_deref(),
+        path_var.as_deref(),
+        program_exists,
+    ) {
+        Ok(p) => p,
+        // Not written to the error log: the message names the user's program.
+        Err(e) => {
+            eprintln!("{e}");
+            return CANNOT_START;
+        }
+    };
     // The first Ctrl+C reaches the command too (same console): wait for it to react. A second
     // one stops waiting.
     let interrupts = Arc::new(AtomicU32::new(0));
@@ -831,11 +851,19 @@ fn run_command(count: usize, command: &[std::ffi::OsString]) -> i32 {
         }
     };
     let started = now_ms();
-    let mut child = match std::process::Command::new(program).args(args).spawn() {
+    let Some(spawned) = launch(
+        &program,
+        &interrupts,
+        |line| eprintln!("{line}"),
+        || std::process::Command::new(&program).args(args).spawn(),
+    ) else {
+        return INTERRUPTED; // dropping `live` stops the ETW session
+    };
+    let mut child = match spawned {
         Ok(c) => c,
         // Not written to the error log: the message names the user's program.
         Err(e) => {
-            eprintln!("cannot start {}: {e}", program.to_string_lossy());
+            eprintln!("cannot start {}: {e}", program.display());
             return CANNOT_START;
         }
     };
@@ -882,7 +910,7 @@ fn run_command(count: usize, command: &[std::ffi::OsString]) -> i32 {
     }
     match outcome {
         Outcome::Exited(code) => code,
-        Outcome::Abandoned => 130,
+        Outcome::Abandoned => INTERRUPTED,
     }
 }
 
