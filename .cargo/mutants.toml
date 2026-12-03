@@ -102,4 +102,9 @@ exclude_re = [
   # next(): the timeout guard -> true differs only for another error of a live completion port,
   # which cannot be produced without breaking the handle.
   'job\.rs:\d+:\d+: replace match guard .* with true in JobWatch::next',
+
+  # --- D73 graph (gui/src/graph_zoom.rs) ---
+  # `*span != before` only asks egui for one more frame so the other graphs of a shared scale
+  # follow at once; the harness and the app draw the next frame anyway.
+  'graph_zoom\.rs:\d+:\d+: replace != with == in graph$',
 ]
