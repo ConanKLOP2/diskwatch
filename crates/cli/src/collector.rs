@@ -3,9 +3,9 @@
 //! settings, writes no file and starts no process. What it decides is tested without ETW; `run`
 //! itself needs an elevated process.
 
-use crate::live::{drain_loop, now_ms, VOLUME_REFRESH_MS};
+use crate::live::{drain_loop, now_ms, Refresh, VOLUME_REFRESH_MS};
 use diskwatch_core::delta::{DeltaBuffer, DeltaLimits};
-use diskwatch_core::{DeltaRow, IoEvent};
+use diskwatch_core::{DeltaRow, IoEvent, VolumeMap};
 use diskwatch_etw::decode::DecodeStats;
 use diskwatch_etw::elevation::is_elevated;
 use diskwatch_etw::session::{stop_own_sessions, Collector, CollectorOptions, CollectorStats};
@@ -16,7 +16,7 @@ use diskwatch_ipc::collector::wire::WireStats;
 use diskwatch_ipc::collector::{serve, ServerPolicy, ServerStatus, ServerTiming, StopSignal};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -29,6 +29,8 @@ use windows::Win32::System::LibraryLoader::{
 /// How long a console event handler waits for the trace to be stopped. Windows ends the process
 /// as soon as the handler of a closing console returns, and gives it about 5 s.
 const CLOSE_WAIT: Duration = Duration::from_secs(4);
+/// How long the first volume map is waited for. Well inside the client's wait for its `hello`.
+const VOLUME_WAIT: Duration = Duration::from_secs(3);
 /// How long the last lines may take to reach the console.
 const PRINT_WAIT: Duration = Duration::from_secs(1);
 /// Lines waiting for the console; more are thrown away.
@@ -154,8 +156,10 @@ pub struct Pump {
 }
 
 impl Pump {
+    /// `pending` is a value that is still being built; it is applied when it arrives.
     pub fn start<V: Send + 'static>(
         events: Receiver<IoEvent>,
+        pending: Option<Receiver<V>>,
         refresh: Arc<dyn Fn() -> V + Send + Sync>,
         interval_ms: u64,
         apply: impl FnMut(V) + Send + 'static,
@@ -164,11 +168,22 @@ impl Pump {
         let stop = Arc::new(AtomicBool::new(false));
         let (b, s) = (Arc::clone(&buffer), Arc::clone(&stop));
         let worker = std::thread::spawn(move || {
-            drain_loop(&events, &s, &refresh, interval_ms, now_ms, apply, |ev| {
-                if let Ok(mut b) = b.lock() {
-                    b.record(&ev);
-                }
-            });
+            drain_loop(
+                &events,
+                &s,
+                Refresh {
+                    build: refresh,
+                    every_ms: interval_ms,
+                    pending,
+                },
+                now_ms,
+                apply,
+                |ev| {
+                    if let Ok(mut b) = b.lock() {
+                        b.record(&ev);
+                    }
+                },
+            );
         });
         Self {
             buffer,
@@ -240,25 +255,68 @@ pub fn collector_stats(from: &WireStats) -> CollectorStats {
     }
 }
 
+/// Build a value on a thread of its own and wait at most `wait` for it: the system calls behind
+/// the volume map have no timeout, and a sick drive must not hold the server thread. Late or
+/// failed, the default stands in; a late value still arrives on the returned channel. A call
+/// that never returns leaves its thread behind.
+fn build_within<V: Default + Send + 'static>(
+    build: impl FnOnce() -> V + Send + 'static,
+    wait: Duration,
+) -> (V, Option<Receiver<V>>) {
+    let (tx, rx) = sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(build());
+    });
+    match rx.recv_timeout(wait) {
+        Ok(v) => (v, None),
+        Err(RecvTimeoutError::Timeout) => (V::default(), Some(rx)),
+        Err(RecvTimeoutError::Disconnected) => (V::default(), None),
+    }
+}
+
 /// The real data source: one ETW session and its pump. Fields drop in this order: the trace is
 /// stopped first.
-#[derive(Default)]
 struct EtwFeed {
     running: Option<(Collector, Pump)>,
+    build: fn() -> VolumeMap,
+    wait: Duration,
+    /// The first volume map, from `prepare` until `start`.
+    first: (VolumeMap, Option<Receiver<VolumeMap>>),
+}
+
+impl Default for EtwFeed {
+    fn default() -> Self {
+        Self::new(build_volume_map, VOLUME_WAIT)
+    }
+}
+
+impl EtwFeed {
+    fn new(build: fn() -> VolumeMap, wait: Duration) -> Self {
+        Self {
+            running: None,
+            build,
+            wait,
+            first: Default::default(),
+        }
+    }
 }
 
 impl Feed for EtwFeed {
+    fn prepare(&mut self) {
+        self.first = build_within(self.build, self.wait);
+    }
+
     fn start(&mut self) -> bool {
         let (tx, rx) = sync_channel(200_000);
-        let Ok(collector) =
-            Collector::start_with(build_volume_map(), tx, CollectorOptions::default())
-        else {
+        let (map, late) = std::mem::take(&mut self.first);
+        let Ok(collector) = Collector::start_with(map, tx, CollectorOptions::default()) else {
             return false;
         };
         let volumes = collector.volume_handle();
         let pump = Pump::start(
             rx,
-            Arc::new(build_volume_map),
+            late,
+            Arc::new(self.build),
             VOLUME_REFRESH_MS,
             move |v| {
                 let _ = volumes.set_volumes(v);

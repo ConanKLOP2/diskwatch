@@ -444,6 +444,14 @@ fn exit_codes_are_distinct_and_explain_the_end_to_the_client() {
         assert_eq!(Fault::from_exit_code(r.code()), Some(f), "{r:?}");
     }
     assert_eq!(Fault::from_exit_code(2), None);
+    // before the first answer, a usage error is an older or newer diskwatch.exe
+    assert_eq!(Fault::from_early_exit(2), Some(Fault::Version(None)));
+    assert_eq!(Fault::from_early_exit(1), None);
+    assert_eq!(Fault::from_early_exit(0), None);
+    assert_eq!(
+        Fault::from_early_exit(ExitReason::FeedLost.code()),
+        Some(Fault::TraceLost)
+    );
     let texts = [
         Fault::LaunchCancelled,
         Fault::LaunchFailed,
@@ -559,6 +567,9 @@ pub(super) struct Probe {
     pub sick: AtomicBool,
     pub broken: AtomicBool,
     pub refuse_start: AtomicBool,
+    pub prepared: AtomicUsize,
+    /// Set by `prepare`, so a test can lose the client in the middle of it.
+    pub on_prepare: std::sync::Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 pub(super) struct FakeFeed {
@@ -587,6 +598,13 @@ impl FakeFeed {
 }
 
 impl Feed for FakeFeed {
+    fn prepare(&mut self) {
+        self.probe.prepared.fetch_add(1, Ordering::SeqCst);
+        if let Some(f) = self.probe.on_prepare.lock().unwrap().as_ref() {
+            f();
+        }
+    }
+
     fn start(&mut self) -> bool {
         self.probe.started.fetch_add(1, Ordering::SeqCst);
         !self.probe.refuse_start.load(Ordering::SeqCst)
@@ -779,18 +797,77 @@ fn asking_too_often_ends_the_collector() {
     ends(&s, ExitReason::RateLimited, &p);
 }
 
+/// The passes of an idle server after `from`, a second apart, up to `to`.
+fn pass(m: &mut Machine<FakeFeed>, from: u64, to: u64) {
+    for now in (from + 1000..=to).step_by(1000) {
+        assert_eq!(m.tick(now), None, "at {now}");
+    }
+}
+
+#[test]
+fn time_the_server_itself_was_frozen_is_not_idleness() {
+    // the machine sleeps for an hour: noticed by the next pass
+    let (mut m, p) = serving(&[]);
+    pass(&mut m, 1000, 21_000);
+    let woke = 3_600_000;
+    assert_eq!(m.tick(woke), None);
+    assert!(!dropped(&p));
+    // the client gets the whole wait again, and no more than that
+    pass(&mut m, woke, woke + 29_000);
+    assert_eq!(m.tick(woke + 30_000), Some(ExitReason::Idle));
+    // or by a request that is already there on waking
+    let (mut m, _) = serving(&[]);
+    let s = m.on_line(poll_line(SESSION, 1).as_bytes(), woke, 0);
+    assert_eq!(s.end, None);
+    // the same before the hello
+    let (mut m, _) = machine(&[]);
+    assert_eq!(m.tick(woke), None);
+    assert_eq!(m.tick(woke + 4999), None);
+    assert_eq!(m.tick(woke + 5000), Some(ExitReason::NoHello));
+    // up to five seconds between two passes is a slow server, not a frozen one
+    for (step, ends) in [(5000, true), (5001, false)] {
+        let (mut m, _) = serving(&[]);
+        let mut now = 1000;
+        for _ in 0..5 {
+            now += step.min(5000);
+            assert_eq!(m.tick(now), None);
+        }
+        // 26 s idle so far
+        assert_eq!(m.tick(now + step).is_some(), ends, "{step}");
+    }
+}
+
+#[test]
+fn a_client_lost_while_the_feed_prepares_never_gets_a_trace() {
+    for reason in [ExitReason::ClientGone, ExitReason::Stopped] {
+        let (mut m, p) = machine(&[]);
+        let seen = p.clone();
+        let s = m.on_line_unless(hello_line().as_bytes(), 1000, 0, &move || {
+            assert_eq!(seen.prepared.load(Ordering::SeqCst), 1, "asked afterwards");
+            Some(reason)
+        });
+        assert_eq!(s.reply, None);
+        assert_eq!(s.end, Some(reason));
+        assert_eq!(p.started.load(Ordering::SeqCst), 0);
+        assert!(dropped(&p));
+    }
+}
+
 #[test]
 fn thirty_seconds_without_a_request_end_the_collector() {
     let (mut m, p) = serving(&[]);
+    pass(&mut m, 1000, 30_000);
     assert_eq!(m.tick(30_999), None);
     assert_eq!(m.tick(31_000), Some(ExitReason::Idle));
     assert!(dropped(&p));
     // each good request starts the wait again; bytes that make no request do not reach here
     let (mut m, p) = serving(&[]);
+    pass(&mut m, 1000, 19_000);
     assert_eq!(
         m.on_line(poll_line(SESSION, 1).as_bytes(), 20_000, 0).end,
         None
     );
+    pass(&mut m, 20_000, 49_000);
     assert_eq!(m.tick(49_999), None);
     assert_eq!(m.tick(50_000), Some(ExitReason::Idle));
     assert!(dropped(&p));

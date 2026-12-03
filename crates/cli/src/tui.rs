@@ -1052,6 +1052,7 @@ mod tests {
             folded: 0,
             dropped: 0,
             skipped: 0,
+            late: 0,
         };
         let s = status_text(None, Some(state(Link::Connecting)));
         assert!(

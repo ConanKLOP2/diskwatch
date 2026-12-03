@@ -5408,6 +5408,7 @@ fn the_view_choices_are_remembered_only_with_remember_settings() {
 
 mod helper {
     use super::*;
+    use diskwatch::export::ExportFormat;
     use diskwatch::live::HelperPlan;
     use diskwatch::live::Link::{Connected, Connecting, Lost};
     use diskwatch_core::{Counters, DeltaRow};
@@ -5671,7 +5672,7 @@ mod helper {
     }
 
     #[test]
-    fn rows_of_the_helper_fill_the_tables_and_stay_when_it_is_gone() {
+    fn rows_of_the_helper_fill_the_tables_and_its_history_stays_when_it_is_gone() {
         let (tell, served) = channel();
         let (mut h, _) = app_with(move || in_process(tell.clone()));
         click_exact(&mut h, button());
@@ -5694,5 +5695,21 @@ mod helper {
         assert_eq!(h.state().snap.etw, EtwState::Helper(Lost(Fault::Gone)));
         assert!(count_label(&h, t(Lang::En, Text::HelperGone)) >= 1);
         assert!(source.has_history(), "what was collected stays");
+        // the tables look at a window that ends now: the rows leave them as it passes
+        let end = std::time::Instant::now() + LONG;
+        while source
+            .snapshot(1)
+            .tables
+            .get(&0)
+            .is_some_and(|t| !t.procs.is_empty() || !t.files.is_empty())
+        {
+            assert!(std::time::Instant::now() < end, "the window never passed");
+            std::thread::yield_now();
+        }
+        let kept = source.export_history(ExportFormat::Json, false).unwrap();
+        assert!(
+            kept.contains("fromhelper.exe"),
+            "the history still has them"
+        );
     }
 }

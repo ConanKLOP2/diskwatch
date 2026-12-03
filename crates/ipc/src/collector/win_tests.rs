@@ -251,6 +251,8 @@ fn a_server_that_ends_is_reported_with_the_reason_of_its_exit_code() {
     for (code, fault) in [
         (RUNNING, Fault::Gone),
         (ExitReason::FeedLost.code(), Fault::TraceLost),
+        // a usage error after the hello explains nothing
+        (2, Fault::Gone),
     ] {
         let args = new_launch_args().unwrap();
         let (tx, rx) = channel();
@@ -1101,7 +1103,9 @@ fn without_a_pipe_the_helper_says_why_or_the_client_gives_up() {
         Some(Fault::DifferentAccount)
     );
     assert_eq!(go(helper(1, 0)), Some(Fault::Gone));
-    assert_eq!(go(helper(1, 2)), Some(Fault::Gone));
+    // an older diskwatch.exe that does not know the command
+    assert_eq!(go(helper(1, 2)), Some(Fault::Version(None)));
+    assert_eq!(go(helper(1, 1)), Some(Fault::Gone));
     assert_eq!(
         go(Box::new(|_| Err(Fault::LaunchCancelled))),
         Some(Fault::LaunchCancelled)
@@ -1121,6 +1125,22 @@ fn without_a_pipe_the_helper_says_why_or_the_client_gives_up() {
         &mut |_| panic!("no events"),
     );
     assert_eq!(got, None);
+}
+
+#[test]
+fn a_stop_while_the_feed_prepares_ends_the_server_before_any_trace() {
+    let args = new_launch_args().unwrap();
+    let server = start(&args);
+    server.waiting();
+    let stop = server.stop.clone();
+    *server.probe.on_prepare.lock().unwrap() = Some(Box::new(move || stop.set()));
+    let pipe = connect_to(&args);
+    send(&pipe, &hello_line());
+    let (end, probe) = server.join();
+    assert_eq!(end, ExitReason::Stopped);
+    assert_eq!(started(&probe), 0);
+    assert!(dropped(&probe));
+    assert_eq!(answer(&pipe, &mut LineReader::new()), None);
 }
 
 #[test]

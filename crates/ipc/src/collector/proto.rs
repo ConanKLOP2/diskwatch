@@ -24,6 +24,11 @@ pub const CONNECT_DEADLINE: Duration = Duration::from_secs(60);
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(5);
 pub const IDLE_DEADLINE: Duration = Duration::from_secs(30);
 pub const WRITE_DEADLINE: Duration = Duration::from_secs(10);
+/// The exit code of a command line the program does not understand.
+const USAGE_EXIT: u32 = 2;
+/// A longer pause between two passes of the server means this process itself did not run (the
+/// machine slept): that time is not counted against the client.
+pub const FROZEN_GAP: Duration = Duration::from_secs(5);
 /// How often the feed is asked whether it still collects.
 pub const HEALTH_EVERY: Duration = Duration::from_secs(1);
 
@@ -266,6 +271,16 @@ impl Fault {
             Self::TimedOut => "the helper did not answer in time",
             Self::BadData => "the helper sent invalid data",
         }
+    }
+
+    /// `from_exit_code` for a helper that ended before it ever answered `hello`. There the exit
+    /// code 2 of a usage error means that the `diskwatch.exe` beside this program does not know
+    /// the `collector` command or its options: another version.
+    pub fn from_early_exit(code: u32) -> Option<Fault> {
+        if code == USAGE_EXIT {
+            return Some(Fault::Version(None));
+        }
+        Fault::from_exit_code(code)
     }
 
     /// What the exit code of the helper process says; `None` for a code that explains nothing.

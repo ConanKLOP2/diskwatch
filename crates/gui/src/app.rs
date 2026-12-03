@@ -874,6 +874,16 @@ fn note(ctx: &egui::Context, text: Text, now: u64) {
     ctx.data_mut(|d| d.insert_temp(relaunch_note_id(), (text, until)));
 }
 
+/// The tooltip of a running helper: the warning, and what arrived too late, if anything.
+fn helper_running_tip(lang: Lang, late: u64) -> String {
+    let warning = t(lang, Text::HelperWarning);
+    if late == 0 {
+        return warning.to_string();
+    }
+    let late = states::fill(t(lang, Text::HelperLate), &[&late.to_string()]);
+    format!("{warning}\n{late}")
+}
+
 /// Makes the plan for one start of the elevated helper (D75).
 pub type HelperMaker = Box<dyn FnMut() -> std::io::Result<HelperPlan>>;
 
@@ -1978,7 +1988,7 @@ impl App {
                 }
                 EtwState::Helper(HelperLink::Connected) => {
                     ui.colored_label(pal(ui).ok, t(self.lang, Text::HelperRunning))
-                        .on_hover_text(t(self.lang, Text::HelperWarning));
+                        .on_hover_text(helper_running_tip(self.lang, self.snap.helper_late));
                 }
                 EtwState::Helper(HelperLink::Lost(fault)) => {
                     ui.colored_label(pal(ui).err, t(self.lang, Text::HelperNoData))
@@ -2022,6 +2032,7 @@ fn placeholder_snapshot() -> Snapshot {
         unnamed_events: 0,
         unmapped_events: 0,
         not_attributable: diskwatch_core::KindTally::default(),
+        helper_late: 0,
         alerts: Vec::new(),
         new_alerts: Vec::new(),
     }

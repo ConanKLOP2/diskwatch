@@ -9,6 +9,7 @@ use diskwatch_core::activity::{active_files, active_processes};
 pub use diskwatch_core::activity::{ActiveKeys, ACTIVE_SECS};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
+use diskwatch_core::delta::SETTLE_SECS;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::watch::{Alert, ProcessLabeler, WatchConfig, Watchdog};
 use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, KindTally, SortBy, VolumeNotes};
@@ -89,6 +90,8 @@ pub struct Snapshot {
     /// Named I/O that cannot be put on a physical disk, by kind (D70); empty in demo or without
     /// ETW. Part of no disk's numbers.
     pub not_attributable: KindTally,
+    /// Operations of the helper that arrived too late (`HelperState::late`); 0 without one.
+    pub helper_late: u64,
     /// Active watchdog alerts (all of them; the UI decides whether to show them).
     pub alerts: Vec<Alert>,
     /// Alerts raised since the previous snapshot (for the one-time notification).
@@ -132,11 +135,17 @@ pub trait AlertEngine {
     fn ignored_processes(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Read each second this much later, see `Watchdog::set_settle_secs` (fakes may leave it
+    /// a no-op).
+    fn set_settle_secs(&mut self, _secs: u64) {}
     /// Swap the thresholds at run time (fakes may leave it a no-op).
     fn set_config(&mut self, _cfg: WatchConfig) {}
 }
 
 impl AlertEngine for Watchdog {
+    fn set_settle_secs(&mut self, secs: u64) {
+        Watchdog::set_settle_secs(self, secs);
+    }
     fn set_config(&mut self, cfg: WatchConfig) {
         Watchdog::set_config(self, cfg);
     }
@@ -631,6 +640,11 @@ impl Source {
         }
         let live = Live::connect(live_config(), plan, Box::new(|_| {}))?;
         *slot = Some(Arc::new(live));
+        // The helper's rows arrive after their second is over, and the watchdog reads each
+        // second only once. This process has no data of its own, so the delay stays.
+        if let Ok(mut wd) = self.watch.lock() {
+            wd.set_settle_secs(SETTLE_SECS);
+        }
         if let Ok(mut totals) = self.totals.lock() {
             totals.values_mut().for_each(DiskTotals::reset);
         }
@@ -697,13 +711,21 @@ impl Source {
     }
 
     /// Bring the switched-on totals up to date and hang them on the tables.
-    fn add_totals(&self, tables: &mut HashMap<u32, DiskTables>, agg: &Aggregator, now: u64) {
+    fn add_totals(
+        &self,
+        tables: &mut HashMap<u32, DiskTables>,
+        agg: &Aggregator,
+        now: u64,
+        helper_late: u64,
+    ) {
         let Ok(mut totals) = self.totals.lock() else {
             return;
         };
         for (disk, t) in totals.iter_mut() {
             if let Some(tb) = tables.get_mut(disk) {
-                tb.totals = Some(Arc::new(t.advance(agg, *disk, now, HISTORY_SECS as u64)));
+                let mut rows = t.advance(agg, *disk, now, HISTORY_SECS as u64);
+                rows.late_ops = t.late_since_start(helper_late);
+                tb.totals = Some(Arc::new(rows));
             }
         }
     }
@@ -739,7 +761,7 @@ impl Source {
                 }
                 let mut tables = all_tables(&d.agg, &disks, now, window);
                 if tick {
-                    self.add_totals(&mut tables, &d.agg, now);
+                    self.add_totals(&mut tables, &d.agg, now, 0);
                 }
                 let (alerts, new_alerts) = self.alerts_for(&d.agg, now, tick);
                 Snapshot {
@@ -751,6 +773,7 @@ impl Source {
                     unnamed_events: 0,
                     unmapped_events: 0,
                     not_attributable: KindTally::default(),
+                    helper_late: 0,
                     alerts,
                     new_alerts,
                 }
@@ -788,6 +811,7 @@ impl Source {
         window: u64,
         tick: bool,
     ) -> Snapshot {
+        let helper_late = l.helper().map_or(0, |h| h.late);
         let (tables, alerts, new_alerts) = l
             .with(|agg, n| {
                 let (a, na) = self.alerts_for(agg, n, tick);
@@ -797,7 +821,7 @@ impl Source {
                 }
                 let mut tables = all_tables(agg, &disks, n, window);
                 if tick {
-                    self.add_totals(&mut tables, agg, n);
+                    self.add_totals(&mut tables, agg, n, helper_late);
                 }
                 (tables, a, na)
             })
@@ -831,6 +855,7 @@ impl Source {
             unnamed_events,
             unmapped_events,
             not_attributable,
+            helper_late,
             alerts,
             new_alerts,
         }
@@ -974,6 +999,7 @@ fn empty(etw: EtwState) -> Snapshot {
         unnamed_events: 0,
         unmapped_events: 0,
         not_attributable: KindTally::default(),
+        helper_late: 0,
         alerts: Vec::new(),
         new_alerts: Vec::new(),
     }
@@ -1714,6 +1740,46 @@ mod tests {
         };
         assert!(!src.connect_helper(plan).unwrap());
         assert_eq!(src.etw_state(), EtwState::Demo);
+    }
+
+    /// Remembers the settling time it was given.
+    struct SettleSpy(Arc<std::sync::atomic::AtomicU64>);
+
+    impl AlertEngine for SettleSpy {
+        fn observe(
+            &mut self,
+            _: u64,
+            _: &Aggregator,
+            _: &dyn ProcessLabeler,
+            _: &dyn Fn(&str) -> Option<u64>,
+        ) {
+        }
+        fn alerts(&self) -> Vec<Alert> {
+            Vec::new()
+        }
+        fn take_new(&mut self) -> Vec<Alert> {
+            Vec::new()
+        }
+        fn dismiss(&mut self, _: &str, _: u64) {}
+        fn ignore_process(&mut self, _: &str) {}
+        fn set_settle_secs(&mut self, secs: u64) {
+            self.0.store(secs, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn connecting_a_helper_makes_the_watchdog_wait_for_late_rows() {
+        let src = Source::fixed_state(EtwState::NeedsAdmin, Vec::new());
+        let settle = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        *src.watch.lock().unwrap() = Box::new(SettleSpy(Arc::clone(&settle)));
+        let plan = HelperPlan {
+            args: diskwatch_ipc::collector::new_launch_args().unwrap(),
+            launcher: Box::new(|_| Err(diskwatch_ipc::collector::proto::Fault::LaunchCancelled)),
+            policy: diskwatch_ipc::collector::ClientPolicy::strict(std::path::Path::new("C:\\x")),
+            timing: Default::default(),
+        };
+        assert!(src.connect_helper(plan).unwrap());
+        assert_eq!(settle.load(Ordering::SeqCst), SETTLE_SECS);
     }
 
     #[test]

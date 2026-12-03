@@ -264,6 +264,7 @@ fn rows_of_a_helper_reach_the_aggregator_and_dropping_the_view_ends_the_helper()
             folded: 5,
             dropped: 6,
             skipped: 0,
+            late: 0,
         })
     );
     assert_eq!(live.stats().unwrap().etw_lost, Some(4));
@@ -371,14 +372,65 @@ fn event(ts_ms: u64) -> IoEvent {
 }
 
 fn quiet_pump(events: Receiver<IoEvent>) -> Pump {
-    Pump::start(events, Arc::new(|| ()), u64::MAX, |()| {})
+    Pump::start(events, None, Arc::new(|| ()), u64::MAX, |()| {})
+}
+
+fn one_letter() -> VolumeMap {
+    let mut map = VolumeMap::new();
+    map.insert("C:", vec![7]);
+    map
+}
+
+#[test]
+fn a_value_built_in_time_is_used_and_nothing_is_left_pending() {
+    let (v, late) = build_within(|| 5u32, LONG);
+    assert_eq!(v, 5);
+    assert!(late.is_none());
+}
+
+#[test]
+fn a_hung_build_gives_the_default_after_the_wait_and_arrives_later() {
+    let (release, gate) = channel::<()>();
+    let (done, result) = channel();
+    std::thread::spawn(move || {
+        let build = move || {
+            let _ = gate.recv();
+            5u32
+        };
+        done.send(build_within(build, Duration::from_millis(20)))
+            .unwrap();
+    });
+    let (v, late) = result.recv_timeout(LONG).expect("the wait is bounded");
+    assert_eq!(v, 0);
+    release.send(()).unwrap();
+    assert_eq!(late.expect("still coming").recv_timeout(LONG), Ok(5));
+}
+
+#[test]
+fn a_failed_build_gives_the_default_and_nothing_pending() {
+    let (v, late) = build_within(|| -> u32 { panic!("no volumes") }, LONG);
+    assert_eq!(v, 0);
+    assert!(late.is_none());
+}
+
+#[test]
+fn preparing_the_feed_builds_the_volume_map_and_starts_nothing() {
+    let mut feed = EtwFeed::new(one_letter, LONG);
+    feed.prepare();
+    assert_eq!(feed.first.0.disk_for_path("C:\\x"), Some(7));
+    assert!(feed.first.1.is_none());
+    assert!(feed.running.is_none());
+    let usual = EtwFeed::default();
+    assert_eq!(usual.wait, VOLUME_WAIT);
+    // inside the client's wait for the answer to `hello`
+    assert!(VOLUME_WAIT < ClientTiming::default().io);
 }
 
 #[test]
 fn the_pump_fills_the_buffer_and_notices_that_nothing_more_can_come() {
     let (tx, rx) = channel();
     let (volumes, applied) = channel();
-    let pump = Pump::start(rx, Arc::new(|| 9u8), 0, move |v| {
+    let pump = Pump::start(rx, None, Arc::new(|| 9u8), 0, move |v| {
         let _ = volumes.send(v);
     });
     assert_eq!(applied.recv_timeout(LONG), Ok(9), "the volume refresh");

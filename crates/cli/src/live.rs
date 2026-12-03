@@ -2,6 +2,7 @@
 //! elevated helper (D75), and PDH disk labels.
 
 use crate::collector::collector_stats;
+use diskwatch_core::delta::SETTLE_SECS;
 use diskwatch_core::reconcile::{DiskGap, PhysicalHistory};
 use diskwatch_core::{Aggregator, Config, DeltaRow, IoEvent, VolumeNotes};
 use diskwatch_etw::session::{Collector, CollectorOptions, CollectorStats, Error};
@@ -54,7 +55,8 @@ pub enum Link {
     /// Waiting for the Windows prompt and the helper.
     Connecting,
     Connected,
-    /// No more data will come. What was collected stays.
+    /// No more data will come. The history keeps what was collected until it ages out; the
+    /// window tables empty as their window passes.
     Lost(Fault),
 }
 
@@ -67,6 +69,9 @@ pub struct HelperState {
     pub dropped: u64,
     /// Rows left out here because their time is outside the history.
     pub skipped: u64,
+    /// Operations that arrived more than `SETTLE_SECS` after their second (a backlog of the
+    /// helper, or a wake from sleep): whoever had already read that second does not see them.
+    pub late: u64,
 }
 
 /// How to get a helper: what starts it, what it must look like and how long to wait.
@@ -134,10 +139,17 @@ fn apply_poll(
     agg: &Mutex<Aggregator>,
     shared: &Mutex<HelperShared>,
     data: PollData,
+    clock: impl Fn() -> u64,
     observer: &mut RowObserver,
 ) {
+    let mut late = 0u64;
     if let Ok(mut g) = agg.lock() {
+        // read under the lock: no view can look between this and the rows being recorded
+        let now = clock() / 1000;
         for row in &data.rows {
+            if now.saturating_sub(row.sec) >= SETTLE_SECS {
+                late = late.saturating_add(row.counters.ops());
+            }
             g.record_counters(row);
             observer(row);
         }
@@ -146,6 +158,7 @@ fn apply_poll(
         s.state.folded = data.stats.folded;
         s.state.dropped = data.stats.dropped;
         s.state.skipped = s.state.skipped.saturating_add(data.skipped);
+        s.state.late = s.state.late.saturating_add(late);
         s.stats = Some(data.stats);
     }
 }
@@ -212,8 +225,11 @@ impl Live {
             drain_loop(
                 &rx,
                 &s,
-                &refresh,
-                VOLUME_REFRESH_MS,
+                Refresh {
+                    build: refresh,
+                    every_ms: VOLUME_REFRESH_MS,
+                    pending: None,
+                },
                 now_ms,
                 |v| {
                     let _ = volumes.set_volumes(v);
@@ -256,6 +272,7 @@ impl Live {
                 folded: 0,
                 dropped: 0,
                 skipped: 0,
+                late: 0,
             },
             stats: None,
             notes: VolumeNotes::new(),
@@ -280,7 +297,7 @@ impl Live {
                 &st,
                 &mut |event| match event {
                     ClientEvent::Connected => set_link(&s, Link::Connected),
-                    ClientEvent::Data(data) => apply_poll(&a, &s, data, &mut observer),
+                    ClientEvent::Data(data) => apply_poll(&a, &s, data, now_ms, &mut observer),
                 },
             );
             if let Some(fault) = fault {
@@ -400,20 +417,31 @@ fn shutdown(stop: &AtomicBool, worker: Option<JoinHandle<()>>, stop_collector: i
     }
 }
 
+/// How `drain_loop` keeps a slowly built value fresh.
+pub(crate) struct Refresh<V> {
+    pub build: Arc<dyn Fn() -> V + Send + Sync>,
+    pub every_ms: u64,
+    /// A value that is still being built; it is applied when it arrives.
+    pub pending: Option<Receiver<V>>,
+}
+
 /// Drain `rx` until `stop` is set or nothing can arrive any more. The volume refresh (blocking syscalls, no timeout) runs on
 /// its own detached thread that is only polled here, so a hung refresh never stalls the drain
 /// or the shutdown; a stuck refresh thread is leaked on purpose, never joined.
 pub(crate) fn drain_loop<E, V: Send + 'static>(
     rx: &Receiver<E>,
     stop: &AtomicBool,
-    refresh: &Arc<dyn Fn() -> V + Send + Sync>,
-    interval_ms: u64,
+    refresh: Refresh<V>,
     clock: impl Fn() -> u64,
     mut apply: impl FnMut(V),
     mut record: impl FnMut(E),
 ) {
+    let Refresh {
+        build,
+        every_ms,
+        mut pending,
+    } = refresh;
     let mut last_refresh = clock();
-    let mut pending: Option<Receiver<V>> = None;
     while !stop.load(Ordering::Relaxed) {
         if let Some(r) = &pending {
             match r.try_recv() {
@@ -426,10 +454,10 @@ pub(crate) fn drain_loop<E, V: Send + 'static>(
             }
         }
         let t = clock();
-        if pending.is_none() && refresh_due(last_refresh, t, interval_ms) {
+        if pending.is_none() && refresh_due(last_refresh, t, every_ms) {
             last_refresh = t;
             let (tx, r) = sync_channel(1);
-            let f = Arc::clone(refresh);
+            let f = Arc::clone(&build);
             std::thread::spawn(move || {
                 let _ = tx.send(f());
             });
@@ -491,6 +519,77 @@ mod tests {
     }
 
     #[test]
+    fn rows_older_than_the_settling_time_are_counted_as_late() {
+        let agg = Mutex::new(Aggregator::new(Config::default()));
+        let shared = Mutex::new(HelperShared {
+            state: HelperState {
+                link: Link::Connected,
+                folded: 0,
+                dropped: 0,
+                skipped: 0,
+                late: 0,
+            },
+            stats: None,
+            notes: VolumeNotes::new(),
+        });
+        let row = |sec: u64, ops: u64| DeltaRow {
+            sec,
+            disk: 0,
+            volume: None,
+            pid: 1,
+            process: Arc::from("a.exe"),
+            file: None,
+            counters: diskwatch_core::Counters {
+                read_ops: ops,
+                ..Default::default()
+            },
+        };
+        let mut observer: RowObserver = Box::new(|_| {});
+        let mut poll = |rows| {
+            let data = PollData {
+                rows,
+                ..PollData::default()
+            };
+            apply_poll(&agg, &shared, data, || 1_000_999, &mut observer);
+            shared.lock().unwrap().state.late
+        };
+        // second 1000 is running; 998 is within the settling time, 997 is not; a row of a
+        // clock slightly ahead is never late
+        assert_eq!(poll(vec![row(1000, 1), row(998, 2), row(1001, 4)]), 0);
+        assert_eq!(poll(vec![row(997, 8), row(900, 16)]), 24);
+        assert_eq!(poll(vec![row(997, 1)]), 25, "it adds up");
+    }
+
+    #[test]
+    fn a_value_still_being_built_is_applied_when_it_arrives() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ev_tx, ev_rx) = channel::<u32>();
+        let (late_tx, late_rx) = sync_channel(1);
+        let (applied_tx, applied) = channel();
+        let s = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            let refresh: Arc<dyn Fn() -> u32 + Send + Sync> = Arc::new(|| 0);
+            drain_loop(
+                &ev_rx,
+                &s,
+                Refresh {
+                    build: refresh,
+                    every_ms: u64::MAX,
+                    pending: Some(late_rx),
+                },
+                || 0,
+                |v| applied_tx.send(v).unwrap(),
+                |_| {},
+            );
+        });
+        late_tx.send(7u32).unwrap();
+        assert_eq!(applied.recv_timeout(Duration::from_secs(10)), Ok(7));
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        drop(ev_tx);
+    }
+
+    #[test]
     fn shutdown_stops_collector_before_joining_worker() {
         let stop = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -535,8 +634,11 @@ mod tests {
             drain_loop(
                 &ev_rx,
                 &s,
-                &refresh,
-                0,
+                Refresh {
+                    build: refresh,
+                    every_ms: 0,
+                    pending: None,
+                },
                 || 1_000,
                 |_v: u32| {},
                 |e| rec_tx.send(e).unwrap(),

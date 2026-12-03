@@ -159,13 +159,18 @@ impl Link<'_> {
 
 /// The helper's exit code explains a lost connection better than the broken pipe does. It is
 /// waited for briefly: the pipe closes a moment before the process ends.
-fn explain(fault: Fault, helper: &dyn Helper, stop: &StopSignal) -> Fault {
+fn explain(fault: Fault, answered: bool, helper: &dyn Helper, stop: &StopSignal) -> Fault {
     if !matches!(fault, Fault::Gone | Fault::TimedOut | Fault::Refused) {
         return fault;
     }
     for _ in 0..20 {
         if let Some(code) = helper.exit_code() {
-            return Fault::from_exit_code(code).unwrap_or(fault);
+            let told = if answered {
+                Fault::from_exit_code(code)
+            } else {
+                Fault::from_early_exit(code)
+            };
+            return told.unwrap_or(fault);
         }
         if stop.wait(Duration::from_millis(50)) {
             break;
@@ -190,7 +195,7 @@ fn open_when_ready(
             return Ok(pipe);
         }
         if let Some(code) = helper.exit_code() {
-            return Err(Fault::from_exit_code(code).unwrap_or(Fault::Gone).into());
+            return Err(Fault::from_early_exit(code).unwrap_or(Fault::Gone).into());
         }
         if start.elapsed() >= timing.connect {
             return Err(Fault::TimedOut.into());
@@ -214,6 +219,7 @@ pub fn run_client(
         Ok(h) => h,
         Err(f) => return Some(f),
     };
+    let mut answered = false;
     let result = open_when_ready(args, helper.as_ref(), timing, stop).and_then(|pipe| {
         // Nothing is sent before the pipe and its server are verified.
         if !verify(&pipe, policy, helper.pid()) {
@@ -225,10 +231,13 @@ pub fn run_client(
             timing,
             stop,
         }
-        .converse(history_secs, on)
+        .converse(history_secs, &mut |event| {
+            answered |= matches!(event, ClientEvent::Connected);
+            on(event);
+        })
     });
     match result {
         Ok(()) | Err(Stop::Asked) => None,
-        Err(Stop::Failed(f)) => Some(explain(f, helper.as_ref(), stop)),
+        Err(Stop::Failed(f)) => Some(explain(f, answered, helper.as_ref(), stop)),
     }
 }

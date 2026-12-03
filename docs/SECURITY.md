@@ -70,7 +70,9 @@ button.
   replace `diskwatch.exe` gets code run at the next UAC approval (as with "Restart as
   Administrator"). Put the program in a folder only administrators can write.
 - **The helper writes nothing** (no error log, alert log or settings), prints only fixed state
-  lines, and ends on: goodbye, client closed or exited, no `hello` within 5 s, no request for 30 s,
+  lines, and ends on: goodbye, client closed or exited, no `hello` within 5 s, no request for 30 s
+  (a pause of more than 5 s between two passes of its own loop, as after sleep or hibernation,
+  starts these two waits again; D76),
   a reply not read within 10 s, no client within 60 s, any protocol or rate violation, ETW or its
   reader thread stopping, Ctrl+C, window close. Closing the window waits for the trace to be
   stopped (and stops it from outside after 4 s). If the process is killed or crashes without

@@ -434,12 +434,13 @@ pub enum Text {
     HelperGone,
     HelperRowsConnecting,
     HelperRowsLost,
+    HelperLate,
     BridgeBlockedByHelper,
 }
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 385] = [
+    pub const ALL: [Text; 386] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -824,6 +825,7 @@ impl Text {
         Text::HelperGone,
         Text::HelperRowsConnecting,
         Text::HelperRowsLost,
+        Text::HelperLate,
         Text::BridgeBlockedByHelper,
     ];
 }
@@ -1285,7 +1287,8 @@ fn en(k: Text) -> &'static str {
         HelperRefused => "Refused: the helper and this window could not verify each other, so no data was accepted.",
         HelperVersion => "Version mismatch: this window and diskwatch.exe are from different versions.",
         HelperEtw => "The helper could not start ETW tracing.",
-        HelperGone => "The helper is gone. What was collected so far stays; no new data arrives.",
+        HelperGone => "The helper is gone and no new data arrives. The process and file tables empty as the averaging window passes.",
+        HelperLate => "{} operations from the helper arrived late: the watchdog and the totals may have missed them.",
         HelperRowsConnecting => "Waiting for the administrator helper",
         HelperRowsLost => "No new data from the helper",
         BridgeBlockedByHelper => "Off while the data comes from the administrator helper: it is not passed on to AI agents.",
@@ -1676,7 +1679,8 @@ fn vi(k: Text) -> &'static str {
         HelperRefused => "Bị từ chối: trình trợ giúp và cửa sổ này không xác minh được nhau nên không nhận dữ liệu nào.",
         HelperVersion => "Lệch phiên bản: cửa sổ này và diskwatch.exe thuộc hai phiên bản khác nhau.",
         HelperEtw => "Trình trợ giúp không khởi động được ETW.",
-        HelperGone => "Trình trợ giúp đã dừng. Dữ liệu đã thu thập vẫn còn; không có dữ liệu mới.",
+        HelperGone => "Trình trợ giúp đã dừng và không có dữ liệu mới. Bảng tiến trình và tệp sẽ trống dần khi cửa sổ lấy trung bình trôi qua.",
+        HelperLate => "{} thao tác từ trình trợ giúp đến muộn: bộ giám sát và số cộng dồn có thể đã bỏ sót.",
         HelperRowsConnecting => "Đang chờ trình trợ giúp quản trị",
         HelperRowsLost => "Không có dữ liệu mới từ trình trợ giúp",
         BridgeBlockedByHelper => "Tắt khi dữ liệu đến từ trình trợ giúp quản trị: dữ liệu này không được chuyển cho tác tử AI.",
@@ -2067,7 +2071,8 @@ fn zh(k: Text) -> &'static str {
         HelperRefused => "已拒绝：辅助程序与本窗口无法互相验证，因此未接受任何数据。",
         HelperVersion => "版本不匹配：本窗口与 diskwatch.exe 来自不同版本。",
         HelperEtw => "辅助程序无法启动 ETW 跟踪。",
-        HelperGone => "辅助程序已退出。已收集的数据会保留；不会有新数据。",
+        HelperGone => "辅助程序已退出，不会再有新数据。随着平均窗口过去，进程和文件表格会清空。",
+        HelperLate => "辅助程序有 {} 次操作到达过晚：监视器和累计值可能未计入。",
         HelperRowsConnecting => "正在等待管理员辅助程序",
         HelperRowsLost => "辅助程序没有新数据",
         BridgeBlockedByHelper => "当数据来自管理员辅助程序时关闭：这些数据不会传给 AI 代理。",
@@ -2460,7 +2465,8 @@ fn ja(k: Text) -> &'static str {
         HelperRefused => "拒否: ヘルパーとこのウィンドウが互いを確認できないため、データは受け付けていません。",
         HelperVersion => "バージョン不一致: このウィンドウと diskwatch.exe のバージョンが異なります。",
         HelperEtw => "ヘルパーは ETW トレースを開始できませんでした。",
-        HelperGone => "ヘルパーは終了しました。収集済みのデータは残りますが、新しいデータは届きません。",
+        HelperGone => "ヘルパーが終了し、新しいデータは届きません。平均の期間が過ぎるとプロセスとファイルの表は空になります。",
+        HelperLate => "ヘルパーからの {} 件の操作が遅れて届きました：監視と累計に含まれていない可能性があります。",
         HelperRowsConnecting => "管理者ヘルパーを待っています",
         HelperRowsLost => "ヘルパーから新しいデータはありません",
         BridgeBlockedByHelper => "データが管理者ヘルパーから来る間はオフ: AI エージェントには渡しません。",

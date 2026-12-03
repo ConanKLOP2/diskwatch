@@ -312,7 +312,15 @@ fn converse<F: Feed>(
         // A partial line stays in the reader between the slices.
         let step: Step = match reader.read_line(pipe, MAX_REQUEST_BYTES, SLICE, Some(stop.handle()))
         {
-            Ok(line) => machine.on_line(&line, now(), diskwatch_core::clock::now_ms()),
+            Ok(line) => {
+                machine.on_line_unless(&line, now(), diskwatch_core::clock::now_ms(), &|| {
+                    if stop.is_set() {
+                        Some(ExitReason::Stopped)
+                    } else {
+                        client.exited().then_some(ExitReason::ClientGone)
+                    }
+                })
+            }
             Err(ReadErr::Timeout) => continue,
             Err(ReadErr::TooLong) => machine.violation(),
             Err(ReadErr::Stopped) => return machine.end(ExitReason::Stopped),

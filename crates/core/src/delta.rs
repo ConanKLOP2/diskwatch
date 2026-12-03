@@ -15,6 +15,10 @@ use crate::model::{Counters, DeltaRow, IoEvent};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+/// How late a row may reach the views: the ETW flush, one poll of the helper and some slack.
+/// Whoever reads a second only once (the watchdog behind a helper, the cumulative totals) waits
+/// this long; a row that is older when it arrives counts as late.
+pub const SETTLE_SECS: u64 = 3;
 /// Longest volume name, in bytes.
 pub const MAX_VOLUME_BYTES: usize = 260;
 /// Longest process image name, in bytes.

@@ -5,8 +5,8 @@
 //! BEFORE the caller sees the decision.
 
 use super::proto::{
-    parse_request, BadRequest, Bucket, ExitReason, Request, HEALTH_EVERY, HELLO_DEADLINE,
-    IDLE_DEADLINE, MAX_ROWS_PER_POLL, SERVER_BURST, SERVER_PER_SEC,
+    parse_request, BadRequest, Bucket, ExitReason, Request, FROZEN_GAP, HEALTH_EVERY,
+    HELLO_DEADLINE, IDLE_DEADLINE, MAX_ROWS_PER_POLL, SERVER_BURST, SERVER_PER_SEC,
 };
 use super::wire::{self, Budget, WireStats};
 use diskwatch_core::DeltaRow;
@@ -22,6 +22,9 @@ pub struct Batch {
 
 /// The data source of the collector. Dropping it must stop whatever it started.
 pub trait Feed {
+    /// Slow, bounded preparation that starts nothing. Called once, right before `start`; the
+    /// caller looks again whether the client is still wanted in between.
+    fn prepare(&mut self) {}
     /// Start collecting. Called once, only after the client passed every check and said hello.
     /// False when tracing cannot start.
     fn start(&mut self) -> bool;
@@ -55,6 +58,8 @@ enum State {
 pub struct Machine<F: Feed> {
     feed: Option<F>,
     state: State,
+    /// When the deadlines were last looked at.
+    seen: u64,
     bucket: Bucket,
     session: u64,
     build: String,
@@ -70,6 +75,7 @@ impl<F: Feed> Machine<F> {
         Self {
             feed: Some(feed),
             state: State::AwaitHello { since: now },
+            seen: now,
             bucket: Bucket::new(SERVER_BURST, SERVER_PER_SEC, now),
             session,
             build,
@@ -93,8 +99,25 @@ impl<F: Feed> Machine<F> {
         }
     }
 
-    /// Check the deadlines and the health of the feed.
+    /// The server passes here every few hundred milliseconds. A much longer pause means this
+    /// process was frozen (sleep, hibernation; the monotonic clock of Windows runs on): the
+    /// client could not be heard, so its deadline starts again.
+    fn excuse_pause(&mut self, now: u64) {
+        let pause = now.saturating_sub(self.seen);
+        self.seen = now;
+        if pause <= ms(FROZEN_GAP) {
+            return;
+        }
+        match &mut self.state {
+            State::AwaitHello { since } => *since = now,
+            State::Serving { last_request, .. } => *last_request = now,
+            State::Done(_) => {}
+        }
+    }
+
+    /// Check the deadlines and the health of the feed. Call it often: see `excuse_pause`.
     pub fn tick(&mut self, now: u64) -> Option<ExitReason> {
+        self.excuse_pause(now);
         let due = |since: u64, d: Duration| now.saturating_sub(since) >= ms(d);
         let reason = match &mut self.state {
             State::Done(r) => return Some(*r),
@@ -122,6 +145,18 @@ impl<F: Feed> Machine<F> {
 
     /// A complete request line arrived. `wall_ms` is the Unix time sent along with the rows.
     pub fn on_line(&mut self, line: &[u8], now: u64, wall_ms: u64) -> Step {
+        self.on_line_unless(line, now, wall_ms, &|| None)
+    }
+
+    /// `on_line` for a server that can lose its client while the feed prepares: `gone` is asked
+    /// right before tracing would start, and its reason ends the collector instead.
+    pub fn on_line_unless(
+        &mut self,
+        line: &[u8],
+        now: u64,
+        wall_ms: u64,
+        gone: &dyn Fn() -> Option<ExitReason>,
+    ) -> Step {
         if let State::Done(r) = self.state {
             return Step {
                 reply: None,
@@ -148,6 +183,12 @@ impl<F: Feed> Machine<F> {
         let (session, wanted) = (self.session, request);
         match (&mut self.state, wanted) {
             (State::AwaitHello { .. }, Request::Hello) => {
+                if let Some(f) = self.feed.as_mut() {
+                    f.prepare();
+                }
+                if let Some(reason) = gone() {
+                    return self.finish(reason, None);
+                }
                 let ok = self.feed.as_mut().is_some_and(|f| f.start() && f.healthy());
                 if !ok {
                     return self.finish(ExitReason::EtwFailed, Some(wire::refusal("etw")));
