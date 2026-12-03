@@ -576,6 +576,20 @@ mod tests {
     }
 
     #[test]
+    fn stats_carry_the_volume_notes_of_the_current_map() {
+        // A fake collector: no trace is started; the loss query of an unknown name finds nothing.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let c = fake_collector("diskwatch-test-no-such-session", log);
+        assert!(c.stats().volume_notes.is_empty());
+        let mut map = VolumeMap::new();
+        map.insert("C:", vec![0, 1]);
+        assert!(c.volume_handle().set_volumes(map));
+        let s = c.stats();
+        assert_eq!(s.volume_notes["C:"].spans, 2);
+        assert_eq!(s.decode, DecodeStats::default());
+    }
+
+    #[test]
     fn proc_cache_re_resolves_reused_pid_after_ttl() {
         let mut c = ProcCache::new(8);
         c.insert(7, 1_000, resolve_name(7, |_| Some("old.exe".into())));

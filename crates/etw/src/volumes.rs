@@ -35,7 +35,7 @@ pub fn build_volume_map() -> VolumeMap {
     unsafe {
         let _ = FindVolumeClose(find);
     }
-    mark_letters_without_a_disk(&mut map);
+    mark_letters_without_a_disk(&mut map, drive_kind);
     map
 }
 
@@ -49,8 +49,9 @@ fn drive_kind(root: &[u16]) -> VolumeKind {
 
 /// Drive letters that no local volume owns but that exist: a mapped network drive, a RAM disk
 /// or an optical drive. Their I/O has no physical disk, so the decoder counts it as not
-/// attributable (D70) instead of calling it just "unmapped".
-fn mark_letters_without_a_disk(map: &mut VolumeMap) {
+/// attributable (D70) instead of calling it just "unmapped". `kind_of` is asked with the
+/// NUL-terminated root of each letter the map has no disk for (`drive_kind`; a fake in tests).
+fn mark_letters_without_a_disk(map: &mut VolumeMap, kind_of: impl Fn(&[u16]) -> VolumeKind) {
     for letter in b'A'..=b'Z' {
         let name = format!("{}:", char::from(letter));
         if map.disk_for_path(&format!("{name}\\")).is_some() {
@@ -60,7 +61,7 @@ fn mark_letters_without_a_disk(map: &mut VolumeMap) {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let kind = drive_kind(&root);
+        let kind = kind_of(&root);
         if kind.is_off_disk() {
             map.mark_unattributed(&name, kind);
         }
@@ -116,7 +117,7 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
         for part in names.split(|&c| c == 0).filter(|p| !p.is_empty()) {
             let s = String::from_utf16_lossy(part);
             // Only plain drive roots (`C:\`) are useful as path prefixes.
-            if s.len() == 3 && s.ends_with(":\\") {
+            if is_drive_root(&s) {
                 map.insert_with_kind(&s[..2], disks.clone(), kind);
                 if let Some(dev) = &device_name {
                     map.insert_letter(dev, &s[..2]);
@@ -124,6 +125,11 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
             }
         }
     }
+}
+
+/// True for a plain drive root (`C:\`), not a folder mount point.
+fn is_drive_root(path: &str) -> bool {
+    path.len() == 3 && path.ends_with(":\\")
 }
 
 fn disk_extents(guid_path: &[u16]) -> Option<Vec<u32>> {
@@ -208,6 +214,46 @@ mod tests {
             map.disk_for_path(&format!("{drive}\\Windows")).is_some(),
             "system drive {drive} not mapped"
         );
+    }
+
+    #[test]
+    fn only_letters_without_a_disk_and_of_an_off_disk_kind_are_marked() {
+        let mut map = VolumeMap::new();
+        map.insert("C:", vec![0]);
+        let asked = std::cell::RefCell::new(Vec::new());
+        mark_letters_without_a_disk(&mut map, |root| {
+            assert_eq!(root.last(), Some(&0), "the root must be NUL-terminated");
+            let name = String::from_utf16_lossy(&root[..root.len() - 1]);
+            asked.borrow_mut().push(name.clone());
+            match name.as_str() {
+                r"C:\" | r"Z:\" => VolumeKind::Network,
+                r"R:\" => VolumeKind::Virtual,
+                r"D:\" => VolumeKind::Removable,
+                r"E:\" => VolumeKind::Local,
+                _ => VolumeKind::Unknown,
+            }
+        });
+        let asked = asked.into_inner();
+        // every letter but the mapped one, once
+        assert_eq!(asked.len(), 25, "{asked:?}");
+        assert!(!asked.iter().any(|a| a.starts_with('C')));
+        assert!(asked.contains(&r"A:\".to_string()) && asked.contains(&r"Z:\".to_string()));
+        let notes = map.notes();
+        assert_eq!(notes["Z:"].kind, VolumeKind::Network);
+        assert_eq!(notes["R:"].kind, VolumeKind::Virtual);
+        assert_eq!(notes["D:"].kind, VolumeKind::Removable);
+        assert_eq!(notes["C:"].kind, VolumeKind::Local);
+        // local and unknown letters are not marked
+        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert!(!map.target(r"Z:\f").attributed);
+    }
+
+    #[test]
+    fn only_a_plain_drive_root_counts_as_a_drive_letter() {
+        assert!(is_drive_root(r"C:\"));
+        for no in ["", "C:", r"C:\mnt\", r"\\x", "abc", r"C:\x"] {
+            assert!(!is_drive_root(no), "{no}");
+        }
     }
 
     /// The system drive is a local volume with at least one disk behind it, never a network one.
