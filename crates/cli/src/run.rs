@@ -6,7 +6,7 @@
 use crate::cumulative::{Cumulative, Scope, FOLDED_NOTE};
 use crate::proctree::{Change, ProcessTree, LATE_MS};
 use crate::render::{file_totals_table, human_bytes, process_totals_table};
-use diskwatch_core::{Counters, Filter, IoEvent, SortBy};
+use diskwatch_core::{Config, Counters, Filter, IoEvent, SortBy};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 
@@ -27,6 +27,15 @@ pub fn reject_batch_file(program: &OsStr) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// The aggregator of `run` only has to exist: the summary counts through `Session`, so it
+/// keeps the shortest history.
+pub fn collector_config() -> Config {
+    Config {
+        history_secs: 1,
+        ..Config::default()
+    }
 }
 
 /// What is collected for one command.
@@ -359,5 +368,10 @@ mod tests {
         s.change(Change::Started(max + 10), 0);
         let over = summary(&s, Outcome::Exited(0), 1_000, 0, &HashMap::new());
         assert!(over.contains("1 more processes were not tracked"), "{over}");
+    }
+
+    #[test]
+    fn run_keeps_almost_no_history_of_its_own() {
+        assert_eq!(collector_config().history_secs, 1);
     }
 }

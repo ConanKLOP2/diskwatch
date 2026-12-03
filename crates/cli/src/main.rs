@@ -796,10 +796,7 @@ fn run_command(count: usize, command: &[std::ffi::OsString]) -> i32 {
     let (s, j) = (Arc::clone(&session), Arc::clone(&job));
     // Tracing starts first: without administrator rights the command is never started.
     let live = match Live::start_observed(
-        Config {
-            history_secs: 1,
-            ..Config::default()
-        },
+        diskwatch::run::collector_config(),
         LiveOptions::default(),
         Box::new(move |ev| {
             if let Ok(mut s) = s.lock() {

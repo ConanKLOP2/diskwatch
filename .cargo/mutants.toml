@@ -85,10 +85,9 @@ exclude_re = [
   'bridge_panel\.rs:36:9',
 
   # --- D72 live glue (cli/src/main.rs, cli/src/job.rs) ---
-  # run_command(): the wait loop, the late-event grace and the one-second history of `run` need
+  # run_command(): the wait loop and the late-event grace of `run` need
   # a real ETW session; what it decides is unit tested (`run`, `proctree`) and the refusal
   # without rights is tested end to end.
-  'main\.rs:\d+:\d+: delete field history_secs from struct Config expression in run_command',
   'main\.rs:\d+:\d+: replace (>=|\+|&&|<) with .* in run_command',
   # watch --preset: PresetSampler reads the live PDH counters (the rules are tested in
   # `core::watch_presets`, the conversion in `presets`); the duration check of the watch loop
