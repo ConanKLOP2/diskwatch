@@ -55,11 +55,10 @@ Off by default, nothing written. When the user turns on "Remember settings", `%L
 - File paths of other users need admin; data stays in memory except the opt-in files above.
 
 ## Honest limits and status against docs/BRIEF.md
-Done: per-disk totals, process and file tables with a history ring, CSV/JSON export (also of the running GUI buffer, D68), filter, TUI and GUI, MCP, packaging. Still open:
+Done: per-disk totals, process and file tables with a history ring, CSV/JSON export (also of the running GUI buffer, D68), filter (one syntax for CLI, TUI, GUI and MCP, D69), TUI and GUI, MCP, packaging. Still open:
 - Per-volume statistics (drive letter within a disk): in progress in a parallel branch.
 - Reconciliation of physical I/O (PDH/DiskIo) with file I/O: only the cache flag exists; no per-file physical attribution.
 - Elevated collector split: only the GUI bridge (D33) exists; a separate elevated collector with an unprivileged UI is not built.
-- A unified filter syntax across CLI, TUI and GUI (each has its own simple text filter today).
 
 ## Milestones
 M0 this doc + skeleton + CI. M1 core aggregation. M2 PDH. M3 ETW + mapping. M4 CLI. M5 TUI. M6 packaging.
