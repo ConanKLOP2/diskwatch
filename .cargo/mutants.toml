@@ -9,6 +9,9 @@ exclude_re = [
   # insert_missing, and an event the disk kept is always inside the history (the disk prunes
   # buckets with sec + history <= latest), so the boundary second never gets here.
   'aggregate\.rs:\d+:\d+: replace > with >= in put',
+  # record_counters(): `latest_sec > pruned_sec` -> `>=` prunes again within a second that was
+  # already pruned, which removes nothing: no ring can have gained an older bucket since.
+  'aggregate\.rs:\d+:\d+: replace > with >= in Aggregator::record_counters',
   # Dropping the PDH query handle closes it; nothing observable is left behind to assert on.
   'logical\.rs:\d+:\d+: replace <impl Drop for VolumeSampler>::drop with \(\)',
   # sample_volumes(): thread glue around the live LogicalDisk counters; the decision it takes
