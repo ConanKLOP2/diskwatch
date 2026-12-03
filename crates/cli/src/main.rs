@@ -859,6 +859,32 @@ mod tests {
     use super::*;
     use diskwatch_core::profile::Profile;
 
+    // ---- stats line (D70): what could not be put on a disk is said under it ----
+
+    #[cfg(windows)]
+    #[test]
+    fn the_stats_line_adds_the_not_attributable_note_only_when_something_was_counted() {
+        use diskwatch_etw::session::CollectorStats;
+        assert_eq!(stats_line(None), "");
+        let mut s = CollectorStats {
+            etw_lost: Some(4),
+            backpressure_drops: 3,
+            ..CollectorStats::default()
+        };
+        s.decode.unnamed = 2;
+        let plain = "[lost by ETW: 4  dropped (slow consumer): 3  unnamed: 2  unmapped: 0]\n";
+        assert_eq!(stats_line(Some(&s)), plain);
+        s.decode.unmapped = 1;
+        s.decode
+            .not_attributable
+            .add(diskwatch_core::VolumeKind::Network, 2048);
+        assert_eq!(
+            stats_line(Some(&s)),
+            "[lost by ETW: 4  dropped (slow consumer): 3  unnamed: 2  unmapped: 1]\n\
+             [not attributable: network 1 event (2.0 KB)]\n"
+        );
+    }
+
     // ---- export flags (D68): paths and history are chosen, never implied ----
 
     fn export_of(args: &[&str]) -> Result<(bool, bool), clap::Error> {
