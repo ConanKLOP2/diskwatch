@@ -12,10 +12,12 @@ mod app;
 mod bridge_panel;
 mod buildline;
 mod clock;
+mod cumulative;
 mod elevate;
 mod export_ui;
 mod finding_text;
 mod findings;
+mod graph_zoom;
 mod i18n;
 mod layout;
 mod model;
@@ -29,6 +31,7 @@ mod settings_ui;
 mod source;
 mod states;
 mod theme;
+mod view_opts;
 mod volumes;
 
 const USAGE: &str = "usage: diskwatch-gui [--demo] [--tabs|--monitor] [--open-window N] \

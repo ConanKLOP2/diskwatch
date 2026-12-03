@@ -16,14 +16,15 @@ use crate::buildline::build_line;
 use crate::clock::now_ms;
 use crate::elevate::{feedback_text, relaunch_as_admin, Relaunch};
 use crate::findings::{basis_for, findings_ui, Basis};
+use crate::graph_zoom::{graph, visible_peak};
 use crate::i18n::{disk_title, etw_stats, t, Lang, Text};
 use crate::layout::{
-    findings_tab_title, fit_middle, graph_scale, grid_columns, needs_short_label, table_layout,
-    toolbar_rows, Density, TableLayout, FILE_FIXED, PROC_FIXED, RESP_W,
+    findings_tab_title, fit_middle, grid_columns, needs_short_label, table_layout, toolbar_rows,
+    Density, TableLayout, FILE_FIXED, PROC_FIXED, RESP_W,
 };
 use crate::model::{
-    file_row_tsv, file_table_tsv, filter_files, filter_processes, graph_points, next_snapshot,
-    process_row_tsv, process_table_tsv, sort_files, sort_processes, FileCol, ProcCol, Sort,
+    file_row_tsv, file_table_tsv, filter_files, filter_processes, next_snapshot, process_row_tsv,
+    process_table_tsv, sort_files, sort_processes, FileCol, ProcCol, Sort,
 };
 use crate::profile_ui::{self, ProfileState};
 use crate::report_build::build_report;
@@ -34,17 +35,18 @@ use crate::row_ui::{self, RowEnv};
 use crate::section_resize::{self as resize, Section, SectionHeights};
 use crate::settings::{Appearance, Remember, Saved, Store};
 use crate::settings_ui::{self, SheetModel};
-use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source, HISTORY_SECS};
+use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source};
 use crate::states::{self, table_empty_text, DataState};
 use crate::theme::{pal, secondary};
+use crate::view_opts::{
+    compact_count, empty_message, switches, totals_note, view_tables, ViewChoice,
+};
 use diskwatch::render::human_bytes;
 use diskwatch_core::alert_log::{self, AlertLog};
 use diskwatch_core::profile::ProfileChoice;
 use diskwatch_core::report::{analyze_redacted_with, analyze_with, Finding, Redaction, Thresholds};
 use diskwatch_core::watch::Alert;
-use eframe::egui::{
-    self, Color32, RichText, Sense, Shape, Stroke, Ui, ViewportBuilder, ViewportId,
-};
+use eframe::egui::{self, Color32, RichText, Ui, ViewportBuilder, ViewportId};
 use egui_dock::{DockArea, DockState, Node, NodeIndex, Style, SurfaceIndex, TabViewer};
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashMap;
@@ -294,12 +296,17 @@ pub(crate) struct PanelState {
     shown: [f32; 3],
     /// Selected row, hidden processes, notices and the row menu (D60; memory only).
     pub(crate) rows: RowState,
+    /// Graph time range, "Active only" and "Cumulative since start" (D73).
+    pub(crate) view: ViewChoice,
+    /// "Reset totals" was pressed.
+    reset_totals: bool,
 }
 
 impl PanelState {
-    fn with_sizes(sizes: SectionHeights) -> Self {
+    fn with_prefs(sizes: SectionHeights, view: ViewChoice) -> Self {
         Self {
             sizes,
+            view,
             ..Self::default()
         }
     }
@@ -326,6 +333,8 @@ impl Default for PanelState {
                 resize::FILE_DEFAULT_MIN,
             ],
             rows: RowState::default(),
+            view: ViewChoice::default(),
+            reset_totals: false,
         }
     }
 }
@@ -399,6 +408,9 @@ pub struct App {
     /// start with), and what each panel had when it was last compared.
     size_pref: SectionHeights,
     sizes_seen: HashMap<u32, SectionHeights>,
+    /// The same for the view choices of the panels (D73).
+    view_pref: ViewChoice,
+    views_seen: HashMap<u32, ViewChoice>,
     /// Values a command-line flag set for this run, with what the settings file held: the file
     /// keeps its own value until the user changes that choice (a flag is for one run).
     pins: Pins,
@@ -576,6 +588,8 @@ impl App {
             remember: Remember::new(None),
             size_pref: SectionHeights::default(),
             sizes_seen: HashMap::new(),
+            view_pref: ViewChoice::default(),
+            views_seen: HashMap::new(),
             pins: Pins::default(),
             about_copied_until: None,
             export: crate::export_ui::ExportState::default(),
@@ -647,6 +661,39 @@ impl App {
             self.hint_dismissed = !b;
         }
         self.size_pref = s.sizes;
+        if let Some(span) = s.graph_span {
+            self.view_pref.span = span;
+        }
+        if let Some(b) = s.active_only {
+            self.view_pref.active_only = b;
+        }
+        if let Some(b) = s.cumulative {
+            self.view_pref.cumulative = b;
+        }
+    }
+
+    /// Remember what the user changed about a panel's view, hand the totals switches and resets
+    /// to the source and forget totals the shown snapshot must not keep.
+    fn sync_views(&mut self, ctx: &egui::Context) {
+        for (d, p) in &mut self.panels {
+            let seen = self.views_seen.entry(*d).or_insert(self.view_pref);
+            if p.view != *seen {
+                *seen = p.view;
+                self.view_pref = p.view;
+                ctx.request_repaint();
+            }
+            let reset = std::mem::take(&mut p.reset_totals);
+            self.source.set_cumulative(*d, p.view.cumulative);
+            if reset {
+                self.source.reset_cumulative(*d);
+                ctx.request_repaint();
+            }
+            if reset || !p.view.cumulative {
+                if let Some(tb) = self.snap.tables.get_mut(d) {
+                    tb.totals = None;
+                }
+            }
+        }
     }
 
     /// The user pressed "Export history..." and the gate approved `path` (D68): render the
@@ -673,6 +720,9 @@ impl App {
             show_tips: Some(!self.hint_dismissed),
             sizes: self.size_pref,
             preset: Some(self.current_preset),
+            graph_span: Some(self.view_pref.span),
+            active_only: Some(self.view_pref.active_only),
+            cumulative: Some(self.view_pref.cumulative),
         };
         // a flag fixed this choice for the run: the file keeps its value until it is changed
         if let Some(p) = &self.pins.lang {
@@ -1066,6 +1116,7 @@ impl TabViewer for Viewer<'_> {
             self.age_ms,
         );
         let tables = self.snap.tables.get(&d);
+        let peers = peer_peak(&self.snap.disks, self.panels, d, self.same_scale);
         let st = self.panels.entry(d).or_default();
         let mut env = RowEnv {
             alert_actions: &mut *self.alert_actions,
@@ -1084,7 +1135,7 @@ impl TabViewer for Viewer<'_> {
                     &state,
                     true,
                     self.restart,
-                    scale_for(&self.snap.disks, &disk, self.same_scale),
+                    peers,
                     self.same_scale,
                     &mut env,
                 ) {
@@ -1104,18 +1155,25 @@ impl TabViewer for Viewer<'_> {
                     );
                 });
                 let h = (ui.available_height() - 6.0).clamp(60.0, 600.0);
-                let max = scale_for(&self.snap.disks, &disk, self.same_scale);
-                graph(ui, lang, &disk, h, max, self.same_scale);
+                graph(
+                    ui,
+                    lang,
+                    &disk,
+                    h,
+                    peers,
+                    self.same_scale,
+                    &mut st.view.span,
+                );
             }
             Pane::Processes(_) => {
-                filter_row(ui, lang, st, egui::Id::new(("filter", d, "procs")));
+                filter_row(ui, lang, st, egui::Id::new(("filter", d, "procs")), tables);
                 row_ui::chips(ui, lang, st);
                 row_ui::applied_filter(ui, lang, st);
                 row_ui::notice(ui, lang, st);
                 row_ui::hint(ui, lang);
                 state_notice(ui, lang, &state, self.restart);
-                let empty = table_empty_text(lang, &state, &st.filter, window);
-                let Some(tb) = tables else {
+                let empty = panel_empty(lang, &state, st, window, tables);
+                let Some(tb) = tables.map(|t| view_tables(t, st.view)) else {
                     ui.label(secondary(ui, empty));
                     return;
                 };
@@ -1127,22 +1185,22 @@ impl TabViewer for Viewer<'_> {
                     &rows,
                     &empty,
                     &mut st.proc_sort,
-                    w,
+                    measure(st.view, w),
                     h,
                     false,
                     &mut st.rows,
                 );
-                row_ui::menu(ui, lang, st, tables, &mut env);
+                row_ui::menu(ui, lang, st, Some(&tb), &mut env);
             }
             Pane::Files(_) => {
-                filter_row(ui, lang, st, egui::Id::new(("filter", d, "files")));
+                filter_row(ui, lang, st, egui::Id::new(("filter", d, "files")), tables);
                 row_ui::chips(ui, lang, st);
                 row_ui::applied_filter(ui, lang, st);
                 row_ui::notice(ui, lang, st);
                 row_ui::hint(ui, lang);
                 state_notice(ui, lang, &state, self.restart);
-                let empty = table_empty_text(lang, &state, &st.filter, window);
-                let Some(tb) = tables else {
+                let empty = panel_empty(lang, &state, st, window, tables);
+                let Some(tb) = tables.map(|t| view_tables(t, st.view)) else {
                     ui.label(secondary(ui, empty));
                     return;
                 };
@@ -1154,12 +1212,12 @@ impl TabViewer for Viewer<'_> {
                     &rows,
                     &empty,
                     &mut st.file_sort,
-                    w,
+                    measure(st.view, w),
                     h,
                     false,
                     &mut st.rows,
                 );
-                row_ui::menu(ui, lang, st, tables, &mut env);
+                row_ui::menu(ui, lang, st, Some(&tb), &mut env);
             }
         }
     }
@@ -1209,7 +1267,15 @@ impl eframe::App for App {
         if let Some(f) = &mut self.freeze {
             f.note_new(new_alerts.len());
         }
-        let shown = std::mem::replace(&mut self.snap, placeholder_snapshot());
+        let mut shown = std::mem::replace(&mut self.snap, placeholder_snapshot());
+        if self.paused {
+            // totals switched on or reset while frozen: show them once, then they stay put
+            for (d, tb) in &mut shown.tables {
+                if tb.totals.is_none() {
+                    tb.totals = fresh.tables.get(d).and_then(|f| f.totals.clone());
+                }
+            }
+        }
         self.snap = next_snapshot(self.paused, Some(shown), fresh);
         if !self.paused {
             self.snap_ms = now_ms();
@@ -1229,11 +1295,11 @@ impl eframe::App for App {
             ctx.set_theme(self.appearance.preference());
             self.applied_appearance = Some(self.appearance);
         }
-        // every disk's panel starts with the section heights the user last chose
+        // every disk's panel starts with the section heights and view the user last chose
         for d in &self.snap.disks {
             self.panels
                 .entry(d.disk)
-                .or_insert_with(|| PanelState::with_sizes(self.size_pref));
+                .or_insert_with(|| PanelState::with_prefs(self.size_pref, self.view_pref));
         }
         ctx.request_repaint_after(Duration::from_millis(500));
         self.sync_profile();
@@ -1615,6 +1681,7 @@ impl eframe::App for App {
                     focus_filter(ctx, panels, Some(d));
                     row_ui::handle_keys(ctx, panels, &snap.tables, Some(d), &[]);
                     egui::CentralPanel::default().show(ctx, |ui| {
+                        let peers = peer_peak(&snap.disks, panels, d, same_scale);
                         let st = panels.entry(d).or_default();
                         disk_panel(
                             ui,
@@ -1626,7 +1693,7 @@ impl eframe::App for App {
                             &state,
                             false,
                             &mut window_restart,
-                            scale_for(&snap.disks, &disk, same_scale),
+                            peers,
                             same_scale,
                             &mut RowEnv {
                                 alert_actions: &mut win_actions,
@@ -1657,6 +1724,7 @@ impl eframe::App for App {
         if window_restart {
             self.relaunch(ctx);
         }
+        self.sync_views(ctx);
     }
 }
 
@@ -2160,12 +2228,24 @@ fn filter_error_hint(ui: &mut Ui, lang: Lang, text: &str) {
         .on_hover_text(format!("{msg}\n{}", t(lang, Text::FilterSyntax)));
 }
 
-fn filter_row(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
-    ui.horizontal(|ui| {
-        ui.label(t(lang, Text::Filter));
-        filter_edit(ui, lang, st, id);
-        filter_error_hint(ui, lang, &st.filter);
+/// The filter box and the switches of the panel (D73), wrapping in a narrow one.
+fn filter_row(
+    ui: &mut Ui,
+    lang: Lang,
+    st: &mut PanelState,
+    id: egui::Id,
+    tables: Option<&DiskTables>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        // the label and its box stay together
+        ui.horizontal(|ui| {
+            ui.label(t(lang, Text::Filter));
+            filter_edit(ui, lang, st, id);
+            filter_error_hint(ui, lang, &st.filter);
+        });
+        switches(ui, lang, &mut st.view);
     });
+    st.reset_totals |= totals_note(ui, lang, st.view, tables);
 }
 
 /// The filter box Ctrl+F should focus: the most recently used one, else any drawn one. With
@@ -2520,6 +2600,49 @@ fn rate(v: f64) -> String {
     format!("{}/s", human_bytes(v))
 }
 
+/// What the numbers of a table are: rates over `Some(window seconds)`, or `None` for the totals
+/// of "Cumulative since start".
+fn measure(view: ViewChoice, window_secs: f64) -> Option<f64> {
+    (!view.cumulative).then_some(window_secs)
+}
+
+/// A byte count as the table shows it.
+fn amount(bytes: u64, w: Option<f64>) -> String {
+    match w {
+        Some(w) => rate(bytes as f64 / w),
+        None => human_bytes(bytes as f64),
+    }
+}
+
+/// The I/O operation column: per second, or the count.
+fn operations(ops: u64, w: Option<f64>) -> String {
+    match w {
+        Some(w) => format!("{:.1}", ops as f64 / w),
+        None => compact_count(ops),
+    }
+}
+
+fn operations_header(lang: Lang, w: Option<f64>) -> &'static str {
+    match w {
+        Some(_) => "IOPS",
+        None => t(lang, Text::ColOps),
+    }
+}
+
+/// The empty-table message of the single-table panes.
+fn panel_empty(
+    lang: Lang,
+    state: &DataState,
+    st: &PanelState,
+    window: u64,
+    tables: Option<&DiskTables>,
+) -> String {
+    match tables {
+        Some(all) => empty_message(lang, state, &st.filter, window, st.view, all),
+        None => table_empty_text(lang, state, &st.filter, window),
+    }
+}
+
 /// One disk: header, graph, filter and the process and file tables. Returns true when the user
 /// asks for a window of its own.
 #[allow(clippy::too_many_arguments)]
@@ -2533,7 +2656,7 @@ fn disk_panel(
     state: &DataState,
     can_detach: bool,
     restart: &mut bool,
-    scale_max: f64,
+    peers: f64,
     same_scale: bool,
     env: &mut RowEnv<'_>,
 ) -> bool {
@@ -2563,7 +2686,7 @@ fn disk_panel(
                     window,
                     state,
                     restart,
-                    (scale_max, same_scale),
+                    (peers, same_scale),
                     viewport,
                     env,
                 )
@@ -2583,18 +2706,19 @@ fn disk_body(
     window: u64,
     state: &DataState,
     restart: &mut bool,
-    (scale_max, same_scale): (f64, bool),
+    (peers, same_scale): (f64, bool),
     viewport: f32,
     env: &mut RowEnv<'_>,
 ) {
     {
         let top = ui.cursor().top();
         let gh = resize::graph_height(st.sizes.graph, viewport);
-        graph(ui, lang, disk, gh, scale_max, same_scale);
+        graph(ui, lang, disk, gh, peers, same_scale, &mut st.view.span);
         st.shown[Section::Graph.index()] = gh;
         let mut splits = [resize::Split::None; 3];
         splits[Section::Graph.index()] = resize::handle(ui, lang, Section::Graph, gh, false);
-        filter_row(ui, lang, st, egui::Id::new(("filter", disk.disk, "panel")));
+        let id = egui::Id::new(("filter", disk.disk, "panel"));
+        filter_row(ui, lang, st, id, tables);
         row_ui::chips(ui, lang, st);
         row_ui::applied_filter(ui, lang, st);
         row_ui::notice(ui, lang, st);
@@ -2604,9 +2728,10 @@ fn disk_body(
         // process and file tables exist; a notice explains why they are empty.
         state_notice(ui, lang, state, restart);
         let empty = DiskTables::default();
-        let tb = tables.unwrap_or(&empty);
-        let w = window.max(1) as f64;
-        let empty_msg = table_empty_text(lang, state, &st.filter, window);
+        let all = tables.unwrap_or(&empty);
+        let tb = view_tables(all, st.view);
+        let w = measure(st.view, window.max(1) as f64);
+        let empty_msg = empty_message(lang, state, &st.filter, window, st.view, all);
         let procs = visible_procs(&tb.procs, st);
         let files = visible_files(&tb.files, st);
         // One message for the panel when both tables are empty for the same reason (D62); a
@@ -2695,7 +2820,7 @@ fn disk_body(
             st.sizes.apply(s, split, next, st.shown, viewport);
             ui.ctx().request_repaint();
         }
-        row_ui::menu(ui, lang, st, tables, env);
+        row_ui::menu(ui, lang, st, tables.map(|_| &*tb), env);
     }
 }
 
@@ -3009,7 +3134,7 @@ fn row_hover(
     process: Option<&str>,
     pid: u32,
     c: &diskwatch_core::Counters,
-    w: f64,
+    w: Option<f64>,
     density: Density,
 ) -> String {
     let mut s = name.to_string();
@@ -3019,12 +3144,13 @@ fn row_hover(
     s.push_str(&format!("\nPID {pid}"));
     if density != Density::Full {
         s.push_str(&format!(
-            "\n{} {}\n{} {}\nIOPS {:.1}",
+            "\n{} {}\n{} {}\n{} {}",
             t(lang, Text::ColTotal),
-            rate(c.bytes() as f64 / w),
+            amount(c.bytes(), w),
             t(lang, Text::ColResponse),
             latency_text(c),
-            c.ops() as f64 / w
+            operations_header(lang, w),
+            operations(c.ops(), w)
         ));
     }
     s
@@ -3071,7 +3197,7 @@ fn process_table(
     rows: &[diskwatch_core::aggregate::ProcessRow],
     empty: &str,
     sort: &mut Sort<ProcCol>,
-    w: f64,
+    w: Option<f64>,
     height: f32,
     fixed: bool,
     rs: &mut RowState,
@@ -3137,7 +3263,7 @@ fn process_table(
                         Some(t(lang, Text::TipResponse)),
                     )
                 });
-                h.col(|ui| header_cell(ui, "IOPS", ProcCol::Iops, sort, false));
+                h.col(|ui| header_cell(ui, operations_header(lang, w), ProcCol::Iops, sort, false));
             }
         })
         .body(|mut body| {
@@ -3159,20 +3285,20 @@ fn process_table(
                     });
                 }
                 row.col(|ui| {
-                    num(ui, rate(r.counters.read_bytes as f64 / w));
+                    num(ui, amount(r.counters.read_bytes, w));
                 });
                 row.col(|ui| {
-                    num(ui, rate(r.counters.write_bytes as f64 / w));
+                    num(ui, amount(r.counters.write_bytes, w));
                 });
                 if full {
                     row.col(|ui| {
-                        num(ui, rate(r.counters.bytes() as f64 / w));
+                        num(ui, amount(r.counters.bytes(), w));
                     });
                     row.col(|ui| {
                         num(ui, latency_text(&r.counters));
                     });
                     row.col(|ui| {
-                        num(ui, format!("{:.1}", r.counters.ops() as f64 / w));
+                        num(ui, operations(r.counters.ops(), w));
                     });
                 }
                 let resp = row.response();
@@ -3205,7 +3331,7 @@ fn file_table(
     rows: &[diskwatch_core::aggregate::FileRow],
     empty: &str,
     sort: &mut Sort<FileCol>,
-    w: f64,
+    w: Option<f64>,
     height: f32,
     fixed: bool,
     rs: &mut RowState,
@@ -3283,7 +3409,7 @@ fn file_table(
                         Some(t(lang, Text::TipResponse)),
                     )
                 });
-                h.col(|ui| header_cell(ui, "IOPS", FileCol::Iops, sort, false));
+                h.col(|ui| header_cell(ui, operations_header(lang, w), FileCol::Iops, sort, false));
             }
         })
         .body(|mut body| {
@@ -3319,20 +3445,20 @@ fn file_table(
                     });
                 }
                 row.col(|ui| {
-                    num(ui, rate(r.counters.read_bytes as f64 / w));
+                    num(ui, amount(r.counters.read_bytes, w));
                 });
                 row.col(|ui| {
-                    num(ui, rate(r.counters.write_bytes as f64 / w));
+                    num(ui, amount(r.counters.write_bytes, w));
                 });
                 if full {
                     row.col(|ui| {
-                        num(ui, rate(r.counters.bytes() as f64 / w));
+                        num(ui, amount(r.counters.bytes(), w));
                     });
                     row.col(|ui| {
                         num(ui, latency_text(&r.counters));
                     });
                     row.col(|ui| {
-                        num(ui, format!("{:.1}", r.counters.ops() as f64 / w));
+                        num(ui, operations(r.counters.ops(), w));
                     });
                 }
                 let resp = row.response();
@@ -3362,71 +3488,25 @@ fn file_table(
     });
 }
 
-/// The highest read or write rate in a disk's history (bytes per second).
-fn history_max(disk: &DiskInfo) -> f64 {
-    disk.history
+/// For a graph scale shared by every disk: the highest rate the OTHER disks' graphs show, each
+/// over its own time range. 0 when each disk has its own scale.
+fn peer_peak(
+    disks: &[DiskInfo],
+    panels: &HashMap<u32, PanelState>,
+    disk: u32,
+    same_scale: bool,
+) -> f64 {
+    if !same_scale {
+        return 0.0;
+    }
+    disks
         .iter()
-        .flat_map(|h| [h.0, h.1])
+        .filter(|d| d.disk != disk)
+        .map(|d| {
+            let span = panels.get(&d.disk).map(|p| p.view.span).unwrap_or_default();
+            visible_peak(d, span)
+        })
         .fold(0.0, f64::max)
-}
-
-/// The ceiling of the graph of `disk`: its own scale, or one for all disks when asked.
-fn scale_for(disks: &[DiskInfo], disk: &DiskInfo, same_scale: bool) -> f64 {
-    let all: Vec<f64> = disks.iter().map(history_max).collect();
-    graph_scale(history_max(disk), &all, same_scale)
-}
-
-/// Resource Monitor style graph: dark background, green read and blue write, newest on the right.
-/// `max` is the ceiling, printed at the top (`auto scale` for its own scale, `same scale` when it
-/// is shared by every disk).
-fn graph(ui: &mut Ui, lang: Lang, disk: &DiskInfo, height: f32, max: f64, same_scale: bool) {
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
-    let p = ui.painter_at(rect);
-    let pl = pal(ui);
-    p.rect_filled(rect, 2.0, pl.graph_bg);
-    for i in 1..4 {
-        let y = rect.top() + rect.height() * i as f32 / 4.0;
-        p.line_segment(
-            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            Stroke::new(1.0_f32, pl.graph_grid),
-        );
-    }
-    let reads: Vec<f64> = disk.history.iter().map(|h| h.0).collect();
-    let writes: Vec<f64> = disk.history.iter().map(|h| h.1).collect();
-    for (vals, color) in [(&reads, pl.read), (&writes, pl.write)] {
-        let pts: Vec<egui::Pos2> = graph_points(vals, HISTORY_SECS, max)
-            .into_iter()
-            .map(|(x, y)| {
-                egui::pos2(
-                    rect.left() + x * rect.width(),
-                    rect.bottom() - y * rect.height(),
-                )
-            })
-            .collect();
-        if pts.len() >= 2 {
-            p.add(Shape::line(pts, Stroke::new(1.5_f32, color)));
-        }
-    }
-    let key = if same_scale {
-        Text::GraphScaleShared
-    } else {
-        Text::GraphScaleAuto
-    };
-    p.text(
-        rect.left_top() + egui::vec2(4.0, 2.0),
-        egui::Align2::LEFT_TOP,
-        t(lang, key).replacen("{}", &rate(max), 1),
-        egui::FontId::proportional(12.0),
-        pl.graph_label,
-    );
-    p.text(
-        rect.right_bottom() - egui::vec2(4.0, 2.0),
-        egui::Align2::RIGHT_BOTTOM,
-        format!("{HISTORY_SECS} {}", t(lang, Text::Seconds)),
-        egui::FontId::proportional(11.0),
-        pl.graph_label_dim,
-    );
 }
 
 #[cfg(test)]
@@ -3448,6 +3528,7 @@ mod tests {
             latency_ms: 1.0,
             active_percent: Some(5.0),
             space: Some((1 << 30, 1 << 31)),
+            older: Vec::new(),
             history: Vec::new(),
         });
         snap
@@ -3541,6 +3622,7 @@ mod tests {
             latency_ms: 1.0,
             active_percent: Some(5.0),
             space: Some((1 << 30, 1 << 31)),
+            older: Vec::new(),
             history: Vec::new(),
         }
     }
@@ -3635,6 +3717,7 @@ mod tests {
                 latency_ms: 1.0,
                 active_percent: Some(5.0),
                 space: Some((1 << 30, 1 << 31)),
+                older: Vec::new(),
                 history: Vec::new(),
             })
             .collect();
@@ -3952,6 +4035,7 @@ mod tests {
             latency_ms: 2.5,
             active_percent: Some(9.0),
             space: None,
+            older: Vec::new(),
             history: Vec::new(),
         }
     }
@@ -4236,7 +4320,13 @@ mod tests {
             egui::CentralPanel::default().show(c, |ui| {
                 for d in [0u32, 1] {
                     let st = panels.entry(d).or_default();
-                    filter_row(ui, Lang::En, st, egui::Id::new(("filter", d, "panel")));
+                    filter_row(
+                        ui,
+                        Lang::En,
+                        st,
+                        egui::Id::new(("filter", d, "panel")),
+                        None,
+                    );
                 }
             });
         });

@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::alert_ux::UndoKind;
+use crate::graph_zoom::Span;
 use crate::source::AlertEngine;
 use diskwatch_core::watch::{ProcessLabeler, Watchdog};
 use egui_kittest::kittest::Queryable;
@@ -336,6 +337,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
         latency_ms: 0.0,
         active_percent: Some(0.0),
         space: Some((300_000_000_000, 1_000_000_000_000)),
+        older: Vec::new(),
         history: vec![(0.0, 0.0); 120],
     };
     let mut st = PanelState::default();
@@ -374,7 +376,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 34] = [
+const SCENES: [&str; 40] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -409,6 +411,12 @@ const SCENES: [&str; 34] = [
     "findings-local",
     "rows-menu-key",
     "settings-details",
+    "graph-5min",
+    "graph-30s-focus",
+    "graph-narrow",
+    "view-active-only",
+    "view-cumulative",
+    "view-cumulative-panes",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -515,6 +523,50 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             show_disk(&mut h, 0);
             drag_handle(&mut h, lang, 0, 30.0);
             focus_handle(&mut h, lang, resize::Section::Procs);
+            h
+        }
+        "graph-5min" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            pass_time(&mut h, 320);
+            h.state_mut().panels.get_mut(&0).unwrap().view.span = Span::S300;
+            h.run_steps(3);
+            h
+        }
+        "graph-30s-focus" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            let at = graph_rect(&h, lang, 0).center();
+            left_click(&mut h, at);
+            for _ in 0..2 {
+                press_with(&mut h, egui::Key::Plus, egui::Modifiers::NONE);
+            }
+            h
+        }
+        "graph-narrow" => {
+            let mut h = demo(lang, size, Preset::Monitor);
+            h.run_steps(3);
+            h
+        }
+        "view-active-only" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            click_exact(&mut h, t(lang, Text::ActiveOnly));
+            h
+        }
+        "view-cumulative" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            click_exact(&mut h, t(lang, Text::Cumulative));
+            pass_time(&mut h, 200);
+            h.run_steps(2);
+            h
+        }
+        "view-cumulative-panes" => {
+            let mut h = demo(lang, size, Preset::Monitor);
+            h.state_mut().panels.entry(0).or_default().view.cumulative = true;
+            pass_time(&mut h, 200);
+            h.run_steps(2);
             h
         }
         "resize-menu" => {
@@ -2683,6 +2735,15 @@ fn rect_of(n: &egui_kittest::kittest::Node<'_>) -> Option<egui::Rect> {
     })
 }
 
+/// The rectangle of the widget (not a text label) called `name`.
+#[track_caller]
+fn rect_named(h: &H, name: &str) -> egui::Rect {
+    h.query_all_by_label(name)
+        .filter(|n| n.role() != egui::accesskit::Role::Label)
+        .find_map(|n| rect_of(&n))
+        .unwrap_or_else(|| panic!("no widget {name:?}"))
+}
+
 /// Where the widgets labelled exactly `label` are, top to bottom.
 fn label_rects(h: &H, label: &str) -> Vec<egui::Rect> {
     let mut v: Vec<egui::Rect> = h
@@ -3383,6 +3444,7 @@ fn go_to_process_names_a_hidden_process_and_shows_it_when_asked() {
         DiskTables {
             procs: t.procs.clone(),
             files: t.files.clone(),
+            ..Default::default()
         }
     };
     panel0(&mut h).rows.hide("svchost.exe");
@@ -4365,10 +4427,11 @@ fn the_disk_summary_line_stays_in_view_while_the_body_scrolls() {
     let procs = |h: &H| contains_rects(h, "Processes with disk activity")[0].top();
     let (before, p_before) = (queue(&h), procs(&h));
     assert!(!before.is_empty());
+    // below the graph: over the graph the wheel zooms its time axis instead (D73)
+    let graph = rect_named(&h, &crate::graph_zoom::graph_name(Lang::En, 0));
+    let below = egui::pos2(380.0, graph.bottom() + 25.0);
     let input = h.input_mut();
-    input
-        .events
-        .push(egui::Event::PointerMoved(egui::pos2(380.0, 250.0)));
+    input.events.push(egui::Event::PointerMoved(below));
     input.events.push(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -300.0),
@@ -4996,4 +5059,342 @@ fn filter_by_a_name_with_spaces_or_an_equals_sign_is_quoted_so_it_matches_as_tex
     assert_eq!(count_contains(&h, "Filter ignored"), 0);
     assert!(!contains_rects(&h, "warp-svc.exe").is_empty());
     assert!(contains_rects(&h, "data_3").is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// D73: graph time range, "Active only", "Cumulative since start"
+// ---------------------------------------------------------------------------------------------
+
+fn view_of(h: &H, disk: u32) -> ViewChoice {
+    h.state().panels[&disk].view
+}
+
+fn graph_rect(h: &H, lang: Lang, disk: u32) -> egui::Rect {
+    rect_named(h, &crate::graph_zoom::graph_name(lang, disk))
+}
+
+/// A synthetic wheel event with the pointer at `at`.
+fn wheel_at(h: &mut H, at: egui::Pos2, unit: egui::MouseWheelUnit, dy: f32, ctrl_held: bool) {
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.input_mut().events.push(egui::Event::MouseWheel {
+        unit,
+        delta: egui::vec2(0.0, dy),
+        modifiers: if ctrl_held {
+            ctrl()
+        } else {
+            egui::Modifiers::NONE
+        },
+    });
+    h.run_steps(6);
+}
+
+#[test]
+fn the_wheel_over_the_graph_changes_the_time_range_and_does_not_scroll_the_panel() {
+    // short window: the panel body can scroll, so a wheel that leaked would move the graph
+    let mut h = demo(Lang::En, (760.0, 330.0), Preset::Tabs);
+    show_disk(&mut h, 0);
+    assert_eq!(view_of(&h, 0).span, Span::S120, "the default range");
+    let before = graph_rect(&h, Lang::En, 0);
+    let at = before.center();
+    use egui::MouseWheelUnit::{Line, Point};
+    wheel_at(&mut h, at, Line, -1.0, false);
+    assert_eq!(view_of(&h, 0).span, Span::S300);
+    wheel_at(&mut h, at, Line, -1.0, false);
+    assert_eq!(view_of(&h, 0).span, Span::S300, "the longest");
+    wheel_at(&mut h, at, Line, 1.0, false);
+    assert_eq!(view_of(&h, 0).span, Span::S120);
+    // a trackpad: small movements add up to one step
+    wheel_at(&mut h, at, Point, 15.0, false);
+    wheel_at(&mut h, at, Point, 15.0, false);
+    assert_eq!(view_of(&h, 0).span, Span::S120);
+    wheel_at(&mut h, at, Point, 15.0, false);
+    assert_eq!(view_of(&h, 0).span, Span::S60);
+    // Ctrl+wheel is the interface zoom, not ours
+    wheel_at(&mut h, at, Line, 1.0, true);
+    assert_eq!(view_of(&h, 0).span, Span::S60);
+    wheel_at(&mut h, at, Line, -1.0, false);
+    wheel_at(&mut h, at, Point, -300.0, false);
+    assert!(
+        (graph_rect(&h, Lang::En, 0).top() - before.top()).abs() < 0.5,
+        "the panel behind the graph did not scroll"
+    );
+    // away from the graph the wheel leaves the range alone
+    let span = view_of(&h, 0).span;
+    wheel_at(
+        &mut h,
+        egui::pos2(380.0, before.bottom() + 25.0),
+        Line,
+        1.0,
+        false,
+    );
+    assert_eq!(view_of(&h, 0).span, span);
+}
+
+#[test]
+fn plus_minus_and_zero_work_only_while_the_graph_has_the_focus() {
+    let mut h = disk0(Lang::En);
+    for key in [egui::Key::Plus, egui::Key::Minus] {
+        press_with(&mut h, key, egui::Modifiers::NONE);
+    }
+    press_with(&mut h, egui::Key::Plus, egui::Modifiers::NONE);
+    assert_eq!(view_of(&h, 0).span, Span::S120, "not focused: nothing");
+    // a click on the plot gives the focus
+    let at = graph_rect(&h, Lang::En, 0).center();
+    left_click(&mut h, at);
+    press_with(&mut h, egui::Key::Plus, egui::Modifiers::NONE);
+    assert_eq!(view_of(&h, 0).span, Span::S60);
+    press_with(&mut h, egui::Key::Equals, egui::Modifiers::NONE);
+    assert_eq!(view_of(&h, 0).span, Span::S30);
+    press_with(&mut h, egui::Key::Minus, egui::Modifiers::NONE);
+    assert_eq!(view_of(&h, 0).span, Span::S60);
+    press_with(&mut h, egui::Key::Num0, egui::Modifiers::NONE);
+    assert_eq!(view_of(&h, 0).span, Span::S120);
+    press_with(&mut h, egui::Key::Minus, egui::Modifiers::NONE);
+    assert_eq!(view_of(&h, 0).span, Span::S300);
+    // Ctrl+0 stays the interface's own
+    press_with(&mut h, egui::Key::Num0, ctrl());
+    assert_eq!(view_of(&h, 0).span, Span::S300);
+    // a double click resets
+    double_click_at(&mut h, at);
+    assert_eq!(view_of(&h, 0).span, Span::S120);
+}
+
+#[test]
+fn the_range_buttons_set_the_range_of_their_own_disk_in_every_language() {
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        for span in [Span::S30, Span::S300, Span::S60, Span::S120] {
+            click_exact(&mut h, &crate::graph_zoom::range_button_name(lang, span));
+            assert_eq!(view_of(&h, 0).span, span, "{lang:?}");
+        }
+        click_exact(
+            &mut h,
+            &crate::graph_zoom::range_button_name(lang, Span::S30),
+        );
+        assert_eq!(
+            view_of(&h, 1).span,
+            Span::S120,
+            "the other disk keeps its own"
+        );
+        assert!(count_label(&h, t(lang, Text::ActiveOnly)) >= 1, "{lang:?}");
+        assert!(count_label(&h, t(lang, Text::Cumulative)) >= 1, "{lang:?}");
+    }
+}
+
+#[test]
+fn a_narrow_graph_has_one_range_button_that_cycles() {
+    let mut h = demo(Lang::Vi, (300.0, 500.0), Preset::Tabs);
+    h.state_mut().dock = DockState::new(vec![Pane::Graph(0)]);
+    h.run_steps(3);
+    let named = |h: &H, s| count_label(h, &crate::graph_zoom::range_button_name(Lang::Vi, s));
+    assert_eq!(named(&h, Span::S120), 1);
+    assert_eq!(named(&h, Span::S30), 0);
+    let graph = graph_rect(&h, Lang::Vi, 0);
+    for next in [Span::S300, Span::S30, Span::S60] {
+        let now = view_of(&h, 0).span;
+        let name = crate::graph_zoom::range_button_name(Lang::Vi, now);
+        let button = rect_named(&h, &name);
+        assert!(graph.contains_rect(button), "{button:?} in {graph:?}");
+        click_exact(&mut h, &name);
+        assert_eq!(view_of(&h, 0).span, next);
+    }
+}
+
+#[test]
+fn a_shared_scale_looks_at_each_graph_over_its_own_range() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    h.state_mut().paused = true;
+    {
+        let a = h.state_mut();
+        for d in &mut a.snap.disks {
+            d.history = vec![(1.0e6, 0.0); 120];
+            d.older = vec![(1.0e6, 0.0); 180];
+        }
+        // a peak of disk 1 that only the 5 minute range reaches
+        a.snap.disks[1].older[10] = (80.0e6, 0.0);
+    }
+    let peak = |h: &H, same| peer_peak(&h.state().snap.disks, &h.state().panels, 0, same);
+    assert_eq!(peak(&h, true), 1.0e6);
+    h.state_mut().panels.get_mut(&1).unwrap().view.span = Span::S300;
+    assert_eq!(peak(&h, true), 80.0e6);
+    assert_eq!(peak(&h, false), 0.0);
+}
+
+/// Disk 0 alone, frozen, with svchost.exe quiet in the last seconds.
+fn with_a_quiet_process() -> H {
+    let mut h = disk0(Lang::En);
+    h.state_mut().paused = true;
+    let tb = h.state_mut().snap.tables.get_mut(&0).expect("tables");
+    let procs = tb
+        .active
+        .procs
+        .iter()
+        .filter(|k| &*k.1 != "svchost.exe")
+        .cloned()
+        .collect();
+    let files = tb
+        .active
+        .files
+        .iter()
+        .filter(|k| &*k.2 != "svchost.exe")
+        .cloned()
+        .collect();
+    tb.active = Arc::new(crate::source::ActiveKeys { procs, files });
+    h.run_steps(2);
+    h
+}
+
+#[test]
+fn active_only_leaves_out_the_quiet_processes_and_files() {
+    let mut h = with_a_quiet_process();
+    assert!(!view_of(&h, 0).active_only, "off by default");
+    assert!(count_label(&h, "svchost.exe") >= 1);
+    assert!(!contains_rects(&h, "warp-svc").is_empty());
+    click_exact(&mut h, "Active only");
+    assert!(view_of(&h, 0).active_only);
+    assert_eq!(count_label(&h, "svchost.exe"), 0);
+    assert!(contains_rects(&h, "warp-svc").is_empty(), "its files too");
+    assert!(count_label(&h, "chrome.exe") >= 1);
+    // nothing active at all: the panel says why it is empty
+    h.state_mut().snap.tables.get_mut(&0).unwrap().active = Arc::default();
+    h.run_steps(3);
+    assert_eq!(
+        count_label(&h, "No process or file had I/O in the last 3 s."),
+        1
+    );
+    click_exact(&mut h, "Active only");
+    assert!(count_label(&h, "svchost.exe") >= 1);
+}
+
+fn totals(h: &H, disk: u32) -> Option<std::sync::Arc<crate::cumulative::TotalRows>> {
+    h.state().snap.tables[&disk].totals.clone()
+}
+
+#[test]
+fn cumulative_totals_grow_reset_and_are_dropped_when_switched_off() {
+    let mut h = disk0(Lang::En);
+    assert!(!view_of(&h, 0).cumulative, "off by default");
+    assert!(totals(&h, 0).is_none());
+    assert_eq!(count_label(&h, "Reset totals"), 0);
+    assert_eq!(count_label(&h, "Ops"), 0);
+    pass_time(&mut h, 30);
+    click_exact(&mut h, "Cumulative since start");
+    pass_time(&mut h, 200);
+    h.run_steps(2);
+    let first = totals(&h, 0).expect("totals");
+    assert!(first.secs > 200, "longer than the history: {}", first.secs);
+    assert!(totals(&h, 1).is_none(), "only the switched-on disk");
+    let window: u64 = h.state().snap.tables[&0]
+        .procs
+        .iter()
+        .map(|r| r.counters.bytes())
+        .sum();
+    let sum: u64 = first.procs.iter().map(|r| r.counters.bytes()).sum();
+    assert!(
+        sum > window * 10,
+        "totals {sum} against a window of {window}"
+    );
+    // the table shows amounts and a count of operations, with the line saying what they cover
+    assert_eq!(count_label(&h, "Ops"), 2, "both tables");
+    assert_eq!(count_label(&h, "IOPS"), 0);
+    assert_eq!(count_contains(&h, "(amounts, not rates)"), 1);
+    let biggest = &first.procs[0];
+    assert!(
+        count_label(&h, &human_bytes(biggest.counters.read_bytes as f64)) >= 1,
+        "an amount without /s"
+    );
+    click_exact(&mut h, "Reset totals");
+    let after = totals(&h, 0).expect("still on");
+    assert!(after.secs <= 2, "{}", after.secs);
+    let sum_after: u64 = after.procs.iter().map(|r| r.counters.bytes()).sum();
+    assert!(sum_after < sum / 10, "{sum_after} of {sum}");
+    click_exact(&mut h, "Cumulative since start");
+    assert!(totals(&h, 0).is_none(), "off drops them");
+    assert_eq!(count_label(&h, "Ops"), 0);
+}
+
+#[test]
+fn totals_switched_on_while_frozen_show_once_and_then_stay_put() {
+    let mut h = disk0(Lang::En);
+    h.state_mut().paused = true;
+    h.run_steps(2);
+    click_exact(&mut h, "Cumulative since start");
+    h.run_steps(3);
+    let shown = totals(&h, 0).expect("shown while frozen");
+    pass_time(&mut h, 30);
+    assert_eq!(totals(&h, 0), Some(shown.clone()), "frozen");
+    click_exact(&mut h, "Reset totals");
+    h.run_steps(3);
+    assert!(totals(&h, 0).expect("after the reset").secs < shown.secs);
+}
+
+#[test]
+fn copying_a_selected_row_in_cumulative_mode_copies_the_total() {
+    let mut h = disk0(Lang::En);
+    pass_time(&mut h, 60);
+    h.state_mut().paused = true;
+    click_exact(&mut h, "Cumulative since start");
+    h.run_steps(3);
+    click_proc(&mut h, "chrome.exe");
+    h.input_mut().events.push(egui::Event::Copy);
+    let copied = copied_during(&mut h, 3);
+    let total = totals(&h, 0)
+        .unwrap()
+        .procs
+        .iter()
+        .find(|r| &*r.process == "chrome.exe")
+        .map(crate::model::process_row_tsv)
+        .expect("chrome total");
+    assert_eq!(copied, vec![total]);
+}
+
+#[test]
+fn the_view_choices_are_remembered_only_with_remember_settings() {
+    let dir = temp_dir("views");
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    with_store(&mut h, &dir);
+    show_disk(&mut h, 0);
+    let choose = |h: &mut H| {
+        click_exact(h, "Active only");
+        click_exact(h, "Cumulative since start");
+        click_exact(
+            h,
+            &crate::graph_zoom::range_button_name(Lang::En, Span::S300),
+        );
+    };
+    choose(&mut h);
+    pass_time(&mut h, 10);
+    assert_eq!(entries(&dir), 0, "nothing written while Remember is off");
+    let now = h.state().saved();
+    h.state_mut().remember.enable(&now);
+    h.run_steps(2);
+    let text = std::fs::read_to_string(dir.join("settings.json")).expect("the file");
+    for bad in ["chrome", "svchost", r"C:\", "totals"] {
+        assert!(!text.contains(bad), "{bad}: {text}");
+    }
+    fresh_clock();
+    let app = App::new(
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        Lang::En,
+        ProfileChoice::Auto,
+    )
+    .with_settings(
+        Some(Store::in_dir(dir.clone())),
+        crate::app::Given::default(),
+    );
+    let mut again = harness_for(app, BIG);
+    again.run_steps(4);
+    let want = ViewChoice {
+        span: Span::S300,
+        active_only: true,
+        cumulative: true,
+    };
+    for disk in [0, 1, 2] {
+        assert_eq!(view_of(&again, disk), want, "disk {disk}");
+        assert!(totals(&again, disk).is_some(), "counting from the start");
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
