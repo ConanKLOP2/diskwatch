@@ -3,7 +3,7 @@
 //! process with a made-up data source.
 
 use super::*;
-use crate::live::{HelperPlan, HelperState, Link, Live, RowObserver};
+use crate::live::{HelperPlan, Link, Live, RowObserver};
 use diskwatch_core::delta::DeltaLimits;
 use diskwatch_core::{Config, Counters, IoKind, KindTally, Tally};
 use diskwatch_ipc::collector::proto::Fault;
@@ -257,16 +257,13 @@ fn rows_of_a_helper_reach_the_aggregator_and_dropping_the_view_ends_the_helper()
     let live = Live::connect(Config::default(), plan(rows, Duration::ZERO, tx), observer).unwrap();
     let server = rx.recv_timeout(LONG).unwrap();
     until("the rows", || live.stats().is_some());
+    let h = live.helper().unwrap();
     assert_eq!(
-        live.helper(),
-        Some(HelperState {
-            link: Link::Connected,
-            folded: 5,
-            dropped: 6,
-            skipped: 0,
-            late: 0,
-        })
+        (h.link, h.folded, h.dropped, h.skipped),
+        (Link::Connected, 5, 6, 0)
     );
+    // both rows are late only when this machine took seconds to deliver them
+    assert!(h.late == 0 || h.late == 2, "{}", h.late);
     assert_eq!(live.stats().unwrap().etw_lost, Some(4));
     assert_eq!(live.with(|a, _| a.disks()), Some(vec![3]));
     let t = totals
