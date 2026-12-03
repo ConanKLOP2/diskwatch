@@ -10,6 +10,7 @@ use crate::fmt::human_bytes;
 use crate::profile::Profile;
 use crate::report::Severity;
 use crate::watch::{Alert, CLEAR_FRACTION, CLEAR_SECS};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 
 /// Free space must be below the limit in this many consecutive samples.
@@ -267,16 +268,16 @@ impl PresetWatch {
     /// same second are ignored; a clock that stepped back starts the windows over.
     pub fn observe(&mut self, now_ms: u64, reading: &Reading) -> Vec<Alert> {
         let sec = now_ms / 1000;
-        match self.last_sec {
-            Some(last) if sec == last => return Vec::new(),
-            Some(last) if sec < last => {
+        match self.last_sec.map(|last| sec.cmp(&last)) {
+            Some(Ordering::Equal) => return Vec::new(),
+            Some(Ordering::Less) => {
                 for s in self.series.values_mut() {
                     s.samples.clear();
                     s.low = 0;
                     s.last_sec = sec;
                 }
             }
-            _ => {}
+            Some(Ordering::Greater) | None => {}
         }
         self.last_sec = Some(sec);
         self.series
@@ -631,6 +632,42 @@ mod tests {
             ..Overrides::default()
         };
         assert!(PresetRules::build(&[Preset::LowFreeSpace], Profile::Standard, &alone).is_err());
+    }
+
+    #[test]
+    fn any_one_rule_makes_the_set_non_empty() {
+        for p in Preset::ALL {
+            assert!(!rules(&[p], Overrides::default()).is_empty(), "{p:?}");
+        }
+        assert!(PresetRules::default().is_empty());
+    }
+
+    #[test]
+    fn the_exact_boundaries_of_critical_calm_and_forgetting() {
+        // exactly the critical free space is not below it
+        let mut w = PresetWatch::new(rules(&[Preset::LowFreeSpace], Overrides::default()));
+        let mut at = 0;
+        let got = feed(&mut w, &mut at, 3, &volume(Some(5.0)));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1.severity, Severity::Warning);
+        // exactly the clearing level is not calm
+        let o = Overrides {
+            sustain_secs: Some(10),
+            ..Overrides::default()
+        };
+        let mut w = PresetWatch::new(rules(&[Preset::BusyDisk], o));
+        let mut at = 0;
+        assert_eq!(feed(&mut w, &mut at, 10, &disk(0.0, 95.0)).len(), 1);
+        let edge = disk(0.0, CLEAR_FRACTION * 90.0);
+        feed(&mut w, &mut at, 2 * u64::from(CLEAR_SECS), &edge);
+        assert_eq!(w.active(), 1);
+        // a series is kept for less than FORGET_SECS without a report
+        let mut w = PresetWatch::new(w.rules.clone());
+        w.observe(1_000, &disk(1.0, 1.0));
+        w.observe(FORGET_SECS * 1000, &Reading::default());
+        assert_eq!(w.series.len(), 1);
+        w.observe((1 + FORGET_SECS) * 1000, &Reading::default());
+        assert!(w.series.is_empty());
     }
 
     #[test]
