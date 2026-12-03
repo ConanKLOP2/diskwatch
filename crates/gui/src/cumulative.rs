@@ -144,10 +144,9 @@ impl DiskTotals {
             }
             Mark::Counting { since, next } => (since, next),
         };
-        if next < oldest {
-            self.missed = self.missed.saturating_add(oldest - next);
-            next = oldest;
-        }
+        // seconds that left the history before they could be settled
+        self.missed = self.missed.saturating_add(oldest.saturating_sub(next));
+        next = next.max(oldest);
         if let Some(settled) = now.checked_sub(SETTLE_SECS) {
             if settled >= next {
                 self.sums.add(agg, disk, next, settled);
@@ -409,5 +408,16 @@ mod tests {
         end.advance(&a, 0, u64::MAX, u64::MAX);
         end.reset();
         assert_eq!(end.advance(&a, 0, u64::MAX, 0).missed_secs, 0);
+    }
+
+    #[test]
+    fn folding_either_table_marks_the_totals() {
+        for (procs, files) in [(1, 8), (8, 1)] {
+            let mut a = agg();
+            put(&mut a, 1000, 1, "a", 5);
+            put(&mut a, 1000, 2, "b", 5);
+            let got = at(&mut DiskTotals::with_caps(procs, files), &a, 1000);
+            assert!(got.merged, "{procs} {files}");
+        }
     }
 }

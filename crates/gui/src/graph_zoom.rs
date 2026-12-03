@@ -40,12 +40,9 @@ impl Span {
     /// `steps > 0` zooms in (a shorter range), `< 0` zooms out; stops at both ends.
     pub fn zoomed(self, steps: i32) -> Span {
         let at = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
-        let by = usize::try_from(steps.unsigned_abs()).unwrap_or(usize::MAX);
-        let to = if steps > 0 {
-            at.saturating_sub(by)
-        } else {
-            at.saturating_add(by).min(Self::ALL.len() - 1)
-        };
+        // zooming in moves towards the front of `ALL`
+        let by = isize::try_from(steps).unwrap_or(0).saturating_neg();
+        let to = at.saturating_add_signed(by).min(Self::ALL.len() - 1);
         Self::ALL[to]
     }
 
@@ -92,12 +89,12 @@ impl Wheel {
             return 0;
         }
         let lines = lines.clamp(-MAX_LINES, MAX_LINES);
-        if lines * self.0 < 0.0 {
+        if lines.signum() != self.0.signum() {
             self.0 = 0.0;
         }
         self.0 += lines;
         // a hair of slack: three thirds of a line are one line
-        let whole = (self.0 + 0.001 * self.0.signum()).trunc();
+        let whole = (self.0 + 0.001_f32.copysign(self.0)).trunc();
         self.0 -= whole;
         // `whole` is bounded by the clamps above
         whole as i32
@@ -239,26 +236,121 @@ fn zoom_input(ui: &Ui, rect: egui::Rect, resp: &egui::Response, span: &mut Span)
         });
     }
     if ui.rect_contains_pointer(rect) {
-        let lines: f32 = ui.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    // Ctrl+wheel stays egui's own zoom
-                    egui::Event::MouseWheel {
-                        unit,
-                        delta,
-                        modifiers,
-                    } if !modifiers.ctrl && !modifiers.command => Some(wheel_lines(*unit, delta.y)),
-                    _ => None,
-                })
-                .sum()
-        });
+        let lines = ui.input(|i| zoom_lines(&i.events));
         // the movement left over from earlier events of this graph
         let steps = ui.data_mut(|d| d.get_temp_mut_or_default::<Wheel>(resp.id).steps(lines));
         *span = span.zoomed(steps);
         // the wheel belongs to the graph here: the panel behind it must not scroll as well
         ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
     }
+}
+
+/// The wheel lines among `events` that zoom a graph (Ctrl+wheel stays egui's own zoom).
+fn zoom_lines(events: &[egui::Event]) -> f32 {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+            } if !modifiers.ctrl && !modifiers.command => Some(wheel_lines(*unit, delta.y)),
+            _ => None,
+        })
+        .sum()
+}
+
+/// Whether a range button gets a filled background and an outline.
+fn button_marks(selected: bool, hovered: bool, focused: bool) -> (bool, bool) {
+    (selected || hovered, selected || focused)
+}
+
+/// Room kept beside the scale text.
+const SCALE_PAD: f32 = 12.0;
+
+/// Where the strip above the plot puts things.
+#[derive(Debug, PartialEq)]
+struct Header {
+    /// Every range has its own button; otherwise one button cycles through them.
+    full: bool,
+    /// No room for the words of the scale text: the ceiling alone.
+    short_text: bool,
+    /// Left to right: the range, its place, and whether it is the chosen one.
+    buttons: Vec<(Span, egui::Rect, bool)>,
+    /// The scale text may reach up to here.
+    text_right: f32,
+}
+
+/// Lay out the header of a graph in `rect`, from the widths of the scale text and of the four
+/// range labels (in the order of `Span::ALL`).
+fn header_layout(rect: egui::Rect, scale_text_w: f32, label_w: [f32; 4], span: Span) -> Header {
+    let scale_w = scale_text_w + SCALE_PAD;
+    let all: Vec<(Span, f32)> = Span::ALL
+        .into_iter()
+        .zip(label_w)
+        .map(|(s, w)| (s, w + BUTTON_PAD))
+        .collect();
+    let room = |b: &[(Span, f32)]| b.iter().map(|(_, w)| w + 2.0).sum::<f32>();
+    let full = scale_w + room(&all) <= rect.width();
+    let shown: Vec<(Span, f32)> = all
+        .into_iter()
+        .filter(|(s, _)| full || *s == span)
+        .collect();
+    // too narrow for the words beside even one button
+    let short_text = scale_w + room(&shown) > rect.width();
+    let mut right = rect.right() - 2.0;
+    let mut buttons = Vec::new();
+    for (s, w) in shown.into_iter().rev() {
+        let r = egui::Rect::from_min_max(
+            egui::pos2(right - w, rect.top() + 1.0),
+            egui::pos2(right, rect.top() + HEADER - 1.0),
+        );
+        right -= w + 2.0;
+        buttons.push((s, r, s == span));
+    }
+    // drawn left to right, so Tab walks them in reading order
+    buttons.reverse();
+    Header {
+        full,
+        short_text,
+        buttons,
+        text_right: right,
+    }
+}
+
+/// The part of a graph under its header.
+fn plot_rect(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + HEADER), rect.max)
+}
+
+/// The heights of the horizontal grid lines: the top and the three quarters.
+fn grid_lines(plot: egui::Rect) -> [f32; 4] {
+    [0.0, 1.0, 2.0, 3.0].map(|i| plot.top() + plot.height() * i / 4.0)
+}
+
+/// Columns the line of a plot of this width is reduced to.
+fn column_count(width: f32) -> usize {
+    // a float to usize cast saturates; the width is a screen size
+    (width / COLUMN_W).max(1.0) as usize
+}
+
+/// The screen points of one line of the graph; `None` when there is no line to draw.
+fn series_line(plot: egui::Rect, values: &[f64], span: usize, max: f64) -> Option<Vec<egui::Pos2>> {
+    let points: Vec<egui::Pos2> = series_points(values, span, column_count(plot.width()), max)
+        .into_iter()
+        .map(|(x, y)| {
+            egui::pos2(
+                plot.left() + x * plot.width(),
+                plot.bottom() - y * plot.height(),
+            )
+        })
+        .collect();
+    (points.len() >= 2).then_some(points)
+}
+
+/// Where the scale text starts.
+fn text_origin(rect: egui::Rect) -> egui::Pos2 {
+    rect.left_top() + egui::vec2(4.0, 2.0)
 }
 
 /// One range button painted on the graph's own colours.
@@ -276,10 +368,11 @@ fn range_button(
     });
     let pl = pal(ui);
     let p = ui.painter();
-    if selected || resp.hovered() {
+    let (fill, outline) = button_marks(selected, resp.hovered(), resp.has_focus());
+    if fill {
         p.rect_filled(rect, 3.0, pl.graph_grid);
     }
-    if selected || resp.has_focus() {
+    if outline {
         p.rect_stroke(
             rect,
             3.0,
@@ -332,45 +425,22 @@ pub fn graph(
         Text::GraphScaleAuto
     };
     let ceiling = format!("{}/s", human_bytes(max));
-    let mut scale_text = t(lang, key).replacen("{}", &ceiling, 1);
-    let scale_w = text_width(ui, &scale_text, 12.0) + 12.0;
-    let all: Vec<(Span, String, f32)> = Span::ALL
-        .into_iter()
-        .map(|s| {
-            let text = span_label(lang, s);
-            let w = text_width(ui, &text, 11.0) + BUTTON_PAD;
-            (s, text, w)
-        })
-        .collect();
-    let all_w: f32 = all.iter().map(|(_, _, w)| w + 2.0).sum();
-    let full = scale_w + all_w <= rect.width();
-    let shown: Vec<(Span, String, f32)> = if full {
-        all
+    let scale_text = t(lang, key).replacen("{}", &ceiling, 1);
+    let scale_w = text_width(ui, &scale_text, 12.0);
+    let label_w = Span::ALL.map(|s| text_width(ui, &span_label(lang, s), 11.0));
+    let header = header_layout(rect, scale_w, label_w, *span);
+    let scale_text = if header.short_text {
+        ceiling
     } else {
-        all.into_iter().filter(|(s, _, _)| s == span).collect()
+        scale_text
     };
-    // too narrow for the words beside even one button: the ceiling alone
-    let shown_w: f32 = shown.iter().map(|(_, _, w)| w + 2.0).sum();
-    if scale_w + shown_w > rect.width() {
-        scale_text = ceiling;
-    }
-    let mut right = rect.right() - 2.0;
-    let mut placed = Vec::new();
-    for (s, text, w) in shown.into_iter().rev() {
-        let r = egui::Rect::from_min_max(
-            egui::pos2(right - w, rect.top() + 1.0),
-            egui::pos2(right, rect.top() + HEADER - 1.0),
-        );
-        right -= w + 2.0;
-        placed.push((s, text, r));
-    }
     let mut picked = None;
-    // drawn left to right, so Tab walks them in reading order
-    for (s, text, r) in placed.into_iter().rev() {
-        let id = resp.id.with(("range", full.then_some(s.secs())));
-        let b = range_button(ui, r, id, &text, range_button_name(lang, s), s == *span);
+    for (s, r, selected) in header.buttons {
+        let id = resp.id.with(("range", header.full.then_some(s.secs())));
+        let text = span_label(lang, s);
+        let b = range_button(ui, r, id, &text, range_button_name(lang, s), selected);
         if b.clicked() {
-            picked = Some(if full { s } else { s.cycled() });
+            picked = Some(if header.full { s } else { s.cycled() });
         }
     }
     if let Some(s) = picked {
@@ -383,9 +453,8 @@ pub fn graph(
 
     let pl = pal(ui);
     let p = ui.painter_at(rect);
-    let plot = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + HEADER), rect.max);
-    for i in 0..4 {
-        let y = plot.top() + plot.height() * i as f32 / 4.0;
+    let plot = plot_rect(rect);
+    for y in grid_lines(plot) {
         p.line_segment(
             [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
             Stroke::new(1.0_f32, pl.graph_grid),
@@ -394,25 +463,15 @@ pub fn graph(
     let samples = visible_samples(&disk.older, &disk.history, span.secs());
     let reads: Vec<f64> = samples.iter().map(|h| h.0).collect();
     let writes: Vec<f64> = samples.iter().map(|h| h.1).collect();
-    // a float to usize cast saturates; the width is a screen size
-    let columns = (plot.width() / COLUMN_W).max(1.0) as usize;
     for (vals, color) in [(&reads, pl.read), (&writes, pl.write)] {
-        let pts: Vec<egui::Pos2> = series_points(vals, span.secs(), columns, max)
-            .into_iter()
-            .map(|(x, y)| {
-                egui::pos2(
-                    plot.left() + x * plot.width(),
-                    plot.bottom() - y * plot.height(),
-                )
-            })
-            .collect();
-        if pts.len() >= 2 {
+        if let Some(pts) = series_line(plot, vals, span.secs(), max) {
             p.add(Shape::line(pts, Stroke::new(1.5_f32, color)));
         }
     }
-    let label_clip = egui::Rect::from_min_max(rect.min, egui::pos2(right, rect.bottom()));
+    let label_clip =
+        egui::Rect::from_min_max(rect.min, egui::pos2(header.text_right, rect.bottom()));
     ui.painter_at(label_clip).text(
-        rect.left_top() + egui::vec2(4.0, 2.0),
+        text_origin(rect),
         egui::Align2::LEFT_TOP,
         scale_text,
         egui::FontId::proportional(12.0),
@@ -567,5 +626,118 @@ mod tests {
         assert_eq!(pts.last().map(|p| p.0), Some(1.0));
         // no column at all still gives a line
         assert!(!series_points(&[1.0; 50], 100, 0, 1.0).is_empty());
+    }
+
+    #[test]
+    fn equal_peaks_of_one_column_keep_the_first() {
+        let pts = series_points(&[1.0; 100], 100, 10, 1.0);
+        let at: Vec<f32> = pts.iter().map(|p| (p.0 * 99.0).round()).collect();
+        let mut want: Vec<f32> = (0..10u8).map(|c| f32::from(c) * 10.0).collect();
+        want.push(99.0);
+        assert_eq!(at, want);
+    }
+
+    #[test]
+    fn ctrl_or_command_wheel_is_not_the_graphs() {
+        let wheel = |ctrl, command| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            modifiers: egui::Modifiers {
+                ctrl,
+                command,
+                ..egui::Modifiers::NONE
+            },
+        };
+        assert_eq!(zoom_lines(&[wheel(false, false), wheel(false, false)]), 2.0);
+        for (ctrl, command) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(zoom_lines(&[wheel(ctrl, command)]), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_button_is_marked_when_chosen_hovered_or_focused() {
+        assert_eq!(button_marks(false, false, false), (false, false));
+        assert_eq!(button_marks(true, false, false), (true, true));
+        assert_eq!(button_marks(false, true, false), (true, false));
+        assert_eq!(button_marks(false, false, true), (false, true));
+    }
+
+    #[test]
+    fn the_graph_has_a_name_per_disk() {
+        let name = graph_name(Lang::En, 3);
+        assert!(name.ends_with(" 3") && name.len() > 2, "{name}");
+    }
+
+    fn area(width: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(width, 90.0))
+    }
+
+    #[test]
+    fn four_buttons_when_they_fit_beside_the_text_else_one() {
+        // labels 10, 20, 30, 40 wide: buttons 20, 30, 40, 50 and 2 between: 148; text 40 + 12
+        let labels = [10.0, 20.0, 30.0, 40.0];
+        let wide = header_layout(area(200.0), 40.0, labels, Span::S60);
+        assert!(wide.full && !wide.short_text);
+        let order: Vec<Span> = wide.buttons.iter().map(|b| b.0).collect();
+        assert_eq!(order, Span::ALL);
+        let chosen: Vec<bool> = wide.buttons.iter().map(|b| b.2).collect();
+        assert_eq!(chosen, [false, true, false, false]);
+        let xs: Vec<(f32, f32)> = wide
+            .buttons
+            .iter()
+            .map(|b| (b.1.left(), b.1.right()))
+            .collect();
+        assert_eq!(
+            xs,
+            [
+                (152.0, 172.0),
+                (174.0, 204.0),
+                (206.0, 246.0),
+                (248.0, 298.0)
+            ]
+        );
+        assert_eq!(
+            (wide.buttons[0].1.top(), wide.buttons[0].1.bottom()),
+            (51.0, 67.0)
+        );
+        assert_eq!(wide.text_right, 150.0);
+        // one point less than needed
+        assert!(!header_layout(area(199.0), 40.0, labels, Span::S60).full);
+        // one button (30 + 2) beside the text (52)
+        let narrow = header_layout(area(84.0), 40.0, labels, Span::S60);
+        assert!(!narrow.full && !narrow.short_text);
+        assert_eq!(narrow.buttons.len(), 1);
+        assert_eq!(
+            (narrow.buttons[0].0, narrow.buttons[0].2),
+            (Span::S60, true)
+        );
+        assert_eq!(narrow.text_right, 150.0);
+        assert!(header_layout(area(83.0), 40.0, labels, Span::S60).short_text);
+    }
+
+    #[test]
+    fn the_plot_sits_under_the_header_with_quarter_lines() {
+        let rect = area(200.0);
+        let plot = plot_rect(rect);
+        assert_eq!(plot.min, egui::pos2(100.0, 68.0));
+        assert_eq!(plot.max, rect.max);
+        assert_eq!(grid_lines(plot), [68.0, 86.0, 104.0, 122.0]);
+        assert_eq!(text_origin(rect), egui::pos2(104.0, 52.0));
+        assert_eq!(column_count(200.0), 100);
+        assert_eq!(column_count(0.0), 1);
+        let line = series_line(plot, &[0.0, 5.0, 10.0], 3, 10.0).expect("a line");
+        assert_eq!(
+            line,
+            [
+                egui::pos2(100.0, 140.0),
+                egui::pos2(200.0, 104.0),
+                egui::pos2(300.0, 68.0)
+            ]
+        );
+        assert_eq!(
+            series_line(plot, &[1.0, 2.0], 3, 10.0).map(|l| l.len()),
+            Some(2)
+        );
+        assert!(series_line(plot, &[1.0], 3, 10.0).is_none());
     }
 }

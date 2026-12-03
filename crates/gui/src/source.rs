@@ -934,9 +934,8 @@ fn all_tables(
 /// Add one second of rates to a disk's graph ring, which keeps `GRAPH_SECS` of them.
 fn push_history(ring: &mut VecDeque<(f64, f64)>, rates: (f64, f64)) {
     ring.push_back(rates);
-    while ring.len() > GRAPH_SECS {
-        ring.pop_front();
-    }
+    let excess = ring.len().saturating_sub(GRAPH_SECS);
+    ring.drain(..excess);
 }
 
 /// Per-second `(read, write)` rates, oldest first.
@@ -1496,7 +1495,8 @@ mod tests {
     #[test]
     fn pdh_disks_give_each_letter_the_note_of_the_volume_map() {
         use diskwatch_core::{VolumeKind, VolumeNote};
-        let disk = diskwatch_pdh::DiskSample::new(1, vec!["D:".into(), "E:".into()]);
+        let mut disk = diskwatch_pdh::DiskSample::new(1, vec!["D:".into(), "E:".into()]);
+        disk.sec_per_transfer = 0.002;
         let src = Source::fixed_state(EtwState::Demo, vec![disk]);
         let note = VolumeNote {
             kind: VolumeKind::Removable,
@@ -1509,6 +1509,7 @@ mod tests {
             .insert("E:".to_string(), note);
         let snap = src.snapshot_readonly(5);
         assert_eq!(snap.disks.len(), 1);
+        assert_eq!(snap.disks[0].latency_ms, 2.0);
         let v = &snap.disks[0].volumes;
         assert_eq!(
             (v[0].letter.as_str(), v[0].note),
@@ -2260,5 +2261,31 @@ mod tests {
         let snap = src.snapshot_at(5, start + 5000);
         let t = snap.tables[&0].totals.as_ref().unwrap();
         assert!(t.secs <= HISTORY_SECS as u64 && !t.procs.is_empty());
+    }
+
+    #[test]
+    fn the_graph_ring_keeps_the_newest_graph_seconds() {
+        let mut ring = VecDeque::new();
+        for i in 0..GRAPH_SECS + 3 {
+            push_history(&mut ring, (i as f64, 0.0));
+            assert_eq!(ring.len(), (i + 1).min(GRAPH_SECS));
+        }
+        assert_eq!(ring.front(), Some(&(3.0, 0.0)));
+    }
+
+    #[test]
+    fn demo_latencies_stay_in_their_range_and_grow_with_the_disk_number() {
+        let mut d = Demo::new();
+        for s in 1..200u64 {
+            d.step(1_000_000 + s * 1000);
+        }
+        let end = 1_000_000 + 199_000;
+        for disk in [0u32, 2] {
+            let c = d.agg.disk_totals(disk, end, 120).counters;
+            let mean = c.latency_us_sum / c.ops().max(1);
+            // uniform in 300 .. 300 + 4000 * (disk + 1) microseconds
+            let middle = 300 + 2_000 * (u64::from(disk) + 1);
+            assert!(mean.abs_diff(middle) < 600, "disk {disk}: {mean}");
+        }
     }
 }

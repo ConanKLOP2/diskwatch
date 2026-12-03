@@ -1154,7 +1154,7 @@ impl TabViewer for Viewer<'_> {
                         format!("{} {}", t(lang, Text::ColWrite), rate(disk.write_bps)),
                     );
                 });
-                let h = (ui.available_height() - 6.0).clamp(60.0, 600.0);
+                let h = graph_pane_height(ui.available_height());
                 graph(
                     ui,
                     lang,
@@ -2594,6 +2594,11 @@ fn latency_text(c: &diskwatch_core::Counters) -> String {
 /// Bytes as `1.5 GB`, or `-` when unknown.
 fn space_text(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| "-".to_string(), |b| human_bytes(b as f64))
+}
+
+/// Height of the graph in a pane of its own: what is left, within sensible bounds.
+fn graph_pane_height(available: f32) -> f32 {
+    (available - 6.0).clamp(60.0, 600.0)
 }
 
 fn rate(v: f64) -> String {
@@ -4444,5 +4449,60 @@ mod tests {
                 assert!(!tip.contains("{}"));
             }
         }
+    }
+
+    #[test]
+    fn table_cells_are_rates_over_the_window_or_amounts() {
+        assert_eq!(measure(ViewChoice::default(), 5.0), Some(5.0));
+        assert_eq!(amount(4096, Some(2.0)), "2.0 KB/s");
+        assert_eq!(amount(4096, None), "4.0 KB");
+        assert_eq!(operations(10, Some(4.0)), "2.5");
+        assert_eq!(operations(12_345, None), "12.3k");
+        assert_eq!(operations_header(Lang::En, Some(1.0)), "IOPS");
+        assert_eq!(operations_header(Lang::En, None), "Ops");
+    }
+
+    #[test]
+    fn a_narrow_tables_tooltip_carries_the_hidden_numbers() {
+        let mut c = diskwatch_core::Counters::default();
+        c.add(diskwatch_core::IoKind::Read, 4096);
+        let hover = |w, density| row_hover(Lang::En, "a.bin", Some("p.exe"), 7, &c, w, density);
+        let full = hover(None, Density::Full);
+        assert!(
+            full.starts_with("a.bin\n") && full.ends_with("PID 7"),
+            "{full}"
+        );
+        let narrow = hover(None, Density::Minimal);
+        assert!(
+            narrow.contains("4.0 KB") && narrow.contains("Ops 1"),
+            "{narrow}"
+        );
+        let rates = hover(Some(2.0), Density::Minimal);
+        assert!(
+            rates.contains("2.0 KB/s") && rates.contains("IOPS 0.5"),
+            "{rates}"
+        );
+    }
+
+    #[test]
+    fn a_single_table_pane_says_why_it_is_empty() {
+        let st = PanelState::default();
+        let state = DataState::Active;
+        let plain = table_empty_text(Lang::En, &state, "", 5);
+        assert_eq!(panel_empty(Lang::En, &state, &st, 5, None), plain);
+        let mut on = PanelState::default();
+        on.view.cumulative = true;
+        let tables = DiskTables::default();
+        assert_eq!(
+            panel_empty(Lang::En, &state, &on, 5, Some(&tables)),
+            "Nothing counted yet."
+        );
+    }
+
+    #[test]
+    fn a_graph_pane_fills_what_is_left_within_bounds() {
+        assert_eq!(graph_pane_height(206.0), 200.0);
+        assert_eq!(graph_pane_height(10.0), 60.0);
+        assert_eq!(graph_pane_height(5_000.0), 600.0);
     }
 }

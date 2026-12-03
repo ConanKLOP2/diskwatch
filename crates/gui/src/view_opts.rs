@@ -29,12 +29,12 @@ pub fn view_tables(all: &DiskTables, view: ViewChoice) -> Cow<'_, DiskTables> {
         return Cow::Borrowed(all);
     }
     let (procs, files) = match (view.cumulative, &all.totals) {
-        // window rows: the CLI's rule (`core::activity`)
-        (false, _) if view.active_only => (
+        // window rows (past the early return this means "active only"): the CLI's rule
+        // (`core::activity`)
+        (false, _) => (
             active_processes(all.procs.clone(), &all.active.procs, usize::MAX),
             active_files(all.files.clone(), &all.active.files, usize::MAX),
         ),
-        (false, _) => (all.procs.clone(), all.files.clone()),
         // the totals picked their active rows before they were cut for display
         (true, Some(t)) if view.active_only => (t.active_procs.clone(), t.active_files.clone()),
         (true, Some(t)) => (t.procs.clone(), t.files.clone()),
@@ -312,5 +312,41 @@ mod tests {
         assert!(lines[1].contains("7 s"), "{lines:?}");
         assert!(lines[2].contains("<other>"), "{lines:?}");
         assert_eq!(totals_lines(Lang::En, None).len(), 1);
+    }
+
+    #[test]
+    fn the_empty_message_looks_at_both_tables_of_the_view() {
+        let only_files = DiskTables {
+            files: vec![file("a")],
+            ..DiskTables::default()
+        };
+        let only_procs = DiskTables {
+            procs: vec![proc_(1)],
+            ..DiskTables::default()
+        };
+        let totals = |procs: Vec<ProcessRow>, files: Vec<FileRow>| DiskTables {
+            totals: Some(Arc::new(TotalRows {
+                procs,
+                files,
+                ..TotalRows::default()
+            })),
+            ..DiskTables::default()
+        };
+        let said = |v, all: &DiskTables| empty_message(Lang::En, &DataState::Active, "", 5, v, all);
+        let quiet = "No process or file had I/O in the last 3 s.";
+        for all in [&only_files, &only_procs] {
+            assert_eq!(said(view(true, false), all), quiet);
+        }
+        for all in [
+            totals(vec![proc_(1)], Vec::new()),
+            totals(Vec::new(), vec![file("a")]),
+        ] {
+            assert_eq!(said(view(true, true), &all), quiet);
+        }
+        assert_eq!(
+            said(view(true, true), &totals(Vec::new(), Vec::new())),
+            "Nothing counted yet."
+        );
+        assert_eq!(duration_text(Lang::En, 60), "1 min 0 s");
     }
 }
