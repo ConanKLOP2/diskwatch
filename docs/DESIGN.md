@@ -47,9 +47,9 @@ Off by default, nothing written. When the user turns on "Remember settings", `%L
 
 ## Honest limits
 - File-level I/O includes cache hits; physical I/O does not. Per-file numbers can exceed per-disk numbers. The cache flag (D49) is a hint, not proof; "Disk N" for a file is only its volume's disk.
-- Files opened before the trace started have no name. A rundown is requested (D15) but was not verified on a live machine; what stays unnamed is counted (`unnamed`) and never hidden.
-- A volume spanning several disks (VHD, Storage Spaces, dynamic RAID) is attributed to the disk of its first extent (D4); the extent-0 mapping is a known approximation.
-- Network and virtual disks that cannot be mapped to a physical disk are counted as `unmapped`, not attributed.
+- Files opened before the trace started have no name. A rundown is requested (D15) but was not verified on a live machine; what stays unnamed is counted (`unnamed`) and never hidden. A rundown cannot name a handle that was opened and closed during the trace (its Create event names it, or the event was lost and is counted); what could help there is event ordering, see D70.
+- A volume spanning several disks (VHD, Storage Spaces, dynamic RAID) is attributed to the disk of its first extent (D4); the extent-0 mapping is a known approximation, and since D70 it is flagged `spans N disks` wherever the volume is shown.
+- Network, virtual (RAM disk, `\Device\VhdHardDisk...`), removable-without-disk and unidentified targets are never attributed to a physical disk: they are counted by kind in `not_attributable` (events and bytes) and shown as a note (D70). A mounted VHD or a Storage Spaces volume with a single extent is still reported as `local`: neither the path form, `GetDriveType` nor the extent list tells it apart, and asking the storage stack for the bus type of the backing disk was left out (unverified).
 - ETW can drop events under load: the lost count is shown, but the missing bytes are not recoverable.
 - Process names are looked up by PID at first sight; a reused PID can show the old name.
 - File paths of other users need admin; data stays in memory except the opt-in files above.
@@ -62,3 +62,6 @@ Done: per-disk totals, process and file tables with a history ring, CSV/JSON exp
 
 ## Milestones
 M0 this doc + skeleton + CI. M1 core aggregation. M2 PDH. M3 ETW + mapping. M4 CLI. M5 TUI. M6 packaging.
+
+### Honest targets (D70)
+`core::target` is pure: `VolumeKind` (local, network, virtual, removable, unknown), `path_kind` (the form of a path: UNC in its three spellings, the redirector devices, RAM disk and virtual-disk device names), `kind_from_drive_type` (the `GetDriveType` result), `VolumeNote` (kind plus how many disks back a volume) and `KindTally` (events and bytes per kind). `VolumeMap::target` answers, for a path, its kind and whether it reaches a disk: a mapped volume gives its recorded kind, a drive letter marked off-disk (mapped network drive, RAM disk, optical drive: `etw::volumes` asks `GetDriveTypeW` for every letter no local volume owns) gives that kind, anything else is judged by its form. The decoder counts every named I/O in `DecodeStats.attributed` (reached a disk) or `DecodeStats.not_attributable` (did not; `unmapped` is exactly the size of that bucket), so the second never touches a disk's numbers. `VolumeMap::notes` gives the kind and span per volume name; they reach the CLI (`disks`, the stats lines), the GUI (`VolumeInfo.note`, Storage table), `VolumeReport.note` (MCP `list_disks`, additive on the bridge).
