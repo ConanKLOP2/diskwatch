@@ -131,11 +131,9 @@ pub(crate) fn session_of(pid: u32) -> Option<u32> {
 
 /// Whether two Windows paths are the same text under the system's ordinal, case-ignoring rule.
 pub(crate) fn same_path(a: &[u16], b: &[u16]) -> bool {
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
+    // Nothing is the same as an empty path, not even another one.
     // SAFETY: both slices are valid for their lengths, which the binding passes along.
-    unsafe { CompareStringOrdinal(a, b, true) == CSTR_EQUAL }
+    !a.is_empty() && unsafe { CompareStringOrdinal(a, b, true) == CSTR_EQUAL }
 }
 
 /// The owner SID of a kernel object we hold with `READ_CONTROL`.

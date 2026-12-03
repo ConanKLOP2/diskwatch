@@ -18,6 +18,11 @@ pub fn current_user_sid() -> io::Result<String> {
     crate::win::sec::current_user_sid_string()
 }
 
+/// A wait in the milliseconds Windows takes, never `INFINITE` (`u32::MAX`).
+pub(crate) fn wait_millis(d: Duration) -> u32 {
+    u32::try_from(d.as_millis()).map_or(u32::MAX - 1, |ms| ms.min(u32::MAX - 1))
+}
+
 /// A "stop now" flag that pipe waits can watch (a manual-reset event).
 #[derive(Clone)]
 pub struct StopSignal(Arc<OwnedHandle>);
@@ -37,12 +42,8 @@ impl StopSignal {
 
     /// Sleep up to `d`; true when the signal is set.
     pub fn wait(&self, d: Duration) -> bool {
-        // Never INFINITE (u32::MAX).
-        let ms = u32::try_from(d.as_millis())
-            .unwrap_or(u32::MAX - 1)
-            .min(u32::MAX - 1);
         // SAFETY: the event handle is valid while `self` holds it.
-        unsafe { WaitForSingleObject(raw(&self.0), ms) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(raw(&self.0), wait_millis(d)) == WAIT_OBJECT_0 }
     }
 
     pub(crate) fn handle(&self) -> &OwnedHandle {

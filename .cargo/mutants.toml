@@ -107,4 +107,43 @@ exclude_re = [
   # `*span != before` only asks egui for one more frame so the other graphs of a shared scale
   # follow at once; the harness and the app draw the next frame anyway.
   'graph_zoom\.rs:\d+:\d+: replace != with == in graph$',
+
+  # --- D75 elevated collector ---
+  # Test code: cargo-mutants does not see that `cfg(all(test, windows))` makes it test only.
+  'collector/win_tests\.rs',
+  # The real launcher raises a UAC prompt, which no test may do: `start` and the process it
+  # returns. The parts that decide (`exe_wide`, `launch_request`, `on_local_drive`, `drive_allowed`,
+  # `launch_error`, the command line) are tested.
+  'collector/win/launch\.rs:\d+:\d+: .*Elevated',
+  'collector/win/launch\.rs:\d+:\d+: .* in start( |$)',
+  # The three launch flags share no bit: `|` and `^` give the same mask.
+  'collector/win/launch\.rs:\d+:\d+: replace \| with \^ in launch_request',
+  # on_local_drive(): a drive that does not exist is refused by `drive_allowed` too, so the length
+  # check adds nothing observable; the `||` case needs a mapped or subst drive on the machine.
+  'collector/win/launch\.rs:\d+:\d+: replace (&& with \|\||> with >=) in on_local_drive',
+  # The two halves of a FILETIME share no bit: `|` and `^` give the same number.
+  'collector/win/peer\.rs:\d+:\d+: replace \| with \^ in Process::creation_time',
+  # A successful query never returns zero units or fills the whole buffer.
+  'collector/win/peer\.rs:\d+:\d+: replace (< with <=|> with >=) in Process::image_path',
+  # The size of the path buffer: only a path longer than any test can create would show it.
+  'collector/win/peer\.rs:\d+:\d+: replace \* with \+$',
+  # Telling an AppContainer apart needs a process inside one, which means creating an
+  # AppContainer profile on the machine. The decision on the answer is tested (`check_client`).
+  'collector/win/peer\.rs:\d+:\d+: replace Process::app_container -> Option<bool> with Some\(false\)',
+  # The pipe's buffer size is tuning: every write and read works with any size.
+  'collector/win/server\.rs:\d+:\d+: replace \* with (\+|/)$',
+  # The three pipe open flags share no bit: `|` and `^` give the same value.
+  'collector/win/server\.rs:\d+:\d+: replace \| with \^ in create_pipe',
+  # A deadline in the past only makes the wait for the client spin instead of sleep: a connected
+  # client is still found at once.
+  'collector/win/server\.rs:\d+:\d+: replace \+ with - in accept',
+  # The client's requests are far smaller than the pipe's buffer, so the write never waits and
+  # its deadline is never looked at.
+  'collector/win/client\.rs:\d+:\d+: replace \+ with - in Link<.*>::exchange',
+  # Stop asked for in the same instant as the pipe fails: only a race reaches this arm.
+  'collector/win/client\.rs:\d+:\d+: replace match guard stop\.is_some_and\(StopSignal::is_set\) with false',
+  # stop_own_sessions() and Collector::is_alive() ask Windows about real ETW sessions, which need
+  # administrator rights; which sessions are ours and what a query result means are tested.
+  'session\.rs:\d+:\d+: replace Collector::is_alive -> bool with false',
+  'session\.rs:\d+:\d+: replace stop_own_sessions with \(\)',
 ]

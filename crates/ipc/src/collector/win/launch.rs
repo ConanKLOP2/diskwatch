@@ -98,7 +98,7 @@ impl Helper for Elevated {
     }
 }
 
-fn on_local_drive(exe: &[u16]) -> bool {
+pub(crate) fn on_local_drive(exe: &[u16]) -> bool {
     let Some(letter) = exe.first().copied() else {
         return false;
     };
@@ -112,6 +112,21 @@ fn on_local_drive(exe: &[u16]) -> bool {
     let n = usize::try_from(n).unwrap_or(0).min(target.len());
     let target = String::from_utf16_lossy(target.get(..n).unwrap_or(&[]));
     n > 0 && drive_allowed(kind, &target)
+}
+
+/// What `ShellExecuteExW` is asked: run `exe` elevated, keeping its process handle. The three
+/// strings are NUL-terminated and must outlive every use of the result.
+pub(crate) fn launch_request(exe: &[u16], params: &[u16], dir: &[u16]) -> SHELLEXECUTEINFOW {
+    SHELLEXECUTEINFOW {
+        cbSize: u32::try_from(size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        lpDirectory: PCWSTR(dir.as_ptr()),
+        nShow: SW_SHOWMINNOACTIVE.0,
+        ..SHELLEXECUTEINFOW::default()
+    }
 }
 
 fn start(dir: &Path, args: &LaunchArgs) -> Result<Box<dyn Helper>, Fault> {
@@ -131,16 +146,7 @@ fn start(dir: &Path, args: &LaunchArgs) -> Result<Box<dyn Helper>, Fault> {
         return Err(Fault::LaunchFailed);
     }
     let params: Vec<u16> = args.command_line().encode_utf16().chain([0]).collect();
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: u32::try_from(size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpVerb: w!("runas"),
-        lpFile: PCWSTR(wide.as_ptr()),
-        lpParameters: PCWSTR(params.as_ptr()),
-        lpDirectory: PCWSTR(system.as_ptr()),
-        nShow: SW_SHOWMINNOACTIVE.0,
-        ..SHELLEXECUTEINFOW::default()
-    };
+    let mut info = launch_request(&wide, &params, &system);
     // SAFETY: `info` is fully initialised; every string is NUL-terminated and outlives the call.
     if unsafe { ShellExecuteExW(&mut info) }.is_err() {
         // SAFETY: reads the calling thread's last-error value; nothing ran in between.

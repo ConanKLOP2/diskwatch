@@ -5,13 +5,14 @@ use super::proto::*;
 use super::tests::{row, FakeFeed, Probe};
 use super::win::client::{run_client, ClientEvent, ClientPolicy, ClientTiming};
 use super::win::launch::{
-    drive_allowed, exe_wide, launch_error, new_launch_args, Helper, Launcher,
+    drive_allowed, exe_wide, launch_error, launch_request, new_launch_args, on_local_drive, Helper,
+    Launcher,
 };
 use super::win::peer::{owner_sid, random_bytes, same_path, session_of, Process};
 use super::win::server::{
     check_client, create_pipe, serve, ClientFacts, ServerPolicy, ServerStatus, ServerTiming,
 };
-use super::win::{current_user_sid, StopSignal};
+use super::win::{current_user_sid, wait_millis, StopSignal};
 use super::wire::{self, parse_hello, parse_poll};
 use crate::win::client::open_pipe;
 use crate::win::io::{connect, raw, write_all, IoEnd, LineReader, ReadErr};
@@ -572,13 +573,17 @@ fn a_connected_but_silent_client_is_dropped_after_the_hello_deadline() {
     assert_eq!(started(&probe), 0);
 }
 
+/// Rows whose answer is far larger than the pipe's buffer.
+fn large_rows() -> Vec<diskwatch_core::DeltaRow> {
+    let long = "f".repeat(30_000);
+    (0..100)
+        .map(|i| row(5, "a", Some(&format!("{long}{i}")), None))
+        .collect()
+}
+
 #[test]
 fn a_client_that_does_not_read_cannot_hold_the_collector() {
     let args = new_launch_args().unwrap();
-    let long = "f".repeat(30_000);
-    let rows: Vec<_> = (0..100)
-        .map(|i| row(5, "a", Some(&format!("{long}{i}")), None))
-        .collect();
     let server = start_with(
         &args,
         server_policy(),
@@ -586,7 +591,7 @@ fn a_client_that_does_not_read_cannot_hold_the_collector() {
             connect: LONG,
             write: Duration::from_millis(300),
         },
-        &rows,
+        &large_rows(),
     );
     server.waiting();
     let pipe = connect_to(&args);
@@ -598,6 +603,153 @@ fn a_client_that_does_not_read_cannot_hold_the_collector() {
     assert_eq!(end, ExitReason::WriteStalled);
     assert!(dropped(&probe));
     drop(pipe);
+}
+
+#[test]
+fn a_large_answer_is_written_to_a_client_that_reads_a_little_late() {
+    let args = new_launch_args().unwrap();
+    let server = start_with(&args, server_policy(), timing(), &large_rows());
+    server.waiting();
+    let pipe = connect_to(&args);
+    let mut reader = LineReader::new();
+    send(&pipe, &hello_line());
+    let session = parse_hello(&answer(&pipe, &mut reader).unwrap()).unwrap();
+    send(&pipe, &poll_line(session, 1));
+    std::thread::sleep(Duration::from_millis(500));
+    let line = answer(&pipe, &mut reader).expect("the whole answer");
+    assert!(line.len() > 64 * 1024, "larger than the pipe's buffer");
+    drop(pipe);
+    assert_eq!(server.join().0, ExitReason::ClientGone);
+}
+
+#[test]
+fn stopping_ends_a_write_that_the_client_does_not_take() {
+    let args = new_launch_args().unwrap();
+    let server = start_with(&args, server_policy(), timing(), &large_rows());
+    server.waiting();
+    let pipe = connect_to(&args);
+    let mut reader = LineReader::new();
+    send(&pipe, &hello_line());
+    let session = parse_hello(&answer(&pipe, &mut reader).unwrap()).unwrap();
+    send(&pipe, &poll_line(session, 1));
+    std::thread::sleep(Duration::from_millis(500));
+    server.stop.set();
+    let (end, probe) = server.join();
+    assert_eq!(end, ExitReason::Stopped);
+    assert!(dropped(&probe));
+    drop(pipe);
+}
+
+#[test]
+fn a_client_with_nothing_waiting_pauses_between_polls() {
+    let args = new_launch_args().unwrap();
+    let (tx, server_rx) = channel();
+    let launcher: Launcher = Box::new(move |a| {
+        let server = start(a);
+        server.waiting();
+        let _ = tx.send(server);
+        Ok(Box::new(FakeHelper {
+            pid: std::process::id(),
+            code: Arc::new(AtomicU32::new(RUNNING)),
+        }))
+    });
+    let stop = StopSignal::new().unwrap();
+    let s = stop.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        s.set();
+    });
+    let timing = ClientTiming {
+        poll: LONG,
+        ..client_timing()
+    };
+    let mut polls = 0;
+    let fault = run_client(
+        &args,
+        launcher,
+        &client_policy(),
+        300,
+        timing,
+        &stop,
+        &mut |e| {
+            if matches!(e, ClientEvent::Data(_)) {
+                polls += 1;
+            }
+        },
+    );
+    stopper.join().unwrap();
+    assert_eq!(fault, None);
+    assert_eq!(polls, 1);
+    assert_eq!(server_rx.recv().unwrap().join().0, ExitReason::Bye);
+}
+
+#[test]
+fn a_pipe_that_appears_late_is_still_found() {
+    let args = new_launch_args().unwrap();
+    let name = args.pipe_name();
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        fake_server(&name, |_, _| None)
+    });
+    let got = client_against(
+        &args,
+        &client_policy(),
+        helper(std::process::id(), RUNNING),
+        client_timing(),
+    );
+    // found, verified and talked to: the server closes on the first line
+    assert_eq!(got, Some(Fault::Gone));
+    let (server, _stop) = late.join().unwrap();
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn the_helper_is_asked_for_elevated_and_nothing_else() {
+    let (exe, params, dir) = ([1u16, 0], [2u16, 0], [3u16, 0]);
+    let info = launch_request(&exe, &params, &dir);
+    assert_eq!(
+        usize::try_from(info.cbSize).unwrap(),
+        std::mem::size_of_val(&info)
+    );
+    // keep the process handle, finish before returning, no error boxes
+    assert_eq!(info.fMask, 0x40 | 0x100 | 0x400);
+    // SAFETY: the verb is a static NUL-terminated string.
+    assert_eq!(unsafe { info.lpVerb.to_string() }.unwrap(), "runas");
+    assert_eq!(info.lpFile.0, exe.as_ptr());
+    assert_eq!(info.lpParameters.0, params.as_ptr());
+    assert_eq!(info.lpDirectory.0, dir.as_ptr());
+    // SW_SHOWMINNOACTIVE: the helper's window never takes the focus
+    assert_eq!(info.nShow, 7);
+}
+
+#[test]
+fn a_wait_is_never_infinite() {
+    assert_eq!(wait_millis(Duration::from_millis(7)), 7);
+    let longest = u64::from(u32::MAX);
+    for ms in [longest - 1, longest, longest + 1] {
+        assert_eq!(wait_millis(Duration::from_millis(ms)), u32::MAX - 1);
+    }
+    assert_eq!(wait_millis(Duration::MAX), u32::MAX - 1);
+}
+
+#[test]
+fn the_start_time_is_the_whole_file_time_and_the_console_says_what_happens() {
+    let started = Process::open(std::process::id())
+        .unwrap()
+        .creation_time()
+        .unwrap();
+    // 2020-01-01 as a FILETIME: both halves are there
+    assert!(started > 132_223_104_000_000_000, "{started}");
+    assert_eq!(ServerStatus::Waiting.text(), "waiting for the client");
+    assert_eq!(ServerStatus::Connected.text(), "client connected");
+}
+
+#[test]
+fn only_an_existing_local_drive_can_hold_the_helper() {
+    let here: Vec<u16> = me().as_os_str().encode_wide().collect();
+    assert!(on_local_drive(&here), "the drive this test runs from");
+    assert!(!on_local_drive(&[]));
+    assert!(!on_local_drive(&[u16::from(b'1'), u16::from(b':'), 0]));
 }
 
 // ---------------------------------------------------------------------------------------------

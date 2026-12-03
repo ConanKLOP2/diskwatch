@@ -15,7 +15,7 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
     PIPE_ACCESS_DUPLEX,
@@ -187,7 +187,7 @@ pub(crate) fn create_pipe(name: &[u16], sec: &PipeSecurity) -> Result<OwnedHandl
             Some(&attrs),
         )
     };
-    if h == INVALID_HANDLE_VALUE || h.is_invalid() {
+    if h.is_invalid() {
         let code = io::Error::last_os_error().raw_os_error();
         let taken = [ERROR_ACCESS_DENIED.0, ERROR_PIPE_BUSY.0]
             .iter()
