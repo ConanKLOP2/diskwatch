@@ -5,7 +5,7 @@
 //! (lost event) are flushed without a latency after a few seconds, so their bytes still count.
 
 use crate::names::NameTable;
-use diskwatch_core::{IoEvent, IoKind, VolumeMap};
+use diskwatch_core::{IoEvent, IoKind, KindTally, VolumeMap, VolumeNotes};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -58,6 +58,7 @@ pub struct DecodeStats {
     /// I/O whose file name is unknown (handle opened before the trace started).
     pub unnamed: u64,
     /// I/O whose path does not belong to a known volume (network, unmounted, relative).
+    /// Always equals `not_attributable.total().events`.
     pub unmapped: u64,
     /// I/O of zero bytes.
     pub empty: u64,
@@ -65,6 +66,12 @@ pub struct DecodeStats {
     pub no_latency: u64,
     /// Operations that ended with an error status or transferred nothing (not counted).
     pub failed: u64,
+    /// Named I/O that was attributed to a disk, by the kind of its volume (D70). Requested
+    /// sizes, counted when the request is seen (before its end event).
+    pub attributed: KindTally,
+    /// Named I/O that cannot be attributed to a physical disk (the `unmapped` ones), by kind:
+    /// network, virtual, removable or unknown. Never added to any disk.
+    pub not_attributable: KindTally,
 }
 
 struct Pending {
@@ -102,6 +109,11 @@ impl Decoder {
     /// operations and stats are kept; only later events use the new map.
     pub fn set_volumes(&mut self, volumes: VolumeMap) {
         self.volumes = volumes;
+    }
+
+    /// Kind and span of every known volume (D70), for the surfaces.
+    pub fn volume_notes(&self) -> VolumeNotes {
+        self.volumes.notes()
     }
 
     pub fn name_evictions(&self) -> u64 {
@@ -149,10 +161,15 @@ impl Decoder {
                     self.stats.unnamed = self.stats.unnamed.saturating_add(1);
                     return;
                 };
+                let target = self.volumes.target(&path);
                 let Some(disk) = self.volumes.disk_for_path(&path) else {
                     self.stats.unmapped = self.stats.unmapped.saturating_add(1);
+                    self.stats
+                        .not_attributable
+                        .add(target.kind, u64::from(size));
                     return;
                 };
+                self.stats.attributed.add(target.kind, u64::from(size));
                 let event = IoEvent {
                     ts_ms,
                     disk,
@@ -257,6 +274,7 @@ fn actual_bytes(requested: u64, extra: Option<u64>, status: Option<u32>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diskwatch_core::{Tally, VolumeKind};
 
     /// 1 tick = 1 microsecond keeps the arithmetic obvious.
     const HZ: u64 = 1_000_000;
@@ -448,6 +466,13 @@ mod tests {
         assert_eq!((out[0].disk, out[0].kind), (1, IoKind::Read));
     }
 
+    fn network_tally(events: u64, bytes: u64) -> KindTally {
+        KindTally {
+            network: Tally { events, bytes },
+            ..KindTally::default()
+        }
+    }
+
     #[test]
     fn unattributable_events_are_counted_not_dropped_silently() {
         let mut d = dec();
@@ -472,7 +497,9 @@ mod tests {
                 unmapped: 1,
                 empty: 1,
                 no_latency: 0,
-                failed: 0
+                failed: 0,
+                attributed: KindTally::default(),
+                not_attributable: network_tally(1, 10),
             }
         );
     }
@@ -688,5 +715,100 @@ mod tests {
         let out = feed(&mut d, 2_000, end(0xAA));
         // `dec()` has no letter for the device, so the device key is the volume
         assert_eq!(out[0].volume.as_deref(), Some(r"\device\harddiskvolume3"));
+    }
+
+    /// C: local (disk 0), E: removable (disk 2), D: local spanning disks 1 and 3; Z: a mapped
+    /// network drive and R: a RAM disk, neither with a disk behind it.
+    fn kinds_decoder() -> Decoder {
+        let mut v = VolumeMap::new();
+        v.insert_with_kind("C:", vec![0], VolumeKind::Local);
+        v.insert_with_kind("E:", vec![2], VolumeKind::Removable);
+        v.insert_with_kind("D:", vec![1, 3], VolumeKind::Local);
+        v.mark_unattributed("Z:", VolumeKind::Network);
+        v.mark_unattributed("R:", VolumeKind::Virtual);
+        Decoder::new(v, 100, HZ)
+    }
+
+    #[test]
+    fn every_target_is_counted_under_its_kind_and_only_mapped_ones_reach_a_disk() {
+        let mut d = kinds_decoder();
+        let targets = [
+            (1, r"C:\a", 10),
+            (2, r"E:\b", 20),
+            (3, r"D:\c", 5),
+            (4, r"Z:\share\d", 7),
+            (5, r"R:\e", 3),
+            (6, r"\\srv\share\f", 100),
+            (7, r"\Device\Mup\srv\share\g", 200),
+            (8, r"\Device\VhdHardDisk{1}\h", 1),
+            (9, r"\Device\HarddiskVolume99\i", 50),
+            (10, r"\\?\UNC\srv\share\j", u32::MAX),
+        ];
+        let mut disks = Vec::new();
+        for (key, path, size) in targets {
+            name(&mut d, key, path);
+            for e in feed(&mut d, 1, io(IoKind::Read, 0, key, size, 0)) {
+                disks.push(e.disk);
+            }
+        }
+        // only C:, E: and D: (first extent) produce events; nothing is attributed to a disk
+        // for network, virtual or unknown targets
+        assert_eq!(disks, vec![0, 2, 1]);
+        let s = d.stats();
+        eprintln!("{s:?}");
+        let tally = |events, bytes| Tally { events, bytes };
+        assert_eq!(s.attributed.get(VolumeKind::Local), tally(2, 15));
+        assert_eq!(s.attributed.get(VolumeKind::Removable), tally(1, 20));
+        assert_eq!(s.attributed.total(), tally(3, 35));
+        assert_eq!(
+            s.not_attributable.get(VolumeKind::Network),
+            tally(4, 7 + 100 + 200 + u64::from(u32::MAX))
+        );
+        assert_eq!(s.not_attributable.get(VolumeKind::Virtual), tally(2, 4));
+        assert_eq!(s.not_attributable.get(VolumeKind::Unknown), tally(1, 50));
+        assert_eq!(s.not_attributable.get(VolumeKind::Local), Tally::default());
+        // `unmapped` is exactly the size of the not-attributable bucket
+        assert_eq!(s.unmapped, 7);
+        assert_eq!(s.not_attributable.total().events, s.unmapped);
+    }
+
+    #[test]
+    fn zero_size_and_unnamed_events_are_not_counted_under_any_kind() {
+        let mut d = kinds_decoder();
+        name(&mut d, 1, r"Z:\f");
+        assert!(feed(&mut d, 1, io(IoKind::Read, 0, 1, 0, 0)).is_empty()); // empty
+        assert!(feed(&mut d, 1, io(IoKind::Read, 0, 99, 8, 0)).is_empty()); // unnamed
+        let s = d.stats();
+        eprintln!("{s:?}");
+        assert_eq!((s.empty, s.unnamed, s.unmapped), (1, 1, 0));
+        assert_eq!(s.attributed, KindTally::default());
+        assert_eq!(s.not_attributable, KindTally::default());
+    }
+
+    #[test]
+    fn a_new_volume_map_changes_the_kind_of_later_events_only() {
+        let mut d = kinds_decoder();
+        name(&mut d, 1, r"Z:\f");
+        feed(&mut d, 1, io(IoKind::Write, 0, 1, 9, 0));
+        let mut v = VolumeMap::new();
+        v.insert_with_kind("Z:", vec![4], VolumeKind::Removable);
+        d.set_volumes(v);
+        let out = feed(&mut d, 2, io(IoKind::Write, 0, 1, 6, 0));
+        assert_eq!(out[0].disk, 4);
+        let s = d.stats();
+        eprintln!("{s:?}");
+        assert_eq!(s.not_attributable.get(VolumeKind::Network).bytes, 9);
+        assert_eq!(s.attributed.get(VolumeKind::Removable).bytes, 6);
+    }
+
+    #[test]
+    fn volume_notes_come_from_the_current_map() {
+        let mut d = kinds_decoder();
+        let n = d.volume_notes();
+        assert_eq!(n["D:"].spans, 2);
+        assert_eq!(n["E:"].kind, VolumeKind::Removable);
+        assert_eq!(n["Z:"].kind, VolumeKind::Network);
+        d.set_volumes(VolumeMap::new());
+        assert!(d.volume_notes().is_empty());
     }
 }

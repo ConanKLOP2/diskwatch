@@ -1,10 +1,11 @@
 //! Build the volume -> disk map (`IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`).
 
-use diskwatch_core::VolumeMap;
+use diskwatch_core::target::kind_from_drive_type;
+use diskwatch_core::{VolumeKind, VolumeMap};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, MAX_PATH};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
+    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDriveTypeW,
     GetVolumePathNamesForVolumeNameW, QueryDosDeviceW, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
@@ -34,7 +35,36 @@ pub fn build_volume_map() -> VolumeMap {
     unsafe {
         let _ = FindVolumeClose(find);
     }
+    mark_letters_without_a_disk(&mut map);
     map
+}
+
+/// `GetDriveTypeW` of a NUL-terminated root (`C:\` or `\\?\Volume{...}\`) as a kind.
+fn drive_kind(root: &[u16]) -> VolumeKind {
+    debug_assert_eq!(root.last(), Some(&0));
+    // SAFETY: `root` is NUL-terminated and outlives the call; the call only reads the string.
+    let drive_type = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    kind_from_drive_type(drive_type)
+}
+
+/// Drive letters that no local volume owns but that exist: a mapped network drive, a RAM disk
+/// or an optical drive. Their I/O has no physical disk, so the decoder counts it as not
+/// attributable (D70) instead of calling it just "unmapped".
+fn mark_letters_without_a_disk(map: &mut VolumeMap) {
+    for letter in b'A'..=b'Z' {
+        let name = format!("{}:", char::from(letter));
+        if map.disk_for_path(&format!("{name}\\")).is_some() {
+            continue;
+        }
+        let root: Vec<u16> = format!("{name}\\")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let kind = drive_kind(&root);
+        if kind.is_off_disk() {
+            map.mark_unattributed(&name, kind);
+        }
+    }
 }
 
 fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
@@ -49,6 +79,9 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
     if disks.is_empty() {
         return;
     }
+    let mut zero_term: Vec<u16> = guid.to_vec();
+    zero_term.push(0);
+    let kind = drive_kind(&zero_term);
     // Device name, e.g. `\Device\HarddiskVolume3`, via QueryDosDevice("Volume{...}").
     let mut device_name: Option<String> = None;
     let trimmed = guid.strip_prefix(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
@@ -64,13 +97,11 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
         if n > 0 {
             let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
             let dev = String::from_utf16_lossy(&buf[..end]);
-            map.insert(&dev, disks.clone());
+            map.insert_with_kind(&dev, disks.clone(), kind);
             device_name = Some(dev);
         }
     }
     // Drive letters / mount points.
-    let mut zero_term: Vec<u16> = guid.to_vec();
-    zero_term.push(0);
     let mut names = vec![0u16; 1024];
     let mut returned = 0u32;
     // SAFETY: `zero_term` is NUL-terminated; `names` is writable and `returned` a valid out-pointer.
@@ -86,7 +117,7 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
             let s = String::from_utf16_lossy(part);
             // Only plain drive roots (`C:\`) are useful as path prefixes.
             if s.len() == 3 && s.ends_with(":\\") {
-                map.insert(&s[..2], disks.clone());
+                map.insert_with_kind(&s[..2], disks.clone(), kind);
                 if let Some(dev) = &device_name {
                     map.insert_letter(dev, &s[..2]);
                 }
@@ -177,5 +208,34 @@ mod tests {
             map.disk_for_path(&format!("{drive}\\Windows")).is_some(),
             "system drive {drive} not mapped"
         );
+    }
+
+    /// The system drive is a local volume with at least one disk behind it, never a network one.
+    #[test]
+    fn system_drive_has_a_note_with_a_disk_behind_it() {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let notes = build_volume_map().notes();
+        let n = notes
+            .get(&drive.to_ascii_uppercase())
+            .expect("system drive note");
+        assert!(n.spans >= 1, "{n:?}");
+        assert_ne!(n.kind, VolumeKind::Network);
+        assert_ne!(n.kind, VolumeKind::Unknown);
+    }
+
+    #[test]
+    fn drive_kind_asks_the_system_and_a_missing_drive_is_not_local() {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let root: Vec<u16> = format!("{drive}\\")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        assert_ne!(drive_kind(&root), VolumeKind::Unknown);
+        // a root that cannot exist is "no root dir", which is not a kind we know
+        let nothing: Vec<u16> = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        assert_eq!(drive_kind(&nothing), VolumeKind::Unknown);
     }
 }

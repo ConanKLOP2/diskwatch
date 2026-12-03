@@ -14,7 +14,7 @@ use crate::diskio::{
 use crate::elevation::is_elevated;
 use crate::sessions::{cleanup_stale_sessions, next_session_name, release_session_name};
 use diskwatch_core::reconcile::PhysicalHistory;
-use diskwatch_core::{IoEvent, IoKind, VolumeMap};
+use diskwatch_core::{IoEvent, IoKind, VolumeMap, VolumeNotes};
 use ferrisetw::parser::{Parser, Pointer};
 use ferrisetw::provider::Provider;
 use ferrisetw::schema_locator::SchemaLocator;
@@ -114,6 +114,8 @@ pub struct CollectorStats {
     pub backpressure_drops: u64,
     /// Events the kernel dropped because ETW buffers overflowed; `None` if unavailable.
     pub etw_lost: Option<u64>,
+    /// Kind and span of every volume the decoder knows (D70); empty if the lock is poisoned.
+    pub volume_notes: VolumeNotes,
 }
 
 pub struct Collector {
@@ -213,15 +215,16 @@ impl Collector {
     }
 
     pub fn stats(&self) -> CollectorStats {
-        let (decode, name_evictions) = match self.shared.decoder.lock() {
-            Ok(d) => (d.stats().clone(), d.name_evictions()),
-            Err(_) => (DecodeStats::default(), 0),
+        let (decode, name_evictions, volume_notes) = match self.shared.decoder.lock() {
+            Ok(d) => (d.stats().clone(), d.name_evictions(), d.volume_notes()),
+            Err(_) => (DecodeStats::default(), 0, VolumeNotes::new()),
         };
         CollectorStats {
             decode,
             name_evictions,
             backpressure_drops: self.shared.backpressure.load(Ordering::Relaxed),
             etw_lost: query_events_lost(&self.name, &query_session),
+            volume_notes,
         }
     }
 
