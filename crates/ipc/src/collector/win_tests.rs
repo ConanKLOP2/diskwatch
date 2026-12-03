@@ -1045,8 +1045,10 @@ fn a_pipe_that_cannot_be_verified_gets_not_one_byte() {
 #[test]
 fn a_misbehaving_server_is_a_fixed_fault() {
     let pid = std::process::id();
-    let quick = ClientTiming {
-        io: Duration::from_millis(300),
+    // long enough for the server thread to be waiting before the client gives up: a client
+    // that has already closed makes the connect fail, and the server never reads the hello
+    let silent = ClientTiming {
+        io: Duration::from_secs(3),
         ..client_timing()
     };
     type Reply = fn(usize, &[u8]) -> Option<Vec<u8>>;
@@ -1084,7 +1086,7 @@ fn a_misbehaving_server_is_a_fixed_fault() {
         // only the silent server is meant to run into the deadline: on a loaded machine the
         // others (one sends megabytes) need longer than that
         let timing = if fault == Fault::TimedOut {
-            quick
+            silent
         } else {
             client_timing()
         };
