@@ -146,4 +146,7 @@ exclude_re = [
   # administrator rights; which sessions are ours and what a query result means are tested.
   'session\.rs:\d+:\d+: replace Collector::is_alive -> bool with false',
   'session\.rs:\d+:\d+: replace stop_own_sessions with \(\)',
+  # token_info(): the size limit only matters for a token record near 64 KiB, which Windows
+  # cannot be made to return.
+  'win/sec\.rs:\d+:\d+: replace > with (==|>=) in token_info',
 ]
