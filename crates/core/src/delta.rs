@@ -250,9 +250,10 @@ impl DeltaBuffer {
             .first_key_value()
             .is_some_and(|(k, _)| k.sec.saturating_add(self.limits.history_secs) <= now_sec)
         {
-            if let Some(r) = self.pop_oldest() {
-                self.dropped = self.dropped.saturating_add(r.counters.ops().max(1));
-            }
+            let Some(r) = self.pop_oldest() else {
+                break;
+            };
+            self.dropped = self.dropped.saturating_add(r.counters.ops().max(1));
         }
     }
 

@@ -264,3 +264,43 @@ fn a_first_row_that_does_not_fit_is_folded_so_take_always_progresses() {
     );
     assert_eq!((b.len(), b.folded()), (1, 1));
 }
+
+#[test]
+fn the_name_limits_are_the_ones_of_the_wire() {
+    assert_eq!(
+        (MAX_VOLUME_BYTES, MAX_PROCESS_BYTES, MAX_PATH_BYTES),
+        (260, 1024, 32_768)
+    );
+}
+
+#[test]
+fn rows_past_the_key_cap_with_different_files_share_one_other_row() {
+    let mut b = DeltaBuffer::new(limits(1, 1 << 20, 10));
+    b.record(&ev(1000, 0, 1, "a", Some("C:/kept"), 2));
+    assert!(!b.is_empty());
+    b.record(&ev(1000, 0, 2, "b", Some("C:/one"), 2));
+    b.record(&ev(1000, 0, 3, "c", Some("C:/two"), 2));
+    assert_eq!(b.len(), 2);
+    let rows = take_all(&mut b);
+    let other = rows.iter().find(|r| &*r.process == OTHER).unwrap();
+    assert_eq!(other.file.as_deref(), Some(OTHER));
+    assert_eq!(other.pid, 0);
+    assert_eq!(other.counters.ops(), 2);
+}
+
+#[test]
+fn equal_volume_names_are_stored_once_too() {
+    let mut b = DeltaBuffer::new(DeltaLimits::default());
+    // every event brings its own allocation of the volume name
+    b.record(&ev(1000, 0, 1, "a", None, 2));
+    b.record(&ev(2000, 0, 1, "a", None, 2));
+    assert_eq!(b.name_bytes(), 3);
+    let first = b.take(1, &mut |_| true);
+    assert_eq!(b.name_bytes(), 3, "the other row still uses both names");
+    let second = take_all(&mut b);
+    assert!(Arc::ptr_eq(
+        first[0].volume.as_ref().unwrap(),
+        second[0].volume.as_ref().unwrap()
+    ));
+    assert_eq!(b.name_bytes(), 0);
+}

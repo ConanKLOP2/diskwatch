@@ -826,3 +826,12 @@ fn a_dead_or_broken_feed_ends_the_collector() {
         );
     }
 }
+
+#[test]
+fn every_end_of_the_collector_has_its_own_words() {
+    let mut seen = std::collections::HashSet::new();
+    for r in ExitReason::ALL {
+        assert!(r.message().len() > 10, "{r:?}");
+        assert!(seen.insert(r.message()), "{r:?}");
+    }
+}
