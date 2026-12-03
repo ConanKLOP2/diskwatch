@@ -118,10 +118,10 @@ impl Aggregator {
         let events = ev.counters.ops().max(1);
         let cap = self.cfg.max_keys_per_bucket;
         let history = self.cfg.history_secs.max(1);
-        // Idle disks get no events of their own, so trim every ring once per new second.
         if sec > self.latest_sec {
             self.latest_sec = sec;
         }
+        // Idle disks get no events of their own, so trim every ring once per new second.
         if self.latest_sec > self.pruned_sec {
             self.pruned_sec = self.latest_sec;
             self.prune_secs(self.latest_sec);

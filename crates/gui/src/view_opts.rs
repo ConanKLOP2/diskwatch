@@ -12,7 +12,7 @@ use eframe::egui::{self, Ui};
 use std::borrow::Cow;
 
 /// The view choices of a disk panel: interface choices only, so "Remember settings" may keep
-/// them. The default shows what the panel always showed.
+/// them. The default is the plain view: two minutes, every row, no running totals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViewChoice {
     pub span: Span,

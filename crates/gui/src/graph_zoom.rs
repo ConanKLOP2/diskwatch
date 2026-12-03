@@ -8,7 +8,7 @@ use crate::theme::pal;
 use diskwatch::render::human_bytes;
 use eframe::egui::{self, Color32, Sense, Shape, Stroke, Ui};
 
-/// How many seconds the time axis shows. The default is what the graph always showed.
+/// How many seconds the time axis shows; two minutes by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Span {
     S30,

@@ -362,8 +362,6 @@ mod tests {
         }
     }
 
-    /// The faint egui `weak` colour is not used for text any more: the secondary text goes
-    /// through `theme::secondary` / `Palette::muted`.
     #[test]
     fn settings_row_labels_reach_4_5_to_1_on_the_card_and_its_hover_in_both_themes() {
         for dark in [true, false] {
@@ -379,11 +377,14 @@ mod tests {
                 "dark={dark}"
             );
         }
-        // egui's own default text colour is what the dark card failed with
+        // why the card has a label colour of its own: egui's default text colour is too faint
+        // on the dark card
         let egui_text = eframe::egui::Visuals::dark().text_color();
         assert!(contrast(egui_text, Palette::of(true).card) < 4.5);
     }
 
+    /// Text never uses egui's faint `weak` colour: secondary text goes through
+    /// `theme::secondary` / `Palette::muted`.
     #[test]
     fn no_text_uses_the_faint_weak_colour() {
         for (name, src) in [

@@ -1373,8 +1373,8 @@ mod tests {
         assert_eq!(repeated(1000, small).unwrap().severity, Severity::Warning);
         assert_eq!(repeated(3999, small).unwrap().severity, Severity::Warning);
         assert_eq!(repeated(4000, small).unwrap().severity, Severity::Critical);
-        // Unknown size: the old test expected an alert from 1x, which was the bug (it raised
-        // false alarms before the size was resolved). Now only from 4x.
+        // Unknown size: only from 4x, because an alert from 1x raises false alarms before the
+        // size is resolved.
         assert!(repeated(3999, None).is_none());
         assert_eq!(repeated(4000, None).unwrap().severity, Severity::Critical);
     }
@@ -1384,8 +1384,7 @@ mod tests {
         // 60_000 bytes read; ratio 10 => alert only when the file is at most 6_000 bytes.
         assert!(repeated(1000, Some(6001)).is_none());
         assert!(repeated(1000, Some(6000)).is_some());
-        // A zero size counts as unknown: 1x the threshold is not enough (old behaviour was the
-        // bug), 4x is.
+        // A zero size counts as unknown: 1x the threshold is not enough, 4x is.
         assert!(repeated(1000, Some(0)).is_none());
         assert!(repeated(4000, Some(0)).is_some());
     }
@@ -1742,9 +1741,9 @@ mod tests {
             "{s}"
         );
         assert!(!s.contains("Restart-Service"), "{s}");
-        // one sentence with single spaces (a source line break once leaked runs of spaces)
+        // one sentence with single spaces: a line break in the source must not leave a run of them
         assert!(!s.contains("  "), "{s}");
-        // a data file, or the reader's own image, keeps the old advice
+        // a data file, or the reader's own image, gets the general advice
         let data = suggestion(
             "repeated_read",
             "svchost.exe",
@@ -2486,7 +2485,7 @@ mod tests {
         let mut r = Rig::new(small_read_cfg());
         assert_eq!(size_run(&mut r, 60, 1000, Some(1000)).len(), 1);
         // The size is really 100_000 B: 60_000 B read is far below 70 % of the 1_000_000 B
-        // limit, so the alert clears after CLEAR_SECS (it was Zone before, and never cleared).
+        // limit, so the alert clears after CLEAR_SECS.
         let n = u64::from(CLEAR_SECS);
         assert_eq!(size_run(&mut r, n - 1, 1000, Some(100_000)).len(), 1);
         assert!(size_run(&mut r, 1, 1000, Some(100_000)).is_empty());
