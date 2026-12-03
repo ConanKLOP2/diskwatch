@@ -1156,6 +1156,16 @@ fn watch(
     0
 }
 
+/// The state `tui` starts in: the views its flags asked for.
+#[cfg(windows)]
+fn tui_app(active_only: bool, cumulative: bool) -> diskwatch::tui::App {
+    diskwatch::tui::App {
+        active_only,
+        totals: cumulative,
+        ..diskwatch::tui::App::default()
+    }
+}
+
 #[cfg(windows)]
 fn tui(active_only: bool, cumulative: bool) -> i32 {
     use diskwatch::live::{disk_labels, Live, LiveOptions};
@@ -1169,11 +1179,7 @@ fn tui(active_only: bool, cumulative: bool) -> i32 {
     };
     let labels = disk_labels();
     // The TUI reads keys itself (raw mode), so Ctrl+C arrives as a key; `q` quits.
-    let app = diskwatch::tui::App {
-        active_only,
-        totals: cumulative,
-        ..diskwatch::tui::App::default()
-    };
+    let app = tui_app(active_only, cumulative);
     let result = diskwatch::tui::run(&live, &labels, app, totals);
     drop(live);
     match result {
@@ -1633,5 +1639,36 @@ mod tests {
                 sustain_secs: Some(30),
             }
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn totals_are_only_collected_when_asked_for() {
+        assert!(totals_observer(false).0.is_none());
+        let (totals, mut observer) = totals_observer(true);
+        let totals = totals.expect("totals");
+        observer(&diskwatch_core::IoEvent {
+            ts_ms: 1,
+            disk: 3,
+            pid: 1,
+            process: std::sync::Arc::from("p"),
+            file: None,
+            kind: diskwatch_core::IoKind::Read,
+            bytes: 9,
+            latency_us: None,
+            volume: None,
+        });
+        let t = totals.lock().unwrap();
+        let disk = diskwatch::cumulative::Scope::Disk(3);
+        assert_eq!(t.totals(disk).read_bytes, 9);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_tui_starts_with_the_views_the_flags_asked_for() {
+        for (active, cumulative) in [(false, false), (true, false), (false, true)] {
+            let app = tui_app(active, cumulative);
+            assert_eq!((app.active_only, app.totals), (active, cumulative));
+        }
     }
 }

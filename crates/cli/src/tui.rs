@@ -954,4 +954,13 @@ mod tests {
         assert_eq!(resumed, 11);
         assert!(frozen.is_none());
     }
+
+    #[test]
+    fn the_summary_line_names_the_sort_order() {
+        let (a, c) = old_and_new();
+        let mut app = App::default();
+        assert!(render_at(&app, &a, &c).contains("sort bytes"));
+        app.sort = SortBy::Iops;
+        assert!(render_at(&app, &a, &c).contains("sort iops"));
+    }
 }

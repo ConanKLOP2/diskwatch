@@ -83,4 +83,24 @@ exclude_re = [
   # a Source with a live alert, which only the private demo constructor can produce (60 s of the
   # real clock). The adapter is covered through the provider tests with a fake BridgeSource.
   'bridge_panel\.rs:36:9',
+
+  # --- D72 live glue (cli/src/main.rs, cli/src/job.rs) ---
+  # run_command(): the wait loop, the late-event grace and the one-second history of `run` need
+  # a real ETW session; what it decides is unit tested (`run`, `proctree`) and the refusal
+  # without rights is tested end to end.
+  'main\.rs:\d+:\d+: delete field history_secs from struct Config expression in run_command',
+  'main\.rs:\d+:\d+: replace (>=|\+|&&|<) with .* in run_command',
+  # watch --preset: PresetSampler reads the live PDH counters (the rules are tested in
+  # `core::watch_presets`, the conversion in `presets`); the duration check of the watch loop
+  # needs a running ETW session.
+  'main\.rs:\d+:\d+: replace PresetSampler::(start|tick) ->',
+  'main\.rs:\d+:\d+: delete ! in PresetSampler::tick',
+  'main\.rs:\d+:\d+: replace >= with < in watch$',
+  # tui(): starts the ETW session and the terminal; its start state is `tui_app`.
+  'main\.rs:\d+:\d+: replace tui -> i32',
+  # Closing the job and port handles leaves nothing a test can observe without counting handles.
+  'job\.rs:\d+:\d+: replace <impl Drop for Owned>::drop with \(\)',
+  # next(): the timeout guard -> true differs only for another error of a live completion port,
+  # which cannot be produced without breaking the handle.
+  'job\.rs:\d+:\d+: replace match guard .* with true in JobWatch::next',
 ]

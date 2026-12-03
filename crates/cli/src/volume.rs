@@ -1015,4 +1015,48 @@ mod tests {
             "== Volume D: no I/O in the last 3s\n\n"
         );
     }
+
+    #[test]
+    fn the_disk_filter_applies_to_totals_and_an_empty_start_prints_nothing() {
+        let (a, c) = old_and_new();
+        let of = |disk, volume, active_only, c: &Cumulative| {
+            let filter = Filter::default();
+            top_text(
+                &a,
+                100_000,
+                &TopView {
+                    disk,
+                    volume,
+                    by_file: false,
+                    sort: SortBy::Bytes,
+                    window: 5,
+                    count: 10,
+                    filter: &filter,
+                    gap: None,
+                    active_only,
+                    cumulative: Some(c),
+                },
+                &HashMap::new(),
+            )
+        };
+        let one = of(Some(1), None, false, &c);
+        assert!(
+            one.contains("== Disk 1") && !one.contains("== Disk 0"),
+            "{one}"
+        );
+        let here = of(Some(0), Some("D:"), false, &c);
+        assert!(here.starts_with("== Volume D: (disk 0)"), "{here}");
+        assert_eq!(
+            of(Some(1), Some("D:"), false, &c),
+            "== Volume D: no activity seen yet\n\n"
+        );
+        // nothing counted yet: only "active only" has something to say about it
+        let empty = Cumulative::new(0);
+        assert_eq!(of(None, None, false, &empty), "");
+        assert_eq!(
+            of(None, None, true, &empty),
+            "no disk had I/O in the last 3s\n\n"
+        );
+        assert!(!of(None, None, true, &c).contains("no disk had"));
+    }
 }

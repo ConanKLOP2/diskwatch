@@ -779,4 +779,89 @@ mod tests {
         let t = compared(&x, &x, &TOTALS);
         assert!(!t.contains('\u{1b}') && !t.contains('\u{7}'), "{t:?}");
     }
+
+    /// A capture document with the given head values and disk entries.
+    fn document(window: u64, lost: u64, late: u64, disks: &str) -> String {
+        format!(
+            r#"{{"window_secs":{window},"paths_included":false,"lost_events":{lost},"late_dropped":{late},"disks":[{disks}]}}"#
+        )
+    }
+
+    fn disk_with(disk: usize, processes: &[(&str, u64, u64)]) -> String {
+        let rows: Vec<String> = processes
+            .iter()
+            .map(|(n, r, w)| {
+                format!(r#"{{"process":"{n}","counters":{{"read_bytes":{r},"write_bytes":{w}}}}}"#)
+            })
+            .collect();
+        format!(
+            r#"{{"disk":{disk},"volume":null,"totals":{{"read_bytes":0,"write_bytes":0}},"processes":[{}],"files":[],"volumes":[]}}"#,
+            rows.join(",")
+        )
+    }
+
+    #[test]
+    fn the_size_limit_is_64_mib_and_lists_may_be_exactly_full() {
+        assert_eq!(MAX_FILE_BYTES, 67_108_864);
+        let full: Vec<String> = (0..MAX_DISKS).map(|d| disk_with(d, &[])).collect();
+        assert!(parse(document(1, 0, 0, &full.join(",")).as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn brackets_after_a_string_are_counted_again() {
+        let deep = "[".repeat(MAX_DEPTH);
+        assert!(check_depth(&format!("[\"ab\",{deep}")).is_err());
+        assert!(check_depth(&format!("[\"a\\\\\",{deep}")).is_err());
+    }
+
+    #[test]
+    fn late_events_alone_make_a_capture_incomplete() {
+        let whole = document(1, 0, 0, "");
+        let late = document(1, 0, 5, "");
+        let t = compared(&whole, &late, &TOTALS);
+        assert!(
+            t.contains("B is incomplete: 0 lost events, 5 late events dropped"),
+            "{t}"
+        );
+        assert!(!compared(&whole, &whole, &TOTALS).contains("incomplete"));
+    }
+
+    #[test]
+    fn one_empty_window_is_enough_to_refuse_rates() {
+        let o = Options {
+            count: 5,
+            per_second: true,
+        };
+        let one = parse(document(1, 0, 0, "").as_bytes()).unwrap();
+        let none = parse(document(0, 0, 0, "").as_bytes()).unwrap();
+        assert!(render(&one, &none, &o).is_err());
+        assert!(render(&none, &one, &o).is_err());
+        assert!(render(&one, &one, &o).is_ok());
+    }
+
+    #[test]
+    fn rows_are_ranked_by_both_changes_and_the_notes_fit_the_count() {
+        let zero = document(1, 0, 0, &disk_with(0, &[]));
+        let rows = [
+            ("both.exe", 10, 10),
+            ("read.exe", 30, 0),
+            ("small.exe", 15, 0),
+        ];
+        let after = document(1, 0, 0, &disk_with(0, &rows));
+        let t = compared(&zero, &after, &TOTALS);
+        let at = |n: &str| t.find(n).unwrap_or_else(|| panic!("{n}: {t}"));
+        assert!(at("read.exe") < at("both.exe"), "{t}");
+        assert!(at("both.exe") < at("small.exe"), "{t}");
+        // every row shown: nothing is said to be missing
+        assert!(!t.contains("more rows"), "{t}");
+        let exact = Options {
+            count: 3,
+            per_second: false,
+        };
+        assert!(!compared(&zero, &after, &exact).contains("more rows"));
+        // only the empty sections say so
+        let processes = &t[at("== Processes")..];
+        assert!(!processes.contains("(no rows)"), "{t}");
+        assert!(compared(&zero, &zero, &TOTALS).contains("(no rows)"));
+    }
 }

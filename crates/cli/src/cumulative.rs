@@ -96,10 +96,6 @@ impl Cumulative {
         }
     }
 
-    pub fn started_ms(&self) -> u64 {
-        self.started_ms
-    }
-
     /// Whole seconds collected at `now_ms` (0 when the clock stepped back).
     pub fn elapsed_secs(&self, now_ms: u64) -> u64 {
         now_ms.saturating_sub(self.started_ms) / 1000
@@ -356,5 +352,20 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(&*rows[0].path, "C:\\many");
         assert!(c.files(Scope::Disk(7), SortBy::Bytes, 9, &all).is_empty());
+    }
+
+    #[test]
+    fn a_full_volume_list_still_counts_the_volumes_it_has() {
+        let mut c = Cumulative::new(0);
+        for i in 0..=MAX_SCOPES {
+            let mut e = ev(0, 1, "C:\\a", 1);
+            e.volume = Some(Arc::from(format!("v{i}")));
+            c.record(&e);
+        }
+        assert_eq!(c.volumes_of_disk(0).len(), MAX_SCOPES);
+        let mut e = ev(0, 1, "C:\\a", 5);
+        e.volume = Some(Arc::from("v0"));
+        c.record(&e);
+        assert_eq!(c.totals(Scope::Volume("v0")).write_bytes, 6);
     }
 }

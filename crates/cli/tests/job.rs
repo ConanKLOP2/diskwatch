@@ -66,4 +66,22 @@ fn children_and_grandchildren_are_reported() {
     assert!(!tree.owns(std::process::id(), 1_000));
     // everything about them has been read: draining again finds nothing
     job.drain(|c| assert!(!wanted.contains(&c), "{c:?} twice"));
+    // an empty port is "nothing yet", not an error
+    assert!(matches!(job.next(0), Ok(None)));
+    // `drain` alone delivers what arrives, without ever blocking
+    let mut later = Command::new(env!("CARGO_BIN_EXE_diskwatch"))
+        .arg("version")
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("start another child");
+    let pid = later.id();
+    later.wait().expect("wait");
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !seen.contains(&Change::Exited(pid)) {
+        assert!(Instant::now() < deadline, "missing messages: {seen:?}");
+        job.drain(|c| seen.push(c));
+        std::thread::yield_now();
+    }
+    assert!(seen.contains(&Change::Started(pid)));
 }

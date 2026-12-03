@@ -337,4 +337,27 @@ mod tests {
         let t = summary(&s, Outcome::Exited(0), 15_000, 5, &HashMap::new());
         assert!(!t.contains('\u{1b}'), "{t:?}");
     }
+
+    #[test]
+    fn the_spawned_command_is_a_member_before_the_job_says_so() {
+        let mut s = Session::new(1, 0);
+        s.command_started(10, 1_000);
+        assert_eq!((s.tree().seen(), s.tree().running()), (1, 1));
+        s.event(&ev(10, 1_005, r"C:\a", 4));
+        assert_eq!(s.totals().totals(Scope::Disk(0)).write_bytes, 4);
+    }
+
+    #[test]
+    fn processes_beyond_the_tracked_ones_are_reported() {
+        let mut s = Session::new(1, 0);
+        let max = u32::try_from(crate::proctree::MAX_LIFETIMES).unwrap();
+        for pid in 0..max {
+            s.change(Change::Started(pid + 10), 0);
+        }
+        let all = summary(&s, Outcome::Exited(0), 1_000, 0, &HashMap::new());
+        assert!(!all.contains("not tracked"), "{all}");
+        s.change(Change::Started(max + 10), 0);
+        let over = summary(&s, Outcome::Exited(0), 1_000, 0, &HashMap::new());
+        assert!(over.contains("1 more processes were not tracked"), "{over}");
+    }
 }

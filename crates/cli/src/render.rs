@@ -583,4 +583,32 @@ mod tests {
         );
         assert_eq!(reconcile_block(&[]), "");
     }
+
+    #[test]
+    fn totals_tables_show_amounts_and_operations() {
+        let mut counters = Counters::default();
+        counters.add(diskwatch_core::IoKind::Read, 2048);
+        counters.add(diskwatch_core::IoKind::Write, 1_048_576);
+        counters.add(diskwatch_core::IoKind::Write, 0);
+        let cells = |t: String| {
+            let row = t.lines().nth(1).expect("a row").to_string();
+            row.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let p = process_totals_table(&[ProcessRow {
+            pid: 7,
+            process: "a.exe".into(),
+            counters,
+        }]);
+        assert_eq!(cells(p), "7 a.exe 2.0 KB 1.0 MB - 3");
+        let f = file_totals_table(
+            &[FileRow {
+                path: "f".into(),
+                pid: 7,
+                process: "a.exe".into(),
+                counters,
+            }],
+            10,
+        );
+        assert_eq!(cells(f), "f a.exe 2.0 KB 1.0 MB - 3");
+    }
 }

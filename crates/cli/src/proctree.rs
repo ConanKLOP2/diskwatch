@@ -220,4 +220,13 @@ mod tests {
         assert_eq!((t.seen(), t.untracked()), (2, 3));
         assert!(t.owns(11, 1_000) && !t.owns(12, 1_000));
     }
+
+    #[test]
+    fn only_processes_that_were_members_are_known() {
+        let mut t = ProcessTree::new(1);
+        assert!(!t.knows(10));
+        t.started(10, 0);
+        t.exited(10, 5);
+        assert!(t.knows(10) && !t.knows(11));
+    }
 }
