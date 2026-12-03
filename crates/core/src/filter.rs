@@ -23,11 +23,12 @@
 use std::fmt;
 
 /// Longest filter text in bytes.
-pub const MAX_LEN: usize = 2048;
+pub const MAX_LEN: usize = 8192;
 /// Most terms in one filter.
 pub const MAX_TERMS: usize = 16;
-/// Longest value (after the quotes are removed) in bytes.
-pub const MAX_VALUE_LEN: usize = 512;
+/// Longest value (after the quotes are removed) in bytes. Room for long paths: 260 characters
+/// are already up to 780 bytes in UTF-8, and long-path-aware programs go far beyond 260.
+pub const MAX_VALUE_LEN: usize = 4096;
 /// Characters of the user's own text echoed back in an error message.
 const ECHO_CHARS: usize = 24;
 
@@ -332,9 +333,10 @@ impl Filter {
 
 /// A text that, typed into a filter box, searches for exactly `text` as one bare word: the text
 /// itself when that is safe, otherwise wrapped in quotes (a `"` inside cannot be written, so it
-/// becomes a space).
+/// becomes a space). A text longer than `MAX_VALUE_LEN` bytes keeps only its end (the file name
+/// and the nearest folders of a path), which a substring search still finds.
 pub fn quote_word(text: &str) -> String {
-    let t = text.trim();
+    let t = tail(text.trim(), MAX_VALUE_LEN);
     let plain =
         !t.is_empty() && !t.chars().any(|c| c.is_whitespace() || c == '"') && !looks_like_key(t);
     if plain {
@@ -342,6 +344,15 @@ pub fn quote_word(text: &str) -> String {
     } else {
         format!("\"{}\"", t.replace('"', " "))
     }
+}
+
+/// The longest end of `s` that has at most `max` bytes and starts on a character.
+fn tail(s: &str, max: usize) -> &str {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start = start.saturating_add(1);
+    }
+    &s[start..]
 }
 
 /// `abc=...` or `abc~...`: a token the parser reads as `key op value`.
@@ -707,9 +718,9 @@ mod tests {
         // length: the limit itself passes, one more byte is refused
         assert!(Filter::parse(&"a".repeat(MAX_VALUE_LEN)).is_ok());
         let ok = format!(
-            "{0} {0} {0} {1}",
+            "{} {}",
             "a".repeat(MAX_VALUE_LEN),
-            "b".repeat(MAX_LEN - 3 * MAX_VALUE_LEN - 3)
+            "b".repeat(MAX_LEN - MAX_VALUE_LEN - 1)
         );
         assert_eq!(ok.len(), MAX_LEN);
         assert!(Filter::parse(&ok).is_ok());
@@ -794,6 +805,56 @@ mod tests {
         // a stray quote or a NUL is an error, never a panic
         assert!(Filter::parse("\"").is_err());
         assert!(Filter::parse("a\0").is_err());
+    }
+
+    #[test]
+    fn a_long_path_quoted_from_a_row_still_filters_that_file() {
+        // 200 CJK characters are 600 bytes, a long ASCII path is longer than 1000
+        let cjk = format!("C:\\{}\\movie.mkv", "\u{4e2d}".repeat(200));
+        let ascii = format!("C:\\{}\\my movie.mkv", "folder\\\\".repeat(150));
+        for path in [cjk, ascii] {
+            let f = p(&quote_word(&path));
+            assert!(f.matches_file(&path, 1, "a.exe"), "{}", path.len());
+            assert!(!f.matches_file("C:\\other.mkv", 1, "a.exe"));
+            // the old --path flag takes it too
+            let f = Filter::legacy(None, Some(&path)).unwrap();
+            assert!(f.matches_file(&path, 1, "a.exe"));
+        }
+    }
+
+    #[test]
+    fn a_text_over_the_value_limit_keeps_its_end() {
+        let exact = "a".repeat(MAX_VALUE_LEN);
+        assert_eq!(quote_word(&exact), exact);
+        let over = format!("Z{exact}");
+        assert_eq!(quote_word(&over), exact);
+        // the cut moves forward to a character start: 3-byte characters, 1 or 2 bytes spare
+        for head in ["", "x", "xx"] {
+            let long = format!("{head}{}end", "\u{4e2d}".repeat(MAX_VALUE_LEN));
+            let q = quote_word(&long);
+            assert!(
+                q.len() <= MAX_VALUE_LEN && q.len() > MAX_VALUE_LEN - 3,
+                "{}",
+                q.len()
+            );
+            assert!(long.ends_with(&q));
+            assert!(p(&q).matches_file(&long, 1, "a.exe"));
+        }
+        // a long text that needs quotes still parses, quotes included
+        let spaced = "a b".repeat(MAX_VALUE_LEN);
+        let q = quote_word(&spaced);
+        assert_eq!(q.len(), MAX_VALUE_LEN + 2);
+        assert!(p(&q).matches_file(&spaced, 1, "a.exe"));
+    }
+
+    #[test]
+    fn tail_is_the_longest_end_that_fits() {
+        assert_eq!(tail("abcdef", 3), "def");
+        assert_eq!(tail("abc", 3), "abc");
+        assert_eq!(tail("abc", 99), "abc");
+        assert_eq!(tail("abc", 0), "");
+        assert_eq!(tail("a\u{4e2d}b", 3), "b");
+        assert_eq!(tail("a\u{4e2d}b", 4), "\u{4e2d}b");
     }
 
     #[test]
