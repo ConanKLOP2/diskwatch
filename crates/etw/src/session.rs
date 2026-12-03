@@ -121,6 +121,16 @@ pub struct CollectorStats {
     pub volume_notes: VolumeNotes,
 }
 
+impl CollectorStats {
+    /// Events that never reached the consumer: dropped by the kernel (when ETW can tell) or by
+    /// the full channel. This is what the views and the exports call lost.
+    pub fn lost_events(&self) -> u64 {
+        self.etw_lost
+            .unwrap_or(0)
+            .saturating_add(self.backpressure_drops)
+    }
+}
+
 pub struct Collector {
     trace: Option<UserTrace>,
     shared: Arc<Shared>,
@@ -584,6 +594,18 @@ mod tests {
     use super::*;
     use crate::sessions::{list_session_names, parse_session_owner, SessionOwner};
     use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn lost_events_are_those_of_etw_plus_those_of_the_full_channel() {
+        let stats = |etw_lost, backpressure_drops| CollectorStats {
+            etw_lost,
+            backpressure_drops,
+            ..CollectorStats::default()
+        };
+        assert_eq!(stats(Some(4), 3).lost_events(), 7);
+        assert_eq!(stats(None, 3).lost_events(), 3);
+        assert_eq!(stats(Some(u64::MAX), 3).lost_events(), u64::MAX);
+    }
 
     fn fake_collector(name: &str, log: Arc<Mutex<Vec<String>>>) -> Collector {
         let (tx, _rx) = sync_channel(1);

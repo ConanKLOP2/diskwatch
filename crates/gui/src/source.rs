@@ -420,6 +420,8 @@ fn history_export_options(now_ms: u64, include_paths: bool) -> export::ExportOpt
         volume: None,
         include_paths,
         summary: false,
+        // filled in from the collector by `Live::export`; the demo loses nothing
+        lost_events: 0,
     }
 }
 
@@ -677,17 +679,19 @@ impl Source {
     /// last `HISTORY_SECS` seconds. File rows are included only with `include_paths`. `None`
     /// when there is nothing to export. Writes nothing: the caller owns the file.
     pub fn export_history(&self, format: ExportFormat, include_paths: bool) -> Option<String> {
-        self.with_aggregator(|agg, now| {
-            if agg.disks().is_empty() {
-                return None;
+        if !self.has_history() {
+            return None;
+        }
+        let options = |now| history_export_options(now, include_paths);
+        match &self.mode {
+            Mode::Demo(_) => {
+                self.with_aggregator(|agg, now| export::render(agg, &options(now), format))
             }
-            Some(export::render(
-                agg,
-                &history_export_options(now, include_paths),
-                format,
-            ))
-        })
-        .flatten()
+            Mode::Real(live) => match live.as_ref() {
+                Ok(l) => l.export(format, options),
+                Err(_) => self.helper_live()?.export(format, options),
+            },
+        }
     }
 
     /// Switch the totals of a disk on or off (D73). Off drops them at once.
@@ -828,11 +832,7 @@ impl Source {
             .unwrap_or_default();
         let cs = l.stats();
         let (lost_events, unnamed_events, unmapped_events) = cs.as_ref().map_or((0, 0, 0), |s| {
-            (
-                s.etw_lost.unwrap_or(0).saturating_add(s.backpressure_drops),
-                s.decode.unnamed,
-                s.decode.unmapped,
-            )
+            (s.lost_events(), s.decode.unnamed, s.decode.unmapped)
         });
         let not_attributable = cs
             .as_ref()

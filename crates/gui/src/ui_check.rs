@@ -5621,7 +5621,11 @@ mod helper {
             Some(Batch {
                 rows: vec![row],
                 more: false,
-                stats: WireStats::default(),
+                stats: WireStats {
+                    etw_lost: Some(7),
+                    channel_drops: 2,
+                    ..WireStats::default()
+                },
             })
         }
     }
@@ -5711,5 +5715,7 @@ mod helper {
             kept.contains("fromhelper.exe"),
             "the history still has them"
         );
+        let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(kept["lost_events"], 9, "lost by ETW plus the full channel");
     }
 }
