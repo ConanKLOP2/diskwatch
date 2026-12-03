@@ -477,8 +477,9 @@ fn disks_reconcile(disks: &[u32], window: u64, disk_io: bool) -> i32 {
         }
     };
     let rec = PdhRecorder::start();
-    eprintln!("collecting for {window} s...");
-    if !sleep_unless_stopped(Duration::from_secs(window), &stop) {
+    let collect = diskwatch::reconcile::collect_secs(window);
+    eprintln!("collecting for {collect} s to compare {window} s...");
+    if !sleep_unless_stopped(Duration::from_secs(collect), &stop) {
         return 130;
     }
     let gaps: Vec<_> = disks

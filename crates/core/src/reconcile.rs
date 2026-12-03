@@ -267,10 +267,21 @@ fn to_bytes(rate: f64) -> u64 {
     }
 }
 
+/// The last millisecond of the last whole second before `now_ms` (0 inside the first second).
+fn last_complete_second_end(now_ms: u64) -> u64 {
+    (now_ms / 1000).saturating_mul(1000).saturating_sub(1)
+}
+
 /// Reconcile one disk. `file_covered_secs` is how long the file-level events have been collected
-/// (and kept). `file_in(secs)` returns the file-level `(read, write)` bytes of the last `secs`
-/// seconds. The window is the asked one cut to what every side covers; `None` when nothing is
-/// known: no window, no physical source, or no bytes on either side.
+/// (and kept). `file_in(end_ms, secs)` returns the file-level `(read, write)` bytes of the `secs`
+/// seconds ending with the second of `end_ms`. The window is the asked one cut to what every side
+/// covers; `None` when nothing is known: no window, no physical source, or no bytes on either
+/// side.
+///
+/// With `DiskIo` both sides are events, so both end at `now_ms` and include the running second.
+/// A PDH sample stands for a whole second, so against PDH the file side takes the `secs` COMPLETE
+/// seconds before the running one (else it would miss up to a second of bytes and show a false
+/// surplus on the disk); the running second therefore does not count as covered.
 pub fn reconcile(
     disk: u32,
     now_ms: u64,
@@ -278,33 +289,38 @@ pub fn reconcile(
     file_covered_secs: u64,
     pdh_history: &[(f64, f64)],
     disk_io: Option<&PhysicalHistory>,
-    file_in: impl FnOnce(u64) -> (u64, u64),
+    file_in: impl FnOnce(u64, u64) -> (u64, u64),
 ) -> Option<DiskGap> {
     let cap = window_secs.min(file_covered_secs);
     if cap == 0 {
         return None;
     }
-    let (secs, source, phys, no_file) = match disk_io.and_then(|h| h.window(disk, now_ms, cap)) {
-        Some(w) => (
-            w.covered_secs,
-            PhysicalSource::DiskIo,
-            (w.read, w.write),
-            Some(w.no_file),
-        ),
-        None => {
-            let secs = cap.min(u64::try_from(pdh_history.len()).unwrap_or(u64::MAX));
-            if secs == 0 {
-                return None;
+    let (end_ms, secs, source, phys, no_file) =
+        match disk_io.and_then(|h| h.window(disk, now_ms, cap)) {
+            Some(w) => (
+                now_ms,
+                w.covered_secs,
+                PhysicalSource::DiskIo,
+                (w.read, w.write),
+                Some(w.no_file),
+            ),
+            None => {
+                let secs = cap
+                    .min(file_covered_secs.saturating_sub(1))
+                    .min(u64::try_from(pdh_history.len()).unwrap_or(u64::MAX));
+                if secs == 0 {
+                    return None;
+                }
+                (
+                    last_complete_second_end(now_ms),
+                    secs,
+                    PhysicalSource::Pdh,
+                    pdh_bytes(pdh_history, secs),
+                    None,
+                )
             }
-            (
-                secs,
-                PhysicalSource::Pdh,
-                pdh_bytes(pdh_history, secs),
-                None,
-            )
-        }
-    };
-    let (file_read, file_write) = file_in(secs);
+        };
+    let (file_read, file_write) = file_in(end_ms, secs);
     let gap = DiskGap {
         window_secs: secs,
         source,
@@ -333,8 +349,8 @@ pub fn disk_gap(
         file_covered_secs,
         pdh_history,
         disk_io,
-        |secs| {
-            let c = agg.disk_totals(disk, now_ms, secs).counters;
+        |end_ms, secs| {
+            let c = agg.disk_totals(disk, end_ms, secs).counters;
             (c.read_bytes, c.write_bytes)
         },
     )
@@ -564,46 +580,51 @@ mod tests {
     #[test]
     fn reconcile_uses_pdh_and_cuts_the_window_to_what_is_known() {
         let hist = [(100.0, 10.0); 4];
-        let seen = std::cell::Cell::new(0);
-        let g = reconcile(0, T0, 10, 100, &hist, None, |s| {
-            seen.set(s);
+        let seen = std::cell::Cell::new((0, 0));
+        let g = reconcile(0, T0 + 437, 10, 100, &hist, None, |end, s| {
+            seen.set((end, s));
             (30, 5)
         })
         .unwrap();
-        // 4 PDH samples exist: the window is 4 s and the file side is asked for 4 s
-        assert_eq!(seen.get(), 4);
+        // 4 PDH samples exist: the window is 4 s and the file side is asked for the 4 complete
+        // seconds before the running one
+        assert_eq!(seen.get(), (T0 - 1, 4));
         assert_eq!(g.window_secs, 4);
         assert_eq!(g.source, PhysicalSource::Pdh);
         assert_eq!((g.read.file_bytes, g.read.physical_bytes), (30, 400));
         assert_eq!((g.write.file_bytes, g.write.physical_bytes), (5, 40));
         assert_eq!(g.no_file_bytes, None);
-        // file-level coverage shorter than the PDH history cuts it too
-        let g = reconcile(0, T0, 10, 2, &hist, None, |s| {
-            seen.set(s);
+        // file-level coverage shorter than the PDH history cuts it too: of 3 covered seconds
+        // one is the running one
+        let g = reconcile(0, T0 + 999, 10, 3, &hist, None, |end, s| {
+            seen.set((end, s));
             (1, 1)
         })
         .unwrap();
         assert_eq!(
             (seen.get(), g.window_secs, g.read.physical_bytes),
-            (2, 2, 200)
+            ((T0 - 1, 2), 2, 200)
         );
         // a shorter asked window wins over both
-        let g = reconcile(0, T0, 1, 100, &hist, None, |_| (1, 1)).unwrap();
+        let g = reconcile(0, T0, 1, 100, &hist, None, |_, _| (1, 1)).unwrap();
         assert_eq!((g.window_secs, g.read.physical_bytes), (1, 100));
     }
 
     #[test]
     fn reconcile_says_nothing_without_a_window_or_a_source_or_bytes() {
         let hist = [(1.0, 1.0); 3];
-        assert!(reconcile(0, T0, 0, 10, &hist, None, |_| (1, 1)).is_none());
-        assert!(reconcile(0, T0, 10, 0, &hist, None, |_| (1, 1)).is_none());
-        assert!(reconcile(0, T0, 10, 10, &[], None, |_| (1, 1)).is_none());
+        assert!(reconcile(0, T0, 0, 10, &hist, None, |_, _| (1, 1)).is_none());
+        assert!(reconcile(0, T0, 10, 0, &hist, None, |_, _| (1, 1)).is_none());
+        // one covered second is the running one: no complete second to hold against PDH
+        assert!(reconcile(0, T0, 10, 1, &hist, None, |_, _| (1, 1)).is_none());
+        assert!(reconcile(0, T0, 10, 2, &hist, None, |_, _| (1, 1)).is_some());
+        assert!(reconcile(0, T0, 10, 10, &[], None, |_, _| (1, 1)).is_none());
         // idle on both sides: nothing to show
         let idle = [(0.0, 0.0); 3];
-        assert!(reconcile(0, T0, 3, 3, &idle, None, |_| (0, 0)).is_none());
+        assert!(reconcile(0, T0, 3, 3, &idle, None, |_, _| (0, 0)).is_none());
         // any bytes on either side is data
-        assert!(reconcile(0, T0, 3, 3, &idle, None, |_| (0, 1)).is_some());
-        assert!(reconcile(0, T0, 3, 3, &hist, None, |_| (0, 0)).is_some());
+        assert!(reconcile(0, T0, 3, 3, &idle, None, |_, _| (0, 1)).is_some());
+        assert!(reconcile(0, T0, 3, 3, &hist, None, |_, _| (0, 0)).is_some());
     }
 
     #[test]
@@ -613,24 +634,57 @@ mod tests {
         let mut io = PhysicalHistory::new(T0);
         io.record(0, now - 1000, IoKind::Read, 700, true);
         io.record(0, now - 500, IoKind::Write, 300, false);
-        let g = reconcile(0, now, 10, 100, &hist, Some(&io), |_| (900, 0)).unwrap();
+        let g = reconcile(0, now + 321, 10, 100, &hist, Some(&io), |end, _| {
+            // measured events: the file side includes the running second, like the disk side
+            assert_eq!(end, now + 321);
+            (900, 0)
+        })
+        .unwrap();
         assert_eq!(g.source, PhysicalSource::DiskIo);
         assert_eq!((g.read.physical_bytes, g.write.physical_bytes), (700, 300));
         assert_eq!(g.no_file_bytes, Some(300));
         assert_eq!(g.window_secs, 10);
         // a history that has delivered nothing yet must not hide the PDH numbers
         let silent = PhysicalHistory::new(T0);
-        let g = reconcile(0, now, 10, 100, &hist, Some(&silent), |_| (900, 0)).unwrap();
+        let g = reconcile(0, now, 10, 100, &hist, Some(&silent), |_, _| (900, 0)).unwrap();
         assert_eq!(g.source, PhysicalSource::Pdh);
         assert_eq!(g.read.physical_bytes, 10_000);
         // DiskIo recording shorter than the asked window cuts the window, PDH is not mixed in
         let young = PhysicalHistory::new(now - 3000);
         let mut young = young;
         young.record(0, now - 1000, IoKind::Read, 1, true);
-        let g = reconcile(0, now, 10, 100, &hist, Some(&young), |s| (s, 0)).unwrap();
+        let g = reconcile(0, now, 10, 100, &hist, Some(&young), |_, s| (s, 0)).unwrap();
         assert_eq!(
             (g.source, g.window_secs, g.read.file_bytes),
             (PhysicalSource::DiskIo, 3, 3)
+        );
+    }
+
+    #[test]
+    fn a_steady_writer_shows_no_gap_wherever_inside_the_second_it_is_asked() {
+        let mut agg = Aggregator::new(Config::default());
+        let base = T0 / 1000;
+        for s in 0..8 {
+            agg.record(&ev(0, base + s, IoKind::Write, 1_000));
+        }
+        // second 8 is running and has written only a little so far
+        agg.record(&ev(0, base + 8, IoKind::Write, 10));
+        let hist = [(0.0, 1_000.0); 8];
+        for ms in [0, 1, 500, 999] {
+            let g = disk_gap(&agg, 0, (base + 8) * 1000 + ms, 5, 100, &hist, None).unwrap();
+            assert_eq!((g.write.file_bytes, g.write.physical_bytes), (5_000, 5_000));
+            assert_eq!(g.write.unattributed_bytes, 0, "{ms} ms into the second");
+        }
+    }
+
+    #[test]
+    fn the_last_complete_second_ends_just_before_the_running_one() {
+        assert_eq!(last_complete_second_end(12_000), 11_999);
+        assert_eq!(last_complete_second_end(12_999), 11_999);
+        assert_eq!(last_complete_second_end(999), 0);
+        assert_eq!(
+            last_complete_second_end(u64::MAX),
+            u64::MAX / 1000 * 1000 - 1
         );
     }
 
@@ -644,7 +698,9 @@ mod tests {
         }
         agg.record(&ev(0, base + 4, IoKind::Write, 500));
         agg.record(&ev(1, base + 4, IoKind::Read, 9_999_999));
-        let now = (base + 4) * 1000 + 100;
+        // the running second has only part of its bytes: PDH has no sample for it yet
+        agg.record(&ev(0, base + 5, IoKind::Read, 123));
+        let now = (base + 5) * 1000 + 700;
         let hist = [(400_000.0, 1_000.0); 5];
         let g = disk_gap(&agg, 0, now, 5, 100, &hist, None).unwrap();
         assert_eq!(g.window_secs, 5);

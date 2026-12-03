@@ -7,10 +7,17 @@ use diskwatch_core::Aggregator;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
-/// The aggregator config of `disks --reconcile`: it keeps exactly the collected window.
+/// How long `disks --reconcile` collects to compare a window of `window_secs`: one second more
+/// because the running second is not compared against PDH, and one more because the first PDH
+/// collection of a rate counter gives no sample.
+pub fn collect_secs(window_secs: u64) -> u64 {
+    window_secs.saturating_add(2)
+}
+
+/// The aggregator config of `disks --reconcile`: it keeps exactly the collected time.
 pub fn window_config(window_secs: u64) -> diskwatch_core::Config {
     diskwatch_core::Config {
-        history_secs: window_secs,
+        history_secs: collect_secs(window_secs),
         ..diskwatch_core::Config::default()
     }
 }
@@ -27,6 +34,19 @@ pub fn push_sample(h: &mut RateHistory, disk: u32, read_bps: f64, write_bps: f64
     q.push_back((read_bps, write_bps));
     while q.len() > cap {
         q.pop_front();
+    }
+}
+
+/// How far apart the PDH samples are.
+const SAMPLE_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// When the sample after the one that was due at `due` is due, seen at `now`: one period after
+/// `due`, so the time a sample takes does not stretch the period (each entry of a history counts
+/// as one second). A schedule that fell a whole period behind starts again from `now`.
+pub fn next_sample_at(due: std::time::Instant, now: std::time::Instant) -> std::time::Instant {
+    match due.checked_add(SAMPLE_PERIOD) {
+        Some(next) if next > now => next,
+        _ => now.checked_add(SAMPLE_PERIOD).unwrap_or(now),
     }
 }
 
@@ -52,6 +72,7 @@ impl PdhRecorder {
             let Ok(mut sampler) = diskwatch_pdh::Sampler::new() else {
                 return;
             };
+            let mut due = std::time::Instant::now();
             while !s.load(Ordering::Relaxed) {
                 if let Ok(rows) = sampler.sample() {
                     if let Ok(mut g) = h.lock() {
@@ -66,11 +87,16 @@ impl PdhRecorder {
                         }
                     }
                 }
-                for _ in 0..10 {
+                due = next_sample_at(due, std::time::Instant::now());
+                loop {
                     if s.load(Ordering::Relaxed) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    let left = due.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(100)));
                 }
             }
         });
@@ -162,9 +188,49 @@ mod tests {
     }
 
     #[test]
-    fn window_config_keeps_exactly_the_window() {
-        assert_eq!(window_config(7).history_secs, 7);
-        assert_eq!(window_config(300).history_secs, 300);
+    fn the_collection_is_two_seconds_longer_than_the_window() {
+        assert_eq!(collect_secs(1), 3);
+        assert_eq!(collect_secs(300), 302);
+        assert_eq!(collect_secs(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn the_collection_is_enough_to_compare_the_whole_window_with_pdh() {
+        for window in [1u64, 5, 60] {
+            let mut agg = Aggregator::new(window_config(window));
+            let start = 100_000;
+            let now = start + collect_secs(window) * 1000;
+            for s in start / 1000..=now / 1000 {
+                agg.record(&read(0, s, 1_000));
+            }
+            // one entry a second except for the first, empty collection
+            let n = usize::try_from(collect_secs(window) - 1).unwrap();
+            let hist = vec![(1_000.0, 0.0); n];
+            let history = window_config(window).history_secs;
+            let g = gap_at(&agg, start, history, now, 0, window, &hist, None).unwrap();
+            assert_eq!(g.window_secs, window);
+            assert_eq!(g.read.file_bytes, window * 1_000, "window {window}");
+            assert_eq!(g.read.physical_bytes, window * 1_000);
+        }
+    }
+
+    #[test]
+    fn samples_are_due_one_period_apart_however_long_a_sample_takes() {
+        use std::time::{Duration, Instant};
+        let due = Instant::now();
+        let at = |ms| due + Duration::from_millis(ms);
+        assert_eq!(next_sample_at(due, due), at(1000));
+        assert_eq!(next_sample_at(due, at(150)), at(1000));
+        assert_eq!(next_sample_at(due, at(999)), at(1000));
+        // a whole period or more behind: start again instead of sampling in a burst
+        assert_eq!(next_sample_at(due, at(1000)), at(2000));
+        assert_eq!(next_sample_at(due, at(7500)), at(8500));
+    }
+
+    #[test]
+    fn window_config_keeps_exactly_the_collected_time() {
+        assert_eq!(window_config(7).history_secs, 9);
+        assert_eq!(window_config(300).history_secs, 302);
         assert_eq!(
             window_config(7).max_keys_per_bucket,
             diskwatch_core::Config::default().max_keys_per_bucket
@@ -206,14 +272,15 @@ mod tests {
         }
         let hist = [(500.0, 0.0); 10];
         let now = 109_500;
-        // collection started 4 s ago: only 4 s are compared although 10 were asked
-        let g = gap_at(&agg, now - 4_000, 300, now, 0, 10, &hist, None).unwrap();
+        // collection started 5 s ago: only 4 complete seconds are compared although 10 were
+        // asked
+        let g = gap_at(&agg, now - 5_000, 300, now, 0, 10, &hist, None).unwrap();
         assert_eq!(g.window_secs, 4);
         assert_eq!(g.read.file_bytes, 4_000);
         assert_eq!(g.read.physical_bytes, 2_000);
         // a history shorter than the window caps it too
         let g = gap_at(&agg, 0, 6, now, 0, 10, &hist, None).unwrap();
-        assert_eq!(g.window_secs, 6);
+        assert_eq!(g.window_secs, 5);
         // not even a second of collection: nothing to say
         assert!(gap_at(&agg, now - 500, 300, now, 0, 10, &hist, None).is_none());
     }

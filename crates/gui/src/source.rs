@@ -616,13 +616,16 @@ impl Source {
                 d.step(now);
                 let mut disks = d.disks(now);
                 for disk in &mut disks {
+                    // The demo's PDH-like history ends with the running second; real PDH has
+                    // samples for complete seconds only.
+                    let complete = disk.history.len().saturating_sub(1);
                     disk.gap = diskwatch_core::reconcile::disk_gap(
                         &d.agg,
                         disk.disk,
                         now,
                         window,
                         HISTORY_SECS as u64,
-                        &disk.history,
+                        &disk.history[..complete],
                         None,
                     );
                 }
@@ -1809,6 +1812,15 @@ mod tests {
         let c = live_config();
         assert_eq!(c.history_secs, HISTORY_SECS as u64);
         assert_eq!(c.max_keys_per_bucket, Config::default().max_keys_per_bucket);
+    }
+
+    #[test]
+    fn the_export_note_states_the_row_limit_in_every_language() {
+        use crate::i18n::{t, Lang, Text};
+        for lang in Lang::ALL {
+            let note = t(lang, Text::ExportNote);
+            assert!(note.contains(&EXPORT_TOP.to_string()), "{lang:?}: {note}");
+        }
     }
 
     #[test]
