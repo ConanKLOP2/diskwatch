@@ -2923,4 +2923,53 @@ mod tests {
             assert_eq!(p.english_suggestion(), None);
         }
     }
+
+    #[test]
+    fn a_far_overfull_pending_queue_is_cut_to_the_cap_at_once() {
+        let mut wd = Watchdog::new(WatchConfig {
+            max_series: 3,
+            ..cfg60()
+        });
+        // Keys without an active alert count as the oldest, then they go by name.
+        for k in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+            wd.pending.insert(k.to_string());
+        }
+        wd.cap_pending();
+        let left: Vec<&str> = wd.pending.iter().map(String::as_str).collect();
+        assert_eq!(left, ["h", "i", "j"]);
+    }
+
+    /// `repeated_verdict` for a file series that read `read` bytes in the window.
+    fn judge(read: u64, size: Option<u64>, unknown_ticks: &mut u32) -> Verdict {
+        let mut s = Series::new(0, "a.exe", None, Some("C:\\f.dat".into()), 10);
+        s.read = u128::from(read);
+        s.total = s.read;
+        repeated_verdict(&small_read_cfg(), &s, 60.0, 1_000, &|_| size, unknown_ticks)
+    }
+
+    #[test]
+    fn a_read_of_seventy_percent_of_the_ratio_limit_is_in_the_zone() {
+        // Size 10_000 at ratio 10: the limit is 100_000 bytes.
+        let v = |read| judge(read, Some(10_000), &mut 0);
+        assert!(matches!(v(69_999), Verdict::Below));
+        assert!(matches!(v(70_000), Verdict::Zone));
+        assert!(matches!(v(99_999), Verdict::Zone));
+        assert!(matches!(v(100_000), Verdict::Hold(_)));
+    }
+
+    #[test]
+    fn an_unknown_size_is_waited_for_before_judging() {
+        let mut ticks = 0;
+        for t in 1..SIZE_GRACE_SECS {
+            assert!(
+                matches!(judge(1_000_000, None, &mut ticks), Verdict::Zone),
+                "tick {t}"
+            );
+        }
+        assert!(matches!(
+            judge(1_000_000, None, &mut ticks),
+            Verdict::Hold(_)
+        ));
+        assert_eq!(ticks, SIZE_GRACE_SECS);
+    }
 }

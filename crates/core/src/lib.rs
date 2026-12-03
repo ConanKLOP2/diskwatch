@@ -16,6 +16,8 @@ pub mod profile;
 pub mod reconcile;
 pub mod report;
 pub mod target;
+#[cfg(test)]
+mod test_child;
 pub mod volume;
 pub mod watch;
 pub mod watch_presets;
