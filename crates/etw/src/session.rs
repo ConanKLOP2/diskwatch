@@ -12,18 +12,21 @@ use crate::diskio::{
     record_disk_io, EVENT_DISK_READ, EVENT_DISK_WRITE, KERNEL_DISK_GUID, KERNEL_DISK_KEYWORDS,
 };
 use crate::elevation::is_elevated;
-use crate::sessions::{cleanup_stale_sessions, next_session_name, release_session_name};
+use crate::sessions::{
+    cleanup_stale_sessions, next_session_name, release_session_name, stop_owned_sessions,
+};
 use diskwatch_core::reconcile::PhysicalHistory;
 use diskwatch_core::{IoEvent, IoKind, VolumeMap, VolumeNotes};
 use ferrisetw::parser::{Parser, Pointer};
 use ferrisetw::provider::Provider;
 use ferrisetw::schema_locator::SchemaLocator;
-use ferrisetw::trace::{stop_trace_by_name, TraceProperties, UserTrace};
+use ferrisetw::trace::{stop_trace_by_name, TraceProperties, TraceTrait, UserTrace};
 use ferrisetw::EventRecord;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use windows::core::PCWSTR;
 use windows::Win32::System::Diagnostics::Etw::{
     ControlTraceW, EnableTraceEx2, CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_CAPTURE_STATE,
@@ -125,6 +128,8 @@ pub struct Collector {
     name: String,
     /// Stops a session by name (`stop_trace_by_name`; a fake in tests).
     stop_fn: StopFn,
+    /// The thread inside `ProcessTrace`; it ends only when the trace does. Never joined.
+    processing: Option<JoinHandle<()>>,
 }
 
 /// Lets another thread replace the collector's volume map while it runs.
@@ -200,9 +205,13 @@ impl Collector {
                 .build();
             session = session.enable(disk);
         }
-        let trace = session
-            .start_and_process()
+        // What `start_and_process` does, but the thread is kept so `is_alive` can watch it.
+        let (trace, handle) = session
+            .start()
             .map_err(|e| Error::Trace(format!("{e:?}")))?;
+        let processing = std::thread::spawn(move || {
+            let _ = UserTrace::process_from_handle(handle);
+        });
         // Best effort (D10): ask the provider to replay names of files that are already open,
         // so I/O on them can be attributed. A failure only leaves those files unnamed.
         request_rundown(&name, &query_session);
@@ -211,6 +220,7 @@ impl Collector {
             shared,
             name,
             stop_fn: Box::new(real_stop),
+            processing: Some(processing),
         })
     }
 
@@ -226,6 +236,16 @@ impl Collector {
             etw_lost: query_events_lost(&self.name, &query_session),
             volume_notes,
         }
+    }
+
+    /// False once no event can arrive any more: the thread processing the trace ended, or the
+    /// session is gone (somebody stopped it).
+    pub fn is_alive(&self) -> bool {
+        self.alive(&query_session)
+    }
+
+    fn alive(&self, query: &dyn Fn(&str) -> Option<(u64, u64)>) -> bool {
+        self.processing.as_ref().is_some_and(|t| !t.is_finished()) && query(&self.name).is_some()
     }
 
     /// The per-disk physical bytes, when started with `CollectorOptions::disk_io`.
@@ -486,6 +506,12 @@ fn image_name(pid: u32) -> Option<String> {
     Some(full.rsplit('\\').next().unwrap_or(&full).to_string())
 }
 
+/// Last resort when this process is about to be ended without running destructors (its console
+/// window is being closed, D75): stop every session this process still owns.
+pub fn stop_own_sessions() {
+    stop_owned_sessions(&mut real_stop);
+}
+
 /// Query the session called `session`; returns `(session handle, events lost)`.
 fn query_session(session: &str) -> Option<(u64, u64)> {
     const NAME_BYTES: usize = 1024; // room for the session name (wide)
@@ -572,7 +598,30 @@ mod tests {
             }),
             name: name.to_string(),
             stop_fn: Box::new(move |n| log.lock().unwrap().push(n.to_string())),
+            processing: None,
         }
+    }
+
+    #[test]
+    fn alive_needs_a_running_processing_thread_and_an_existing_session() {
+        let mut c = fake_collector("diskwatch-test-alive", Arc::default());
+        let there = |n: &str| (n == "diskwatch-test-alive").then_some((1, 0));
+        assert!(!c.alive(&there), "no processing thread");
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        c.processing = Some(std::thread::spawn(move || {
+            let _ = wait.recv();
+        }));
+        assert!(c.alive(&there));
+        assert!(!c.alive(&|_| None), "the session is gone");
+        // the real query knows no session of this name
+        assert!(!c.is_alive());
+        drop(release);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while c.processing.as_ref().is_some_and(|t| !t.is_finished()) {
+            assert!(std::time::Instant::now() < end);
+            std::thread::yield_now();
+        }
+        assert!(!c.alive(&there), "processing ended");
     }
 
     #[test]

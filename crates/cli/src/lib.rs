@@ -17,6 +17,8 @@ pub mod watch_config;
 #[cfg(windows)]
 pub mod bridge_source;
 #[cfg(windows)]
+pub mod collector;
+#[cfg(windows)]
 pub mod job;
 #[cfg(windows)]
 pub mod live;

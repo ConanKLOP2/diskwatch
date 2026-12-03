@@ -510,6 +510,10 @@ mod tests {
             "C:",
             r"C:\",
             r"\\server\share\x.exe",
+            // names a helper could send (D75): none of them is looked at
+            r"\\?\C:\x.exe",
+            r"\\?\UNC\server\share\x.exe",
+            r"\\.\PhysicalDrive0",
             r"\Device\HarddiskVolume3\x.exe",
             r"relative\x.exe",
             r"1:\x.exe",

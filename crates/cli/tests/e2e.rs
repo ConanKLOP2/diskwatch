@@ -889,3 +889,74 @@ fn watch_preset_values_are_validated_before_tracing_starts() {
         assert!(stderr_of(&o).contains("administrator"), "{}", stderr_of(&o));
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The elevated helper (D75). Nothing here starts a helper through Windows or raises a prompt:
+// the subcommand is run directly, with arguments it must refuse.
+
+#[test]
+fn the_collector_without_a_pinned_client_is_refused_by_the_arguments() {
+    let o = run(&["collector"]);
+    assert_eq!(o.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&o.stderr).into_owned();
+    for flag in ["--pipe-id", "--client-pid", "--client-start"] {
+        assert!(text.contains(flag), "{flag}: {text}");
+    }
+}
+
+#[test]
+fn the_collector_serves_neither_without_rights_nor_a_stranger_and_writes_no_file() {
+    let logs = std::env::temp_dir().join(format!("diskwatch-e2e-collector-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&logs);
+    // This test process is not diskwatch (and the start time is wrong): an elevated runner
+    // rejects it before there is a pipe or a trace.
+    let o = Command::new(EXE)
+        .env("DISKWATCH_LOG_DIR", &logs)
+        .args(["collector", "--pipe-id", "0123456789abcdef0123456789abcdef"])
+        .args(["--client-pid", &std::process::id().to_string()])
+        .args(["--client-start", "1"])
+        .output()
+        .expect("run diskwatch");
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let (code, why) = if elevated() {
+        (22, "did not pass the identity checks")
+    } else {
+        (33, "administrator rights are required")
+    };
+    assert_eq!(o.status.code(), Some(code), "{text}");
+    assert!(text.contains(why), "{text}");
+    assert!(!logs.exists(), "the collector writes no file");
+}
+
+/// `IMAGE_LOAD_CONFIG_DIRECTORY64::DependentLoadFlags` of a 64-bit executable.
+#[cfg(target_env = "msvc")]
+fn dependent_load_flags(pe: &[u8]) -> Option<u16> {
+    let u16_at = |o: usize| Some(u16::from_le_bytes(pe.get(o..o + 2)?.try_into().ok()?));
+    let at = |o: usize| {
+        let v = u32::from_le_bytes(pe.get(o..o + 4)?.try_into().ok()?);
+        usize::try_from(v).ok()
+    };
+    let header = at(0x3c)?;
+    assert_eq!(pe.get(header..header + 4)?, b"PE\0\0");
+    let sections = usize::from(u16_at(header + 6)?);
+    let optional = header + 24;
+    assert_eq!(u16_at(optional)?, 0x20b, "a 64-bit image");
+    // data directory 10: the load configuration
+    let rva = at(optional + 112 + 10 * 8)?;
+    let table = optional + usize::from(u16_at(header + 20)?);
+    let file = (0..sections).find_map(|i| {
+        let s = table + i * 40;
+        let (size, start, raw) = (at(s + 8)?, at(s + 12)?, at(s + 20)?);
+        (rva >= start && rva < start + size).then(|| raw + (rva - start))
+    })?;
+    assert!(at(file)? >= 80, "the field is inside the structure");
+    u16_at(file + 78)
+}
+
+#[cfg(target_env = "msvc")]
+#[test]
+fn the_executable_loads_its_static_dlls_from_system32_only() {
+    let image = std::fs::read(EXE).expect("read diskwatch.exe");
+    // LOAD_LIBRARY_SEARCH_SYSTEM32
+    assert_eq!(dependent_load_flags(&image), Some(0x800));
+}

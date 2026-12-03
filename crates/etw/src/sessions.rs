@@ -49,6 +49,16 @@ pub fn release_session_name(name: &str) {
     }
 }
 
+/// Hand every session name this process still owns to `stop`. The names stay registered: their
+/// collectors release them when they are dropped. Returns what was handed over.
+pub fn stop_owned_sessions(stop: &mut dyn FnMut(&str)) -> Vec<String> {
+    let names: Vec<String> = owned_lock().iter().flatten().cloned().collect();
+    for n in &names {
+        stop(n);
+    }
+    names
+}
+
 /// Build the session name for `pid` and instance counter `n`.
 pub fn session_name(pid: u32, n: u32) -> String {
     format!("{SESSION_PREFIX}-{pid}-{n}")
@@ -471,6 +481,20 @@ mod tests {
         release_session_name(&n);
         assert!(!is_owned_session(&n));
         assert!(!is_owned_session("diskwatch-kernel-file-1-1000000"));
+    }
+
+    #[test]
+    fn stopping_the_owned_sessions_names_only_ours() {
+        let mine = next_session_name();
+        let released = next_session_name();
+        release_session_name(&released);
+        let mut seen = Vec::new();
+        let names = stop_owned_sessions(&mut |n| seen.push(n.to_string()));
+        assert_eq!(seen, names);
+        assert!(names.contains(&mine));
+        assert!(!names.contains(&released));
+        assert!(is_owned_session(&mine), "still registered");
+        release_session_name(&mine);
     }
 
     #[test]

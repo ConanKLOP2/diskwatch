@@ -1,13 +1,21 @@
-//! Live collection: ETW collector feeding a shared `Aggregator`, and PDH disk labels.
+//! Live collection: ETW collector feeding a shared `Aggregator`, either in this process or in the
+//! elevated helper (D75), and PDH disk labels.
 
+use crate::collector::collector_stats;
 use diskwatch_core::reconcile::{DiskGap, PhysicalHistory};
-use diskwatch_core::{Aggregator, Config, IoEvent};
+use diskwatch_core::{Aggregator, Config, DeltaRow, IoEvent, VolumeNotes};
 use diskwatch_etw::session::{Collector, CollectorOptions, CollectorStats, Error};
 use diskwatch_etw::volumes::build_volume_map;
+use diskwatch_ipc::collector::proto::{Fault, LaunchArgs};
+use diskwatch_ipc::collector::wire::{PollData, WireStats};
+use diskwatch_ipc::collector::{
+    elevated_launcher, new_launch_args, run_client, ClientEvent, ClientPolicy, ClientTiming,
+    Launcher, StopSignal,
+};
 use diskwatch_pdh::Sampler;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -17,7 +25,10 @@ pub fn now_ms() -> u64 {
 }
 
 /// How often the volume map is rebuilt (USB drive plugged in, drive letter changed).
-const VOLUME_REFRESH_MS: u64 = 30_000;
+pub(crate) const VOLUME_REFRESH_MS: u64 = 30_000;
+/// How long dropping a helper connection waits for its thread. It can be inside the Windows
+/// prompt, which only the user ends; the thread is then left behind (its pipe is never opened).
+const HELPER_STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// True when at least `interval_ms` passed since `last_ms` (a clock step back never fires).
 fn refresh_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
@@ -34,15 +45,134 @@ pub struct LiveOptions {
 /// A second consumer of the events, see `Live::start_observed`.
 pub type Observer = Box<dyn FnMut(&IoEvent) + Send>;
 
-/// ETW collector plus the thread that drains it into an aggregator (memory only).
+/// A second consumer of the rows a helper sends, see `Live::connect`.
+pub type RowObserver = Box<dyn FnMut(&DeltaRow) + Send>;
+
+/// Where a connection to the elevated helper stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// Waiting for the Windows prompt and the helper.
+    Connecting,
+    Connected,
+    /// No more data will come. What was collected stays.
+    Lost(Fault),
+}
+
+/// What the views show about a helper connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelperState {
+    pub link: Link,
+    /// Operations the helper folded into `<other>`, and dropped, to stay within its limits.
+    pub folded: u64,
+    pub dropped: u64,
+    /// Rows left out here because their time is outside the history.
+    pub skipped: u64,
+}
+
+/// How to get a helper: what starts it, what it must look like and how long to wait.
+pub struct HelperPlan {
+    pub args: LaunchArgs,
+    pub launcher: Launcher,
+    pub policy: ClientPolicy,
+    pub timing: ClientTiming,
+}
+
+impl HelperPlan {
+    /// The product plan: `diskwatch.exe` next to this program, started with the Windows
+    /// administrator prompt. Making the plan does nothing; `Live::connect` raises the prompt.
+    pub fn elevated() -> std::io::Result<Self> {
+        let exe = std::env::current_exe()?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| std::io::Error::other("no program folder"))?
+            .to_path_buf();
+        Ok(Self {
+            args: new_launch_args()?,
+            policy: ClientPolicy::strict(&dir),
+            launcher: elevated_launcher(dir),
+            timing: ClientTiming::default(),
+        })
+    }
+}
+
+struct HelperShared {
+    state: HelperState,
+    stats: Option<WireStats>,
+    /// Kind and span of the volumes, read by this process.
+    notes: VolumeNotes,
+}
+
+struct Helper {
+    stop: StopSignal,
+    shared: Arc<Mutex<HelperShared>>,
+    /// Behind a mutex only to keep `Live` shareable between threads.
+    done: Mutex<Receiver<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        self.stop.set();
+        let done = self.done.get_mut().unwrap_or_else(|e| e.into_inner());
+        let waited = done.recv_timeout(HELPER_STOP_WAIT);
+        if waited != Err(RecvTimeoutError::Timeout) {
+            if let Some(w) = self.worker.take() {
+                let _ = w.join();
+            }
+        }
+    }
+}
+
+/// The line the error log gets for a lost helper: fixed text, nothing received from it. A
+/// cancelled prompt is the user's choice, not an error.
+fn fault_log(fault: Fault) -> Option<&'static str> {
+    (fault != Fault::LaunchCancelled).then(|| fault.text())
+}
+
+/// Record one answer of the helper.
+fn apply_poll(
+    agg: &Mutex<Aggregator>,
+    shared: &Mutex<HelperShared>,
+    data: PollData,
+    observer: &mut RowObserver,
+) {
+    if let Ok(mut g) = agg.lock() {
+        for row in &data.rows {
+            g.record_counters(row);
+            observer(row);
+        }
+    }
+    if let Ok(mut s) = shared.lock() {
+        s.state.folded = data.stats.folded;
+        s.state.dropped = data.stats.dropped;
+        s.state.skipped = s.state.skipped.saturating_add(data.skipped);
+        s.stats = Some(data.stats);
+    }
+}
+
+fn set_link(shared: &Mutex<HelperShared>, link: Link) {
+    if let Ok(mut s) = shared.lock() {
+        s.state.link = link;
+    }
+}
+
+enum Backend {
+    Local {
+        /// Boxed: much larger than the other variant.
+        collector: Option<Box<Collector>>,
+        stop: Arc<AtomicBool>,
+        worker: Option<JoinHandle<()>>,
+    },
+    Helper(Helper),
+}
+
+/// A collector and the thread that moves its data into an aggregator (memory only).
 pub struct Live {
     agg: Arc<Mutex<Aggregator>>,
     /// When collection started and how much the aggregator keeps (for the reconcile window).
     started_ms: u64,
     history_secs: u64,
-    collector: Option<Collector>,
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    backend: Backend,
 }
 
 impl Live {
@@ -100,10 +230,86 @@ impl Live {
             agg,
             started_ms: now_ms(),
             history_secs,
-            collector: Some(collector),
-            stop,
-            worker: Some(worker),
+            backend: Backend::Local {
+                collector: Some(Box::new(collector)),
+                stop,
+                worker: Some(worker),
+            },
         })
+    }
+
+    /// Get the data from an elevated helper (D75) instead of tracing here. Returns at once; the
+    /// helper is started and verified on a thread, see `helper`. It is started exactly once:
+    /// after a loss the caller makes a new `Live` (and the user sees a new prompt). `observer`
+    /// is called like the one of `start_observed`.
+    pub fn connect(
+        cfg: Config,
+        plan: HelperPlan,
+        mut observer: RowObserver,
+    ) -> std::io::Result<Self> {
+        let history_secs = cfg.history_secs;
+        let agg = Arc::new(Mutex::new(Aggregator::new(cfg)));
+        let stop = StopSignal::new()?;
+        let shared = Arc::new(Mutex::new(HelperShared {
+            state: HelperState {
+                link: Link::Connecting,
+                folded: 0,
+                dropped: 0,
+                skipped: 0,
+            },
+            stats: None,
+            notes: VolumeNotes::new(),
+        }));
+        // Reading the volumes can block on a sick drive: never on the connection thread.
+        let s = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let notes = build_volume_map().notes();
+            if let Ok(mut s) = s.lock() {
+                s.notes = notes;
+            }
+        });
+        let (finished, done) = channel();
+        let (a, s, st) = (Arc::clone(&agg), Arc::clone(&shared), stop.clone());
+        let worker = std::thread::spawn(move || {
+            let fault = run_client(
+                &plan.args,
+                plan.launcher,
+                &plan.policy,
+                history_secs,
+                plan.timing,
+                &st,
+                &mut |event| match event {
+                    ClientEvent::Connected => set_link(&s, Link::Connected),
+                    ClientEvent::Data(data) => apply_poll(&a, &s, data, &mut observer),
+                },
+            );
+            if let Some(fault) = fault {
+                set_link(&s, Link::Lost(fault));
+                if let Some(line) = fault_log(fault) {
+                    diskwatch_core::error_log::log_error("collector", line);
+                }
+            }
+            let _ = finished.send(());
+        });
+        Ok(Self {
+            agg,
+            started_ms: now_ms(),
+            history_secs,
+            backend: Backend::Helper(Helper {
+                stop,
+                shared,
+                done: Mutex::new(done),
+                worker: Some(worker),
+            }),
+        })
+    }
+
+    /// The state of the helper connection; `None` when this process traces itself.
+    pub fn helper(&self) -> Option<HelperState> {
+        match &self.backend {
+            Backend::Local { .. } => None,
+            Backend::Helper(h) => h.shared.lock().ok().map(|s| s.state),
+        }
     }
 
     /// Run `f` on the aggregator with the current time in milliseconds.
@@ -113,12 +319,23 @@ impl Live {
     }
 
     pub fn stats(&self) -> Option<CollectorStats> {
-        self.collector.as_ref().map(Collector::stats)
+        match &self.backend {
+            Backend::Local { collector, .. } => collector.as_deref().map(Collector::stats),
+            Backend::Helper(h) => {
+                let s = h.shared.lock().ok()?;
+                let mut stats = collector_stats(s.stats.as_ref()?);
+                stats.volume_notes = s.notes.clone();
+                Some(stats)
+            }
+        }
     }
 
     /// The Kernel-Disk history, when started with `LiveOptions::disk_io`.
     pub fn physical(&self) -> Option<Arc<Mutex<PhysicalHistory>>> {
-        self.collector.as_ref().and_then(Collector::physical)
+        match &self.backend {
+            Backend::Local { collector, .. } => collector.as_deref().and_then(Collector::physical),
+            Backend::Helper(_) => None,
+        }
     }
 
     /// File-level versus physical bytes of `disk` over the last `window_secs` seconds (D67).
@@ -157,12 +374,20 @@ impl Drop for Live {
     fn drop(&mut self) {
         // Stops and deletes the ETW session first (Collector::drop does the cleanup too);
         // the worker is joined last so a stuck worker can never keep the session alive.
-        let collector = self.collector.take();
-        shutdown(&self.stop, self.worker.take(), move || {
-            if let Some(c) = collector {
-                let _ = c.stop();
-            }
-        });
+        // A helper connection ends by its own `Drop`.
+        if let Backend::Local {
+            collector,
+            stop,
+            worker,
+        } = &mut self.backend
+        {
+            let collector = collector.take();
+            shutdown(stop, worker.take(), move || {
+                if let Some(c) = collector {
+                    let _ = (*c).stop();
+                }
+            });
+        }
     }
 }
 
@@ -175,10 +400,10 @@ fn shutdown(stop: &AtomicBool, worker: Option<JoinHandle<()>>, stop_collector: i
     }
 }
 
-/// Drain `rx` until `stop` is set. The volume refresh (blocking syscalls, no timeout) runs on
+/// Drain `rx` until `stop` is set or nothing can arrive any more. The volume refresh (blocking syscalls, no timeout) runs on
 /// its own detached thread that is only polled here, so a hung refresh never stalls the drain
 /// or the shutdown; a stuck refresh thread is leaked on purpose, never joined.
-fn drain_loop<E, V: Send + 'static>(
+pub(crate) fn drain_loop<E, V: Send + 'static>(
     rx: &Receiver<E>,
     stop: &AtomicBool,
     refresh: &Arc<dyn Fn() -> V + Send + Sync>,
@@ -210,8 +435,10 @@ fn drain_loop<E, V: Send + 'static>(
             });
             pending = Some(r);
         }
-        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
-            record(ev);
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(ev) => record(ev),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -253,7 +480,15 @@ mod tests {
         );
     }
 
-    use std::sync::mpsc::channel;
+    #[test]
+    fn a_cancelled_prompt_is_not_logged_and_everything_else_is_a_fixed_line() {
+        assert_eq!(fault_log(Fault::LaunchCancelled), None);
+        assert_eq!(
+            fault_log(Fault::BadData),
+            Some("the helper sent invalid data")
+        );
+        assert_eq!(fault_log(Fault::Gone), Some("the helper stopped"));
+    }
 
     #[test]
     fn shutdown_stops_collector_before_joining_worker() {

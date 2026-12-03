@@ -243,6 +243,24 @@ enum Cmd {
         /// Also keep totals since the start and show them (key t switches back and forth)
         #[arg(long)]
         cumulative: bool,
+        /// Run this view without administrator rights and get the data from a small elevated
+        /// helper, started now with the Windows administrator prompt. WARNING: the file activity
+        /// of every user and program is then readable by any program of yours
+        #[arg(long)]
+        connect_collector: bool,
+    },
+    /// The elevated helper of `tui --connect-collector` and of the GUI button (D75). It traces
+    /// for the one program that started it and is of no use by hand
+    Collector {
+        /// Names the pipe (32 hex digits)
+        #[arg(long, value_name = "HEX", value_parser = diskwatch_ipc::collector::proto::parse_pipe_id)]
+        pipe_id: String,
+        /// The only process that may connect
+        #[arg(long, value_name = "PID")]
+        client_pid: u32,
+        /// That process's creation time (FILETIME)
+        #[arg(long, value_name = "TIME")]
+        client_start: u64,
     },
     /// Start a program, count the file I/O of it and its child processes while it runs, print a
     /// summary on stderr and exit with its exit code (needs an elevated terminal). No shell is
@@ -348,7 +366,9 @@ fn main() {
         println!("diskwatch {version}");
         std::process::exit(0);
     }
-    if !cli.no_error_log {
+    // The elevated helper writes no file (D75).
+    let helper = matches!(cli.command, Cmd::Collector { .. });
+    if !cli.no_error_log && !helper {
         // Panics and collector failures go to errors.jsonl (see D35); `--no-error-log` skips it.
         diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "cli");
     }
@@ -385,7 +405,17 @@ fn run(cmd: Cmd) -> i32 {
         Cmd::Tui {
             active_only,
             cumulative,
-        } => tui(active_only, cumulative),
+            connect_collector,
+        } => tui(active_only, cumulative, connect_collector),
+        Cmd::Collector {
+            pipe_id,
+            client_pid,
+            client_start,
+        } => collector(diskwatch_ipc::collector::proto::LaunchArgs {
+            pipe_id,
+            client_pid,
+            client_start,
+        }),
         Cmd::Run { count, command } => run_command(count, &command),
         Cmd::Compare {
             a,
@@ -1192,15 +1222,65 @@ fn tui_app(active_only: bool, cumulative: bool) -> diskwatch::tui::App {
 }
 
 #[cfg(windows)]
-fn tui(active_only: bool, cumulative: bool) -> i32 {
+fn collector(args: diskwatch_ipc::collector::proto::LaunchArgs) -> i32 {
+    use diskwatch::collector;
+    if !collector::harden_dll_search() {
+        eprintln!("diskwatch collector: cannot restrict the DLL search path");
+        return exit_code(diskwatch_ipc::collector::proto::ExitReason::Setup.code());
+    }
+    exit_code(collector::run(&args))
+}
+
+#[cfg(windows)]
+fn exit_code(code: u32) -> i32 {
+    i32::try_from(code).unwrap_or(1)
+}
+
+/// The helper is only started from a real terminal: never by a script or a pipe, which could
+/// not read the warning (and would leave a Windows prompt nobody expects).
+#[cfg(windows)]
+fn may_start_helper(input_is_terminal: bool, output_is_terminal: bool) -> bool {
+    input_is_terminal && output_is_terminal
+}
+
+/// `tui --connect-collector`: a view that never needs administrator rights itself.
+#[cfg(windows)]
+fn connect_helper(
+    totals: Option<std::sync::Arc<std::sync::Mutex<diskwatch::cumulative::Cumulative>>>,
+) -> Result<diskwatch::live::Live, i32> {
+    use diskwatch::live::{HelperPlan, Live};
+    use std::io::IsTerminal;
+    if !may_start_helper(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    ) {
+        eprintln!("--connect-collector needs an interactive terminal");
+        return Err(2);
+    }
+    let rows = diskwatch::cumulative::row_observer(totals);
+    HelperPlan::elevated()
+        .and_then(|plan| Live::connect(Config::default(), plan, rows))
+        .map_err(|e| {
+            report_error(&format!("cannot prepare the administrator helper: {e}"));
+            1
+        })
+}
+
+#[cfg(windows)]
+fn tui(active_only: bool, cumulative: bool, connect_collector: bool) -> i32 {
     use diskwatch::live::{disk_labels, Live, LiveOptions};
     let (totals, observer) = totals_observer(cumulative);
-    let live = match Live::start_observed(Config::default(), LiveOptions::default(), observer) {
-        Ok(l) => l,
-        Err(e) => {
+    let started = if connect_collector {
+        connect_helper(totals.clone())
+    } else {
+        Live::start_observed(Config::default(), LiveOptions::default(), observer).map_err(|e| {
             report_live_error(&e);
-            return 1;
-        }
+            1
+        })
+    };
+    let live = match started {
+        Ok(l) => l,
+        Err(code) => return code,
     };
     let labels = disk_labels();
     // The TUI reads keys itself (raw mode), so Ctrl+C arrives as a key; `q` quits.
@@ -1571,12 +1651,77 @@ mod tests {
             Cmd::Tui {
                 active_only,
                 cumulative,
-            } => (active_only, cumulative),
+                connect_collector,
+            } => (active_only, cumulative, connect_collector),
             _ => panic!("not tui"),
         };
-        assert_eq!(of(&["diskwatch", "tui"]), (false, false));
-        assert_eq!(of(&["diskwatch", "tui", "--active-only"]), (true, false));
-        assert_eq!(of(&["diskwatch", "tui", "--cumulative"]), (false, true));
+        assert_eq!(of(&["diskwatch", "tui"]), (false, false, false));
+        assert_eq!(
+            of(&["diskwatch", "tui", "--active-only"]),
+            (true, false, false)
+        );
+        assert_eq!(
+            of(&["diskwatch", "tui", "--cumulative"]),
+            (false, true, false)
+        );
+        assert_eq!(
+            of(&["diskwatch", "tui", "--connect-collector"]),
+            (false, false, true)
+        );
+    }
+
+    #[test]
+    fn the_collector_needs_the_pipe_and_both_facts_about_its_client() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let all = [
+            ["--pipe-id", id],
+            ["--client-pid", "42"],
+            ["--client-start", "133000000000000000"],
+        ];
+        let with = |pairs: &[[&str; 2]]| {
+            let mut args = vec!["diskwatch", "collector"];
+            args.extend(pairs.iter().flatten());
+            Cli::try_parse_from(args).map(|c| c.command)
+        };
+        let Ok(Cmd::Collector {
+            pipe_id,
+            client_pid,
+            client_start,
+        }) = with(&all)
+        else {
+            panic!("not the collector");
+        };
+        assert_eq!(
+            (pipe_id.as_str(), client_pid, client_start),
+            (id, 42, 133_000_000_000_000_000)
+        );
+        for missing in 0..all.len() {
+            let mut some = all.to_vec();
+            some.remove(missing);
+            assert!(with(&some).is_err(), "{missing}");
+        }
+        assert!(with(&[]).is_err(), "there is no unpinned mode");
+        for bad in [
+            ["--pipe-id", "x"],
+            ["--client-pid", "-1"],
+            ["--client-pid", "4294967296"],
+            ["--client-start", "now"],
+        ] {
+            let mut args = all.to_vec();
+            for a in args.iter_mut().filter(|a| a[0] == bad[0]) {
+                *a = bad;
+            }
+            assert!(with(&args).is_err(), "{bad:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_helper_is_only_started_from_a_terminal() {
+        assert!(may_start_helper(true, true));
+        assert!(!may_start_helper(false, true));
+        assert!(!may_start_helper(true, false));
+        assert!(!may_start_helper(false, false));
     }
 
     #[test]

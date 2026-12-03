@@ -222,6 +222,17 @@ impl Cumulative {
     }
 }
 
+/// Feed running totals with the rows of the elevated helper (D75); nothing without totals.
+pub fn row_observer(
+    totals: Option<std::sync::Arc<std::sync::Mutex<Cumulative>>>,
+) -> Box<dyn FnMut(&DeltaRow) + Send> {
+    Box::new(move |row| {
+        if let Some(Ok(mut t)) = totals.as_ref().map(|t| t.lock()) {
+            t.record_counters(row);
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
