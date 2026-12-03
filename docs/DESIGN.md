@@ -57,7 +57,7 @@ Off by default, nothing written. When the user turns on "Remember settings", `%L
 ## Honest limits and status against docs/BRIEF.md
 Done: per-disk totals, process and file tables with a history ring, CSV/JSON export (also of the running GUI buffer, D68), filter (one syntax for CLI, TUI, GUI and MCP, D69), TUI and GUI, MCP, packaging. Still open:
 - Per-volume statistics (drive letter within a disk): in progress in a parallel branch.
-- Reconciliation of physical I/O (PDH/DiskIo) with file I/O: only the cache flag exists; no per-file physical attribution.
+- Reconciliation of physical I/O (PDH/DiskIo) with file I/O: done per disk (D67, next to the cache flag); still no per-file physical attribution.
 - Elevated collector split: only the GUI bridge (D33) exists; a separate elevated collector with an unprivileged UI is not built.
 
 ## Milestones
