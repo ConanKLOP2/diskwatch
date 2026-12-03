@@ -333,6 +333,10 @@ impl Default for PanelState {
 pub struct App {
     /// Shared with the bridge's pipe threads (read-only accessors only).
     source: Arc<Source>,
+    /// This run was started with `--disk-io` (D67): the elevated copy is started with it too.
+    disk_io: bool,
+    /// Starts the elevated copy; a field so that tests never raise a UAC prompt.
+    elevate: fn(bool) -> Relaunch,
     snap: Snapshot,
     /// Freeze the live view (in memory only, off at every start).
     paused: bool,
@@ -504,14 +508,16 @@ impl App {
         profile: ProfileChoice,
         options: crate::source::SourceOptions,
     ) -> Self {
-        Self::with_source(
+        let mut app = Self::with_source(
             Arc::new(Source::with_options(demo, options)),
             demo,
             preset,
             detached,
             lang,
             profile,
-        )
+        );
+        app.disk_io = options.disk_io;
+        app
     }
 
     /// The app on a source built by the caller (the UI checks use sources without any thread).
@@ -528,6 +534,8 @@ impl App {
         let bridge = BridgeState::new(Arc::clone(&source) as _, real_start());
         Self {
             source,
+            disk_io: false,
+            elevate: relaunch_as_admin,
             snap,
             paused: false,
             dock: DockState::new(vec![Pane::Storage]),
@@ -750,7 +758,7 @@ impl App {
     /// Ask Windows for an elevated copy. On success this window closes; otherwise the reason is
     /// kept for a while and shown next to the buttons (toolbar and table area).
     fn relaunch(&mut self, ctx: &egui::Context) {
-        let outcome = relaunch_as_admin();
+        let outcome = (self.elevate)(self.disk_io);
         if outcome == Relaunch::Started {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
@@ -4286,6 +4294,35 @@ mod tests {
             vec![key(egui::Key::Escape, Default::default())],
         );
         assert_eq!(panels[&1].filter, "stay");
+    }
+
+    #[test]
+    fn the_relaunch_asks_for_disk_io_only_when_this_run_has_it() {
+        // a stand-in for the UAC prompt whose outcome shows what it was asked for
+        fn fake(disk_io: bool) -> Relaunch {
+            if disk_io {
+                Relaunch::Cancelled
+            } else {
+                Relaunch::Failed
+            }
+        }
+        for (disk_io, note) in [
+            (true, Text::RelaunchCancelled),
+            (false, Text::RelaunchFailed),
+        ] {
+            let mut app = App::new_with_options(
+                true,
+                Preset::Tabs,
+                Vec::new(),
+                Lang::En,
+                ProfileChoice::Auto,
+                crate::source::SourceOptions { disk_io },
+            );
+            app.elevate = fake;
+            let ctx = egui::Context::default();
+            app.relaunch(&ctx);
+            assert_eq!(relaunch_note(&ctx, now_ms()), Some(note), "{disk_io}");
+        }
     }
 
     #[test]
