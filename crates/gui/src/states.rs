@@ -5,6 +5,8 @@
 
 use crate::i18n::{t, Lang, Text};
 use crate::source::{DiskInfo, DiskTables, EtwState};
+use diskwatch::live::Link;
+use diskwatch_ipc::collector::proto::Fault;
 
 /// A shown snapshot older than this (the display is frozen) is called stale.
 pub const STALE_MS: u64 = 5_000;
@@ -17,6 +19,10 @@ pub enum DataState {
     NoAdmin,
     /// The ETW session could not start (the error text of the collector).
     EtwFailed(String),
+    /// Waiting for the elevated helper (D75).
+    HelperConnecting,
+    /// No (more) data from the helper.
+    HelperLost(Fault),
     /// The shown data is this many seconds old (display frozen).
     Stale(u64),
     /// Connected, but this disk had no activity in the window.
@@ -31,7 +37,9 @@ pub fn data_state(etw: &EtwState, disks_known: bool, active: bool, age_ms: u64) 
     match etw {
         EtwState::NeedsAdmin => return DataState::NoAdmin,
         EtwState::Failed(e) => return DataState::EtwFailed(e.clone()),
-        EtwState::Running | EtwState::Demo => {}
+        EtwState::Helper(Link::Connecting) => return DataState::HelperConnecting,
+        EtwState::Helper(Link::Lost(f)) => return DataState::HelperLost(*f),
+        EtwState::Running | EtwState::Demo | EtwState::Helper(Link::Connected) => {}
     }
     if !disks_known {
         DataState::Starting
@@ -132,6 +140,19 @@ pub fn etw_advice(lang: Lang, error: &str) -> &'static str {
     )
 }
 
+/// Why there is no (more) data from the helper, in words the user can act on.
+pub fn helper_fault_text(fault: Fault) -> Text {
+    match fault {
+        Fault::LaunchCancelled => Text::HelperCancelled,
+        Fault::LaunchFailed | Fault::MissingExe | Fault::BadExePath => Text::HelperNotStarted,
+        Fault::DifferentAccount => Text::HelperAccount,
+        Fault::Refused | Fault::NameTaken | Fault::Unverified => Text::HelperRefused,
+        Fault::Version(_) => Text::HelperVersion,
+        Fault::EtwFailed => Text::HelperEtw,
+        Fault::TraceLost | Fault::Gone | Fault::TimedOut | Fault::BadData => Text::HelperGone,
+    }
+}
+
 /// Replace the `{}` placeholders of a text, in order.
 pub fn fill(template: &str, args: &[&str]) -> String {
     let mut s = template.to_string();
@@ -149,6 +170,8 @@ pub fn table_empty_text(lang: Lang, state: &DataState, filter: &str, window: u64
         DataState::Starting => t(lang, Text::Waiting).to_string(),
         DataState::NoAdmin => t(lang, Text::StateNoAdminRows).to_string(),
         DataState::EtwFailed(_) => t(lang, Text::StateEtwFailedRows).to_string(),
+        DataState::HelperConnecting => t(lang, Text::HelperRowsConnecting).to_string(),
+        DataState::HelperLost(_) => t(lang, Text::HelperRowsLost).to_string(),
         _ if !filter.is_empty() => t(lang, Text::NoRows).to_string(),
         DataState::Stale(age) => fill(t(lang, Text::StateStale), &[&age.to_string()]),
         DataState::Idle => fill(t(lang, Text::StateIdle), &[&secs]),
@@ -330,5 +353,49 @@ mod tests {
             );
         }
         assert!(etw_advice(Lang::En, "unknown 0x1").contains("unknown"));
+    }
+
+    #[test]
+    fn the_helper_states_have_their_own_data_states_and_texts() {
+        let state = |link| data_state(&EtwState::Helper(link), true, true, 0);
+        assert_eq!(state(Link::Connecting), DataState::HelperConnecting);
+        assert_eq!(
+            state(Link::Lost(Fault::TraceLost)),
+            DataState::HelperLost(Fault::TraceLost)
+        );
+        assert_eq!(state(Link::Connected), DataState::Active);
+        let rows = |s: &DataState| table_empty_text(Lang::En, s, "x", 5);
+        assert_eq!(
+            rows(&DataState::HelperConnecting),
+            t(Lang::En, Text::HelperRowsConnecting)
+        );
+        assert_eq!(
+            rows(&DataState::HelperLost(Fault::Gone)),
+            t(Lang::En, Text::HelperRowsLost)
+        );
+    }
+
+    #[test]
+    fn every_fault_is_explained_as_refused_mismatched_or_gone() {
+        use Fault::*;
+        for (fault, text) in [
+            (LaunchCancelled, Text::HelperCancelled),
+            (LaunchFailed, Text::HelperNotStarted),
+            (MissingExe, Text::HelperNotStarted),
+            (BadExePath, Text::HelperNotStarted),
+            (DifferentAccount, Text::HelperAccount),
+            (Refused, Text::HelperRefused),
+            (NameTaken, Text::HelperRefused),
+            (Unverified, Text::HelperRefused),
+            (Version(None), Text::HelperVersion),
+            (Version(Some(2)), Text::HelperVersion),
+            (EtwFailed, Text::HelperEtw),
+            (TraceLost, Text::HelperGone),
+            (Gone, Text::HelperGone),
+            (TimedOut, Text::HelperGone),
+            (BadData, Text::HelperGone),
+        ] {
+            assert_eq!(helper_fault_text(fault), text, "{fault:?}");
+        }
     }
 }

@@ -2,6 +2,7 @@
 //! preview and the AI analysis. Pure: no I/O, no clock.
 
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot};
+use diskwatch::live::Link;
 use diskwatch_core::report::{DiskReport, Report, VolumeReport};
 
 /// Rows kept per disk, for processes and for files.
@@ -9,7 +10,10 @@ pub const TOP_ROWS: usize = 20;
 
 /// True when process and file rows are real data.
 pub fn etw_available(state: &EtwState) -> bool {
-    matches!(state, EtwState::Running | EtwState::Demo)
+    matches!(
+        state,
+        EtwState::Running | EtwState::Demo | EtwState::Helper(Link::Connected)
+    )
 }
 
 /// The report of a snapshot. Process and file rows stay byte COUNTS over `window_secs` (the
@@ -157,6 +161,7 @@ mod tests {
             unnamed_events: 8,
             unmapped_events: 9,
             not_attributable: diskwatch_core::KindTally::default(),
+            helper_late: 0,
             alerts: Vec::new(),
             new_alerts: Vec::new(),
         }
@@ -266,6 +271,10 @@ mod tests {
         assert!(etw_available(&EtwState::Demo));
         assert!(!etw_available(&EtwState::NeedsAdmin));
         assert!(!etw_available(&EtwState::Failed(String::new())));
+        assert!(etw_available(&EtwState::Helper(Link::Connected)));
+        assert!(!etw_available(&EtwState::Helper(Link::Connecting)));
+        let lost = Link::Lost(diskwatch_ipc::collector::proto::Fault::Gone);
+        assert!(!etw_available(&EtwState::Helper(lost)));
     }
 
     #[test]

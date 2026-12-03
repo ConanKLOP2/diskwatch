@@ -10,7 +10,7 @@
 use diskwatch_core::activity::{FileKey, ProcKey};
 use diskwatch_core::aggregate::{FileRow, ProcessRow, OTHER, UNKNOWN_FILE};
 use diskwatch_core::capped::Capped;
-use diskwatch_core::{canonical_volume, Counters, Filter, IoEvent, SortBy};
+use diskwatch_core::{canonical_volume, Counters, DeltaRow, Filter, IoEvent, SortBy};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -48,7 +48,7 @@ impl Table {
         }
     }
 
-    fn record(&mut self, ev: &IoEvent) {
+    fn record(&mut self, ev: &DeltaRow) {
         count(&mut self.total, ev);
         let pk: ProcKey = (ev.pid, ev.process.clone());
         self.procs.add_with(pk, |c| count(c, ev));
@@ -58,11 +58,8 @@ impl Table {
     }
 }
 
-fn count(c: &mut Counters, ev: &IoEvent) {
-    c.add(ev.kind, ev.bytes);
-    if let Some(us) = ev.latency_us {
-        c.add_latency(us);
-    }
+fn count(c: &mut Counters, ev: &DeltaRow) {
+    c.merge(&ev.counters);
 }
 
 fn metric(c: &Counters, by: SortBy) -> u64 {
@@ -102,6 +99,11 @@ impl Cumulative {
     }
 
     pub fn record(&mut self, ev: &IoEvent) {
+        self.record_counters(&DeltaRow::from(ev));
+    }
+
+    /// `record` for the summed rows of the collector process (D75).
+    pub fn record_counters(&mut self, ev: &DeltaRow) {
         if !self.disks.contains_key(&ev.disk) && self.disks.len() >= MAX_SCOPES {
             return;
         }
@@ -218,6 +220,17 @@ impl Cumulative {
         rows.truncate(n);
         rows
     }
+}
+
+/// Feed running totals with the rows of the elevated helper (D75); nothing without totals.
+pub fn row_observer(
+    totals: Option<std::sync::Arc<std::sync::Mutex<Cumulative>>>,
+) -> Box<dyn FnMut(&DeltaRow) + Send> {
+    Box::new(move |row| {
+        if let Some(Ok(mut t)) = totals.as_ref().map(|t| t.lock()) {
+            t.record_counters(row);
+        }
+    })
 }
 
 #[cfg(test)]

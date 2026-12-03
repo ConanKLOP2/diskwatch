@@ -26,6 +26,39 @@ pub struct IoEvent {
     pub volume: Option<Arc<str>>,
 }
 
+/// The summed counters of one (second, disk, volume, process, file): what the collector process
+/// hands to the unprivileged UI (D75), and the one form `Aggregator` stores events from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaRow {
+    /// Second the operations happened in (Unix time).
+    pub sec: u64,
+    pub disk: u32,
+    pub volume: Option<Arc<str>>,
+    pub pid: u32,
+    pub process: Arc<str>,
+    pub file: Option<Arc<str>>,
+    pub counters: Counters,
+}
+
+impl From<&IoEvent> for DeltaRow {
+    fn from(ev: &IoEvent) -> Self {
+        let mut counters = Counters::default();
+        counters.add(ev.kind, ev.bytes);
+        if let Some(us) = ev.latency_us {
+            counters.add_latency(us);
+        }
+        Self {
+            sec: ev.ts_ms / 1000,
+            disk: ev.disk,
+            volume: ev.volume.clone(),
+            pid: ev.pid,
+            process: ev.process.clone(),
+            file: ev.file.clone(),
+            counters,
+        }
+    }
+}
+
 /// Read/write bytes and operation counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counters {

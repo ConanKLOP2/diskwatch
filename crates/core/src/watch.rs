@@ -387,6 +387,8 @@ enum Verdict {
 pub struct Watchdog {
     cfg: WatchConfig,
     last_sec: Option<u64>,
+    /// Seconds a completed second is left alone before it is read, see `set_settle_secs`.
+    settle_secs: u64,
     observed: u64,
     now_ms: u64,
     procs: HashMap<SeriesKey, Series>,
@@ -405,6 +407,7 @@ impl Watchdog {
         Self {
             cfg,
             last_sec: None,
+            settle_secs: 0,
             observed: 0,
             now_ms: 0,
             procs: HashMap::new(),
@@ -428,6 +431,13 @@ impl Watchdog {
     /// `observe`.
     pub fn set_config(&mut self, cfg: WatchConfig) {
         self.cfg = cfg;
+    }
+
+    /// For a source whose rows arrive late (the elevated helper, D75): each second is read only
+    /// once it has been over for `secs` more seconds, because it is never read again. Only the
+    /// data is judged late: snoozes and alert times keep the clock given to `observe`.
+    pub fn set_settle_secs(&mut self, secs: u64) {
+        self.settle_secs = secs;
     }
 
     fn window(&self) -> u64 {
@@ -461,7 +471,7 @@ impl Watchdog {
     ) {
         self.now_ms = self.now_ms.max(now_ms);
         self.snoozed.retain(|_, until| *until > self.now_ms);
-        let Some(target) = (now_ms / 1000).checked_sub(1) else {
+        let Some(target) = (now_ms / 1000).checked_sub(self.settle_secs.saturating_add(1)) else {
             return;
         };
         let start = match self.last_sec {
@@ -1214,6 +1224,64 @@ mod tests {
             window_secs: 60,
             ..WatchConfig::default()
         }
+    }
+
+    /// Rows of second S that reach the aggregator after the tick at S+1, as behind a helper.
+    fn late_rows(settle: u64) -> Rig {
+        let mut r = Rig::new(WatchConfig::default());
+        r.wd.set_settle_secs(settle);
+        let first = r.sec;
+        for sec in first..first + 70 {
+            // the tick right after the second ended, then its rows, then the next tick
+            r.sec = sec + 1;
+            r.observe_now();
+            r.sec = sec;
+            r.record(&[wr(10, "a.exe", 3 * MIB)]);
+            r.sec = sec + 1;
+            r.observe_now();
+        }
+        r
+    }
+
+    #[test]
+    fn rows_that_arrive_after_the_next_tick_count_once_the_watchdog_settles() {
+        // read right away, every second is seen empty and never again
+        assert!(late_rows(0).wd.alerts().is_empty());
+        let r = late_rows(3);
+        let a = r.wd.alerts();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].code, "sustained_io");
+    }
+
+    #[test]
+    fn settling_delays_the_data_but_not_the_clock() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.wd.set_settle_secs(3);
+        r.run(10, &[wr(10, "a.exe", 3 * MIB)]);
+        assert_eq!(r.wd.last_sec, Some(r.sec - 4), "three seconds are settling");
+        r.run(60, &[wr(10, "a.exe", 3 * MIB)]);
+        let a = r.wd.alerts();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].last_seen_ms, r.now(), "times are those of the tick");
+        // a snooze ends by the real clock, not 3 s later
+        let key = a[0].key.clone();
+        let (now, snooze) = (r.now(), r.wd.config().snooze_secs);
+        r.wd.dismiss(&key, now);
+        r.wd.observe(now + snooze * 1000 - 1, &r.agg, &NoLabels, &|_| None);
+        assert!(!r.wd.visible(&key));
+        r.wd.observe(now + snooze * 1000, &r.agg, &NoLabels, &|_| None);
+        assert!(r.wd.visible(&key));
+    }
+
+    #[test]
+    fn a_clock_younger_than_the_settling_time_reads_nothing() {
+        let mut wd = Watchdog::new(WatchConfig::default());
+        wd.set_settle_secs(3);
+        let agg = Rig::new(WatchConfig::default()).agg;
+        wd.observe(3999, &agg, &NoLabels, &|_| None);
+        assert_eq!(wd.observed, 0);
+        wd.observe(4000, &agg, &NoLabels, &|_| None);
+        assert_eq!(wd.observed, 1);
     }
 
     #[test]

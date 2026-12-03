@@ -35,6 +35,7 @@
 //! should think about. Status text comes from the provider and is sent as is (control characters
 //! removed, 512 characters at most): providers must keep it generic.
 
+pub mod collector;
 mod limit;
 mod proto;
 #[cfg(windows)]

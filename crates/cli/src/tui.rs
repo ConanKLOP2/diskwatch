@@ -441,6 +441,58 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
     );
 }
 
+/// The status text of the footer: what the collector could not use and, with the elevated helper
+/// (D75), where that connection stands.
+#[cfg(windows)]
+pub fn status_text(
+    stats: Option<&diskwatch_etw::session::CollectorStats>,
+    helper: Option<crate::live::HelperState>,
+) -> String {
+    use crate::live::Link;
+    let counters = stats
+        .map(|s| {
+            let mut text = format!(
+                "lost by ETW: {}  dropped: {}  unnamed: {}  unmapped: {}",
+                s.etw_lost.map_or("?".to_string(), |v| v.to_string()),
+                s.backpressure_drops,
+                s.decode.unnamed,
+                s.decode.unmapped
+            );
+            if let Some(n) = s.decode.not_attributable.note() {
+                text.push_str("  ");
+                text.push_str(&n);
+            }
+            text
+        })
+        .unwrap_or_default();
+    let Some(h) = helper else {
+        return counters;
+    };
+    match h.link {
+        Link::Connecting => {
+            "connecting to the administrator helper (answer the Windows prompt)...".to_string()
+        }
+        Link::Lost(fault) => format!(
+            "NO NEW DATA: {} (q quits; start again to retry)",
+            fault.text()
+        ),
+        Link::Connected => {
+            let mut text = format!("helper connected  {counters}");
+            let losses = [
+                ("folded into <other>", h.folded),
+                ("dropped by the helper", h.dropped),
+                ("outside the history", h.skipped),
+            ];
+            for (what, n) in losses {
+                if n > 0 {
+                    text.push_str(&format!("  {what}: {n}"));
+                }
+            }
+            text
+        }
+    }
+}
+
 /// Event loop. Restores the terminal on exit and on panic (`ratatui::init` installs the hook).
 #[cfg(windows)]
 pub fn run(
@@ -458,23 +510,7 @@ pub fn run(
     let mut frozen_totals: Option<Cumulative> = None;
     let result = (|| {
         while !app.quit {
-            let status = live
-                .stats()
-                .map(|s| {
-                    let mut text = format!(
-                        "lost by ETW: {}  dropped: {}  unnamed: {}  unmapped: {}",
-                        s.etw_lost.map_or("?".to_string(), |v| v.to_string()),
-                        s.backpressure_drops,
-                        s.decode.unnamed,
-                        s.decode.unmapped
-                    );
-                    if let Some(n) = s.decode.not_attributable.note() {
-                        text.push_str("  ");
-                        text.push_str(&n);
-                    }
-                    text
-                })
-                .unwrap_or_default();
+            let status = status_text(live.stats().as_ref(), live.helper());
             let snap = live
                 .with(|agg, now| {
                     let at = effective_now(app.paused, &mut frozen, now);
@@ -996,5 +1032,54 @@ mod tests {
         assert!(render_at(&app, &a, &c).contains("sort bytes"));
         app.sort = SortBy::Iops;
         assert!(render_at(&app, &a, &c).contains("sort iops"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_status_says_where_the_helper_connection_stands() {
+        use crate::live::{HelperState, Link};
+        use diskwatch_etw::session::CollectorStats;
+        use diskwatch_ipc::collector::proto::Fault;
+        let stats = CollectorStats {
+            backpressure_drops: 7,
+            ..CollectorStats::default()
+        };
+        let plain = "lost by ETW: ?  dropped: 7  unnamed: 0  unmapped: 0";
+        assert_eq!(status_text(Some(&stats), None), plain);
+        assert_eq!(status_text(None, None), "");
+        let state = |link| HelperState {
+            link,
+            folded: 0,
+            dropped: 0,
+            skipped: 0,
+            late: 0,
+        };
+        let s = status_text(None, Some(state(Link::Connecting)));
+        assert!(
+            s.starts_with("connecting to the administrator helper"),
+            "{s}"
+        );
+        let s = status_text(Some(&stats), Some(state(Link::Connected)));
+        assert_eq!(s, format!("helper connected  {plain}"));
+        let s = status_text(
+            Some(&stats),
+            Some(HelperState {
+                folded: 1,
+                dropped: 2,
+                skipped: 3,
+                ..state(Link::Connected)
+            }),
+        );
+        assert!(
+            s.ends_with(
+                "  folded into <other>: 1  dropped by the helper: 2  outside the history: 3"
+            ),
+            "{s}"
+        );
+        let s = status_text(Some(&stats), Some(state(Link::Lost(Fault::TraceLost))));
+        assert_eq!(
+            s,
+            "NO NEW DATA: ETW tracing in the helper stopped (q quits; start again to retry)"
+        );
     }
 }

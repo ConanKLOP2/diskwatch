@@ -1,7 +1,7 @@
 //! Per-disk ring buffers of one-second buckets with per-process and per-file counters.
 
 pub use crate::filter::Filter;
-use crate::model::{Counters, IoEvent, Totals};
+use crate::model::{Counters, DeltaRow, IoEvent, Totals};
 use crate::volume::{canonical_volume, is_canonical_volume};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -119,7 +119,15 @@ impl Aggregator {
 
     /// Record an event. Events older than the oldest kept second are counted in `late_dropped`.
     pub fn record(&mut self, ev: &IoEvent) {
-        let sec = ev.ts_ms / 1000;
+        self.record_counters(&DeltaRow::from(ev));
+    }
+
+    /// Record the summed counters of one key and second (D75). `record` goes through here, so
+    /// bucket, volume-ring and late rules exist once. A late row adds its operations (at least
+    /// one) to the late counters.
+    pub fn record_counters(&mut self, ev: &DeltaRow) {
+        let sec = ev.sec;
+        let events = ev.counters.ops().max(1);
         let cap = self.cfg.max_keys_per_bucket;
         let history = self.cfg.history_secs.max(1);
         // Idle disks get no events of their own, so trim every ring once per new second.
@@ -133,12 +141,12 @@ impl Aggregator {
         let latest = self.latest_sec;
         // A first event that is already older than the whole history must not create a disk.
         if !self.disks.contains_key(&ev.disk) && sec.saturating_add(history) <= latest {
-            self.late = self.late.saturating_add(1);
+            self.late = self.late.saturating_add(events);
             return;
         }
         let ring = self.disks.entry(ev.disk).or_default();
         if put(ring, ev, sec, cap, history, latest, false) == Put::Late {
-            self.late = self.late.saturating_add(1);
+            self.late = self.late.saturating_add(events);
             return;
         }
         // The disk accepted the event, so the volume ring (if any) sees the same event. A late
@@ -151,14 +159,14 @@ impl Aggregator {
             let moved_from = self.vols.get(&key).filter(|v| v.disk != ev.disk);
             if let Some(v) = moved_from {
                 if v.ring.back().is_some_and(|b| sec < b.sec) {
-                    self.vol_late = self.vol_late.saturating_add(1);
+                    self.vol_late = self.vol_late.saturating_add(events);
                     return;
                 }
                 self.vols.remove(&key);
             }
             if let Some(v) = self.vols.get_mut(&key) {
                 if put(&mut v.ring, ev, sec, cap, history, latest, true) == Put::Late {
-                    self.vol_late = self.vol_late.saturating_add(1);
+                    self.vol_late = self.vol_late.saturating_add(events);
                 }
             } else {
                 let mut v = VolRing {
@@ -467,7 +475,7 @@ enum Put {
 /// Add an event to one ring: the newest bucket, a late bucket, or a new bucket; evict old ones.
 fn put(
     ring: &mut VecDeque<Bucket>,
-    ev: &IoEvent,
+    ev: &DeltaRow,
     sec: u64,
     cap: usize,
     history: u64,
@@ -537,15 +545,8 @@ fn metric(c: &Counters, by: SortBy) -> u64 {
     }
 }
 
-fn count(c: &mut Counters, ev: &IoEvent) {
-    c.add(ev.kind, ev.bytes);
-    if let Some(us) = ev.latency_us {
-        c.add_latency(us);
-    }
-}
-
-fn add_to_bucket(b: &mut Bucket, ev: &IoEvent, cap: usize) {
-    count(&mut b.disk, ev);
+fn add_to_bucket(b: &mut Bucket, ev: &DeltaRow, cap: usize) {
+    b.disk.merge(&ev.counters);
 
     let pk: ProcKey = (ev.pid, ev.process.clone());
     let pk = if b.procs.contains_key(&pk) || b.procs.len() < cap {
@@ -553,7 +554,7 @@ fn add_to_bucket(b: &mut Bucket, ev: &IoEvent, cap: usize) {
     } else {
         (0, Arc::from(OTHER))
     };
-    count(b.procs.entry(pk).or_default(), ev);
+    b.procs.entry(pk).or_default().merge(&ev.counters);
 
     let path: Arc<str> = ev.file.clone().unwrap_or_else(|| Arc::from(UNKNOWN_FILE));
     let fk: FileKey = (path, ev.pid, ev.process.clone());
@@ -562,7 +563,7 @@ fn add_to_bucket(b: &mut Bucket, ev: &IoEvent, cap: usize) {
     } else {
         (Arc::from(OTHER), 0, Arc::from(OTHER))
     };
-    count(b.files.entry(fk).or_default(), ev);
+    b.files.entry(fk).or_default().merge(&ev.counters);
 }
 
 #[cfg(test)]

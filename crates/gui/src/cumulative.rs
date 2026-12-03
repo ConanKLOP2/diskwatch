@@ -5,6 +5,9 @@
 use diskwatch_core::activity::{active_files, active_processes, ActiveKeys, FileKey, ProcKey};
 use diskwatch_core::aggregate::{FileRow, ProcessRow, OTHER};
 use diskwatch_core::capped::Capped;
+// A second is added for good only when it is this old. Younger seconds are shown too, but read
+// again each time.
+use diskwatch_core::delta::SETTLE_SECS;
 use diskwatch_core::{Aggregator, Counters, Filter, SortBy};
 use std::hash::Hash;
 use std::sync::Arc;
@@ -13,9 +16,6 @@ use std::sync::Arc;
 pub const MAX_PROCS: usize = 2000;
 /// Most (file, process) pairs kept by name per disk (plus the `<other>` entry).
 pub const MAX_FILES: usize = 5000;
-/// Seconds an event may still arrive late: a second is added for good only when it is this old.
-/// Younger seconds are shown too, but read again each time.
-pub const SETTLE_SECS: u64 = 3;
 /// Longest history ever walked, whatever the caller says it keeps.
 const MAX_HISTORY_SECS: u64 = 3600;
 /// Rows handed to the tables (the largest by bytes), as many as the window tables hold.
@@ -72,6 +72,9 @@ pub struct TotalRows {
     pub secs: u64,
     /// Seconds in that span that had left the history before they could be added.
     pub missed_secs: u64,
+    /// Operations of the helper that arrived after their second may already have been added:
+    /// they can be missing here. Set by the caller, see `DiskTotals::late_since_start`.
+    pub late_ops: u64,
     /// Some names were folded into `<other>`: a row may be lower than what really happened.
     pub merged: bool,
 }
@@ -92,6 +95,8 @@ pub struct DiskTotals {
     sums: Sums,
     mark: Mark,
     missed: u64,
+    /// The caller's count of late operations when this span began.
+    late_base: Option<u64>,
 }
 
 impl Default for DiskTotals {
@@ -106,6 +111,7 @@ impl DiskTotals {
             sums: Sums::new(max_procs, max_files),
             mark: Mark::Fresh,
             missed: 0,
+            late_base: None,
         }
     }
 
@@ -114,6 +120,12 @@ impl DiskTotals {
         self.sums = Sums::new(self.sums.procs.cap(), self.sums.files.cap());
         self.mark = Mark::Reset;
         self.missed = 0;
+        self.late_base = None;
+    }
+
+    /// Of `count` (late operations since the data source started) those since these totals did.
+    pub fn late_since_start(&mut self, count: u64) -> u64 {
+        count.saturating_sub(*self.late_base.get_or_insert(count))
     }
 
     /// Take in what `agg` (which keeps `history_secs` seconds) holds for `disk` up to `now_ms`
@@ -194,6 +206,7 @@ impl DiskTotals {
             active_files,
             secs: now.saturating_add(1).saturating_sub(since),
             missed_secs: self.missed,
+            late_ops: 0,
             merged: view.procs.merged() || view.files.merged(),
         }
     }
@@ -236,6 +249,18 @@ mod tests {
 
     fn at(t: &mut DiskTotals, a: &Aggregator, sec: u64) -> TotalRows {
         t.advance(a, 0, sec * 1000 + 500, HISTORY)
+    }
+
+    #[test]
+    fn late_operations_count_from_the_start_of_the_span() {
+        let mut t = DiskTotals::default();
+        assert_eq!(t.late_since_start(10), 0);
+        assert_eq!(t.late_since_start(17), 7);
+        t.reset();
+        assert_eq!(t.late_since_start(20), 0);
+        assert_eq!(t.late_since_start(21), 1);
+        // a new data source counts from zero again: never an underflow
+        assert_eq!(t.late_since_start(3), 0);
     }
 
     #[test]

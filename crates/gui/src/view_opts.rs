@@ -124,6 +124,9 @@ pub fn totals_lines(lang: Lang, totals: Option<&TotalRows>) -> Vec<String> {
                 &[&duration_text(lang, tr.missed_secs)],
             ));
         }
+        if tr.late_ops > 0 {
+            lines.push(fill(t(lang, Text::HelperLate), &[&tr.late_ops.to_string()]));
+        }
         if tr.merged {
             lines.push(t(lang, Text::TotalsMerged).to_string());
         }
@@ -301,10 +304,12 @@ mod tests {
         );
         tr.missed_secs = 7;
         tr.merged = true;
+        tr.late_ops = 41;
         let lines = totals_lines(Lang::En, Some(&tr));
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[2].contains("41 operations"), "{lines:?}");
         assert!(lines[1].contains("7 s"), "{lines:?}");
-        assert!(lines[2].contains("<other>"), "{lines:?}");
+        assert!(lines[3].contains("<other>"), "{lines:?}");
         assert_eq!(totals_lines(Lang::En, None).len(), 1);
     }
 

@@ -8,7 +8,7 @@
 `ferrisetw` is a safe wrapper and keeps our `unsafe` tiny, but adds a dependency that must be audited and can lag behind Windows changes. The `windows` crate gives full control (`StartTraceW`, `OpenTraceW`, `ProcessTrace`) at the cost of more `unsafe`. Decision (D2): start with `ferrisetw` behind the `etw` crate boundary; because `core` only sees `IoEvent`, the choice is reversible.
 
 ## Privilege split
-D3: the whole tool runs elevated for ETW; without admin it prints a clear error and serves PDH totals only. D33 adds the first half of the split: the elevated GUI can serve its data on a named pipe (`diskwatch-ipc`) to an unprivileged `diskwatch mcp`. A full elevated collector service is still open (see the status section). No TCP, ever.
+D3: the whole tool runs elevated for ETW; without admin it prints a clear error and serves PDH totals only. D33 adds the first half of the split: the elevated GUI can serve its data on a named pipe (`diskwatch-ipc`) to an unprivileged `diskwatch mcp`. D75 adds the other half as an opt-in mode: `diskwatch collector`, a headless elevated process that `tui --connect-collector`, `diskwatch-gui --connect-collector` or the GUI button start through a UAC prompt, sends per-second counter rows over a second pipe to that one unprivileged program, which aggregates, watches and draws them (`Live::connect`). It is not a service: it lives exactly as long as its client. The trade (unredacted data in a medium-integrity process) is in `docs/SECURITY.md`. No TCP, ever.
 
 ## Architecture
 `core` (pure) <- `etw`, `pdh` (producers of `IoEvent` / disk samples) <- `cli` / TUI, `gui`. `core` has no Windows dependency, so it is unit-tested everywhere.
@@ -19,7 +19,7 @@ D3: the whole tool runs elevated for ETW; without admin it prints a clear error 
 | `etw` | Kernel-File collector (`ferrisetw`), response time from OperationEnd (D23), rundown request (D15), volume map refresh (D41), service labels for `svchost.exe` (D30); `unsafe` stays here and in `pdh` |
 | `pdh` | per-disk PDH counters (bytes/s, queue, latency, idle time), no admin |
 | `cli` | `disks`, `top`, `export`, `tui`, `watch`, `mcp` and the end-to-end tests that run the real binary |
-| `ipc` | named-pipe bridge: DACL for the current user, one first instance, size caps, opt-in; the server enforces the privacy ceiling (D33) |
+| `ipc` | named-pipe bridge: DACL for the current user, one first instance, size caps, opt-in; the server enforces the privacy ceiling (D33). `ipc::collector` (D75): the protocol, pure state machine, identity checks, server and client of the elevated collector; the delta buffer it drains is `core::delta` |
 | `mcp` | stdio JSON-RPC server, read-only tools (`get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`); uses the bridge when it is on, otherwise collects locally (D27, D33) |
 | `ai` | opt-in Anthropic Messages client: exact request preview, redacted report, key in memory only, rate limit (D28) |
 | `gui` | `diskwatch-gui` (egui + `egui_dock`): one panel per disk, dock layout, Findings pane, Settings sheet; texts in `i18n.rs` (en, vi, zh, ja) |
@@ -58,7 +58,7 @@ Off by default, nothing written. When the user turns on "Remember settings", `%L
 Done: per-disk totals, process and file tables with a history ring, CSV/JSON export (also of the running GUI buffer, D68), filter (one syntax for CLI, TUI, GUI and MCP, D69), TUI and GUI, MCP, packaging. Still open:
 - Per-volume statistics (drive letter within a disk): in progress in a parallel branch.
 - Reconciliation of physical I/O (PDH/DiskIo) with file I/O: done per disk (D67, next to the cache flag); still no per-file physical attribution.
-- Elevated collector split: only the GUI bridge (D33) exists; a separate elevated collector with an unprivileged UI is not built.
+- Elevated collector split: built as an opt-in mode for the TUI and GUI (D75); the default is still the elevated app. Not done: a service, `top` / `watch` / `export` / `run` / `mcp` over the collector, `--disk-io` through it. The UAC launch itself is unverified.
 
 ## Milestones
 M0 this doc + skeleton + CI. M1 core aggregation. M2 PDH. M3 ETW + mapping. M4 CLI. M5 TUI. M6 packaging.
