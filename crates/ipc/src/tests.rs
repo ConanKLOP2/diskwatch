@@ -2510,6 +2510,7 @@ fn vrep(letter: &str) -> VolumeReport {
         total_bytes: Some(70),
         top_processes: vec![prow(10, SECRET_PROC, 900)],
         top_files: vec![frow(SECRET_PATH, 10, SECRET_PROC, 800)],
+        note: Default::default(),
     }
 }
 
@@ -2534,6 +2535,94 @@ fn volumes_roundtrip_exactly() {
     assert_eq!(v["disks"][0]["volumes"][0]["volume"], "C:");
     assert!(v["disks"][0]["volumes"][0]["latency_ms"].is_null());
     assert_eq!(v["disks"][0]["volumes"][1]["free_bytes"], 7);
+}
+
+#[test]
+fn the_volume_kind_and_span_roundtrip_and_an_older_peer_gets_the_default() {
+    use diskwatch_core::{VolumeKind, VolumeNote};
+    let mut r = volume_report();
+    r.disks[0].volumes[0].note = VolumeNote {
+        kind: VolumeKind::Removable,
+        spans: 1,
+    };
+    r.disks[0].volumes[1].note = VolumeNote {
+        kind: VolumeKind::Local,
+        spans: 4,
+    };
+    assert_eq!(roundtrip(&r), r);
+    let v = report_to_json(&r);
+    assert_eq!(v["disks"][0]["volumes"][0]["note"]["kind"], "removable");
+    assert_eq!(v["disks"][0]["volumes"][1]["note"]["spans"], 4);
+    // a peer from before D70 sends no `note` (or null): the default, not an error
+    let mut old = report_to_json(&r);
+    for i in 0..2 {
+        old["disks"][0]["volumes"][i]
+            .as_object_mut()
+            .unwrap()
+            .remove("note");
+    }
+    let parsed = report_from_json(&old).unwrap();
+    assert!(parsed.disks[0]
+        .volumes
+        .iter()
+        .all(|v| v.note == VolumeNote::default()));
+    old["disks"][0]["volumes"][0]["note"] = Value::Null;
+    assert_eq!(
+        report_from_json(&old).unwrap().disks[0].volumes[0].note,
+        VolumeNote::default()
+    );
+}
+
+#[test]
+fn a_hostile_volume_note_is_an_error_naming_the_field() {
+    let base = report_to_json(&volume_report());
+    let bad = |edit: &dyn Fn(&mut Value), what: &str| {
+        let mut v = base.clone();
+        edit(&mut v);
+        let e = report_from_json(&v).unwrap_err();
+        assert!(e.contains(what), "{what}: {e}");
+    };
+    // not one of the five words (a path or free text would be a leak)
+    for kind in ["", "Local", r"C:\Users", "net", "virtual "] {
+        bad(
+            &|v| v["disks"][0]["volumes"][0]["note"]["kind"] = Value::from(kind),
+            "kind",
+        );
+    }
+    bad(
+        &|v| v["disks"][0]["volumes"][0]["note"]["kind"] = Value::from(3),
+        "kind",
+    );
+    bad(
+        &|v| v["disks"][0]["volumes"][0]["note"] = Value::from("local"),
+        "note",
+    );
+    bad(
+        &|v| v["disks"][0]["volumes"][0]["note"]["spans"] = Value::from(u64::from(u32::MAX) + 1),
+        "spans",
+    );
+    bad(
+        &|v| v["disks"][0]["volumes"][0]["note"]["spans"] = Value::from(-1),
+        "spans",
+    );
+    bad(
+        &|v| {
+            v["disks"][0]["volumes"][0]["note"]
+                .as_object_mut()
+                .unwrap()
+                .remove("spans");
+        },
+        "spans",
+    );
+    // the largest span that fits is fine
+    let mut ok = base.clone();
+    ok["disks"][0]["volumes"][0]["note"]["spans"] = Value::from(u32::MAX);
+    assert_eq!(
+        report_from_json(&ok).unwrap().disks[0].volumes[0]
+            .note
+            .spans,
+        u32::MAX
+    );
 }
 
 #[test]

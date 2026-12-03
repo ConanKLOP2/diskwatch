@@ -2072,6 +2072,7 @@ fn vol(letter: &str, procs: Vec<ProcessRow>, files: Vec<FileRow>) -> VolumeRepor
         total_bytes: Some(400),
         top_processes: procs,
         top_files: files,
+        note: Default::default(),
     }
 }
 
@@ -2132,10 +2133,56 @@ fn list_disks_has_a_volumes_array_with_rates_and_nulls() {
     for v in vols {
         for (k, val) in v.as_object().unwrap() {
             if let Some(s) = val.as_str() {
-                assert!(k == "volume" && s.len() == 2, "{k}={s}");
+                let letter = k == "volume" && s.len() == 2;
+                let kind = k == "kind" && diskwatch_core::VolumeKind::parse(s).is_some();
+                assert!(letter || kind, "{k}={s}");
             }
         }
     }
+}
+
+#[test]
+fn list_disks_gives_each_volume_its_kind_and_flags_only_a_spanned_one() {
+    use diskwatch_core::{VolumeKind, VolumeNote};
+    let mut spanned = vol_fake();
+    {
+        let vols = &mut spanned.report.disks[0].volumes;
+        vols[0].note = VolumeNote {
+            kind: VolumeKind::Local,
+            spans: 1,
+        };
+        vols[1].note = VolumeNote {
+            kind: VolumeKind::Virtual,
+            spans: 3,
+        };
+    }
+    let r = tool_json(&call_with(
+        &spanned,
+        &ServerOptions::default(),
+        "list_disks",
+        json!({}),
+    ));
+    let vols = r["disks"][0]["volumes"].as_array().unwrap();
+    assert_eq!(vols[0]["kind"], "local");
+    assert!(vols[0].get("spans_disks").is_none(), "{}", vols[0]);
+    assert_eq!(vols[1]["kind"], "virtual");
+    assert_eq!(vols[1]["spans_disks"], 3);
+    // a volume the map could not describe is `unknown`, never absent
+    let plain = tool_json(&vcall("list_disks", json!({})));
+    assert_eq!(plain["disks"][0]["volumes"][0]["kind"], "unknown");
+    assert!(plain["disks"][0]["volumes"][0].get("spans_disks").is_none());
+    // the tool description tells the model what the field means
+    let list = send(
+        &fake(),
+        &ServerOptions::default(),
+        &rpc("tools/list", json!({})),
+    )
+    .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let d = tools.iter().find(|t| t["name"] == "list_disks").unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(d.contains("`kind`") && d.contains("spans_disks"), "{d}");
 }
 
 #[test]

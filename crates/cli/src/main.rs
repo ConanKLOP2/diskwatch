@@ -445,7 +445,12 @@ fn disks(reconcile: ReconcileOpt, window: u64) -> i32 {
             })
         })
         .unwrap_or_default();
-    print!("{}", diskwatch::volume::disks_table(&rows, &volumes));
+    // Kind and span of each drive letter (no administrator rights needed for this query).
+    let notes = diskwatch_etw::volumes::build_volume_map().notes();
+    print!(
+        "{}",
+        diskwatch::volume::disks_table(&rows, &volumes, &notes)
+    );
     if reconcile.reconcile {
         let disks: Vec<u32> = rows.iter().map(|r| r.disk).collect();
         return disks_reconcile(&disks, window, reconcile.disk_io);
@@ -481,6 +486,12 @@ fn disks_reconcile(disks: &[u32], window: u64, disk_io: bool) -> i32 {
         .map(|d| (*d, live.gap(*d, window, &rec.history(*d))))
         .collect();
     print!("{}", diskwatch::render::reconcile_block(&gaps));
+    if let Some(s) = live.stats() {
+        print!(
+            "{}",
+            diskwatch::volume::not_attributable_line(&s.decode.not_attributable)
+        );
+    }
     0
 }
 
@@ -594,11 +605,12 @@ fn stats_line(s: Option<&diskwatch_etw::session::CollectorStats>) -> String {
     match s {
         None => String::new(),
         Some(s) => format!(
-            "[lost by ETW: {}  dropped (slow consumer): {}  unnamed: {}  unmapped: {}]\n",
+            "[lost by ETW: {}  dropped (slow consumer): {}  unnamed: {}  unmapped: {}]\n{}",
             s.etw_lost.map_or("?".to_string(), |v| v.to_string()),
             s.backpressure_drops,
             s.decode.unnamed,
-            s.decode.unmapped
+            s.decode.unmapped,
+            diskwatch::volume::not_attributable_line(&s.decode.not_attributable)
         ),
     }
 }

@@ -4,7 +4,10 @@
 use crate::render::{file_table, human_bytes, process_table};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::report::VolumeReport;
-use diskwatch_core::{canonical_volume, parse_volume_arg, Aggregator, Filter, SortBy};
+use diskwatch_core::{
+    canonical_volume, parse_volume_arg, Aggregator, Filter, KindTally, SortBy, VolumeNote,
+    VolumeNotes,
+};
 use diskwatch_pdh::{DiskSample, VolumeSample};
 use std::collections::{BTreeMap, HashMap};
 
@@ -143,11 +146,13 @@ pub fn top_text(
 /// The report rows of one disk's drive letters (as PDH lists them): rates, queue, response time
 /// from the `LogicalDisk` samples, free and total bytes from `space`, and the process and file
 /// tables from `tables` (called with the canonical letter). A letter without a sample still has
-/// a row with zero rates; names that are not a plain drive letter are dropped.
+/// a row with zero rates; names that are not a plain drive letter are dropped. `notes` gives
+/// each letter its kind and span (the default when the letter is not in it).
 pub fn volume_reports(
     letters: &[String],
     samples: &[VolumeSample],
     space: &BTreeMap<String, Option<(u64, u64)>>,
+    notes: &VolumeNotes,
     tables: impl Fn(&str) -> (Vec<ProcessRow>, Vec<FileRow>),
 ) -> Vec<VolumeReport> {
     let mut seen: Vec<String> = Vec::new();
@@ -171,6 +176,7 @@ pub fn volume_reports(
             total_bytes: sp.map(|(_, total)| total),
             top_processes,
             top_files,
+            note: notes.get(&letter).copied().unwrap_or_default(),
             volume: letter,
         });
     }
@@ -187,16 +193,18 @@ fn free_text(v: &VolumeSample) -> String {
 }
 
 /// The `diskwatch disks` table: one row per disk, then one row per drive letter on it with its
-/// own rates. Letters that PDH lists under no disk follow at the end under disk `?`.
-pub fn disks_table(disks: &[DiskSample], volumes: &[VolumeSample]) -> String {
+/// own rates and, when `notes` knows it, its kind (`local`, `network`, `virtual`, `removable`,
+/// `unknown`) and `spans N disks` for a volume on several disks (D70: its I/O is attributed to
+/// the first disk only). Letters that PDH lists under no disk follow at the end under disk `?`.
+pub fn disks_table(disks: &[DiskSample], volumes: &[VolumeSample], notes: &VolumeNotes) -> String {
     let mut out = format!(
-        "{:>4}  {:<14} {:>12} {:>12} {:>8} {:>10}  {}\n",
+        "{:>4}  {:<30} {:>12} {:>12} {:>8} {:>10}  {}\n",
         "DISK", "VOLUMES", "READ", "WRITE", "QUEUE", "LATENCY", "FREE"
     );
     let mut used = vec![false; volumes.len()];
     for d in disks {
         out.push_str(&format!(
-            "{:>4}  {:<14} {:>12} {:>12} {:>8.2} {:>8.1} ms\n",
+            "{:>4}  {:<30} {:>12} {:>12} {:>8.2} {:>8.1} ms\n",
             d.disk,
             d.volumes.join(" "),
             format!("{}/s", human_bytes(d.read_bytes_per_sec)),
@@ -207,7 +215,7 @@ pub fn disks_table(disks: &[DiskSample], volumes: &[VolumeSample]) -> String {
         for (i, v) in volumes.iter().enumerate() {
             if !used[i] && d.volumes.iter().any(|l| l.eq_ignore_ascii_case(&v.volume)) {
                 used[i] = true;
-                out.push_str(&volume_row(v));
+                out.push_str(&volume_row(v, notes));
             }
         }
     }
@@ -220,16 +228,31 @@ pub fn disks_table(disks: &[DiskSample], volumes: &[VolumeSample]) -> String {
             out.push_str(&format!("{:>4}\n", "?"));
             first = false;
         }
-        out.push_str(&volume_row(v));
+        out.push_str(&volume_row(v, notes));
     }
     out
 }
 
-fn volume_row(v: &VolumeSample) -> String {
+/// The one-line note about I/O that cannot be put on a physical disk (D70):
+/// `[not attributable: network 12 events (3.0 KB), virtual 2 events (1.0 KB)]` and a newline,
+/// or an empty string when nothing was counted. These bytes are in no disk's numbers.
+pub fn not_attributable_line(t: &KindTally) -> String {
+    t.note().map(|n| format!("[{n}]\n")).unwrap_or_default()
+}
+
+/// `  D: removable` for a letter the map knows, `  D:` for one it does not.
+fn volume_label(letter: &str, notes: &VolumeNotes) -> String {
+    match parse_volume_arg(letter).and_then(|l| notes.get(&l)) {
+        Some(n) => format!("  {letter} {}", VolumeNote::label(n)),
+        None => format!("  {letter}"),
+    }
+}
+
+fn volume_row(v: &VolumeSample, notes: &VolumeNotes) -> String {
     format!(
-        "{:>4}  {:<14} {:>12} {:>12} {:>8} {:>10}  {}\n",
+        "{:>4}  {:<30} {:>12} {:>12} {:>8} {:>10}  {}\n",
         "",
-        format!("  {}", v.volume),
+        volume_label(&v.volume, notes),
         format!("{}/s", human_bytes(v.read_bytes_per_sec)),
         format!("{}/s", human_bytes(v.write_bytes_per_sec)),
         v.queue_length
@@ -279,6 +302,7 @@ mod tests {
         let t = disks_table(
             &[disk(0, &["C:", "D:"]), disk(1, &["E:"])],
             &[vol("E:", 4096.0), c, vol("D:", 0.0)],
+            &VolumeNotes::new(),
         );
         let lines: Vec<&str> = t.lines().collect();
         assert!(lines[0].contains("FREE"));
@@ -300,8 +324,94 @@ mod tests {
     }
 
     #[test]
+    fn kind_labels_follow_the_letters_and_flag_a_spanned_volume() {
+        use diskwatch_core::VolumeKind;
+        let notes: VolumeNotes = [
+            (
+                "C:".to_string(),
+                VolumeNote {
+                    kind: VolumeKind::Local,
+                    spans: 1,
+                },
+            ),
+            (
+                "D:".to_string(),
+                VolumeNote {
+                    kind: VolumeKind::Virtual,
+                    spans: 3,
+                },
+            ),
+        ]
+        .into();
+        let t = disks_table(
+            &[disk(0, &["C:", "D:", "E:"])],
+            &[
+                vol("C:", 0.0),
+                vol("d:", 0.0),
+                vol("E:", 0.0),
+                vol("Z:", 0.0),
+            ],
+            &notes,
+        );
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(
+            lines[2].contains("C: local") && !lines[2].contains("spans"),
+            "{t}"
+        );
+        assert!(lines[3].contains("d: virtual, spans 3 disks"), "{t}");
+        // a letter the map does not know has no label, and neither has an unlisted one
+        assert!(
+            lines[4].contains("E:") && !lines[4].contains("local"),
+            "{t}"
+        );
+        assert!(!lines[4].contains("unknown"), "{t}");
+        assert!(
+            lines[6].contains("Z:") && !lines[6].contains("local"),
+            "{t}"
+        );
+        // the label does not push the numbers out of their columns
+        let col = |l: &str| l.find("0 B/s").unwrap();
+        assert_eq!(col(lines[2]), col(lines[3]), "{t}");
+    }
+
+    #[test]
+    fn volume_reports_carry_the_note_of_their_letter() {
+        use diskwatch_core::VolumeKind;
+        let notes: VolumeNotes = [(
+            "D:".to_string(),
+            VolumeNote {
+                kind: VolumeKind::Removable,
+                spans: 1,
+            },
+        )]
+        .into();
+        let r = volume_reports(
+            &["c:".to_string(), "D:".to_string()],
+            &[],
+            &BTreeMap::new(),
+            &notes,
+            |_| (Vec::new(), Vec::new()),
+        );
+        assert_eq!(r[0].note, VolumeNote::default());
+        assert_eq!(r[1].note.kind, VolumeKind::Removable);
+    }
+
+    #[test]
+    fn the_not_attributable_line_is_empty_until_something_was_counted() {
+        use diskwatch_core::VolumeKind;
+        let mut t = KindTally::default();
+        assert_eq!(not_attributable_line(&t), "");
+        t.add(VolumeKind::Network, 2048);
+        t.add(VolumeKind::Virtual, 1);
+        assert_eq!(
+            not_attributable_line(&t),
+            "[not attributable: network 1 event (2.0 KB), virtual 1 event (1 B)]\n"
+        );
+    }
+
+    #[test]
     fn missing_counters_print_a_dash_not_zero() {
-        let t = disks_table(&[disk(0, &["C:"])], &[vol("C:", 0.0)]);
+        let t = disks_table(&[disk(0, &["C:"])], &[vol("C:", 0.0)], &VolumeNotes::new());
         let row = t.lines().nth(2).unwrap();
         assert!(row.contains(" - "), "{row}");
         assert!(row.trim_end().ends_with('-'));
@@ -309,7 +419,11 @@ mod tests {
 
     #[test]
     fn a_letter_pdh_lists_under_no_disk_goes_last_under_a_question_mark() {
-        let t = disks_table(&[disk(0, &["C:"])], &[vol("C:", 0.0), vol("Z:", 0.0)]);
+        let t = disks_table(
+            &[disk(0, &["C:"])],
+            &[vol("C:", 0.0), vol("Z:", 0.0)],
+            &VolumeNotes::new(),
+        );
         let lines: Vec<&str> = t.lines().collect();
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[3].trim(), "?");
@@ -318,12 +432,15 @@ mod tests {
 
     #[test]
     fn letters_match_case_insensitively_and_no_volumes_means_just_disks() {
-        let t = disks_table(&[disk(0, &["c:"])], &[vol("C:", 0.0)]);
+        let t = disks_table(&[disk(0, &["c:"])], &[vol("C:", 0.0)], &VolumeNotes::new());
         assert_eq!(t.lines().count(), 3);
         assert!(!t.contains('?'));
-        let only = disks_table(&[disk(0, &["C:"])], &[]);
+        let only = disks_table(&[disk(0, &["C:"])], &[], &VolumeNotes::new());
         assert_eq!(only.lines().count(), 2);
-        assert_eq!(disks_table(&[], &[]).lines().count(), 1);
+        assert_eq!(
+            disks_table(&[], &[], &VolumeNotes::new()).lines().count(),
+            1
+        );
     }
 
     #[test]
@@ -496,6 +613,7 @@ mod tests {
             ],
             &[c, VolumeSample::new("Z:".into())],
             &space,
+            &VolumeNotes::new(),
             |l| {
                 asked.borrow_mut().push(l.to_string());
                 (Vec::new(), Vec::new())
@@ -518,6 +636,8 @@ mod tests {
         );
         // the tables are asked once per letter, with the canonical name
         assert_eq!(*asked.borrow(), vec!["C:".to_string(), "D:".to_string()]);
-        assert!(volume_reports(&[], &[], &space, |_| (vec![], vec![])).is_empty());
+        assert!(
+            volume_reports(&[], &[], &space, &VolumeNotes::new(), |_| (vec![], vec![])).is_empty()
+        );
     }
 }

@@ -395,11 +395,18 @@ pub enum Text {
     ExportPathLink,
     FilterInvalid,
     FilterSyntax,
+    KindLocal,
+    KindNetwork,
+    KindVirtual,
+    KindRemovable,
+    KindUnknown,
+    SpansDisks,
+    NotAttributableNotice,
 }
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 345] = [
+    pub const ALL: [Text; 352] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -745,6 +752,13 @@ impl Text {
         Text::ExportPathLink,
         Text::FilterInvalid,
         Text::FilterSyntax,
+        Text::KindLocal,
+        Text::KindNetwork,
+        Text::KindVirtual,
+        Text::KindRemovable,
+        Text::KindUnknown,
+        Text::SpansDisks,
+        Text::NotAttributableNotice,
     ];
 }
 
@@ -1169,6 +1183,13 @@ fn en(k: Text) -> &'static str {
         ExportPathLink => "That file is a link; choose a regular file.",
         FilterInvalid => "Filter ignored: {}",
         FilterSyntax => "Examples: chrome, pid=1234, pname=chrome.exe (exact), path~cache (contains). Keys: pid, pname, path; = is exact and ~ is contains, both ignoring case. Different keys must all match; repeat a key to allow either value. Plain words match the process name or the path. Put text with spaces in \"double quotes\".",
+        KindLocal => "local",
+        KindNetwork => "network",
+        KindVirtual => "virtual",
+        KindRemovable => "removable",
+        KindUnknown => "unknown",
+        SpansDisks => "spans {} disks",
+        NotAttributableNotice => "{} events ({}) went to network, virtual or unidentified targets and are not counted in any physical disk's numbers ({}).",
     }
 }
 
@@ -1520,6 +1541,13 @@ fn vi(k: Text) -> &'static str {
         ExportPathLink => "Tệp này là một liên kết; hãy chọn tệp thường.",
         FilterInvalid => "Bộ lọc bị bỏ qua: {}",
         FilterSyntax => "Ví dụ: chrome, pid=1234, pname=chrome.exe (khớp chính xác), path~cache (chứa). Khóa: pid, pname, path; = là khớp chính xác, ~ là chứa, đều không phân biệt hoa thường. Khác khóa thì phải khớp hết; lặp khóa để chấp nhận một trong các giá trị. Chữ thường khớp tên tiến trình hoặc đường dẫn. Đặt chữ có dấu cách trong \"dấu nháy kép\".",
+        KindLocal => "cục bộ",
+        KindNetwork => "mạng",
+        KindVirtual => "ảo",
+        KindRemovable => "ổ rời",
+        KindUnknown => "không rõ",
+        SpansDisks => "trải trên {} ổ",
+        NotAttributableNotice => "{} sự kiện ({}) thuộc đích mạng, ảo hoặc chưa xác định nên không được tính vào số liệu của ổ vật lý nào ({}).",
     }
 }
 
@@ -1871,6 +1899,13 @@ fn zh(k: Text) -> &'static str {
         ExportPathLink => "该文件是一个链接；请选择普通文件。",
         FilterInvalid => "筛选已忽略：{}",
         FilterSyntax => "示例：chrome、pid=1234、pname=chrome.exe（完全匹配）、path~cache（包含）。键：pid、pname、path；= 表示完全匹配，~ 表示包含，均不区分大小写。不同的键必须全部满足；重复同一个键表示任一值即可。普通文字匹配进程名或路径。含空格的文字请放在“双引号”中。",
+        KindLocal => "本地",
+        KindNetwork => "网络",
+        KindVirtual => "虚拟",
+        KindRemovable => "可移动",
+        KindUnknown => "未知",
+        SpansDisks => "跨 {} 个磁盘",
+        NotAttributableNotice => "{} 个事件（{}）发生在网络、虚拟或未识别的目标上，不计入任何物理磁盘的数据（{}）。",
     }
 }
 
@@ -2224,6 +2259,13 @@ fn ja(k: Text) -> &'static str {
         ExportPathLink => "そのファイルはリンクです。通常のファイルを選んでください。",
         FilterInvalid => "フィルター無効：{}",
         FilterSyntax => "例：chrome、pid=1234、pname=chrome.exe（完全一致）、path~cache（含む）。キー：pid、pname、path。= は完全一致、~ は含む（大文字小文字は区別しません）。異なるキーはすべて一致が必要で、同じキーを繰り返すといずれかに一致します。ふつうの文字はプロセス名またはパスに一致します。空白を含む文字は「二重引用符」で囲みます。",
+        KindLocal => "ローカル",
+        KindNetwork => "ネットワーク",
+        KindVirtual => "仮想",
+        KindRemovable => "リムーバブル",
+        KindUnknown => "不明",
+        SpansDisks => "{} 台にまたがる",
+        NotAttributableNotice => "{} 件のイベント（{}）はネットワーク、仮想、または不明な対象で、どの物理ディスクの数値にも含まれません（{}）。",
     }
 }
 

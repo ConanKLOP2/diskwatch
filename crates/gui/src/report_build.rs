@@ -79,6 +79,7 @@ fn volume_report(v: &crate::volumes::VolumeInfo) -> VolumeReport {
         total_bytes: v.space.map(|(_, total)| total),
         top_processes: Vec::new(),
         top_files: Vec::new(),
+        note: v.note,
     }
 }
 
@@ -154,6 +155,7 @@ mod tests {
             lost_events: 7,
             unnamed_events: 8,
             unmapped_events: 9,
+            not_attributable: diskwatch_core::KindTally::default(),
             alerts: Vec::new(),
             new_alerts: Vec::new(),
         }
@@ -308,6 +310,10 @@ mod tests {
                 queue: Some(0.5),
                 latency_ms: None,
                 space: Some((10, 40)),
+                note: diskwatch_core::VolumeNote {
+                    kind: diskwatch_core::VolumeKind::Removable,
+                    spans: 2,
+                },
             },
             crate::volumes::VolumeInfo {
                 letter: "D:".into(),
@@ -316,6 +322,7 @@ mod tests {
                 queue: None,
                 latency_ms: Some(3.0),
                 space: None,
+                note: diskwatch_core::VolumeNote::default(),
             },
         ];
         let mut snap = snap(EtwState::Running, HashMap::new());
@@ -328,6 +335,10 @@ mod tests {
             ("C:", 1.0, 2.0)
         );
         assert_eq!((v[0].free_bytes, v[0].total_bytes), (Some(10), Some(40)));
+        // the kind and span reach the report (and so MCP and the bridge)
+        assert_eq!(v[0].note.kind, diskwatch_core::VolumeKind::Removable);
+        assert_eq!(v[0].note.spans, 2);
+        assert_eq!(v[1].note, diskwatch_core::VolumeNote::default());
         assert_eq!(v[0].queue, Some(0.5));
         assert_eq!((v[1].free_bytes, v[1].latency_ms), (None, Some(3.0)));
         assert!(v

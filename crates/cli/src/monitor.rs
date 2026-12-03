@@ -282,6 +282,9 @@ impl ReportSource for LiveSource {
                 Err(_) => (Vec::new(), Vec::new()),
             }
         };
+        // Kind and span of each letter (D70); the volume map is cheap to build and a report is
+        // asked for rarely.
+        let notes = diskwatch_etw::volumes::build_volume_map().notes();
         let mut disks = Vec::new();
         if let Ok(st) = self.state.lock() {
             // A letter PDH lists under two disks is shown under the first one only.
@@ -307,6 +310,7 @@ impl ReportSource for LiveSource {
                         owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
                         &st.vol_latest,
                         &st.vol_space,
+                        &notes,
                         vol_tables,
                     ),
                     disk: s.disk,

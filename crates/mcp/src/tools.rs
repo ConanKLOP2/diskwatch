@@ -91,8 +91,10 @@ pub(crate) fn definitions() -> Value {
     latency_ms (PHYSICAL disk response time per transfer in milliseconds, from performance \
     counters), active_percent (percentage of time busy, null if unknown), free_bytes and total_bytes \
     (null if unknown), and `volumes`: the drive letters on that disk, each with its own read_bps / \
-    write_bps / total_bps, queue and latency_ms (LogicalDisk counters, null when unavailable) and \
-    free_bytes / total_bytes. Works without administrator rights. When ETW runs, each disk may     also carry `reconcile`: over `window_secs` the bytes the FILE SYSTEM was asked to move     (file_bytes, ETW, includes reads the OS cache answered) against the bytes the PHYSICAL disk     moved (physical_bytes), for read, write and total: gap_bytes = physical - file (negative:     the cache or a different window; positive: metadata, paging or other callers), gap_percent     (of file_bytes, null when there are none) and not_attributable_bytes (physical bytes no file     event explains). `source` says where physical_bytes came from: `diskio` (measured,     Kernel-Disk events, opt-in) or `pdh` (sampled once a second); with `diskio`, no_file_bytes     counts disk transfers that name no file. Numbers only.",
+    write_bps / total_bps, queue and latency_ms (LogicalDisk counters, null when unavailable), \
+    free_bytes / total_bytes and `kind` (local, network, virtual, removable or unknown; a volume that \
+    spans several disks also has `spans_disks`, and its I/O is attributed to its first disk only). \
+    Works without administrator rights. When ETW runs, each disk may     also carry `reconcile`: over `window_secs` the bytes the FILE SYSTEM was asked to move     (file_bytes, ETW, includes reads the OS cache answered) against the bytes the PHYSICAL disk     moved (physical_bytes), for read, write and total: gap_bytes = physical - file (negative:     the cache or a different window; positive: metadata, paging or other callers), gap_percent     (of file_bytes, null when there are none) and not_attributable_bytes (physical bytes no file     event explains). `source` says where physical_bytes came from: `diskio` (measured,     Kernel-Disk events, opt-in) or `pdh` (sampled once a second); with `diskio`, no_file_bytes     counts disk transfers that name no file. Numbers only.",
             "inputSchema": schema(json!({"window_secs": window_prop("the rates")}), &[])
         },
         {
@@ -331,8 +333,9 @@ pub(crate) fn finish(mut obj: Map<String, Value>, list_key: &str, max: usize) ->
 }
 
 fn volume_json(v: &VolumeReport) -> Value {
-    json!({
+    let mut m = json!({
         "volume": v.volume,
+        "kind": v.note.kind.as_str(),
         "read_bps": num(v.read_bps),
         "write_bps": num(v.write_bps),
         "total_bps": num(v.read_bps + v.write_bps),
@@ -340,7 +343,12 @@ fn volume_json(v: &VolumeReport) -> Value {
         "latency_ms": v.latency_ms.map_or(Value::Null, num),
         "free_bytes": v.free_bytes,
         "total_bytes": v.total_bytes,
-    })
+    });
+    // Only a volume on several disks has the flag: the first disk's numbers are approximate.
+    if let (Some(n), Some(o)) = (v.note.spans_disks(), m.as_object_mut()) {
+        o.insert("spans_disks".into(), json!(n));
+    }
+    m
 }
 
 fn unknown_volume(d: &DiskReport, volume: &str) -> Value {

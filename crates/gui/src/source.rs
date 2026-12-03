@@ -8,7 +8,7 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::watch::{Alert, ProcessLabeler, WatchConfig, Watchdog};
-use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, SortBy};
+use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, KindTally, SortBy, VolumeNotes};
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
 use diskwatch_pdh::Sampler;
@@ -68,6 +68,9 @@ pub struct Snapshot {
     pub lost_events: u64,
     pub unnamed_events: u64,
     pub unmapped_events: u64,
+    /// Named I/O that cannot be put on a physical disk, by kind (D70); empty in demo or without
+    /// ETW. Part of no disk's numbers.
+    pub not_attributable: KindTally,
     /// Active watchdog alerts (all of them; the UI decides whether to show them).
     pub alerts: Vec<Alert>,
     /// Alerts raised since the previous snapshot (for the one-time notification).
@@ -361,6 +364,8 @@ struct PdhShared {
     vol_latest: Vec<diskwatch_pdh::VolumeSample>,
     /// Free and total bytes per drive letter (`C:`), from the space thread.
     vol_space: BTreeMap<String, Option<(u64, u64)>>,
+    /// Kind and span per drive letter (D70), from the volume map; refreshed by the space thread.
+    vol_notes: VolumeNotes,
     error: Option<String>,
 }
 
@@ -631,6 +636,7 @@ impl Source {
                     lost_events: 0,
                     unnamed_events: 0,
                     unmapped_events: 0,
+                    not_attributable: KindTally::default(),
                     alerts,
                     new_alerts,
                 }
@@ -658,6 +664,10 @@ impl Source {
                                     s.decode.unmapped,
                                 )
                             });
+                        let not_attributable = cs
+                            .as_ref()
+                            .map(|s| s.decode.not_attributable.clone())
+                            .unwrap_or_default();
                         let stats = cs.map(|s| {
                             (
                                 s.etw_lost,
@@ -674,6 +684,7 @@ impl Source {
                             lost_events,
                             unnamed_events,
                             unmapped_events,
+                            not_attributable,
                             alerts,
                             new_alerts,
                         }
@@ -686,6 +697,7 @@ impl Source {
                         lost_events: 0,
                         unnamed_events: 0,
                         unmapped_events: 0,
+                        not_attributable: KindTally::default(),
                         alerts: Vec::new(),
                         new_alerts: Vec::new(),
                     },
@@ -783,6 +795,7 @@ impl Source {
                     owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
                     &g.vol_latest,
                     &g.vol_space,
+                    &g.vol_notes,
                 ),
                 disk: s.disk,
                 label: if s.volumes.is_empty() {
@@ -830,6 +843,7 @@ fn empty(etw: EtwState) -> Snapshot {
         lost_events: 0,
         unnamed_events: 0,
         unmapped_events: 0,
+        not_attributable: KindTally::default(),
         alerts: Vec::new(),
         new_alerts: Vec::new(),
     }
@@ -1061,10 +1075,27 @@ fn sample_volumes(
     *sampler = sampler.take().filter(|_| keep);
 }
 
+/// The volume notes (kind, span) are rebuilt every this many rounds of the space thread (30 s).
+const NOTES_EVERY_ROUNDS: u64 = 6;
+
+/// True on the first round and then every `every` rounds; never when `every` is 0.
+fn notes_due(round: u64, every: u64) -> bool {
+    every != 0 && round % every == 0
+}
+
 /// Refresh free/total space every few seconds, OUTSIDE the shared lock: the syscall may block.
 fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
     const EVERY: Duration = Duration::from_secs(5);
+    let mut round: u64 = 0;
     while !stop.load(Ordering::Relaxed) {
+        // The volume map is built outside the lock too (it opens every volume).
+        if notes_due(round, NOTES_EVERY_ROUNDS) {
+            let notes = diskwatch_etw::volumes::build_volume_map().notes();
+            if let Ok(mut g) = shared.lock() {
+                g.vol_notes = notes;
+            }
+        }
+        round = round.wrapping_add(1);
         let volumes: Vec<(u32, Vec<String>)> = match shared.lock() {
             Ok(g) => g.volumes.iter().map(|(d, v)| (*d, v.clone())).collect(),
             Err(_) => return,
@@ -1274,6 +1305,21 @@ impl Default for Demo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_volume_notes_are_rebuilt_on_the_first_round_and_then_every_n() {
+        assert!(notes_due(0, 6));
+        assert!(!notes_due(1, 6));
+        assert!(!notes_due(5, 6));
+        assert!(notes_due(6, 6));
+        assert!(notes_due(12, 6));
+        assert!(!notes_due(13, 6));
+        assert!(notes_due(0, 1) && notes_due(7, 1));
+        // an interval of zero never fires (and never divides by zero)
+        assert!(!notes_due(0, 0) && !notes_due(5, 0));
+        assert!(notes_due(u64::MAX - (u64::MAX % 6), 6));
+        assert_eq!(NOTES_EVERY_ROUNDS * 5, 30, "five seconds a round: 30 s");
+    }
 
     #[test]
     fn pdh_recovery_recreates_after_n_consecutive_errors_only() {

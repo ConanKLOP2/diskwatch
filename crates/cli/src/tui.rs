@@ -327,13 +327,18 @@ pub fn run(live: &crate::live::Live, labels: &HashMap<u32, String>) -> std::io::
             let status = live
                 .stats()
                 .map(|s| {
-                    format!(
+                    let mut text = format!(
                         "lost by ETW: {}  dropped: {}  unnamed: {}  unmapped: {}",
                         s.etw_lost.map_or("?".to_string(), |v| v.to_string()),
                         s.backpressure_drops,
                         s.decode.unnamed,
                         s.decode.unmapped
-                    )
+                    );
+                    if let Some(n) = s.decode.not_attributable.note() {
+                        text.push_str("  ");
+                        text.push_str(&n);
+                    }
+                    text
                 })
                 .unwrap_or_default();
             let snap = live

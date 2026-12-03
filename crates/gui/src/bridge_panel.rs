@@ -439,6 +439,7 @@ mod tests {
             lost_events: 0,
             unnamed_events: 0,
             unmapped_events: 0,
+            not_attributable: diskwatch_core::KindTally::default(),
             alerts: vec![alert("a")],
             new_alerts: vec![alert("new")],
         }

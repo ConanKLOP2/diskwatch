@@ -54,6 +54,9 @@ pub struct VolumeReport {
     /// Empty when the ETW collector is not running (no administrator rights).
     pub top_processes: Vec<ProcessRow>,
     pub top_files: Vec<FileRow>,
+    /// Kind of the volume and how many disks it spans (D70). Letters and words only; the
+    /// default (`unknown`, 0) when the volume map could not say.
+    pub note: crate::target::VolumeNote,
 }
 
 impl DiskReport {
@@ -2468,6 +2471,7 @@ mod tests {
             total_bytes: None,
             top_processes: procs,
             top_files: files,
+            note: Default::default(),
         }
     }
 
@@ -2484,6 +2488,27 @@ mod tests {
         assert_eq!(d.volume("d").unwrap().volume, "D:");
         for q in ["", "E", "cd", "C:\\x", "1"] {
             assert!(d.volume(q).is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn redaction_keeps_the_volume_kind_and_span_which_hold_no_names() {
+        let mut d = disk(0);
+        let mut v = vol_report("C:", vec![], vec![]);
+        v.note = crate::target::VolumeNote {
+            kind: crate::target::VolumeKind::Virtual,
+            spans: 2,
+        };
+        d.volumes = vec![v.clone()];
+        for paths in [PathDetail::None, PathDetail::Full] {
+            let out = redact(
+                &report(d.clone()),
+                Redaction {
+                    paths,
+                    process_names: false,
+                },
+            );
+            assert_eq!(out.disks[0].volumes[0].note, v.note);
         }
     }
 
