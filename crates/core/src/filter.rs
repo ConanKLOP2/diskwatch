@@ -145,7 +145,7 @@ impl Clause {
         match self.field {
             Field::Pid => row
                 .pid
-                .is_some_and(|pid| self.alts.iter().any(|p| *p == Pattern::Pid(pid))),
+                .is_some_and(|pid| self.alts.contains(&Pattern::Pid(pid))),
             Field::Pname => text_ok(&self.alts, row.name.as_deref()),
             Field::Path => !row.has_paths || text_ok(&self.alts, row.path.as_deref()),
             Field::Any => {

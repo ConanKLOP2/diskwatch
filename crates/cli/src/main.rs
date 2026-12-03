@@ -941,7 +941,12 @@ mod tests {
         assert!(!f.matches_file(r"C:\Cache\x", 5, "chrome.exe"));
         assert!(!f.matches_file(r"C:\Cache\x", 4, "other.exe"));
         assert!(!f.matches_file(r"C:\other\x", 4, "chrome.exe"));
-        let e = filter_of(&["diskwatch", "top", "--process", &"a".repeat(300)]);
+        let e = filter_of(&[
+            "diskwatch",
+            "top",
+            "--process",
+            &"a".repeat(diskwatch_core::filter::MAX_VALUE_LEN + 1),
+        ]);
         assert!(e.is_err());
         assert!(e.err().unwrap().to_string().contains("--process"));
     }
