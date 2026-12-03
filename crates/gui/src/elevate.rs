@@ -43,21 +43,34 @@ pub fn feedback_text(r: Relaunch) -> Option<Text> {
     }
 }
 
-/// Start this executable elevated. `Started` means the user approved the UAC prompt and the
-/// caller should close this instance; `Cancelled` and `Failed` leave it running.
-pub fn relaunch_as_admin() -> Relaunch {
+/// The command line of the elevated copy, NUL-terminated UTF-16; `None` for no arguments. Only
+/// the fixed flag of an option this run already parsed is carried over, never text from the
+/// command line: `--disk-io` (D67) matters exactly in the elevated copy.
+fn relaunch_params(disk_io: bool) -> Option<Vec<u16>> {
+    disk_io.then(|| "--disk-io".encode_utf16().chain([0]).collect())
+}
+
+/// Start this executable elevated, keeping `--disk-io` when this run has it. `Started` means the
+/// user approved the UAC prompt and the caller should close this instance; `Cancelled` and
+/// `Failed` leave it running.
+pub fn relaunch_as_admin(disk_io: bool) -> Relaunch {
     let Ok(exe) = std::env::current_exe() else {
         return Relaunch::Failed;
     };
     let mut path: Vec<u16> = exe.to_string_lossy().encode_utf16().collect();
     path.push(0);
-    // SAFETY: both strings are NUL-terminated and outlive the call; no window handle is passed.
+    let params = relaunch_params(disk_io);
+    let params = params
+        .as_ref()
+        .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr()));
+    // SAFETY: every non-null string is NUL-terminated and its buffer (`path`, the vector behind
+    // `params`, a static literal) outlives the call; no window handle is passed.
     let result = unsafe {
         ShellExecuteW(
             None,
             w!("runas"),
             PCWSTR(path.as_ptr()),
-            PCWSTR::null(),
+            params,
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
@@ -79,6 +92,14 @@ mod tests {
         assert_eq!(classify(0, 1223), Relaunch::Cancelled);
         assert_eq!(classify(2, 2), Relaunch::Failed, "file not found");
         assert_eq!(classify(0, 0), Relaunch::Failed);
+    }
+
+    #[test]
+    fn the_elevated_copy_keeps_disk_io_and_gets_nothing_else() {
+        assert_eq!(relaunch_params(false), None);
+        let p = relaunch_params(true).expect("--disk-io is carried over");
+        assert_eq!(p.last(), Some(&0), "NUL-terminated");
+        assert_eq!(String::from_utf16_lossy(&p[..p.len() - 1]), "--disk-io");
     }
 
     #[test]

@@ -3,11 +3,13 @@
 use crate::{ReportSource, RpcError, ServerOptions, MAX_TOOL_OUTPUT_BYTES};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
+use diskwatch_core::reconcile::{DiskGap, Gap};
 use diskwatch_core::report::{
     analyze_with, limit_finding_params, redact, DiskReport, FindingParams, PathDetail, Redaction,
-    Report, Severity, VolumeReport,
+    Report, Severity, SlowKind, VolumeReport,
 };
 use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
+use diskwatch_core::Filter;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
@@ -17,6 +19,11 @@ const DEFAULT_HISTORY_SECS: u64 = 60;
 const MAX_HISTORY_SECS: u64 = 300;
 const DEFAULT_LIMIT: u64 = 10;
 const MAX_LIMIT: u64 = 100;
+
+/// Said when rows were filtered: the filter only sees what the source ranked into the report.
+const FILTER_SCOPE_NOTE: &str = "filter searched only the data source's top rows by bytes (about \
+50 per table when collected locally, 20 through the running app): activity below them is not \
+found, so no match does not mean there was none";
 
 const ETW_NOTE: &str = "No per-process or per-file data: the ETW collector is not running \
 (diskwatch needs administrator rights for it). Only per-disk totals are available.";
@@ -39,6 +46,21 @@ fn volume_prop() -> Value {
     json!({"type": "string", "pattern": "^[A-Za-z]:?$",
         "description": "Optional drive letter such as C or C: (a `volume` listed under `volumes` \
 of that disk in list_disks). Limits the rows to that volume. Letters only, never a path."})
+}
+
+fn filter_prop(what: &str) -> Value {
+    json!({"type": "string", "maxLength": diskwatch_core::filter::MAX_LEN,
+        "description": format!("Optional filter on {what}, in one small language: terms \
+separated by spaces. `pid=1234` (exact), `pname=chrome.exe` (exact name) or `pname~chrome` \
+(contains), `path~cache` (contains) or `path=...` (exact); case-insensitive. Different keys \
+must all match, repeat a key to allow either value (`pname=a.exe pname=b.exe`). A plain word \
+matches the process name or the path. Put text with spaces in double quotes. Matching is done \
+on what this tool is allowed to show: names that are hidden or paths reduced to drive and \
+extension (`C:\\*.mkv`) can only be matched in that reduced form, so a filter never reveals \
+more than the privacy options allow. In top_processes and top_files only the rows the data \
+source already ranked highest by bytes are searched (about 50 per table when collected locally, \
+20 through the running app), so an empty result does not prove there was no activity. At most \
+{} terms and {} bytes; no regular expressions.", diskwatch_core::filter::MAX_TERMS, diskwatch_core::filter::MAX_LEN)})
 }
 
 fn limit_prop() -> Value {
@@ -66,7 +88,9 @@ pub(crate) fn definitions() -> Value {
     per-file data (ETW, needs administrator rights) is available, how many disks are seen, counts of \
     events the collector lost or could not attribute, how many watchdog alerts are active \
     (active_alerts; details in get_alerts), which privacy options the user granted, and which \
-    build answers (build: version, git commit, built_ms). Call this first.",
+    build answers (build: version, git commit, built_ms), and `reconcile` (only when known): how \
+    many disks have a file-level versus physical byte comparison and from which sources. Call \
+    this first.",
             "inputSchema": schema(json!({}), &[])
         },
         {
@@ -76,8 +100,18 @@ pub(crate) fn definitions() -> Value {
     latency_ms (PHYSICAL disk response time per transfer in milliseconds, from performance \
     counters), active_percent (percentage of time busy, null if unknown), free_bytes and total_bytes \
     (null if unknown), and `volumes`: the drive letters on that disk, each with its own read_bps / \
-    write_bps / total_bps, queue and latency_ms (LogicalDisk counters, null when unavailable) and \
-    free_bytes / total_bytes. Works without administrator rights.",
+    write_bps / total_bps, queue and latency_ms (LogicalDisk counters, null when unavailable), \
+    free_bytes / total_bytes and `kind` (local, network, virtual, removable or unknown; a volume that \
+    spans several disks also has `spans_disks`, and its I/O is attributed to its first disk only). \
+    Works without administrator rights. When ETW runs, each disk may also carry `reconcile`: \
+    over `window_secs` the bytes the FILE SYSTEM was asked to move (file_bytes, ETW, includes \
+    reads the OS cache answered) against the bytes the PHYSICAL disk moved (physical_bytes), for \
+    read, write and total: gap_bytes = physical - file (negative: the cache or a different \
+    window; positive: metadata, paging or other callers), gap_percent (of file_bytes, null when \
+    there are none) and not_attributable_bytes (physical bytes no file event explains). `source` \
+    says where physical_bytes came from: `diskio` (measured, Kernel-Disk events, opt-in) or \
+    `pdh` (sampled once a second); with `diskio`, no_file_bytes counts disk transfers that name \
+    no file. Numbers only.",
             "inputSchema": schema(json!({"window_secs": window_prop("the rates")}), &[])
         },
         {
@@ -105,7 +139,8 @@ pub(crate) fn definitions() -> Value {
                 "volume": volume_prop(),
                 "window_secs": window_prop("the rates"),
                 "limit": limit_prop(),
-                "sort_by": sort_prop()
+                "sort_by": sort_prop(),
+                "filter": filter_prop("the processes (pid, pname; a path term does not apply here)")
             }), &["disk"])
         },
         {
@@ -122,6 +157,7 @@ pub(crate) fn definitions() -> Value {
                 "window_secs": window_prop("the rates"),
                 "limit": limit_prop(),
                 "sort_by": sort_prop(),
+                "filter": filter_prop("the files (pid, pname, path)"),
                 "paths": {"type": "string", "enum": ["none", "extension", "full"],
                     "default": "extension",
                     "description": "How much of each path to reveal. Default `extension`."}
@@ -133,7 +169,10 @@ pub(crate) fn definitions() -> Value {
     latency spikes...) and returns findings sorted by severity (critical first). Each finding has \
     severity, disk (null for machine-wide), a stable code, a title and a detail text. Start here \
     to learn what deserves attention. Works without administrator rights, with fewer findings.",
-            "inputSchema": schema(json!({"window_secs": window_prop("the analysis")}), &[])
+            "inputSchema": schema(json!({
+                "window_secs": window_prop("the analysis"),
+                "filter": filter_prop("the findings that name a process or a file (pid, pname, path); machine-wide findings and findings without that field do not match a filter")
+            }), &[])
         },
         {
             "name": "get_alerts",
@@ -228,6 +267,18 @@ fn volume_arg(args: &Map<String, Value>) -> Result<Option<String>, RpcError> {
         .ok_or_else(|| RpcError::invalid_params("volume must be a drive letter such as C or C:"))
 }
 
+/// The optional `filter` argument (D69). Absent or empty is "no filter"; a malformed text is
+/// invalid params, with the message naming the term.
+fn filter_arg(args: &Map<String, Value>) -> Result<Filter, RpcError> {
+    let Some(v) = args.get("filter") else {
+        return Ok(Filter::default());
+    };
+    let text = v
+        .as_str()
+        .ok_or_else(|| RpcError::invalid_params("filter must be a string"))?;
+    Filter::parse(text).map_err(|e| RpcError::invalid_params(format!("invalid filter: {e}")))
+}
+
 fn disk_arg(args: &Map<String, Value>) -> Result<u32, RpcError> {
     let n = int_arg(args, "disk", 0..=u64::from(u32::MAX), None)?;
     u32::try_from(n).map_err(|_| RpcError::invalid_params("disk out of range"))
@@ -299,8 +350,9 @@ pub(crate) fn finish(mut obj: Map<String, Value>, list_key: &str, max: usize) ->
 }
 
 fn volume_json(v: &VolumeReport) -> Value {
-    json!({
+    let mut m = json!({
         "volume": v.volume,
+        "kind": v.note.kind.as_str(),
         "read_bps": num(v.read_bps),
         "write_bps": num(v.write_bps),
         "total_bps": num(v.read_bps + v.write_bps),
@@ -308,7 +360,12 @@ fn volume_json(v: &VolumeReport) -> Value {
         "latency_ms": v.latency_ms.map_or(Value::Null, num),
         "free_bytes": v.free_bytes,
         "total_bytes": v.total_bytes,
-    })
+    });
+    // Only a volume on several disks has the flag: the first disk's numbers are approximate.
+    if let (Some(n), Some(o)) = (v.note.spans_disks(), m.as_object_mut()) {
+        o.insert("spans_disks".into(), json!(n));
+    }
+    m
 }
 
 fn unknown_volume(d: &DiskReport, volume: &str) -> Value {
@@ -324,8 +381,30 @@ fn unknown_volume(d: &DiskReport, volume: &str) -> Value {
     ))
 }
 
-fn disk_json(d: &DiskReport) -> Value {
+fn gap_json(g: &Gap) -> Value {
     json!({
+        "file_bytes": g.file_bytes,
+        "physical_bytes": g.physical_bytes,
+        "gap_bytes": g.gap_bytes,
+        "gap_percent": g.gap_percent.map_or(Value::Null, num),
+        "not_attributable_bytes": g.unattributed_bytes,
+    })
+}
+
+/// The reconciliation of a disk (D67): numbers and a source label, nothing else.
+fn reconcile_json(g: &DiskGap) -> Value {
+    json!({
+        "window_secs": g.window_secs,
+        "source": g.source.as_str(),
+        "read": gap_json(&g.read),
+        "write": gap_json(&g.write),
+        "total": gap_json(&g.total()),
+        "no_file_bytes": g.no_file_bytes,
+    })
+}
+
+fn disk_json(d: &DiskReport) -> Value {
+    let mut v = json!({
         "volumes": d.volumes.iter().map(volume_json).collect::<Vec<_>>(),
         "disk": d.disk,
         "label": d.label,
@@ -337,7 +416,12 @@ fn disk_json(d: &DiskReport) -> Value {
         "active_percent": d.active_percent.map_or(Value::Null, num),
         "free_bytes": d.free_bytes,
         "total_bytes": d.total_bytes,
-    })
+    });
+    // Optional (D67): absent unless both sides are known.
+    if let (Some(g), Some(m)) = (&d.reconcile, v.as_object_mut()) {
+        m.insert("reconcile".into(), reconcile_json(g));
+    }
+    v
 }
 
 fn unknown_disk(report: &Report, disk: u32) -> Value {
@@ -547,9 +631,20 @@ pub(crate) fn call(
             Ok(disk_history(src, disk, secs))
         }
         "top_processes" => {
-            reject_unknown(args, &["disk", "volume", "window_secs", "limit", "sort_by"])?;
+            reject_unknown(
+                args,
+                &[
+                    "disk",
+                    "volume",
+                    "window_secs",
+                    "limit",
+                    "sort_by",
+                    "filter",
+                ],
+            )?;
             let disk = disk_arg(args)?;
             let volume = volume_arg(args)?;
+            let filter = filter_arg(args)?;
             let w = int_arg(
                 args,
                 "window_secs",
@@ -571,15 +666,25 @@ pub(crate) fn call(
                 w,
                 limit,
                 sort,
+                &filter,
             ))
         }
         "top_files" => {
             reject_unknown(
                 args,
-                &["disk", "volume", "window_secs", "limit", "sort_by", "paths"],
+                &[
+                    "disk",
+                    "volume",
+                    "window_secs",
+                    "limit",
+                    "sort_by",
+                    "paths",
+                    "filter",
+                ],
             )?;
             let disk = disk_arg(args)?;
             let volume = volume_arg(args)?;
+            let filter = filter_arg(args)?;
             let w = int_arg(
                 args,
                 "window_secs",
@@ -608,17 +713,19 @@ pub(crate) fn call(
                 limit,
                 sort,
                 paths,
+                &filter,
             ))
         }
         "find_anomalies" => {
-            reject_unknown(args, &["window_secs"])?;
+            reject_unknown(args, &["window_secs", "filter"])?;
+            let filter = filter_arg(args)?;
             let w = int_arg(
                 args,
                 "window_secs",
                 1..=MAX_WINDOW_SECS,
                 Some(DEFAULT_WINDOW_SECS),
             )?;
-            Ok(find_anomalies(src, options, w))
+            Ok(find_anomalies(src, options, w, &filter))
         }
         "get_alerts" => {
             reject_unknown(args, &[])?;
@@ -644,6 +751,22 @@ fn get_status(src: &dyn ReportSource, options: &ServerOptions) -> Value {
                "process_names": options.process_names}),
     );
     m.insert("profile".into(), json!(options.profile.name()));
+    // Optional (D67): how many disks have a file-level versus physical comparison, and from
+    // which sources. Absent when none has.
+    let mut sources: Vec<&str> = report
+        .disks
+        .iter()
+        .filter_map(|d| d.reconcile.as_ref().map(|g| g.source.as_str()))
+        .collect();
+    let with_data = sources.len();
+    sources.sort_unstable();
+    sources.dedup();
+    if with_data > 0 {
+        m.insert(
+            "reconcile".into(),
+            json!({"disks": with_data, "sources": sources}),
+        );
+    }
     // Which build answers (D48): version, short git commit and the executable's file time as
     // Unix ms (`null` when unknown). No path, no user name.
     let build = diskwatch_core::buildinfo::current();
@@ -725,6 +848,7 @@ fn effective_window(report: &Report, requested: u64) -> u64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn top_processes(
     src: &dyn ReportSource,
     options: &ServerOptions,
@@ -733,6 +857,7 @@ fn top_processes(
     window: u64,
     limit: u64,
     sort: Sort,
+    filter: &Filter,
 ) -> Value {
     let (report, _) = redacted(src, options, window, PathDetail::None);
     let Some(d) = report.disks.iter().find(|d| d.disk == disk) else {
@@ -748,8 +873,11 @@ fn top_processes(
     let win = effective_window(&report, window);
     let take = usize::try_from(limit).unwrap_or(usize::MAX);
     let table = vol.map_or(&d.top_processes, |v| &v.top_processes);
+    // The filter reads the redacted rows (hidden names are already `process-N`), so it can never
+    // match on, or reveal, more than the rows themselves show.
     let rows: Vec<Value> = sorted(table, sort, |p| &p.counters)
         .into_iter()
+        .filter(|p| filter.matches_process(p.pid, &p.process))
         .take(take)
         .map(|p| process_json(p, win))
         .collect();
@@ -763,6 +891,8 @@ fn top_processes(
         m.insert("note".into(), json!(NO_VOLUME_TABLES_NOTE));
     } else if rows.is_empty() && !report.etw_available {
         m.insert("note".into(), json!(ETW_NOTE));
+    } else if !filter.is_empty() {
+        m.insert("note".into(), json!(FILTER_SCOPE_NOTE));
     }
     m.insert("processes".into(), Value::Array(rows));
     finish(m, "processes", MAX_TOOL_OUTPUT_BYTES)
@@ -778,6 +908,7 @@ fn top_files(
     limit: u64,
     sort: Sort,
     paths: PathDetail,
+    filter: &Filter,
 ) -> Value {
     if paths == PathDetail::Full && !options.allow_full_paths {
         return tool_error(
@@ -803,8 +934,18 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
         // No file rows at all, whatever the report holds.
         Vec::new()
     } else {
+        // Match the path exactly as the answer would show it: `C:\*.mkv` at the default level
+        // (never the real path, so a `path~secret` cannot tell whether a path exists), the full
+        // path only when the server was started with full-path permission.
         sorted(table, sort, |f| &f.counters)
             .into_iter()
+            .filter(|f| {
+                let shown = match paths {
+                    PathDetail::Full => f.path.to_string(),
+                    _ => guard_extension_path(&f.path),
+                };
+                filter.matches_file(&shown, f.pid, &f.process)
+            })
             .take(take)
             .map(|f| file_json(f, win, paths))
             .collect()
@@ -832,6 +973,8 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
         m.insert("note".into(), json!(NO_VOLUME_TABLES_NOTE));
     } else if rows.is_empty() && !report.etw_available {
         m.insert("note".into(), json!(ETW_NOTE));
+    } else if !filter.is_empty() {
+        m.insert("note".into(), json!(FILTER_SCOPE_NOTE));
     }
     m.insert("files".into(), Value::Array(rows));
     finish(m, "files", MAX_TOOL_OUTPUT_BYTES)
@@ -901,12 +1044,39 @@ fn finding_params_json(p: &FindingParams) -> Value {
     }
 }
 
-fn find_anomalies(src: &dyn ReportSource, options: &ServerOptions, window: u64) -> Value {
+/// What a finding says about a process or a file, for the filter: its pid, the process name and
+/// the path, each only when the (already limited) params carry it.
+pub(crate) fn finding_keys(p: Option<&FindingParams>) -> (Option<u32>, Option<&str>, Option<&str>) {
+    match p {
+        Some(FindingParams::DominantProcess { process, pid, .. }) => {
+            (Some(*pid), process.as_deref(), None)
+        }
+        Some(FindingParams::SlowResponse {
+            kind, name, pid, ..
+        }) => match kind {
+            SlowKind::Process => (Some(*pid), name.as_deref(), None),
+            SlowKind::File => (Some(*pid), None, name.as_deref()),
+        },
+        _ => (None, None, None),
+    }
+}
+
+fn find_anomalies(
+    src: &dyn ReportSource,
+    options: &ServerOptions,
+    window: u64,
+    filter: &Filter,
+) -> Value {
     // Findings may quote process names, never paths.
     let (report, r) = redacted(src, options, window, PathDetail::None);
     let mut found = analyze_with(&report, &options.profile.thresholds());
     // The structured params shrink the way the texts do (D63): hidden names are dropped.
     limit_finding_params(&mut found, r);
+    // The filter reads the limited params, i.e. exactly what the answer shows.
+    found.retain(|f| {
+        let (pid, name, path) = finding_keys(f.params.as_ref());
+        filter.matches_finding(pid, name, path)
+    });
     let findings: Vec<Value> = found
         .iter()
         .map(|f| {

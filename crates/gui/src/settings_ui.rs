@@ -7,11 +7,13 @@
 //! the keyboard (Tab, Space, Enter) reaches them like any button.
 
 use crate::buildline::BuildLine;
+use crate::export_ui::{self, ExportState, Gate};
 use crate::i18n::{t, Lang, Text};
 use crate::profile_ui::{self, ProfileState};
 use crate::settings::Appearance;
 use crate::states::fill;
 use crate::theme::Palette;
+use diskwatch::export::ExportFormat;
 use diskwatch_core::profile::{Profile, ProfileChoice};
 use eframe::egui::{
     self, emath::easing, pos2, vec2, Align2, Color32, FontId, Id, Key, Modifiers, Order, Rect,
@@ -647,6 +649,10 @@ pub struct SheetModel<'a> {
     pub remember_path: Option<String>,
     pub about: &'a BuildLine,
     pub copied: bool,
+    /// The "Export history..." action (D68): what the user typed and chose.
+    pub export: &'a mut ExportState,
+    /// Whether the in-memory history holds anything to export.
+    pub export_has_data: bool,
 }
 
 /// What the user asked for this frame.
@@ -657,6 +663,134 @@ pub struct SheetOut {
     pub remember: Option<bool>,
     pub open_folder: bool,
     pub copy_about: bool,
+    /// The user pressed "Export history..." and the gate was open: write this file.
+    pub export_path: Option<std::path::PathBuf>,
+}
+
+/// A label above a one-line text box that fills the card. True when the text changed.
+fn text_row(ui: &mut Ui, p: &Palette, label: &str, value: &mut String, hint: &str) -> bool {
+    ui.add_space(8.0);
+    let label_id = ui
+        .horizontal(|ui| {
+            ui.add_space(PAD);
+            ui.label(
+                egui::RichText::new(label)
+                    .font(small_font())
+                    .color(p.footnote),
+            )
+            .id
+        })
+        .inner;
+    ui.add_space(2.0);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.add_space(PAD);
+        let w = (ui.available_width() - PAD).max(40.0);
+        let r = ui.add(
+            egui::TextEdit::singleline(value)
+                .hint_text(hint)
+                .font(body_font())
+                .desired_width(w),
+        );
+        // the caption above is the field's accessible name
+        let r = r.labelled_by(label_id);
+        track(&r);
+        changed = r.changed();
+    });
+    ui.add_space(8.0);
+    changed
+}
+
+/// The Export card (D68): format, whether file paths are included, where to write, and the
+/// button. Returns the file to write when the button was pressed while the gate was open.
+fn export_rows(
+    ui: &mut Ui,
+    p: &Palette,
+    lang: Lang,
+    st: &mut ExportState,
+    has_data: bool,
+) -> Option<std::path::PathBuf> {
+    let mut edited = false;
+    let mut pressed = None;
+    card(ui, p, |ui| {
+        let formats = ["CSV".to_string(), "JSON".to_string()];
+        let sel = usize::from(st.format == ExportFormat::Json);
+        if let Some(i) = segmented_row(
+            ui,
+            p,
+            "export-format",
+            t(lang, Text::ExportFormatLabel),
+            &formats,
+            sel,
+        ) {
+            st.set_format(if i == 0 {
+                ExportFormat::Csv
+            } else {
+                ExportFormat::Json
+            });
+        }
+        separator(ui, p);
+        edited |= toggle_row(
+            ui,
+            p,
+            t(lang, Text::ExportPathsLabel),
+            &mut st.include_paths,
+            true,
+        );
+        separator(ui, p);
+        let mut path = st.path.clone();
+        if text_row(
+            ui,
+            p,
+            t(lang, Text::ExportPathField),
+            &mut path,
+            t(lang, Text::ExportPathHint),
+        ) {
+            st.path = path;
+            edited = true;
+        }
+        let gate = st.current_gate(has_data);
+        if gate == Gate::NeedsReplace || st.replace_on() {
+            separator(ui, p);
+            let mut on = st.replace_on();
+            if toggle_row(ui, p, t(lang, Text::ExportReplaceLabel), &mut on, true) {
+                st.set_replace(on);
+            }
+        }
+        separator(ui, p);
+        let ready = match st.current_gate(has_data) {
+            Gate::Ready(path) => Some(path),
+            _ => None,
+        };
+        if button_row(
+            ui,
+            p,
+            t(lang, Text::ExportButtonLabel),
+            t(lang, Text::ExportButton),
+            ready.is_some(),
+            "export",
+        ) {
+            pressed = ready;
+        }
+    });
+    if edited {
+        // a message about the previous attempt no longer describes what is on screen
+        st.last = None;
+    }
+    footnote(ui, p, t(lang, Text::ExportNote));
+    let gate = st.current_gate(has_data);
+    if let Some(s) = export_ui::status(lang, &gate, st.last.as_ref(), st.format) {
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.add_space(PAD);
+            ui.label(
+                egui::RichText::new(s.text)
+                    .font(small_font())
+                    .color(if s.warn { p.warn } else { p.footnote }),
+            );
+        });
+    }
+    pressed
 }
 
 fn profile_rows(ui: &mut Ui, p: &Palette, lang: Lang, profile: &mut ProfileState) {
@@ -788,6 +922,10 @@ fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
             );
         });
     }
+
+    // Export (D68)
+    caption(ui, p, t(lang, Text::SecExport));
+    out.export_path = export_rows(ui, p, lang, m.export, m.export_has_data);
 
     // About
     caption(ui, p, t(lang, Text::SecAbout));

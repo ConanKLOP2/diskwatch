@@ -175,6 +175,7 @@ mod tests {
 
     fn disk(n: u32, label: &str) -> DiskInfo {
         DiskInfo {
+            gap: None,
             volumes: Vec::new(),
             disk: n,
             label: label.to_string(),

@@ -1,7 +1,8 @@
 //! Live collection: ETW collector feeding a shared `Aggregator`, and PDH disk labels.
 
+use diskwatch_core::reconcile::{DiskGap, PhysicalHistory};
 use diskwatch_core::{Aggregator, Config};
-use diskwatch_etw::session::{Collector, CollectorStats, Error};
+use diskwatch_etw::session::{Collector, CollectorOptions, CollectorStats, Error};
 use diskwatch_etw::volumes::build_volume_map;
 use diskwatch_pdh::Sampler;
 use std::collections::HashMap;
@@ -23,9 +24,19 @@ fn refresh_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
     now_ms.saturating_sub(last_ms) >= interval_ms
 }
 
+/// What a live session collects beyond the default (D67). Everything is off by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveOptions {
+    /// Also trace Kernel-Disk events: the measured physical bytes for the reconcile view.
+    pub disk_io: bool,
+}
+
 /// ETW collector plus the thread that drains it into an aggregator (memory only).
 pub struct Live {
     agg: Arc<Mutex<Aggregator>>,
+    /// When collection started and how much the aggregator keeps (for the reconcile window).
+    started_ms: u64,
+    history_secs: u64,
     collector: Option<Collector>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -34,8 +45,20 @@ pub struct Live {
 impl Live {
     /// Fails with `Error::NotElevated` when not run as administrator.
     pub fn start(cfg: Config) -> Result<Self, Error> {
+        Self::start_with(cfg, LiveOptions::default())
+    }
+
+    /// `start` with options; the default options give exactly the plain session.
+    pub fn start_with(cfg: Config, options: LiveOptions) -> Result<Self, Error> {
         let (tx, rx) = sync_channel(200_000);
-        let collector = Collector::start(build_volume_map(), tx)?;
+        let collector = Collector::start_with(
+            build_volume_map(),
+            tx,
+            CollectorOptions {
+                disk_io: options.disk_io,
+            },
+        )?;
+        let history_secs = cfg.history_secs;
         let agg = Arc::new(Mutex::new(Aggregator::new(cfg)));
         let stop = Arc::new(AtomicBool::new(false));
         let (a, s) = (Arc::clone(&agg), Arc::clone(&stop));
@@ -60,6 +83,8 @@ impl Live {
         });
         Ok(Self {
             agg,
+            started_ms: now_ms(),
+            history_secs,
             collector: Some(collector),
             stop,
             worker: Some(worker),
@@ -74,6 +99,42 @@ impl Live {
 
     pub fn stats(&self) -> Option<CollectorStats> {
         self.collector.as_ref().map(Collector::stats)
+    }
+
+    /// The Kernel-Disk history, when started with `LiveOptions::disk_io`.
+    pub fn physical(&self) -> Option<Arc<Mutex<PhysicalHistory>>> {
+        self.collector.as_ref().and_then(Collector::physical)
+    }
+
+    /// File-level versus physical bytes of `disk` over the last `window_secs` seconds (D67).
+    /// `pdh_history` is the disk's PDH `(read, write)` bytes-per-second history, one entry a
+    /// second. `None` when there is nothing to compare yet.
+    pub fn gap(&self, disk: u32, window_secs: u64, pdh_history: &[(f64, f64)]) -> Option<DiskGap> {
+        self.with(|agg, now| self.gap_in(agg, now, disk, window_secs, pdh_history))
+            .flatten()
+    }
+
+    /// `gap` for a caller that already holds the aggregator (inside `with`): taking the lock
+    /// again would deadlock.
+    pub fn gap_in(
+        &self,
+        agg: &Aggregator,
+        now_ms: u64,
+        disk: u32,
+        window_secs: u64,
+        pdh_history: &[(f64, f64)],
+    ) -> Option<DiskGap> {
+        let physical = self.physical();
+        crate::reconcile::gap_at(
+            agg,
+            self.started_ms,
+            self.history_secs,
+            now_ms,
+            disk,
+            window_secs,
+            pdh_history,
+            physical.as_deref(),
+        )
     }
 }
 

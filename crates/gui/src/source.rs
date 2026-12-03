@@ -2,12 +2,13 @@
 //! the ETW collector (process and file tables, admin) or a synthetic demo.
 
 use crate::clock::now_ms;
+use diskwatch::export::{self, ExportFormat};
 use diskwatch::live::{disk_labels, Live};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::watch::{Alert, ProcessLabeler, WatchConfig, Watchdog};
-use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, SortBy};
+use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, KindTally, SortBy, VolumeNotes};
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
 use diskwatch_pdh::Sampler;
@@ -45,6 +46,9 @@ pub struct DiskInfo {
     pub history: Vec<(f64, f64)>,
     /// The drive letters on this disk with their own rates (`crate::volumes`).
     pub volumes: Vec<crate::volumes::VolumeInfo>,
+    /// File-level against physical bytes over the averaging window (D67); `None` when ETW is not
+    /// running or there is nothing to compare yet. The panel hides its line then.
+    pub gap: Option<diskwatch_core::reconcile::DiskGap>,
 }
 
 /// Process and file rows of one disk (unfiltered; the UI filters and sorts).
@@ -64,6 +68,9 @@ pub struct Snapshot {
     pub lost_events: u64,
     pub unnamed_events: u64,
     pub unmapped_events: u64,
+    /// Named I/O that cannot be put on a physical disk, by kind (D70); empty in demo or without
+    /// ETW. Part of no disk's numbers.
+    pub not_attributable: KindTally,
     /// Active watchdog alerts (all of them; the UI decides whether to show them).
     pub alerts: Vec<Alert>,
     /// Alerts raised since the previous snapshot (for the one-time notification).
@@ -357,7 +364,43 @@ struct PdhShared {
     vol_latest: Vec<diskwatch_pdh::VolumeSample>,
     /// Free and total bytes per drive letter (`C:`), from the space thread.
     vol_space: BTreeMap<String, Option<(u64, u64)>>,
+    /// Kind and span per drive letter (D70), from the volume map; refreshed by the space thread.
+    vol_notes: VolumeNotes,
     error: Option<String>,
+}
+
+/// The aggregator config of the live source: it keeps the same seconds the PDH history does.
+fn live_config() -> Config {
+    Config {
+        history_secs: HISTORY_SECS as u64,
+        ..Config::default()
+    }
+}
+
+/// Rows per disk and kind in the history export (D68).
+const EXPORT_TOP: usize = 200;
+
+/// What "Export history..." asks of the export code: all disks, the whole kept history, the
+/// largest rows by bytes, no filter, and the paths only when the user switched them on.
+fn history_export_options(now_ms: u64, include_paths: bool) -> export::ExportOptions {
+    export::ExportOptions {
+        now_ms,
+        secs: HISTORY_SECS as u64,
+        top: EXPORT_TOP,
+        by: SortBy::Bytes,
+        filter: Filter::default(),
+        disk: None,
+        volume: None,
+        include_paths,
+        summary: false,
+    }
+}
+
+/// What the live source collects beyond the default (D67). Everything is off by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SourceOptions {
+    /// Also trace Kernel-Disk events so the physical bytes are measured, not sampled.
+    pub disk_io: bool,
 }
 
 enum Mode {
@@ -380,7 +423,13 @@ pub struct Source {
 }
 
 impl Source {
+    #[cfg(test)]
     pub fn new(demo: bool) -> Self {
+        Self::with_options(demo, SourceOptions::default())
+    }
+
+    /// `new` with options; the default options give exactly the plain source.
+    pub fn with_options(demo: bool, options: SourceOptions) -> Self {
         // Tests never start the real collector or its PDH / space / size threads (D58): their
         // results depend on the machine and on real time.
         #[cfg(test)]
@@ -394,10 +443,12 @@ impl Source {
         let pdh = Arc::new(Mutex::new(PdhShared::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let mode = Mode::Real(Box::new(
-            match Live::start(Config {
-                history_secs: HISTORY_SECS as u64,
-                ..Config::default()
-            }) {
+            match Live::start_with(
+                live_config(),
+                diskwatch::live::LiveOptions {
+                    disk_io: options.disk_io,
+                },
+            ) {
                 Ok(l) => Ok(l),
                 Err(EtwError::NotElevated) => Err(EtwState::NeedsAdmin),
                 Err(e) => {
@@ -513,6 +564,42 @@ impl Source {
         }
     }
 
+    /// Run `f` on the aggregator and the current time, read-only: the history export (D68) must
+    /// not tick the watchdog or step the demo. `None` without a collector (no Administrator
+    /// rights, a failed ETW start).
+    fn with_aggregator<R>(&self, f: impl FnOnce(&Aggregator, u64) -> R) -> Option<R> {
+        match &self.mode {
+            Mode::Demo(d) => {
+                let d = d.lock().ok()?;
+                Some(f(&d.agg, now_ms()))
+            }
+            Mode::Real(live) => live.as_ref().as_ref().ok()?.with(f),
+        }
+    }
+
+    /// True when the history holds anything to export.
+    pub fn has_history(&self) -> bool {
+        self.with_aggregator(|agg, _| !agg.disks().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// The whole in-memory history as text for "Export history..." (D68): every disk, the
+    /// last `HISTORY_SECS` seconds. File rows are included only with `include_paths`. `None`
+    /// when there is nothing to export. Writes nothing: the caller owns the file.
+    pub fn export_history(&self, format: ExportFormat, include_paths: bool) -> Option<String> {
+        self.with_aggregator(|agg, now| {
+            if agg.disks().is_empty() {
+                return None;
+            }
+            Some(export::render(
+                agg,
+                &history_export_options(now, include_paths),
+                format,
+            ))
+        })
+        .flatten()
+    }
+
     /// `snapshot` with an injected clock (the demo and the watchdog follow it).
     fn snapshot_at(&self, window: u64, now: u64) -> Snapshot {
         self.snapshot_inner(window, now, true)
@@ -527,7 +614,21 @@ impl Source {
                     return empty(EtwState::Demo);
                 };
                 d.step(now);
-                let disks = d.disks(now);
+                let mut disks = d.disks(now);
+                for disk in &mut disks {
+                    // The demo's PDH-like history ends with the running second; real PDH has
+                    // samples for complete seconds only.
+                    let complete = disk.history.len().saturating_sub(1);
+                    disk.gap = diskwatch_core::reconcile::disk_gap(
+                        &d.agg,
+                        disk.disk,
+                        now,
+                        window,
+                        HISTORY_SECS as u64,
+                        &disk.history[..complete],
+                        None,
+                    );
+                }
                 let tables = all_tables(&d.agg, &disks, now, window);
                 let (alerts, new_alerts) = self.alerts_for(&d.agg, now, tick);
                 Snapshot {
@@ -538,17 +639,22 @@ impl Source {
                     lost_events: 0,
                     unnamed_events: 0,
                     unmapped_events: 0,
+                    not_attributable: KindTally::default(),
                     alerts,
                     new_alerts,
                 }
             }
             Mode::Real(live) => {
-                let disks = self.pdh_disks();
+                let mut disks = self.pdh_disks();
                 match live.as_ref() {
                     Ok(l) => {
                         let (tables, alerts, new_alerts) = l
                             .with(|agg, n| {
                                 let (a, na) = self.alerts_for(agg, n, tick);
+                                // `gap_in`, not `gap`: the aggregator is already locked here.
+                                for d in &mut disks {
+                                    d.gap = l.gap_in(agg, n, d.disk, window, &d.history);
+                                }
                                 (all_tables(agg, &disks, n, window), a, na)
                             })
                             .unwrap_or_default();
@@ -561,6 +667,10 @@ impl Source {
                                     s.decode.unmapped,
                                 )
                             });
+                        let not_attributable = cs
+                            .as_ref()
+                            .map(|s| s.decode.not_attributable.clone())
+                            .unwrap_or_default();
                         let stats = cs.map(|s| {
                             (
                                 s.etw_lost,
@@ -577,6 +687,7 @@ impl Source {
                             lost_events,
                             unnamed_events,
                             unmapped_events,
+                            not_attributable,
                             alerts,
                             new_alerts,
                         }
@@ -589,6 +700,7 @@ impl Source {
                         lost_events: 0,
                         unnamed_events: 0,
                         unmapped_events: 0,
+                        not_attributable: KindTally::default(),
                         alerts: Vec::new(),
                         new_alerts: Vec::new(),
                     },
@@ -686,6 +798,7 @@ impl Source {
                     owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
                     &g.vol_latest,
                     &g.vol_space,
+                    &g.vol_notes,
                 ),
                 disk: s.disk,
                 label: if s.volumes.is_empty() {
@@ -704,6 +817,7 @@ impl Source {
                     .get(&s.disk)
                     .map(|h| h.iter().copied().collect())
                     .unwrap_or_default(),
+                gap: None,
             })
             .collect()
     }
@@ -732,6 +846,7 @@ fn empty(etw: EtwState) -> Snapshot {
         lost_events: 0,
         unnamed_events: 0,
         unmapped_events: 0,
+        not_attributable: KindTally::default(),
         alerts: Vec::new(),
         new_alerts: Vec::new(),
     }
@@ -963,10 +1078,27 @@ fn sample_volumes(
     *sampler = sampler.take().filter(|_| keep);
 }
 
+/// The volume notes (kind, span) are rebuilt every this many rounds of the space thread (30 s).
+const NOTES_EVERY_ROUNDS: u64 = 6;
+
+/// True on the first round and then every `every` rounds; never when `every` is 0.
+fn notes_due(round: u64, every: u64) -> bool {
+    every != 0 && round % every == 0
+}
+
 /// Refresh free/total space every few seconds, OUTSIDE the shared lock: the syscall may block.
 fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
     const EVERY: Duration = Duration::from_secs(5);
+    let mut round: u64 = 0;
     while !stop.load(Ordering::Relaxed) {
+        // The volume map is built outside the lock too (it opens every volume).
+        if notes_due(round, NOTES_EVERY_ROUNDS) {
+            let notes = diskwatch_etw::volumes::build_volume_map().notes();
+            if let Ok(mut g) = shared.lock() {
+                g.vol_notes = notes;
+            }
+        }
+        round = round.wrapping_add(1);
         let volumes: Vec<(u32, Vec<String>)> = match shared.lock() {
             Ok(g) => g.volumes.iter().map(|(d, v)| (*d, v.clone())).collect(),
             Err(_) => return,
@@ -1160,6 +1292,7 @@ impl Demo {
                         500_000_000_000 + u64::from(*d) * 500_000_000_000,
                     )),
                     history: hist,
+                    gap: None,
                 }
             })
             .collect()
@@ -1175,6 +1308,21 @@ impl Default for Demo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_volume_notes_are_rebuilt_on_the_first_round_and_then_every_n() {
+        assert!(notes_due(0, 6));
+        assert!(!notes_due(1, 6));
+        assert!(!notes_due(5, 6));
+        assert!(notes_due(6, 6));
+        assert!(notes_due(12, 6));
+        assert!(!notes_due(13, 6));
+        assert!(notes_due(0, 1) && notes_due(7, 1));
+        // an interval of zero never fires (and never divides by zero)
+        assert!(!notes_due(0, 0) && !notes_due(5, 0));
+        assert!(notes_due(u64::MAX - (u64::MAX % 6), 6));
+        assert_eq!(NOTES_EVERY_ROUNDS * 5, 30, "five seconds a round: 30 s");
+    }
 
     #[test]
     fn pdh_recovery_recreates_after_n_consecutive_errors_only() {
@@ -1249,6 +1397,32 @@ mod tests {
             assert_eq!(r.on_sample(false), PdhAction::Keep);
         }
         assert_eq!(r.on_sample(false), PdhAction::Recreate);
+    }
+
+    #[test]
+    fn pdh_disks_give_each_letter_the_note_of_the_volume_map() {
+        use diskwatch_core::{VolumeKind, VolumeNote};
+        let disk = diskwatch_pdh::DiskSample::new(1, vec!["D:".into(), "E:".into()]);
+        let src = Source::fixed_state(EtwState::Demo, vec![disk]);
+        let note = VolumeNote {
+            kind: VolumeKind::Removable,
+            spans: 1,
+        };
+        src.pdh
+            .lock()
+            .unwrap()
+            .vol_notes
+            .insert("E:".to_string(), note);
+        let snap = src.snapshot_readonly(5);
+        assert_eq!(snap.disks.len(), 1);
+        let v = &snap.disks[0].volumes;
+        assert_eq!(
+            (v[0].letter.as_str(), v[0].note),
+            ("D:", VolumeNote::default())
+        );
+        assert_eq!((v[1].letter.as_str(), v[1].note), ("E:", note));
+        // without a collector nothing is counted as not attributable
+        assert_eq!(snap.not_attributable, KindTally::default());
     }
 
     #[test]
@@ -1608,6 +1782,53 @@ mod tests {
     }
 
     #[test]
+    fn demo_snapshot_carries_a_gap_per_disk_over_the_asked_window() {
+        use diskwatch_core::reconcile::PhysicalSource;
+        let (src, _) = rec_source(r"C:\nope");
+        let snap = src.snapshot_at(5, 10_000_000);
+        assert_eq!(snap.disks.len(), 3);
+        for d in &snap.disks {
+            let g = d
+                .gap
+                .unwrap_or_else(|| panic!("disk {} has no gap", d.disk));
+            assert_eq!(g.window_secs, 5);
+            // the demo has no separate physical measurement: its PDH-like history is the
+            // aggregator's own bytes, so the two sides agree exactly
+            assert_eq!(g.source, PhysicalSource::Pdh);
+            let t = g.total();
+            assert_eq!(t.file_bytes, t.physical_bytes);
+            assert_eq!(t.gap_bytes, 0);
+        }
+        // another window is used as asked
+        let snap = src.snapshot_at(2, 10_000_000);
+        assert!(snap
+            .disks
+            .iter()
+            .all(|d| d.gap.is_some_and(|g| g.window_secs == 2)));
+    }
+
+    #[test]
+    fn the_live_aggregator_keeps_as_long_as_the_pdh_history() {
+        let c = live_config();
+        assert_eq!(c.history_secs, HISTORY_SECS as u64);
+        assert_eq!(c.max_keys_per_bucket, Config::default().max_keys_per_bucket);
+    }
+
+    #[test]
+    fn the_export_note_states_the_row_limit_in_every_language() {
+        use crate::i18n::{t, Lang, Text};
+        for lang in Lang::ALL {
+            let note = t(lang, Text::ExportNote);
+            assert!(note.contains(&EXPORT_TOP.to_string()), "{lang:?}: {note}");
+        }
+    }
+
+    #[test]
+    fn disk_io_is_off_in_the_default_options() {
+        assert!(!SourceOptions::default().disk_io);
+    }
+
+    #[test]
     fn tick_returns_the_engine_lists_in_the_snapshot() {
         let (src, seen) = rec_source(r"C:\nope");
         seen.lock().unwrap().alerts = vec![an_alert()];
@@ -1714,6 +1935,49 @@ mod tests {
         assert_eq!(s.local_size, Some(None), "metadata was read on the tick");
         let b = src.sizes.lock().unwrap();
         assert_eq!(b.pending, [p], "the miss is queued for the worker");
+    }
+
+    #[test]
+    fn history_export_is_empty_until_there_is_data_and_never_writes_paths_by_default() {
+        let src = Source::demo(|c| Box::new(Watchdog::new(c)));
+        // nothing collected yet: no history, nothing to export
+        assert!(!src.has_history());
+        assert!(src.export_history(ExportFormat::Csv, true).is_none());
+        let _ = src.snapshot(60); // the demo steps and fills its aggregator
+        assert!(src.has_history());
+        let off = src.export_history(ExportFormat::Csv, false).unwrap();
+        assert!(off.starts_with("disk,kind,name,"), "{off}");
+        assert!(!off.contains(",file,"), "{off}");
+        assert!(
+            off.contains(",history,"),
+            "history rows are part of the export"
+        );
+        let on = src.export_history(ExportFormat::Csv, true).unwrap();
+        assert!(on.contains(",file,"), "{on}");
+        let json = src.export_history(ExportFormat::Json, false).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["paths_included"], false);
+        assert_eq!(v["window_secs"], HISTORY_SECS as u64);
+        assert_eq!(v["disks"].as_array().unwrap().len(), DEMO_DISKS.len());
+        assert!(v["disks"][0]["files"].as_array().unwrap().is_empty());
+        assert!(!v["disks"][0]["history"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_source_without_a_collector_has_nothing_to_export() {
+        let src = Source::fixed_state(EtwState::NeedsAdmin, Vec::new());
+        assert!(!src.has_history());
+        assert!(src.export_history(ExportFormat::Json, true).is_none());
+    }
+
+    #[test]
+    fn history_export_options_cover_everything_and_nothing_else() {
+        let o = history_export_options(5000, true);
+        assert_eq!((o.now_ms, o.secs, o.top), (5000, 120, EXPORT_TOP));
+        assert!(o.include_paths && !o.summary);
+        assert!(o.disk.is_none() && o.volume.is_none());
+        assert_eq!(o.by, SortBy::Bytes);
+        assert!(!history_export_options(0, false).include_paths);
     }
 
     #[test]

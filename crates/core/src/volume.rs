@@ -1,5 +1,6 @@
 //! Path to volume parsing and volume to disk mapping.
 
+use crate::target::{path_kind, VolumeKind, VolumeNote, VolumeNotes};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -37,6 +38,19 @@ pub struct VolumeMap {
     /// Normalised key -> shared volume name (`C:` for a drive and for a device whose letter is
     /// known, the lower-case device key otherwise), so events share one allocation per volume.
     names: HashMap<String, Arc<str>>,
+    /// Normalised key -> kind of a mapped volume (D70). A key without an entry is `Local`.
+    kinds: HashMap<String, VolumeKind>,
+    /// Normalised drive letter -> kind, for letters that have no disk behind them (a mapped
+    /// network drive, a RAM disk without extents): their I/O is not attributable to a disk.
+    unattributed: HashMap<String, VolumeKind>,
+}
+
+/// Where an I/O target lives, as far as the map can tell (D70).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub kind: VolumeKind,
+    /// True when the path maps to a disk number; false when it is not attributable to any disk.
+    pub attributed: bool,
 }
 
 impl VolumeMap {
@@ -51,6 +65,22 @@ impl VolumeMap {
             .entry(key.clone())
             .or_insert_with(|| Arc::from(volume_name(&key).as_str()));
         self.map.insert(key, disks);
+    }
+
+    /// `insert` plus the kind of the volume (from the drive type).
+    pub fn insert_with_kind(&mut self, key: &str, disks: Vec<u32>, kind: VolumeKind) {
+        self.kinds.insert(normalise(key), kind);
+        self.insert(key, disks);
+    }
+
+    /// Remember that the drive letter `letter` (`Z:`) is of `kind` but has no disk behind it
+    /// (mapped network drive, RAM disk): events on it are counted as not attributable. Anything
+    /// that is not a plain drive letter is ignored.
+    pub fn mark_unattributed(&mut self, letter: &str, kind: VolumeKind) {
+        let key = normalise(letter);
+        if is_drive(&key) {
+            self.unattributed.insert(key, kind);
+        }
     }
 
     /// Remember that the device `device` (e.g. `\Device\HarddiskVolume3`) is drive `letter` (`C:`).
@@ -93,6 +123,58 @@ impl VolumeMap {
     pub fn disk_for_path(&self, path: &str) -> Option<u32> {
         let (key, _) = split_volume(path)?;
         self.map.get(&normalise(&key))?.first().copied()
+    }
+
+    /// Kind and attribution of the target of `path`: a mapped volume gives its recorded kind
+    /// (`Local` when none was recorded); a drive letter marked unattributed gives its kind;
+    /// anything else is judged by the form of the path alone (UNC, redirector, RAM disk).
+    pub fn target(&self, path: &str) -> Target {
+        let key = split_volume(path).map(|(k, _)| normalise(&k));
+        if let Some(k) = &key {
+            if self.map.get(k).is_some_and(|d| !d.is_empty()) {
+                return Target {
+                    kind: self.kinds.get(k).copied().unwrap_or(VolumeKind::Local),
+                    attributed: true,
+                };
+            }
+            if let Some(kind) = self.unattributed.get(k) {
+                return Target {
+                    kind: *kind,
+                    attributed: false,
+                };
+            }
+        }
+        Target {
+            kind: path_kind(path),
+            attributed: false,
+        }
+    }
+
+    /// Kind and span of every known volume by display name (`C:`, or the device key without a
+    /// letter), for the surfaces. Letters without a disk have `spans == 0`.
+    pub fn notes(&self) -> VolumeNotes {
+        let mut notes = VolumeNotes::new();
+        let mut keys: Vec<&String> = self.map.keys().collect();
+        keys.sort();
+        for key in keys {
+            let Some(name) = self.names.get(key) else {
+                continue;
+            };
+            let note = VolumeNote {
+                kind: self.kinds.get(key).copied().unwrap_or(VolumeKind::Local),
+                spans: u32::try_from(self.map[key].len()).unwrap_or(u32::MAX),
+            };
+            notes.entry(name.to_string()).or_insert(note);
+        }
+        let mut letters: Vec<(&String, &VolumeKind)> = self.unattributed.iter().collect();
+        letters.sort();
+        for (key, kind) in letters {
+            notes.entry(volume_name(key)).or_insert(VolumeNote {
+                kind: *kind,
+                spans: 0,
+            });
+        }
+        notes
     }
 
     /// True when the volume spans more than one disk (attribution is approximate).
@@ -304,5 +386,93 @@ mod tests {
             canonical_volume(r"\Device\HarddiskVolume3"),
             r"\device\harddiskvolume3"
         );
+    }
+
+    #[test]
+    fn target_uses_the_map_then_the_marked_letters_then_the_path_form() {
+        let mut m = VolumeMap::new();
+        m.insert_with_kind("C:", vec![0], VolumeKind::Local);
+        m.insert_with_kind("E:", vec![2], VolumeKind::Removable);
+        m.insert("F:", vec![3]); // no kind recorded: Local
+        m.insert_with_kind(r"\Device\HarddiskVolume9", vec![4], VolumeKind::Virtual);
+        m.insert_with_kind("G:", vec![], VolumeKind::Local); // no extents: not attributed
+        m.mark_unattributed("z:", VolumeKind::Network);
+        m.mark_unattributed("R:", VolumeKind::Virtual);
+        m.mark_unattributed(r"\Device\x", VolumeKind::Network); // not a letter: ignored
+        m.mark_unattributed("", VolumeKind::Network);
+        let t = |p: &str| m.target(p);
+        let attributed = |kind| Target {
+            kind,
+            attributed: true,
+        };
+        let not = |kind| Target {
+            kind,
+            attributed: false,
+        };
+        assert_eq!(t(r"c:\Windows"), attributed(VolumeKind::Local));
+        assert_eq!(t(r"E:\x"), attributed(VolumeKind::Removable));
+        assert_eq!(t(r"f:\x"), attributed(VolumeKind::Local));
+        assert_eq!(
+            t(r"\DEVICE\harddiskvolume9\a"),
+            attributed(VolumeKind::Virtual)
+        );
+        // a mapped drive and a RAM disk letter with no disk, with and without a trailing slash
+        assert_eq!(t(r"Z:\share\f"), not(VolumeKind::Network));
+        assert_eq!(t("z:"), not(VolumeKind::Network));
+        assert_eq!(t(r"R:\"), not(VolumeKind::Virtual));
+        // an empty extent list is not attributed; its kind comes from the path form (unknown)
+        assert_eq!(t(r"G:\x"), not(VolumeKind::Unknown));
+        // path forms of volumes the map does not know
+        assert_eq!(t(r"\\srv\share\f"), not(VolumeKind::Network));
+        assert_eq!(t(r"\\?\UNC\srv\share\f"), not(VolumeKind::Network));
+        assert_eq!(t(r"\Device\Mup\srv\share"), not(VolumeKind::Network));
+        assert_eq!(t(r"\Device\Ramdisk\f"), not(VolumeKind::Virtual));
+        assert_eq!(
+            t(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\f"),
+            not(VolumeKind::Unknown)
+        );
+        assert_eq!(t(r"Y:\x"), not(VolumeKind::Unknown));
+        assert_eq!(t(r"\Device\HarddiskVolume77\x"), not(VolumeKind::Unknown));
+        assert_eq!(t(""), not(VolumeKind::Unknown));
+        assert_eq!(t(r"rel\f"), not(VolumeKind::Unknown));
+    }
+
+    #[test]
+    fn notes_give_kind_and_span_per_volume_name() {
+        let mut m = VolumeMap::new();
+        m.insert_with_kind("C:", vec![0], VolumeKind::Local);
+        m.insert_with_kind(r"\Device\HarddiskVolume3", vec![0], VolumeKind::Local);
+        m.insert_letter(r"\Device\HarddiskVolume3", "c:");
+        m.insert_with_kind("D:", vec![1, 2, 3], VolumeKind::Local);
+        m.insert_with_kind(r"\Device\HarddiskVolume9", vec![5], VolumeKind::Virtual);
+        m.insert_with_kind("E:", vec![], VolumeKind::Removable);
+        m.insert("F:", vec![6]);
+        m.mark_unattributed("Z:", VolumeKind::Network);
+        let n = m.notes();
+        let note = |kind, spans| VolumeNote { kind, spans };
+        assert_eq!(n["C:"], note(VolumeKind::Local, 1));
+        assert_eq!(n["D:"], note(VolumeKind::Local, 3));
+        assert_eq!(n[r"\device\harddiskvolume9"], note(VolumeKind::Virtual, 1));
+        assert_eq!(n["E:"], note(VolumeKind::Removable, 0));
+        assert_eq!(n["F:"], note(VolumeKind::Local, 1));
+        assert_eq!(n["Z:"], note(VolumeKind::Network, 0));
+        // the device of C: shares the letter's entry instead of adding its own
+        assert_eq!(n.len(), 6, "{n:?}");
+        assert!(VolumeMap::new().notes().is_empty());
+    }
+
+    #[test]
+    fn a_letter_of_the_map_wins_over_an_unattributed_mark() {
+        let mut m = VolumeMap::new();
+        m.insert_with_kind("D:", vec![1], VolumeKind::Local);
+        m.mark_unattributed("D:", VolumeKind::Network);
+        assert_eq!(
+            m.target(r"D:\x"),
+            Target {
+                kind: VolumeKind::Local,
+                attributed: true
+            }
+        );
+        assert_eq!(m.notes()["D:"].kind, VolumeKind::Local);
     }
 }

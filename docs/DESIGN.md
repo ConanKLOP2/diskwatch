@@ -39,25 +39,29 @@ Kernel-File reports file-system reads, including cache hits. `core::cache::class
 ### Settings persistence (D59)
 Off by default, nothing written. When the user turns on "Remember settings", `%LOCALAPPDATA%\diskwatch\settings.json` holds a closed whitelist of UI choices (language, appearance, profile, window, switches, graph scale, section heights, layout preset). Never names, paths, alerts or filters. Writes are atomic and debounced; turning it off deletes the file. The other files on disk are the alert log (D34) and the error log (D35).
 
+### Export (D68)
+`diskwatch::export` (the pure library half of `cli`, which the GUI already links) renders an `Aggregator` as CSV or JSON: all disks or one `--disk`, optionally one `--volume`, with a stable column order and the old columns in their old places. File paths are dropped by default (the file rows are left out; process names stay, as in `redact`); `include_paths` brings them back. `summary` leaves out the per-second history. CSV cells starting with `=`, `+`, `-` or `@` get a leading apostrophe. Two callers: `diskwatch export [--include-paths] [--summary]` (collects N seconds, then prints or writes `--output`) and the GUI's "Export history..." in the Settings sheet (the in-memory history, written only when the user presses the button, to a path typed and validated in `gui/src/export_ui.rs`, never over an existing file without an explicit per-path confirmation). The bridge was not extended: its history is a redacted list of rates, a different and lossy format, so `--from-app` would have been a second format.
+
 ### Headless UI harness (D53)
 `crates/gui/src/ui_check.rs` runs the real `App` in `egui_kittest` on the demo source with an injected clock (`clock::advance`), driven by synthetic input and rendered by a software wgpu adapter. No window, no OS input. It is part of `cargo test`; screenshots are an opt-in ignored test writing outside the repo.
 
 ## Honest limits
 - File-level I/O includes cache hits; physical I/O does not. Per-file numbers can exceed per-disk numbers. The cache flag (D49) is a hint, not proof; "Disk N" for a file is only its volume's disk.
-- Files opened before the trace started have no name. A rundown is requested (D15) but was not verified on a live machine; what stays unnamed is counted (`unnamed`) and never hidden.
-- A volume spanning several disks (VHD, Storage Spaces, dynamic RAID) is attributed to the disk of its first extent (D4); the extent-0 mapping is a known approximation.
-- Network and virtual disks that cannot be mapped to a physical disk are counted as `unmapped`, not attributed.
+- Files opened before the trace started have no name. A rundown is requested (D15) but was not verified on a live machine; what stays unnamed is counted (`unnamed`) and never hidden. A rundown cannot name a handle that was opened and closed during the trace (its Create event names it, or the event was lost and is counted); what could help there is event ordering, see D70.
+- A volume spanning several disks (VHD, Storage Spaces, dynamic RAID) is attributed to the disk of its first extent (D4); the extent-0 mapping is a known approximation, and since D70 it is flagged `spans N disks` wherever the volume is shown.
+- Network, virtual (RAM disk, `\Device\VhdHardDisk...`), removable-without-disk and unidentified targets are never attributed to a physical disk: they are counted by kind in `not_attributable` (events and bytes) and shown as a note (D70). A mounted VHD or a Storage Spaces volume with a single extent is still reported as `local`: neither the path form, `GetDriveType` nor the extent list tells it apart, and asking the storage stack for the bus type of the backing disk was left out (unverified).
 - ETW can drop events under load: the lost count is shown, but the missing bytes are not recoverable.
 - Process names are looked up by PID at first sight; a reused PID can show the old name.
 - File paths of other users need admin; data stays in memory except the opt-in files above.
 
 ## Honest limits and status against docs/BRIEF.md
-Done: per-disk totals, process and file tables with a history ring, CSV/JSON export, filter, TUI and GUI, MCP, packaging. Still open:
+Done: per-disk totals, process and file tables with a history ring, CSV/JSON export (also of the running GUI buffer, D68), filter (one syntax for CLI, TUI, GUI and MCP, D69), TUI and GUI, MCP, packaging. Still open:
 - Per-volume statistics (drive letter within a disk): in progress in a parallel branch.
-- Reconciliation of physical I/O (PDH/DiskIo) with file I/O: only the cache flag exists; no per-file physical attribution.
+- Reconciliation of physical I/O (PDH/DiskIo) with file I/O: done per disk (D67, next to the cache flag); still no per-file physical attribution.
 - Elevated collector split: only the GUI bridge (D33) exists; a separate elevated collector with an unprivileged UI is not built.
-- Export of the running buffer from the GUI (CLI `export` exists).
-- A unified filter syntax across CLI, TUI and GUI (each has its own simple text filter today).
 
 ## Milestones
 M0 this doc + skeleton + CI. M1 core aggregation. M2 PDH. M3 ETW + mapping. M4 CLI. M5 TUI. M6 packaging.
+
+### Honest targets (D70)
+`core::target` is pure: `VolumeKind` (local, network, virtual, removable, unknown), `path_kind` (the form of a path: UNC in its three spellings, the redirector devices, RAM disk and virtual-disk device names), `kind_from_drive_type` (the `GetDriveType` result), `VolumeNote` (kind plus how many disks back a volume) and `KindTally` (events and bytes per kind). `VolumeMap::target` answers, for a path, its kind and whether it reaches a disk: a mapped volume gives its recorded kind, a drive letter marked off-disk (mapped network drive, RAM disk, optical drive: `etw::volumes` asks `GetDriveTypeW` for every letter no local volume owns) gives that kind, anything else is judged by its form. The decoder counts every named I/O in `DecodeStats.attributed` (reached a disk) or `DecodeStats.not_attributable` (did not; `unmapped` is exactly the size of that bucket), so the second never touches a disk's numbers. `VolumeMap::notes` gives the kind and span per volume name; they reach the CLI (`disks`, the stats lines), the GUI (`VolumeInfo.note`, Storage table), `VolumeReport.note` (MCP `list_disks`, additive on the bridge).

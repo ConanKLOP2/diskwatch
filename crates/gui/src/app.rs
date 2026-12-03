@@ -333,6 +333,10 @@ impl Default for PanelState {
 pub struct App {
     /// Shared with the bridge's pipe threads (read-only accessors only).
     source: Arc<Source>,
+    /// This run was started with `--disk-io` (D67): the elevated copy is started with it too.
+    disk_io: bool,
+    /// Starts the elevated copy; a field so that tests never raise a UAC prompt.
+    elevate: fn(bool) -> Relaunch,
     snap: Snapshot,
     /// Freeze the live view (in memory only, off at every start).
     paused: bool,
@@ -400,6 +404,8 @@ pub struct App {
     pins: Pins,
     /// "Copied" on the About card until this time (Unix ms).
     about_copied_until: Option<u64>,
+    /// The "Export history..." action of the Settings sheet (D68).
+    export: crate::export_ui::ExportState,
     /// Opens the settings folder (a hook so the checks never open a real window).
     open_folder: fn(&std::path::Path),
     /// Shows a file in its folder in Explorer (a hook so the checks never launch one).
@@ -475,6 +481,7 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub fn new(
         demo: bool,
         preset: Preset,
@@ -482,14 +489,35 @@ impl App {
         lang: Lang,
         profile: ProfileChoice,
     ) -> Self {
-        Self::with_source(
-            Arc::new(Source::new(demo)),
+        Self::new_with_options(
             demo,
             preset,
             detached,
             lang,
             profile,
+            crate::source::SourceOptions::default(),
         )
+    }
+
+    /// `new` with source options (`--disk-io`, D67).
+    pub fn new_with_options(
+        demo: bool,
+        preset: Preset,
+        detached: Vec<u32>,
+        lang: Lang,
+        profile: ProfileChoice,
+        options: crate::source::SourceOptions,
+    ) -> Self {
+        let mut app = Self::with_source(
+            Arc::new(Source::with_options(demo, options)),
+            demo,
+            preset,
+            detached,
+            lang,
+            profile,
+        );
+        app.disk_io = options.disk_io;
+        app
     }
 
     /// The app on a source built by the caller (the UI checks use sources without any thread).
@@ -506,6 +534,8 @@ impl App {
         let bridge = BridgeState::new(Arc::clone(&source) as _, real_start());
         Self {
             source,
+            disk_io: false,
+            elevate: relaunch_as_admin,
             snap,
             paused: false,
             dock: DockState::new(vec![Pane::Storage]),
@@ -548,6 +578,7 @@ impl App {
             sizes_seen: HashMap::new(),
             pins: Pins::default(),
             about_copied_until: None,
+            export: crate::export_ui::ExportState::default(),
             open_folder: open_in_explorer,
             reveal: row_ui::reveal_in_explorer,
         }
@@ -616,6 +647,16 @@ impl App {
             self.hint_dismissed = !b;
         }
         self.size_pref = s.sizes;
+    }
+
+    /// The user pressed "Export history..." and the gate approved `path` (D68): render the
+    /// in-memory history, with file paths only when switched on, and write it there. Nothing is
+    /// written when there is no history any more.
+    fn export_history_to(&mut self, path: &std::path::Path) {
+        let (format, paths) = (self.export.format, self.export.include_paths);
+        if let Some(text) = self.source.export_history(format, paths) {
+            self.export.save(path, &text);
+        }
     }
 
     /// The choices "Remember settings" keeps: nothing but enums, numbers and switches.
@@ -717,7 +758,7 @@ impl App {
     /// Ask Windows for an elevated copy. On success this window closes; otherwise the reason is
     /// kept for a while and shown next to the buttons (toolbar and table area).
     fn relaunch(&mut self, ctx: &egui::Context) {
-        let outcome = relaunch_as_admin();
+        let outcome = (self.elevate)(self.disk_io);
         if outcome == Relaunch::Started {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
@@ -1000,7 +1041,14 @@ impl TabViewer for Viewer<'_> {
             Pane::Disk(d) | Pane::Graph(d) | Pane::Processes(d) | Pane::Files(d) => Some(d),
         }) else {
             scrolled(ui, "storage", |ui| {
-                storage_table(ui, lang, &self.snap.disks, self.alerts, self.detach)
+                storage_table(
+                    ui,
+                    lang,
+                    &self.snap.disks,
+                    self.alerts,
+                    &self.snap.not_attributable,
+                    self.detach,
+                )
             });
             return;
         };
@@ -1488,6 +1536,8 @@ impl eframe::App for App {
                 .store()
                 .map(|s| s.path().to_string_lossy().into_owned());
             let mut tips = !self.hint_dismissed;
+            // The history is only asked about while the sheet is open (one short lock).
+            let export_has_data = self.settings_open && self.source.has_history();
             let about_copied = copied_visible(self.about_copied_until, now_ms());
             let mut model = SheetModel {
                 lang: &mut self.lang,
@@ -1505,6 +1555,8 @@ impl eframe::App for App {
                 remember_path,
                 about: &bline,
                 copied: about_copied,
+                export: &mut self.export,
+                export_has_data,
             };
             let out = settings_ui::sheet(ctx, self.settings_open, &mut model);
             self.hint_dismissed = !tips;
@@ -1524,6 +1576,9 @@ impl eframe::App for App {
                 if let Some(store) = self.remember.store() {
                     (self.open_folder)(store.dir());
                 }
+            }
+            if let Some(path) = out.export_path {
+                self.export_history_to(&path);
             }
             if out.copy_about {
                 ctx.copy_text(bline.full.clone());
@@ -1808,6 +1863,7 @@ fn placeholder_snapshot() -> Snapshot {
         lost_events: 0,
         unnamed_events: 0,
         unmapped_events: 0,
+        not_attributable: diskwatch_core::KindTally::default(),
         alerts: Vec::new(),
         new_alerts: Vec::new(),
     }
@@ -2032,7 +2088,11 @@ fn filter_edit(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
         })
         .desired_width(filter_width(ui.available_width()))
         .show(ui);
-    let resp = out.response.on_hover_text(t(lang, Text::FilterShortcut));
+    let resp = out.response.on_hover_text(format!(
+        "{}\n{}",
+        t(lang, Text::FilterShortcut),
+        t(lang, Text::FilterSyntax)
+    ));
     // egui drops the focus at the start of the pass in which Esc is pressed, so the box that
     // just lost focus to Esc is the one to clear (and to give the focus back).
     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2088,10 +2148,23 @@ fn visible_files(
     rows
 }
 
+/// A small hint next to the box when the text is not a valid filter (D69). The tables then show
+/// everything; the full message and the syntax are in the tooltip.
+fn filter_error_hint(ui: &mut Ui, lang: Lang, text: &str) {
+    let Some(why) = crate::model::filter_error(text) else {
+        return;
+    };
+    let color = pal(ui).err;
+    let msg = states::fill(t(lang, Text::FilterInvalid), &[&why]);
+    ui.add(egui::Label::new(RichText::new(msg.clone()).small().color(color)).truncate())
+        .on_hover_text(format!("{msg}\n{}", t(lang, Text::FilterSyntax)));
+}
+
 fn filter_row(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
     ui.horizontal(|ui| {
         ui.label(t(lang, Text::Filter));
         filter_edit(ui, lang, st, id);
+        filter_error_hint(ui, lang, &st.filter);
     });
 }
 
@@ -2157,8 +2230,9 @@ fn show_on_disk(
     process: &str,
 ) -> Option<Pane> {
     let st = panels.entry(disk).or_default();
-    st.filter = process.to_string();
-    st.rows.show_filter = Some(process.to_string());
+    // Quoted when the name holds spaces or looks like `key=value`, so it is searched as text.
+    st.filter = diskwatch_core::filter::quote_word(process);
+    st.rows.show_filter = Some(st.filter.clone());
     for pane in [Pane::Disk(disk), Pane::Processes(disk)] {
         if dock.find_tab(&pane).is_some() {
             focus_or_add(dock, pane);
@@ -2222,6 +2296,7 @@ fn storage_table(
     lang: Lang,
     disks: &[DiskInfo],
     alerts: &[Alert],
+    not_attributable: &diskwatch_core::KindTally,
     detach: &mut Option<u32>,
 ) {
     let widths = storage_widths(lang);
@@ -2314,7 +2389,22 @@ fn storage_table(
                             }
                         });
                         row.col(|ui| {
-                            ui.label(primary(ui, d.label.clone()));
+                            match crate::volumes::disk_row_tag(lang, &d.volumes) {
+                                // a single volume that is not plain local, or spans disks
+                                Some(tag) => {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(primary(ui, d.label.clone()));
+                                        let muted = guidance_color(ui);
+                                        ui.label(
+                                            RichText::new(format!("[{tag}]")).small().color(muted),
+                                        );
+                                    });
+                                }
+                                None => {
+                                    ui.label(primary(ui, d.label.clone()));
+                                }
+                            }
                         });
                         row.col(|ui| {
                             let c = pal(ui).read;
@@ -2347,20 +2437,31 @@ fn storage_table(
                     });
                     if crate::volumes::show_rows(&d.volumes) {
                         for v in &d.volumes {
-                            body.row(ROW_H, |mut row| volume_row(&mut row, v));
+                            body.row(ROW_H, |mut row| volume_row(&mut row, lang, v));
                         }
                     }
                 }
             });
     });
+    // One honest notice (D70): I/O on network, virtual or unidentified targets is in no disk's
+    // numbers, so the table above does not add up to it.
+    if let Some(text) = crate::volumes::not_attributable_notice(lang, not_attributable) {
+        ui.add_space(6.0);
+        let muted = guidance_color(ui);
+        ui.add(egui::Label::new(RichText::new(text).small().color(muted)).wrap());
+    }
 }
 
 /// A drive letter of a disk, in the same columns as the disk row (letter under `Volumes`).
-fn volume_row(row: &mut egui_extras::TableRow<'_, '_>, v: &crate::volumes::VolumeInfo) {
+fn volume_row(row: &mut egui_extras::TableRow<'_, '_>, lang: Lang, v: &crate::volumes::VolumeInfo) {
     row.col(|_| {});
     row.col(|ui| {
         let muted = guidance_color(ui);
-        ui.label(RichText::new(format!("  {}", v.letter)).color(muted));
+        let text = match crate::volumes::tag(lang, &v.note) {
+            Some(tag) => format!("  {}  [{tag}]", v.letter),
+            None => format!("  {}", v.letter),
+        };
+        ui.label(RichText::new(text).color(muted));
     });
     row.col(|ui| {
         let c = pal(ui).read;
@@ -2446,6 +2547,7 @@ fn disk_panel(
             }
         });
         status_line(ui, lang, disk);
+        reconcile_line(ui, lang, disk);
         // The visible height: the sections may add up to more than this (the body then scrolls).
         let viewport = resize::sane_viewport(ui.available_height());
         egui::ScrollArea::vertical()
@@ -2720,6 +2822,17 @@ fn status_line(ui: &mut Ui, lang: Lang, disk: &DiskInfo) {
                 }
             });
     });
+}
+
+/// One compact line under the summary: file-level against physical bytes (D67). Hidden while
+/// there is nothing to compare (no ETW, nothing measured yet). The full explanation is the tooltip.
+fn reconcile_line(ui: &mut Ui, lang: Lang, disk: &DiskInfo) {
+    let Some(gap) = &disk.gap else {
+        return;
+    };
+    let text = crate::i18n::reconcile_summary(lang, gap);
+    ui.add(egui::Label::new(secondary(ui, text)).truncate())
+        .on_hover_text(t(lang, Text::ReconTip));
 }
 
 fn header_cell<C: Copy + PartialEq>(
@@ -3325,6 +3438,7 @@ mod tests {
     fn snap_with_queue(queue: f64) -> Snapshot {
         let mut snap = placeholder_snapshot();
         snap.disks.push(DiskInfo {
+            gap: None,
             volumes: Vec::new(),
             disk: 0,
             label: "C:".into(),
@@ -3377,6 +3491,128 @@ mod tests {
 
     /// Startup bug: with a squeezed last column the "open window" button text wrapped letter by
     /// letter, one row grew a few hundred pixels tall and the other disks fell out of the pane.
+    /// All text the Storage table draws in its settled frame, for `lang`.
+    fn storage_texts(
+        lang: Lang,
+        disks: &[DiskInfo],
+        counted: &diskwatch_core::KindTally,
+    ) -> Vec<String> {
+        use egui::{RawInput, Rect, Shape};
+        fn texts(s: &Shape, out: &mut Vec<String>) {
+            match s {
+                Shape::Text(t) => out.push(t.galley.text().to_string()),
+                Shape::Vec(v) => v.iter().for_each(|x| texts(x, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut all = Vec::new();
+        for i in 0..4 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(900.0, 500.0),
+                )),
+                time: Some(0.1 * f64::from(i + 1)),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    scrolled(ui, "storage", |ui| {
+                        storage_table(ui, lang, disks, &[], counted, &mut None)
+                    })
+                });
+            });
+            all.clear();
+            out.shapes.iter().for_each(|c| texts(&c.shape, &mut all));
+        }
+        all
+    }
+
+    fn disk_with(n: u32, volumes: Vec<crate::volumes::VolumeInfo>) -> DiskInfo {
+        DiskInfo {
+            gap: None,
+            volumes,
+            disk: n,
+            label: "X:".into(),
+            read_bps: 1.0,
+            write_bps: 1.0,
+            queue: 0.1,
+            latency_ms: 1.0,
+            active_percent: Some(5.0),
+            space: Some((1 << 30, 1 << 31)),
+            history: Vec::new(),
+        }
+    }
+
+    fn vinfo(
+        letter: &str,
+        kind: diskwatch_core::VolumeKind,
+        spans: u32,
+    ) -> crate::volumes::VolumeInfo {
+        crate::volumes::VolumeInfo {
+            letter: letter.into(),
+            read_bps: 0.0,
+            write_bps: 0.0,
+            queue: None,
+            latency_ms: None,
+            space: None,
+            note: diskwatch_core::VolumeNote { kind, spans },
+        }
+    }
+
+    #[test]
+    fn storage_table_shows_kind_tags_and_one_notice_only_when_something_is_not_attributable() {
+        use diskwatch_core::{KindTally, VolumeKind};
+        let disks = vec![
+            // one volume that is plain local: no tag, nothing to say
+            disk_with(0, vec![vinfo("C:", VolumeKind::Local, 1)]),
+            // one removable volume: the disk row carries the tag
+            disk_with(1, vec![vinfo("E:", VolumeKind::Removable, 1)]),
+            // several volumes: each volume row carries its own tag, the disk row none
+            disk_with(
+                2,
+                vec![
+                    vinfo("F:", VolumeKind::Local, 3),
+                    vinfo("G:", VolumeKind::Virtual, 1),
+                    vinfo("H:", VolumeKind::Unknown, 1),
+                    vinfo("I:", VolumeKind::Unknown, 0),
+                ],
+            ),
+        ];
+        let mut counted = KindTally::default();
+        counted.add(VolumeKind::Network, 3072);
+        counted.add(VolumeKind::Virtual, 0);
+        let texts = storage_texts(Lang::En, &disks, &counted);
+        let has = |needle: &str| texts.iter().any(|t| t == needle);
+        assert!(has("[removable]"), "{texts:?}");
+        assert!(has("  F:  [local, spans 3 disks]"), "{texts:?}");
+        assert!(has("  G:  [virtual]"), "{texts:?}");
+        assert!(has("  H:  [unknown]"), "{texts:?}");
+        // nothing known about a letter: no tag rather than a guess
+        assert!(has("  I:"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "[local]"), "{texts:?}");
+        let notice = crate::volumes::not_attributable_notice(Lang::En, &counted).unwrap();
+        assert_eq!(
+            texts.iter().filter(|t| **t == notice).count(),
+            1,
+            "{texts:?}"
+        );
+        // nothing counted: no notice at all
+        let quiet = storage_texts(Lang::En, &disks, &KindTally::default());
+        assert!(
+            !quiet
+                .iter()
+                .any(|t| t.contains("not counted in any physical")),
+            "{quiet:?}"
+        );
+        // the notice is translated
+        let vi = storage_texts(Lang::Vi, &disks, &counted);
+        let vi_notice = crate::volumes::not_attributable_notice(Lang::Vi, &counted).unwrap();
+        assert!(vi.contains(&vi_notice), "{vi:?}");
+        assert_ne!(vi_notice, notice);
+    }
+
     #[test]
     fn storage_rows_stay_one_line_tall_in_a_narrow_pane() {
         use egui::{RawInput, Rect, Shape};
@@ -3389,6 +3625,7 @@ mod tests {
         }
         let disks: Vec<DiskInfo> = (0..3)
             .map(|n| DiskInfo {
+                gap: None,
                 volumes: Vec::new(),
                 disk: n,
                 label: "C:".into(),
@@ -3415,7 +3652,14 @@ mod tests {
             let out = ctx.run(input, |c| {
                 egui::CentralPanel::default().show(c, |ui| {
                     scrolled(ui, "storage", |ui| {
-                        storage_table(ui, Lang::En, &disks, &[], &mut None)
+                        storage_table(
+                            ui,
+                            Lang::En,
+                            &disks,
+                            &[],
+                            &diskwatch_core::KindTally::default(),
+                            &mut None,
+                        )
                     })
                 });
             });
@@ -3611,6 +3855,27 @@ mod tests {
     }
 
     #[test]
+    fn show_on_disk_quotes_a_name_that_would_read_as_filter_syntax() {
+        let mut dock = preset(Preset::Tabs, &[0]);
+        let mut panels: HashMap<u32, PanelState> = HashMap::new();
+        for (name, text) in [
+            ("svchost.exe", "svchost.exe"),
+            ("my app.exe", "\"my app.exe\""),
+            ("a=b.exe", "\"a=b.exe\""),
+            ("pid=7", "\"pid=7\""),
+        ] {
+            show_on_disk(&mut dock, &mut panels, &[], 0, name);
+            let st = &panels[&0];
+            assert_eq!(st.filter, text, "{name}");
+            assert_eq!(st.rows.show_filter.as_deref(), Some(text), "{name}");
+            // and the text really selects that process, with no parse error
+            assert_eq!(crate::model::filter_error(&st.filter), None, "{name}");
+            assert!(crate::model::parse_or_all(&st.filter).matches_process(1, name));
+            assert!(!crate::model::parse_or_all(&st.filter).matches_process(1, "other.exe"));
+        }
+    }
+
+    #[test]
     fn show_on_disk_adds_the_panel_when_closed_and_skips_a_detached_disk() {
         let mut dock = DockState::new(vec![Pane::Findings]);
         let mut panels: HashMap<u32, PanelState> = HashMap::new();
@@ -3677,6 +3942,7 @@ mod tests {
 
     fn sample_disk() -> DiskInfo {
         DiskInfo {
+            gap: None,
             volumes: Vec::new(),
             disk: 0,
             label: "C:".into(),
@@ -3710,6 +3976,49 @@ mod tests {
             });
         });
         out.expect("frame ran")
+    }
+
+    fn sample_gap() -> diskwatch_core::reconcile::DiskGap {
+        use diskwatch_core::reconcile::{DiskGap, Gap, PhysicalSource};
+        DiskGap {
+            window_secs: 5,
+            source: PhysicalSource::Pdh,
+            read: Gap::new(5_000_000, 1_000_000),
+            write: Gap::new(100, 2_000),
+            no_file_bytes: None,
+        }
+    }
+
+    #[test]
+    fn reconcile_line_is_hidden_without_data_and_is_one_row_with_it() {
+        let measure = |disk: &DiskInfo, lang: Lang, width: f32| {
+            in_panel(width, |ui| {
+                let (top, before) = (ui.cursor().top(), ui.available_width());
+                reconcile_line(ui, lang, disk);
+                (ui.cursor().top() - top, ui.available_width() - before)
+            })
+        };
+        let mut d = sample_disk();
+        assert_eq!(
+            measure(&d, Lang::En, 800.0),
+            (0.0, 0.0),
+            "nothing to say: nothing drawn"
+        );
+        d.gap = Some(sample_gap());
+        let (h, grew) = measure(&d, Lang::En, 800.0);
+        assert!(h > 0.0, "the line takes room once there is data");
+        assert!(grew <= 0.5, "the panel grew by {grew}");
+        // a narrow panel and the longest language still use one row and do not widen the panel
+        for lang in Lang::ALL {
+            for width in [800.0, 400.0, 200.0] {
+                let (h2, grew) = measure(&d, lang, width);
+                assert!(
+                    (h2 - h).abs() < 1.0,
+                    "{lang:?} at {width}: {h2} high instead of {h}"
+                );
+                assert!(grew <= 0.5, "{lang:?} at {width}: the panel grew by {grew}");
+            }
+        }
     }
 
     #[test]
@@ -3985,6 +4294,35 @@ mod tests {
             vec![key(egui::Key::Escape, Default::default())],
         );
         assert_eq!(panels[&1].filter, "stay");
+    }
+
+    #[test]
+    fn the_relaunch_asks_for_disk_io_only_when_this_run_has_it() {
+        // a stand-in for the UAC prompt whose outcome shows what it was asked for
+        fn fake(disk_io: bool) -> Relaunch {
+            if disk_io {
+                Relaunch::Cancelled
+            } else {
+                Relaunch::Failed
+            }
+        }
+        for (disk_io, note) in [
+            (true, Text::RelaunchCancelled),
+            (false, Text::RelaunchFailed),
+        ] {
+            let mut app = App::new_with_options(
+                true,
+                Preset::Tabs,
+                Vec::new(),
+                Lang::En,
+                ProfileChoice::Auto,
+                crate::source::SourceOptions { disk_io },
+            );
+            app.elevate = fake;
+            let ctx = egui::Context::default();
+            app.relaunch(&ctx);
+            assert_eq!(relaunch_note(&ctx, now_ms()), Some(note), "{disk_io}");
+        }
     }
 
     #[test]

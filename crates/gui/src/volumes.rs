@@ -1,7 +1,10 @@
 //! Per-volume (drive letter) rows of the Storage table: the data type and the pure code that
 //! builds it from PDH `LogicalDisk` samples (real mode) or from the aggregator (demo).
 
-use diskwatch_core::Aggregator;
+use crate::i18n::{t, Lang, Text};
+use crate::states::fill;
+use diskwatch_core::fmt::human_bytes;
+use diskwatch_core::{Aggregator, KindTally, VolumeKind, VolumeNote, VolumeNotes};
 use diskwatch_pdh::VolumeSample;
 use std::collections::BTreeMap;
 
@@ -17,15 +20,19 @@ pub struct VolumeInfo {
     pub latency_ms: Option<f64>,
     /// Free and total bytes; `None` when the drive cannot be read.
     pub space: Option<(u64, u64)>,
+    /// Kind and span from the volume map (D70); the default when it could not say.
+    pub note: VolumeNote,
 }
 
 /// The volume rows of one disk: its drive letters (as PDH lists them) in the same order, each
 /// with the matching `LogicalDisk` sample and the free/total space when known. A letter without
 /// a sample still gets a row with zero rates, so the list never loses a drive.
+/// `notes` gives each letter its kind and span.
 pub fn infos(
     letters: &[String],
     samples: &[VolumeSample],
     space: &BTreeMap<String, Option<(u64, u64)>>,
+    notes: &VolumeNotes,
 ) -> Vec<VolumeInfo> {
     letters
         .iter()
@@ -40,6 +47,7 @@ pub fn infos(
                 queue: s.and_then(|s| s.queue_length),
                 latency_ms: s.and_then(|s| s.sec_per_transfer).map(|x| x * 1000.0),
                 space: space.get(&letter).copied().flatten(),
+                note: notes.get(&letter).copied().unwrap_or_default(),
                 letter,
             }
         })
@@ -65,9 +73,72 @@ pub fn from_aggregator(agg: &Aggregator, disk: u32, now_ms: u64) -> Vec<VolumeIn
                 queue: None,
                 latency_ms: None,
                 space: None,
+                note: VolumeNote::default(),
             }
         })
         .collect()
+}
+
+/// The word for a kind, in the language of the UI.
+pub fn kind_word(lang: Lang, kind: VolumeKind) -> &'static str {
+    t(
+        lang,
+        match kind {
+            VolumeKind::Local => Text::KindLocal,
+            VolumeKind::Network => Text::KindNetwork,
+            VolumeKind::Virtual => Text::KindVirtual,
+            VolumeKind::Removable => Text::KindRemovable,
+            VolumeKind::Unknown => Text::KindUnknown,
+        },
+    )
+}
+
+/// The small tag next to a drive letter: `removable`, or `local, spans 3 disks` for a volume on
+/// several disks (its I/O is attributed to the first one). `None` when the volume map said
+/// nothing about the letter (the default note), so no tag is better than a guess.
+pub fn tag(lang: Lang, note: &VolumeNote) -> Option<String> {
+    if *note == VolumeNote::default() {
+        return None;
+    }
+    let kind = kind_word(lang, note.kind);
+    Some(match note.spans_disks() {
+        Some(n) => format!(
+            "{kind}, {}",
+            fill(t(lang, Text::SpansDisks), &[&n.to_string()])
+        ),
+        None => kind.to_string(),
+    })
+}
+
+/// The tag of a disk row that has a single volume (its volume rows are hidden): only when it
+/// tells something, i.e. the volume is not plain local or it spans several disks.
+pub fn disk_row_tag(lang: Lang, volumes: &[VolumeInfo]) -> Option<String> {
+    match volumes {
+        [only] if only.note.kind != VolumeKind::Local || only.note.spans_disks().is_some() => {
+            tag(lang, &only.note)
+        }
+        _ => None,
+    }
+}
+
+/// The one notice of the Storage table (D70): I/O that went to network, virtual or unidentified
+/// targets is in no disk's numbers. `None` when nothing was counted.
+pub fn not_attributable_notice(lang: Lang, counted: &KindTally) -> Option<String> {
+    let total = counted.total();
+    if total.events == 0 {
+        return None;
+    }
+    let parts: Vec<String> = VolumeKind::ALL
+        .iter()
+        .filter(|k| counted.get(**k).events > 0)
+        .map(|k| format!("{} {}", kind_word(lang, *k), counted.get(*k).events))
+        .collect();
+    // Precision loss above 2^53 is irrelevant for a displayed size.
+    let size = human_bytes(total.bytes as f64);
+    Some(fill(
+        t(lang, Text::NotAttributableNotice),
+        &[&total.events.to_string(), &size, &parts.join(", ")],
+    ))
 }
 
 /// The Storage table lists a disk's volumes under it only when there is more than one: with a
@@ -103,6 +174,7 @@ mod tests {
             &letters(&["C:", "D:"]),
             &[a, sample("C:", 1.0), sample("Z:", 99.0)],
             &space,
+            &VolumeNotes::new(),
         );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].letter, "C:");
@@ -116,12 +188,23 @@ mod tests {
 
     #[test]
     fn a_letter_without_a_sample_keeps_a_zero_row_and_junk_letters_are_dropped() {
-        let rows = infos(&letters(&["e:", "", "C:\\x", "cd"]), &[], &BTreeMap::new());
+        let rows = infos(
+            &letters(&["e:", "", "C:\\x", "cd"]),
+            &[],
+            &BTreeMap::new(),
+            &VolumeNotes::new(),
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].letter, "E:");
         assert_eq!((rows[0].read_bps, rows[0].write_bps), (0.0, 0.0));
         assert_eq!((rows[0].queue, rows[0].latency_ms), (None, None));
-        assert!(infos(&[], &[sample("C:", 1.0)], &BTreeMap::new()).is_empty());
+        assert!(infos(
+            &[],
+            &[sample("C:", 1.0)],
+            &BTreeMap::new(),
+            &VolumeNotes::new()
+        )
+        .is_empty());
     }
 
     #[test]
@@ -130,9 +213,116 @@ mod tests {
             &letters(&["c:"]),
             &[sample("C:", 7.0)],
             &BTreeMap::from([("C:".to_string(), Some((1u64, 2u64)))]),
+            &VolumeNotes::new(),
         );
         assert_eq!(rows[0].read_bps, 7.0);
         assert_eq!(rows[0].space, Some((1, 2)));
+    }
+
+    fn note(kind: VolumeKind, spans: u32) -> VolumeNote {
+        VolumeNote { kind, spans }
+    }
+
+    #[test]
+    fn a_letter_takes_the_note_of_the_map_and_defaults_without_one() {
+        let notes: VolumeNotes = [("D:".to_string(), note(VolumeKind::Removable, 1))].into();
+        let rows = infos(&letters(&["c:", "D:"]), &[], &BTreeMap::new(), &notes);
+        assert_eq!(rows[0].note, VolumeNote::default());
+        assert_eq!(rows[1].note, note(VolumeKind::Removable, 1));
+    }
+
+    #[test]
+    fn the_tag_names_the_kind_and_flags_a_spanned_volume_in_every_language() {
+        for (lang, local, spans) in [
+            (Lang::En, "local", "local, spans 3 disks"),
+            (Lang::Vi, "cục bộ", "cục bộ, trải trên 3 ổ"),
+            (Lang::Zh, "本地", "本地, 跨 3 个磁盘"),
+            (Lang::Ja, "ローカル", "ローカル, 3 台にまたがる"),
+        ] {
+            assert_eq!(
+                tag(lang, &note(VolumeKind::Local, 1)).as_deref(),
+                Some(local)
+            );
+            assert_eq!(
+                tag(lang, &note(VolumeKind::Local, 3)).as_deref(),
+                Some(spans)
+            );
+        }
+        assert_eq!(
+            tag(Lang::En, &note(VolumeKind::Network, 0)).as_deref(),
+            Some("network")
+        );
+        assert_eq!(
+            tag(Lang::En, &note(VolumeKind::Virtual, 2)).as_deref(),
+            Some("virtual, spans 2 disks")
+        );
+        assert_eq!(
+            tag(Lang::En, &note(VolumeKind::Removable, 1)).as_deref(),
+            Some("removable")
+        );
+        assert_eq!(
+            tag(Lang::En, &note(VolumeKind::Unknown, 1)).as_deref(),
+            Some("unknown")
+        );
+        // nothing known about the letter: no tag rather than a guess
+        assert_eq!(tag(Lang::En, &VolumeNote::default()), None);
+    }
+
+    #[test]
+    fn a_single_volume_disk_row_is_tagged_only_when_the_tag_tells_something() {
+        let v = |n: VolumeNote| VolumeInfo {
+            letter: "D:".into(),
+            read_bps: 0.0,
+            write_bps: 0.0,
+            queue: None,
+            latency_ms: None,
+            space: None,
+            note: n,
+        };
+        let tagged = |vols: &[VolumeInfo]| disk_row_tag(Lang::En, vols);
+        assert_eq!(tagged(&[]), None);
+        assert_eq!(tagged(&[v(note(VolumeKind::Local, 1))]), None);
+        assert_eq!(tagged(&[v(VolumeNote::default())]), None);
+        assert_eq!(
+            tagged(&[v(note(VolumeKind::Removable, 1))]).as_deref(),
+            Some("removable")
+        );
+        assert_eq!(
+            tagged(&[v(note(VolumeKind::Local, 2))]).as_deref(),
+            Some("local, spans 2 disks")
+        );
+        // several volumes: their own rows carry the tags, not the disk row
+        assert_eq!(
+            tagged(&[
+                v(note(VolumeKind::Removable, 1)),
+                v(note(VolumeKind::Removable, 1))
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_notice_appears_only_with_counted_events_and_names_each_kind() {
+        let mut t = KindTally::default();
+        assert_eq!(not_attributable_notice(Lang::En, &t), None);
+        t.add(VolumeKind::Network, 2048);
+        t.add(VolumeKind::Network, 1024);
+        t.add(VolumeKind::Virtual, 0);
+        assert_eq!(
+            not_attributable_notice(Lang::En, &t).as_deref(),
+            Some(
+                "3 events (3.0 KB) went to network, virtual or unidentified targets and are not \
+                 counted in any physical disk's numbers (network 2, virtual 1)."
+            )
+        );
+        for lang in Lang::ALL {
+            let s = not_attributable_notice(lang, &t).unwrap();
+            assert!(!s.contains("{}"), "{lang:?}: {s}");
+            assert!(s.contains("3.0 KB") && s.contains('3'), "{lang:?}: {s}");
+        }
+        assert!(not_attributable_notice(Lang::Vi, &t)
+            .unwrap()
+            .contains("mạng 2, ảo 1"));
     }
 
     #[test]
@@ -144,6 +334,7 @@ mod tests {
             queue: None,
             latency_ms: None,
             space: None,
+            note: VolumeNote::default(),
         };
         assert!(!show_rows(&[]));
         assert!(!show_rows(&[v("C:")]));

@@ -6,15 +6,19 @@ pub mod buildinfo;
 pub mod cache;
 pub mod clock;
 pub mod error_log;
+pub mod filter;
 pub mod fmt;
 pub mod model;
 pub mod profile;
+pub mod reconcile;
 pub mod report;
+pub mod target;
 pub mod volume;
 pub mod watch;
 
 pub use aggregate::{Aggregator, Config, Filter, SortBy};
 pub use model::{Counters, IoEvent, IoKind, Totals};
+pub use target::{KindTally, Tally, VolumeKind, VolumeNote, VolumeNotes};
 pub use volume::{
-    canonical_volume, is_canonical_volume, parse_volume_arg, split_volume, VolumeMap,
+    canonical_volume, is_canonical_volume, parse_volume_arg, split_volume, Target, VolumeMap,
 };

@@ -6,6 +6,7 @@ use diskwatch_core::watch::Alert;
 use diskwatch_core::Counters;
 
 pub use diskwatch_core::fmt::human_bytes;
+use diskwatch_core::fmt::signed_bytes;
 
 /// Keep the tail of a long path (the file name matters most): `…dir\file.ext`.
 pub fn shorten_path(path: &str, max: usize) -> String {
@@ -138,6 +139,58 @@ pub fn cache_line(c: &diskwatch_core::cache::CacheEvidence) -> String {
             format!("may have been read from the disk: the disk read {disk} while the file reads were {file}")
         }
     }
+}
+
+/// The reconciliation of one disk as one plain line (D67): numbers and where they came from.
+/// `file` is what the file system was asked to move (ETW), `disk` what the physical disk moved;
+/// a negative gap means fewer bytes reached the disk (the OS cache answered, or the windows do
+/// not line up), a positive one means the disk did more than any file event explains.
+pub fn reconcile_line(g: &diskwatch_core::reconcile::DiskGap) -> String {
+    use diskwatch_core::reconcile::PhysicalSource;
+    let t = g.total();
+    let source = match g.source {
+        PhysicalSource::DiskIo => "measured: Kernel-Disk events",
+        PhysicalSource::Pdh => "sampled: PDH counters, once a second",
+    };
+    let percent = t.gap_percent.map_or_else(
+        || "no file-level bytes".to_string(),
+        |p| format!("{p:+.0}%"),
+    );
+    let mut s = format!(
+        "reconcile (last {}s, disk bytes {source}): files {}, disk {}, gap {} ({percent}), System / not attributable {}",
+        g.window_secs,
+        human_bytes(t.file_bytes as f64),
+        human_bytes(t.physical_bytes as f64),
+        signed_bytes(t.gap_bytes),
+        human_bytes(t.unattributed_bytes as f64),
+    );
+    if let Some(n) = g.no_file_bytes {
+        s.push_str(&format!(
+            ", disk transfers without a file {}",
+            human_bytes(n as f64)
+        ));
+    }
+    s
+}
+
+/// `disks --reconcile`: one line per disk, `Disk 1  reconcile (...)`, or a short note when there
+/// was nothing to compare for it.
+pub fn reconcile_block(rows: &[(u32, Option<diskwatch_core::reconcile::DiskGap>)]) -> String {
+    let mut out = String::new();
+    for (disk, gap) in rows {
+        match gap {
+            Some(g) => out.push_str(&format!(
+                "Disk {disk}  {}
+",
+                reconcile_line(g)
+            )),
+            None => out.push_str(&format!(
+                "Disk {disk}  reconcile: no file-level or disk bytes in that time
+"
+            )),
+        }
+    }
+    out
 }
 
 /// One alert as a readable block that ends with a newline: a header line with the timestamp,
@@ -411,5 +464,61 @@ mod tests {
             1,
         );
         assert!(p.contains("2.5 ms"), "{p}");
+    }
+
+    fn gap(
+        source: diskwatch_core::reconcile::PhysicalSource,
+        file: u64,
+        phys: u64,
+    ) -> diskwatch_core::reconcile::DiskGap {
+        use diskwatch_core::reconcile::{DiskGap, Gap};
+        DiskGap {
+            window_secs: 60,
+            source,
+            read: Gap::new(file, phys),
+            write: Gap::new(0, 0),
+            no_file_bytes: None,
+        }
+    }
+
+    #[test]
+    fn reconcile_line_names_the_source_and_the_numbers() {
+        use diskwatch_core::reconcile::PhysicalSource;
+        let l = reconcile_line(&gap(PhysicalSource::Pdh, 1_048_576, 262_144));
+        assert_eq!(
+            l,
+            "reconcile (last 60s, disk bytes sampled: PDH counters, once a second): files 1.0 MB, disk 256.0 KB, gap -768.0 KB (-75%), System / not attributable 0 B"
+        );
+        let l = reconcile_line(&gap(PhysicalSource::DiskIo, 1_000, 4_000));
+        assert!(l.contains("measured: Kernel-Disk events"), "{l}");
+        assert!(l.contains("gap +2.9 KB (+300%)"), "{l}");
+        assert!(l.contains("System / not attributable 2.9 KB"), "{l}");
+        assert!(!l.contains("without a file"), "{l}");
+    }
+
+    #[test]
+    fn reconcile_line_handles_zero_file_bytes_zero_gap_and_unfiled_transfers() {
+        use diskwatch_core::reconcile::PhysicalSource;
+        let l = reconcile_line(&gap(PhysicalSource::Pdh, 0, 2048));
+        assert!(l.contains("gap +2.0 KB (no file-level bytes)"), "{l}");
+        let l = reconcile_line(&gap(PhysicalSource::Pdh, 512, 512));
+        assert!(l.contains("gap 0 B (+0%)"), "{l}");
+        let mut g = gap(PhysicalSource::DiskIo, 100, 100);
+        g.no_file_bytes = Some(2048);
+        assert!(reconcile_line(&g).ends_with(", disk transfers without a file 2.0 KB"));
+    }
+
+    #[test]
+    fn reconcile_block_has_a_line_per_disk_with_or_without_data() {
+        use diskwatch_core::reconcile::PhysicalSource;
+        let b = reconcile_block(&[(0, Some(gap(PhysicalSource::Pdh, 100, 100))), (3, None)]);
+        let lines: Vec<&str> = b.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("Disk 0  reconcile (last 60s"), "{b}");
+        assert_eq!(
+            lines[1],
+            "Disk 3  reconcile: no file-level or disk bytes in that time"
+        );
+        assert_eq!(reconcile_block(&[]), "");
     }
 }

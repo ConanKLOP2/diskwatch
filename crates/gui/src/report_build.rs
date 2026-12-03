@@ -49,6 +49,7 @@ fn disk_report(d: &DiskInfo, tables: Option<&DiskTables>) -> DiskReport {
     });
     files.truncate(TOP_ROWS);
     DiskReport {
+        reconcile: d.gap,
         volumes: d.volumes.iter().map(volume_report).collect(),
         disk: d.disk,
         label: d.label.clone(),
@@ -78,6 +79,7 @@ fn volume_report(v: &crate::volumes::VolumeInfo) -> VolumeReport {
         total_bytes: v.space.map(|(_, total)| total),
         top_processes: Vec::new(),
         top_files: Vec::new(),
+        note: v.note,
     }
 }
 
@@ -91,6 +93,7 @@ mod tests {
 
     fn disk(n: u32) -> DiskInfo {
         DiskInfo {
+            gap: None,
             volumes: Vec::new(),
             disk: n,
             label: format!("{}:", (b'C' + n as u8) as char),
@@ -102,6 +105,22 @@ mod tests {
             space: Some((100, 400)),
             history: vec![(1.0, 2.0), (3.0, 4.0)],
         }
+    }
+
+    #[test]
+    fn the_gap_goes_into_the_report_as_it_is() {
+        use diskwatch_core::reconcile::{DiskGap, Gap, PhysicalSource};
+        let gap = DiskGap {
+            window_secs: 5,
+            source: PhysicalSource::Pdh,
+            read: Gap::new(10, 4),
+            write: Gap::new(0, 1),
+            no_file_bytes: None,
+        };
+        let mut d = disk(0);
+        assert_eq!(disk_report(&d, None).reconcile, None);
+        d.gap = Some(gap);
+        assert_eq!(disk_report(&d, None).reconcile, Some(gap));
     }
 
     fn proc_row(pid: u32, bytes: u64) -> ProcessRow {
@@ -136,6 +155,7 @@ mod tests {
             lost_events: 7,
             unnamed_events: 8,
             unmapped_events: 9,
+            not_attributable: diskwatch_core::KindTally::default(),
             alerts: Vec::new(),
             new_alerts: Vec::new(),
         }
@@ -290,6 +310,10 @@ mod tests {
                 queue: Some(0.5),
                 latency_ms: None,
                 space: Some((10, 40)),
+                note: diskwatch_core::VolumeNote {
+                    kind: diskwatch_core::VolumeKind::Removable,
+                    spans: 2,
+                },
             },
             crate::volumes::VolumeInfo {
                 letter: "D:".into(),
@@ -298,6 +322,7 @@ mod tests {
                 queue: None,
                 latency_ms: Some(3.0),
                 space: None,
+                note: diskwatch_core::VolumeNote::default(),
             },
         ];
         let mut snap = snap(EtwState::Running, HashMap::new());
@@ -310,6 +335,10 @@ mod tests {
             ("C:", 1.0, 2.0)
         );
         assert_eq!((v[0].free_bytes, v[0].total_bytes), (Some(10), Some(40)));
+        // the kind and span reach the report (and so MCP and the bridge)
+        assert_eq!(v[0].note.kind, diskwatch_core::VolumeKind::Removable);
+        assert_eq!(v[0].note.spans, 2);
+        assert_eq!(v[1].note, diskwatch_core::VolumeNote::default());
         assert_eq!(v[0].queue, Some(0.5));
         assert_eq!((v[1].free_bytes, v[1].latency_ms), (None, Some(3.0)));
         assert!(v

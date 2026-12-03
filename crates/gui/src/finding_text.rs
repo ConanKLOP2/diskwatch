@@ -476,6 +476,7 @@ mod tests {
             crit: 8.0,
         });
         let disks = [DiskInfo {
+            gap: None,
             volumes: Vec::new(),
             disk: 0,
             label: "C:".into(),

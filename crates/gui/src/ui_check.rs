@@ -326,6 +326,7 @@ fn without_collector(lang: Lang, size: (f32, f32), state: EtwState) -> H {
 /// Save the picture of the idle disk panel (no `App`: the panel is drawn on its own).
 fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
     let disk = DiskInfo {
+        gap: None,
         volumes: Vec::new(),
         disk: 3,
         label: "G:".into(),
@@ -1097,6 +1098,25 @@ fn without_administrator_rights_the_ui_says_so_and_offers_the_restart() {
 fn an_etw_failure_shows_the_error_text() {
     let h = without_collector(Lang::En, BIG, EtwState::Failed("boom-123".into()));
     assert!(count_contains(&h, "boom-123") >= 1);
+}
+
+#[test]
+fn the_reconcile_line_shows_when_there_is_data_in_every_language_and_hides_without() {
+    for lang in Lang::ALL {
+        let needle = t(lang, Text::ReconSystem);
+        let h = demo(lang, BIG, Preset::Tabs);
+        assert!(
+            count_contains(&h, needle) >= 1,
+            "{lang:?}: the demo disk panel has no reconcile line"
+        );
+        // the tooltip text is not painted until hovered
+        assert!(!painted_texts(&h)
+            .iter()
+            .any(|x| x == t(lang, Text::ReconTip)));
+    }
+    // no collector, no file-level bytes: nothing to reconcile, so no line at all
+    let h = without_collector(Lang::En, BIG, EtwState::NeedsAdmin);
+    assert_eq!(count_contains(&h, t(Lang::En, Text::ReconSystem)), 0);
 }
 
 #[test]
@@ -2278,10 +2298,14 @@ fn sheet_control_labels(lang: Lang) -> Vec<String> {
         Text::Copied,
         Text::SettingsDone,
         Text::SettingsClose,
+        Text::ExportPathsLabel,
+        Text::ExportPathField,
+        Text::ExportReplaceLabel,
+        Text::ExportButton,
     ] {
         v.push(t(lang, k).to_string());
     }
-    for c in ["Auto (Standard)", "Standard", "NVMe"] {
+    for c in ["Auto (Standard)", "Standard", "NVMe", "CSV", "JSON"] {
         v.push(c.to_string());
     }
     v
@@ -4608,4 +4632,368 @@ fn a_scrolled_settings_sheet_never_paints_over_its_header() {
         }
         assert_eq!(differing, 0, "{look:?}: scrolled rows touched the header");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// "Export history..." in the Settings sheet (D68)
+// ---------------------------------------------------------------------------------------------
+
+fn export_button(h: &H) -> egui_kittest::kittest::Node<'_> {
+    h.get_by_label(t(Lang::En, Text::ExportButton))
+}
+
+fn export_path_in(dir: &std::path::Path, name: &str) -> String {
+    dir.join(name).to_string_lossy().into_owned()
+}
+
+/// The demo with the sheet open and `path` typed in the Export card.
+fn export_scene(dir: &std::path::Path, name: &str) -> H {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    h.state_mut().export.path = export_path_in(dir, name);
+    h.run_steps(3);
+    h
+}
+
+#[test]
+fn export_history_is_disabled_without_data_says_why_and_writes_nothing() {
+    let dir = temp_dir("export-nodata");
+    let mut h = without_collector(Lang::En, BIG, EtwState::NeedsAdmin);
+    open_settings(&mut h, Lang::En);
+    h.state_mut().export.path = export_path_in(&dir, "none.csv");
+    h.run_steps(3);
+    assert!(
+        export_button(&h).is_disabled(),
+        "no data: the button is off"
+    );
+    assert_eq!(count_contains(&h, "nothing to export"), 1);
+    // even a click on the (disabled) button writes nothing
+    export_button(&h).click();
+    h.run_steps(3);
+    assert_eq!(entries(&dir), 0, "no file without data");
+    assert!(h.state().export.last.is_none());
+}
+
+#[test]
+fn export_history_writes_only_when_pressed_and_drops_paths_by_default() {
+    let dir = temp_dir("export-write");
+    let mut h = export_scene(&dir, "history.csv");
+    // typing a valid path and opening the sheet writes nothing
+    assert_eq!(entries(&dir), 0, "never auto-writes");
+    assert!(!export_button(&h).is_disabled());
+    assert_eq!(count_contains(&h, "nothing to export"), 0);
+    assert!(!h.state().export.include_paths, "paths are off by default");
+    export_button(&h).click();
+    h.run_steps(3);
+    let text = std::fs::read_to_string(dir.join("history.csv")).expect("the file");
+    assert!(text.starts_with("disk,kind,name,pid,process,"), "{text}");
+    assert!(text.contains(",history,"), "the history is in the file");
+    assert!(text.contains(",process,"), "process names stay");
+    assert!(!text.contains(",file,"), "no file rows without the switch");
+    assert_eq!(entries(&dir), 1);
+    // the result is told, and the file now exists: pressing again needs Replace
+    assert_eq!(count_contains(&h, "Saved "), 1);
+    assert!(export_button(&h).is_disabled());
+    assert_eq!(count_label(&h, "Replace the existing file"), 1);
+}
+
+#[test]
+fn export_history_with_paths_switched_on_and_json_format() {
+    let dir = temp_dir("export-json");
+    let mut h = export_scene(&dir, "history.csv");
+    // a message about an earlier attempt goes away as soon as a choice changes
+    h.state_mut().export.last = Some(crate::export_ui::Outcome::Failed("old".into()));
+    click_exact(&mut h, "Include file paths");
+    assert!(h.state().export.include_paths);
+    assert!(
+        h.state().export.last.is_none(),
+        "a changed choice clears it"
+    );
+    // CSV is the chosen format to start with, and the selection follows the click
+    let on = |h: &H, label: &str| {
+        h.get_by_label(label).toggled() == Some(egui::accesskit::Toggled::True)
+    };
+    assert!(on(&h, "CSV") && !on(&h, "JSON"));
+    click_exact(&mut h, "JSON");
+    assert!(on(&h, "JSON") && !on(&h, "CSV"));
+    // the typed extension follows the format
+    assert_eq!(h.state().export.path, export_path_in(&dir, "history.json"));
+    export_button(&h).click();
+    h.run_steps(3);
+    let text = std::fs::read_to_string(dir.join("history.json")).expect("the file");
+    let v: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(v["paths_included"], true);
+    assert!(
+        !v["disks"][0]["files"].as_array().unwrap().is_empty(),
+        "file rows are there when asked for"
+    );
+    // and off again: a second export carries none
+    click_exact(&mut h, "Include file paths");
+    h.state_mut().export.path = export_path_in(&dir, "again.json");
+    h.run_steps(3);
+    export_button(&h).click();
+    h.run_steps(3);
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("again.json")).unwrap()).unwrap();
+    assert_eq!(v["paths_included"], false);
+    assert!(v["disks"][0]["files"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn export_history_never_replaces_a_file_unless_confirmed() {
+    let dir = temp_dir("export-replace");
+    let file = dir.join("keep.csv");
+    std::fs::write(&file, "precious").unwrap();
+    let mut h = export_scene(&dir, "keep.csv");
+    assert!(export_button(&h).is_disabled(), "an existing file blocks");
+    assert_eq!(count_contains(&h, "already exists"), 1);
+    export_button(&h).click();
+    h.run_steps(3);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "precious");
+    // confirm: the button opens
+    click_exact(&mut h, "Replace the existing file");
+    assert!(!export_button(&h).is_disabled());
+    // changing the path withdraws the confirmation
+    let other = dir.join("other.csv");
+    std::fs::write(&other, "also precious").unwrap();
+    h.state_mut().export.path = export_path_in(&dir, "other.csv");
+    h.run_steps(3);
+    assert!(export_button(&h).is_disabled());
+    h.state_mut().export.path = export_path_in(&dir, "keep.csv");
+    h.run_steps(3);
+    // the same text again is the same agreement; press it
+    export_button(&h).click();
+    h.run_steps(3);
+    let now = std::fs::read_to_string(&file).unwrap();
+    assert!(now.starts_with("disk,kind,"), "replaced: {now}");
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "also precious");
+    // the agreement is spent
+    assert!(export_button(&h).is_disabled());
+}
+
+#[test]
+fn export_history_validates_the_typed_path_and_names_the_problem() {
+    let dir = temp_dir("export-invalid");
+    let mut h = export_scene(&dir, "x.csv");
+    for (typed, shown) in [
+        ("history.csv".to_string(), "Type the full path"),
+        (export_path_in(&dir, "x.txt"), "must end with .csv"),
+        (
+            export_path_in(&dir, r"no\such\x.csv"),
+            "folder does not exist",
+        ),
+        (
+            export_path_in(&dir, "a|b.csv"),
+            "characters Windows does not allow",
+        ),
+        (dir.to_string_lossy().into_owned() + r"\dir.csv", ""),
+    ] {
+        if shown.is_empty() {
+            std::fs::create_dir(dir.join("dir.csv")).unwrap();
+        }
+        h.state_mut().export.path = typed.clone();
+        h.run_steps(3);
+        assert!(export_button(&h).is_disabled(), "{typed}");
+        let want = if shown.is_empty() {
+            "is a folder"
+        } else {
+            shown
+        };
+        assert_eq!(count_contains(&h, want), 1, "{typed}: {want}");
+    }
+    assert_eq!(entries(&dir), 1, "only the folder made for the test");
+    // an empty box is silent and disabled
+    h.state_mut().export.path.clear();
+    h.run_steps(3);
+    assert!(export_button(&h).is_disabled());
+}
+
+#[test]
+fn the_export_card_is_translated_in_every_language() {
+    for lang in Lang::ALL {
+        let mut h = demo(lang, BIG, Preset::Tabs);
+        open_settings(&mut h, lang);
+        for key in [Text::SecExport, Text::ExportButton, Text::ExportPathsLabel] {
+            let label = t(lang, key);
+            let found = match key {
+                // the caption is drawn in upper case
+                Text::SecExport => count_contains(&h, &label.to_uppercase()),
+                _ => count_label(&h, label),
+            };
+            assert!(found >= 1, "{lang:?}: {label:?} not in the sheet");
+        }
+    }
+}
+
+#[test]
+fn the_export_path_box_takes_typed_text_and_stays_inside_the_card() {
+    let dir = temp_dir("export-typing");
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    let label = t(Lang::En, Text::ExportPathField);
+    let field_of = |h: &H| {
+        h.query_all_by_label(label)
+            .find(|n| n.role() == egui::accesskit::Role::TextInput)
+            .and_then(|n| rect_of(&n))
+    };
+    let rect = field_of(&h).expect("the path box is a text input named by its caption");
+    // inside the sheet, with the card's side padding to spare
+    assert!(
+        rect.right() <= BIG.0 - 16.0,
+        "{rect:?} sticks out of the sheet"
+    );
+    assert!(rect.width() > 100.0, "{rect:?}");
+    // it stops short of the card's right edge (a gap, not touching and not crossing it)
+    let row = rect_of(&h.get_by_label(t(Lang::En, Text::ExportPathsLabel))).expect("the row");
+    let gap = row.right() - rect.right();
+    assert!(
+        (4.0..12.0).contains(&gap),
+        "the box ends {gap} before the card edge: {rect:?} in {row:?}"
+    );
+    // typing reaches the state, and a message about an earlier attempt goes away
+    h.state_mut().export.last = Some(crate::export_ui::Outcome::Failed("old".into()));
+    let typed = export_path_in(&dir, "typed.csv");
+    let node = h
+        .query_all_by_label(label)
+        .find(|n| n.role() == egui::accesskit::Role::TextInput)
+        .expect("text input");
+    node.focus();
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::Text(typed.clone()));
+    h.run_steps(3);
+    assert_eq!(h.state().export.path, typed);
+    assert!(
+        h.state().export.last.is_none(),
+        "editing clears the old result"
+    );
+    assert!(!export_button(&h).is_disabled(), "the typed path is usable");
+}
+
+// ---------------------------------------------------------------------------------------------
+// unified filter syntax in the filter box (D69)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_filter_box_understands_pid_pname_and_path_terms() {
+    let mut h = disk0(Lang::En);
+    assert!(!label_rects(&h, "chrome.exe").is_empty());
+    assert!(!label_rects(&h, "svchost.exe").is_empty());
+    // exact pid keeps one process, and its files
+    panel0(&mut h).filter = "pid=4100".into();
+    h.run_steps(3);
+    assert!(!label_rects(&h, "chrome.exe").is_empty());
+    assert!(label_rects(&h, "svchost.exe").is_empty());
+    assert_eq!(count_contains(&h, "Filter ignored"), 0);
+    // repeating a key allows either, a different key must match as well
+    panel0(&mut h).filter = "pid=4100 pid=4360".into();
+    h.run_steps(3);
+    assert!(!label_rects(&h, "chrome.exe").is_empty());
+    assert!(!label_rects(&h, "svchost.exe").is_empty());
+    panel0(&mut h).filter = "pid=4100 pid=4360 pname=CHROME.EXE".into();
+    h.run_steps(3);
+    assert!(!label_rects(&h, "chrome.exe").is_empty());
+    assert!(label_rects(&h, "svchost.exe").is_empty());
+    // exact means exact: a part of the name matches nothing, `~` matches a part
+    panel0(&mut h).filter = "pname=chrome".into();
+    h.run_steps(3);
+    assert!(label_rects(&h, "chrome.exe").is_empty());
+    panel0(&mut h).filter = "pname~chrome".into();
+    h.run_steps(3);
+    assert!(!label_rects(&h, "chrome.exe").is_empty());
+    // a path term narrows the files and leaves the process table alone
+    panel0(&mut h).filter = "path~nothing-like-this".into();
+    h.run_steps(3);
+    assert!(!label_rects(&h, "chrome.exe").is_empty());
+    assert!(contains_rects(&h, "data_3").is_empty());
+    panel0(&mut h).filter = "path~cache".into();
+    h.run_steps(3);
+    assert!(!contains_rects(&h, "data_3").is_empty());
+}
+
+#[test]
+fn a_malformed_filter_term_shows_a_hint_and_never_hides_rows_in_every_language() {
+    for lang in Lang::ALL {
+        let mut h = disk0(lang);
+        panel0(&mut h).filter = "size~5".into();
+        h.run_steps(3);
+        let hint = t(lang, Text::FilterInvalid).replace("{}", "");
+        let hint = hint.trim();
+        let rects = contains_rects(&h, hint);
+        assert_eq!(rects.len(), 1, "{lang:?}: one hint");
+        assert!(
+            rects[0].right() <= BIG.0 && rects[0].left() >= 0.0,
+            "{lang:?}: hint inside the window: {:?}",
+            rects[0]
+        );
+        // everything is still listed
+        assert!(!label_rects(&h, "chrome.exe").is_empty(), "{lang:?}");
+        assert!(!label_rects(&h, "svchost.exe").is_empty(), "{lang:?}");
+        // a valid text removes the hint
+        panel0(&mut h).filter = "pid=4100".into();
+        h.run_steps(3);
+        assert_eq!(count_contains(&h, hint), 0, "{lang:?}");
+        // an empty box has no hint either
+        panel0(&mut h).filter.clear();
+        h.run_steps(3);
+        assert_eq!(count_contains(&h, hint), 0, "{lang:?}");
+    }
+}
+
+#[test]
+fn hostile_filter_text_in_the_box_never_crashes_the_window() {
+    let mut h = disk0(Lang::En);
+    for text in [
+        "\"",
+        "pid=",
+        "=",
+        "~",
+        "pid~1",
+        "pid=99999999999999999999",
+        "a\u{0}b",
+        "\u{202e}x",
+        "path~\"",
+        "'; DROP TABLE x; --",
+        ".*",
+    ] {
+        panel0(&mut h).filter = text.into();
+        h.run_steps(2);
+    }
+    let long = "x ".repeat(5000);
+    panel0(&mut h).filter = long;
+    h.run_steps(2);
+    assert_eq!(count_contains(&h, "Filter ignored"), 1);
+    panel0(&mut h).filter = "x".repeat(100_000);
+    h.run_steps(2);
+    assert_eq!(count_contains(&h, "Filter ignored"), 1);
+}
+
+#[test]
+fn the_x_clears_a_bad_filter_and_its_hint() {
+    let mut h = disk0(Lang::En);
+    panel0(&mut h).filter = "size~5".into();
+    h.run_steps(3);
+    assert_eq!(count_contains(&h, "Filter ignored"), 1);
+    click_exact(&mut h, "\u{d7}");
+    assert!(h.state().panels[&0].filter.is_empty());
+    assert_eq!(count_contains(&h, "Filter ignored"), 0);
+}
+
+#[test]
+fn filter_by_a_name_with_spaces_or_an_equals_sign_is_quoted_so_it_matches_as_text() {
+    let mut h = disk0(Lang::En);
+    let at = file_label(&h, "data_3").left_center() + egui::vec2(8.0, 0.0);
+    right_click(&mut h, at);
+    click_exact(&mut h, "Filter by this file");
+    // no spaces or quotes in this path: used as it is
+    assert_eq!(h.state().panels[&0].filter, CHROME_FILE);
+    assert_eq!(count_contains(&h, "Filter ignored"), 0);
+    assert!(!contains_rects(&h, "data_3").is_empty());
+    // a path with spaces is quoted and still lists its own row, no hint
+    let quoted = diskwatch_core::filter::quote_word(WARP_FILE);
+    assert_eq!(quoted, format!("\"{WARP_FILE}\""));
+    panel0(&mut h).filter = quoted;
+    h.run_steps(3);
+    assert_eq!(count_contains(&h, "Filter ignored"), 0);
+    assert!(!contains_rects(&h, "warp-svc.exe").is_empty());
+    assert!(contains_rects(&h, "data_3").is_empty());
 }

@@ -4,6 +4,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use diskwatch::duration::parse_interval;
 use diskwatch::export::{to_csv, to_json, ExportOptions};
 
+use diskwatch::filter_args::{combine, parse_filter, parse_path, parse_process};
 use diskwatch::volume::parse_volume;
 use diskwatch::watch_config::parse_profile_choice;
 use diskwatch_core::profile::ProfileChoice;
@@ -62,12 +63,18 @@ impl MinSeverity {
 
 #[derive(clap::Args)]
 struct Filters {
-    /// Only processes whose name contains this text (case-insensitive)
-    #[arg(long)]
-    process: Option<String>,
-    /// Only files whose path contains this text (case-insensitive)
-    #[arg(long)]
-    path: Option<String>,
+    /// Filter in one small language: `pid=1234`, `pname=chrome.exe` (exact), `pname~chrome` or
+    /// `path~cache` (substring), all case-insensitive; different keys must all match, repeat a
+    /// key to allow either value, plain words match the process name or the path; quote text
+    /// with spaces ("program files")
+    #[arg(long, value_name = "EXPR", value_parser = parse_filter)]
+    filter: Option<Filter>,
+    /// Only processes whose name contains this text (case-insensitive; same as `pname~`)
+    #[arg(long, value_parser = parse_process)]
+    process: Option<Filter>,
+    /// Only files whose path contains this text (case-insensitive; same as `path~`)
+    #[arg(long, value_parser = parse_path)]
+    path: Option<Filter>,
 }
 
 #[derive(clap::Args)]
@@ -77,11 +84,29 @@ struct VolumeOpt {
     volume: Option<String>,
 }
 
+#[derive(clap::Args)]
+struct ReconcileOpt {
+    /// Add a line per disk that sets what the file system was asked to move (ETW) against what
+    /// the physical disk moved (needs an elevated terminal; D67)
+    #[arg(long)]
+    reconcile: bool,
+    /// With --reconcile: also trace Kernel-Disk (DiskIo) events, so the disk bytes are measured
+    /// instead of sampled from performance counters (Administrator only; off by default)
+    #[arg(long, requires = "reconcile")]
+    disk_io: bool,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Per-disk totals, with the drive letters on each disk and their own rates, from
     /// performance counters (no administrator rights needed)
-    Disks,
+    Disks {
+        #[command(flatten)]
+        reconcile: ReconcileOpt,
+        /// With --reconcile: seconds to collect and compare (default 5)
+        #[arg(long, default_value_t = 5, requires = "reconcile")]
+        window: u64,
+    },
     /// Live top processes or files per disk (needs an elevated terminal)
     Top {
         /// Only this disk number (default: every disk, one block each)
@@ -89,6 +114,8 @@ enum Cmd {
         disk: Option<u32>,
         #[command(flatten)]
         volume: VolumeOpt,
+        #[command(flatten)]
+        reconcile: ReconcileOpt,
         #[arg(long, value_enum, default_value = "file")]
         by: By,
         #[arg(long, value_enum, default_value = "bytes")]
@@ -117,6 +144,10 @@ enum Cmd {
         /// Replace process names by process-1, process-2...
         #[arg(long)]
         hide_process_names: bool,
+        /// Also trace Kernel-Disk (DiskIo) events when this process collects locally, so
+        /// `reconcile` numbers are measured instead of sampled (Administrator only; off by default)
+        #[arg(long)]
+        disk_io: bool,
         /// Do not look for a running diskwatch app; collect locally only
         #[arg(long)]
         no_bridge: bool,
@@ -184,6 +215,12 @@ enum Cmd {
         volume: VolumeOpt,
         #[command(flatten)]
         filters: Filters,
+        /// Also write the file rows with full paths (default: no file names are exported)
+        #[arg(long)]
+        include_paths: bool,
+        /// End-of-run totals only: leave out the per-second history rows
+        #[arg(long)]
+        summary: bool,
     },
 }
 
@@ -195,10 +232,7 @@ fn sort_by(s: Sort) -> SortBy {
 }
 
 fn filter(f: Filters) -> Filter {
-    Filter {
-        process: f.process,
-        path: f.path,
-    }
+    combine(f.filter, f.process, f.path)
 }
 
 /// `0.2.0 (7f63581, built 2026-12-01 07:49)`: version, git commit and the executable's file time
@@ -251,7 +285,7 @@ fn run(_: Cmd) -> i32 {
 #[cfg(windows)]
 fn run(cmd: Cmd) -> i32 {
     match cmd {
-        Cmd::Disks => disks(),
+        Cmd::Disks { reconcile, window } => disks(reconcile, window.clamp(1, 300)),
         Cmd::Tui => tui(),
         Cmd::Version => 0,
         Cmd::Watch {
@@ -291,12 +325,20 @@ fn run(cmd: Cmd) -> i32 {
         Cmd::Mcp {
             allow_full_paths,
             hide_process_names,
+            disk_io,
             no_bridge,
             profile,
-        } => mcp(allow_full_paths, hide_process_names, no_bridge, profile),
+        } => mcp(
+            allow_full_paths,
+            hide_process_names,
+            no_bridge,
+            disk_io,
+            profile,
+        ),
         Cmd::Top {
             disk,
             volume,
+            reconcile,
             by,
             sort,
             interval,
@@ -307,6 +349,7 @@ fn run(cmd: Cmd) -> i32 {
         } => top(
             disk,
             volume.volume,
+            reconcile,
             by,
             sort_by(sort),
             interval,
@@ -324,15 +367,21 @@ fn run(cmd: Cmd) -> i32 {
             disk,
             volume,
             filters,
+            include_paths,
+            summary,
         } => export(
             format,
-            seconds.clamp(1, 86_400),
-            top,
-            sort_by(sort),
+            ExportArgs {
+                seconds: seconds.clamp(1, 86_400),
+                top,
+                by: sort_by(sort),
+                filter: filter(filters),
+                disk,
+                volume: volume.volume,
+                include_paths,
+                summary,
+            },
             output,
-            disk,
-            volume.volume,
-            filter(filters),
         ),
     }
 }
@@ -357,7 +406,7 @@ fn monitored_disks(choice: ProfileChoice) -> Vec<u32> {
 }
 
 #[cfg(windows)]
-fn disks() -> i32 {
+fn disks(reconcile: ReconcileOpt, window: u64) -> i32 {
     let mut s = match diskwatch_pdh::Sampler::new() {
         Ok(s) => s,
         Err(e) => {
@@ -396,7 +445,54 @@ fn disks() -> i32 {
             })
         })
         .unwrap_or_default();
-    print!("{}", diskwatch::volume::disks_table(&rows, &volumes));
+    // Kind and span of each drive letter (no administrator rights needed for this query).
+    let notes = diskwatch_etw::volumes::build_volume_map().notes();
+    print!(
+        "{}",
+        diskwatch::volume::disks_table(&rows, &volumes, &notes)
+    );
+    if reconcile.reconcile {
+        let disks: Vec<u32> = rows.iter().map(|r| r.disk).collect();
+        return disks_reconcile(&disks, window, reconcile.disk_io);
+    }
+    0
+}
+
+/// `disks --reconcile`: collect for `window` seconds, then print one line per disk comparing the
+/// file-level bytes with the physical ones. Needs ETW, i.e. an elevated terminal.
+#[cfg(windows)]
+fn disks_reconcile(disks: &[u32], window: u64, disk_io: bool) -> i32 {
+    use diskwatch::live::{Live, LiveOptions};
+    use diskwatch::reconcile::PdhRecorder;
+    let stop = install_ctrlc();
+    let live = match Live::start_with(
+        diskwatch::reconcile::window_config(window),
+        LiveOptions { disk_io },
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            report_live_error(&e);
+            eprintln!("reconcile needs the file-level events, so it needs an elevated terminal");
+            return 1;
+        }
+    };
+    let rec = PdhRecorder::start();
+    let collect = diskwatch::reconcile::collect_secs(window);
+    eprintln!("collecting for {collect} s to compare {window} s...");
+    if !sleep_unless_stopped(Duration::from_secs(collect), &stop) {
+        return 130;
+    }
+    let gaps: Vec<_> = disks
+        .iter()
+        .map(|d| (*d, live.gap(*d, window, &rec.history(*d))))
+        .collect();
+    print!("{}", diskwatch::render::reconcile_block(&gaps));
+    if let Some(s) = live.stats() {
+        print!(
+            "{}",
+            diskwatch::volume::not_attributable_line(&s.decode.not_attributable)
+        );
+    }
     0
 }
 
@@ -436,6 +532,7 @@ fn sleep_unless_stopped(total: Duration, stop: &std::sync::atomic::AtomicBool) -
 fn top(
     disk: Option<u32>,
     volume: Option<String>,
+    reconcile: ReconcileOpt,
     by: By,
     sort: SortBy,
     interval: Duration,
@@ -444,16 +541,26 @@ fn top(
     iterations: u64,
     filter: Filter,
 ) -> i32 {
+    use diskwatch::live::LiveOptions;
     use diskwatch::live::{disk_labels, Live};
     use std::sync::atomic::Ordering;
     let stop = install_ctrlc();
-    let live = match Live::start(Config::default()) {
+    let live = match Live::start_with(
+        Config::default(),
+        LiveOptions {
+            disk_io: reconcile.disk_io,
+        },
+    ) {
         Ok(l) => l,
         Err(e) => {
             report_live_error(&e);
             return 1;
         }
     };
+    // The PDH sampler only runs when the gap line was asked for.
+    let recorder = reconcile
+        .reconcile
+        .then(diskwatch::reconcile::PdhRecorder::start);
     let labels = disk_labels();
     let mut n = 0u64;
     while !stop.load(Ordering::SeqCst) {
@@ -462,6 +569,11 @@ fn top(
         }
         let text = live
             .with(|agg, now| {
+                // `gap_in`, not `gap`: the aggregator is already locked here.
+                let gap_of = |d: u32| {
+                    let r = recorder.as_ref()?;
+                    live.gap_in(agg, now, d, window, &r.history(d))
+                };
                 diskwatch::volume::top_text(
                     agg,
                     now,
@@ -473,6 +585,7 @@ fn top(
                         window,
                         count,
                         filter: &filter,
+                        gap: recorder.as_ref().map(|_| &gap_of as &dyn Fn(u32) -> _),
                     },
                     &labels,
                 )
@@ -493,27 +606,47 @@ fn stats_line(s: Option<&diskwatch_etw::session::CollectorStats>) -> String {
     match s {
         None => String::new(),
         Some(s) => format!(
-            "[lost by ETW: {}  dropped (slow consumer): {}  unnamed: {}  unmapped: {}]\n",
+            "[lost by ETW: {}  dropped (slow consumer): {}  unnamed: {}  unmapped: {}]\n{}",
             s.etw_lost.map_or("?".to_string(), |v| v.to_string()),
             s.backpressure_drops,
             s.decode.unnamed,
-            s.decode.unmapped
+            s.decode.unmapped,
+            diskwatch::volume::not_attributable_line(&s.decode.not_attributable)
         ),
     }
 }
 
-#[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
-fn export(
-    format: Format,
+/// What `export` was asked for, apart from the format and the output file.
+struct ExportArgs {
     seconds: u64,
     top: usize,
-    sort: SortBy,
-    output: Option<std::path::PathBuf>,
+    by: SortBy,
+    filter: Filter,
     disk: Option<u32>,
     volume: Option<String>,
-    filter: Filter,
-) -> i32 {
+    include_paths: bool,
+    summary: bool,
+}
+
+impl ExportArgs {
+    fn options(self, now_ms: u64) -> ExportOptions {
+        ExportOptions {
+            now_ms,
+            secs: self.seconds,
+            top: self.top,
+            by: self.by,
+            filter: self.filter,
+            disk: self.disk,
+            volume: self.volume,
+            include_paths: self.include_paths,
+            summary: self.summary,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn export(format: Format, args: ExportArgs, output: Option<std::path::PathBuf>) -> i32 {
+    let seconds = args.seconds;
     use diskwatch::live::Live;
     use std::sync::atomic::Ordering;
     let stop = install_ctrlc();
@@ -533,15 +666,7 @@ fn export(
     }
     let text = live
         .with(|agg, now| {
-            let o = ExportOptions {
-                now_ms: now,
-                secs: seconds,
-                top,
-                by: sort,
-                filter,
-                disk,
-                volume,
-            };
+            let o = args.options(now);
             match format {
                 Format::Csv => to_csv(agg, &o),
                 Format::Json => to_json(agg, &o),
@@ -695,6 +820,7 @@ fn mcp(
     allow_full_paths: bool,
     hide_process_names: bool,
     no_bridge: bool,
+    disk_io: bool,
     choice: ProfileChoice,
 ) -> i32 {
     use diskwatch::bridge_source::ChainSource;
@@ -706,7 +832,8 @@ fn mcp(
         profile.name(),
         choice.name()
     );
-    let source = ChainSource::new(!no_bridge, profile);
+    let source = ChainSource::new(!no_bridge, profile)
+        .with_live_options(diskwatch::live::LiveOptions { disk_io });
     eprintln!(
         "diskwatch mcp: {}",
         diskwatch_mcp::ReportSource::status(&source)
@@ -732,6 +859,169 @@ fn mcp(
 mod tests {
     use super::*;
     use diskwatch_core::profile::Profile;
+
+    // ---- stats line (D70): what could not be put on a disk is said under it ----
+
+    #[cfg(windows)]
+    #[test]
+    fn the_stats_line_adds_the_not_attributable_note_only_when_something_was_counted() {
+        use diskwatch_etw::session::CollectorStats;
+        assert_eq!(stats_line(None), "");
+        let mut s = CollectorStats {
+            etw_lost: Some(4),
+            backpressure_drops: 3,
+            ..CollectorStats::default()
+        };
+        s.decode.unnamed = 2;
+        let plain = "[lost by ETW: 4  dropped (slow consumer): 3  unnamed: 2  unmapped: 0]\n";
+        assert_eq!(stats_line(Some(&s)), plain);
+        s.decode.unmapped = 1;
+        s.decode
+            .not_attributable
+            .add(diskwatch_core::VolumeKind::Network, 2048);
+        assert_eq!(
+            stats_line(Some(&s)),
+            "[lost by ETW: 4  dropped (slow consumer): 3  unnamed: 2  unmapped: 1]\n\
+             [not attributable: network 1 event (2.0 KB)]\n"
+        );
+    }
+
+    // ---- export flags (D68): paths and history are chosen, never implied ----
+
+    fn export_of(args: &[&str]) -> Result<(bool, bool), clap::Error> {
+        match Cli::try_parse_from(args)?.command {
+            Cmd::Export {
+                include_paths,
+                summary,
+                ..
+            } => Ok((include_paths, summary)),
+            _ => panic!("not export"),
+        }
+    }
+
+    #[test]
+    fn export_drops_paths_and_keeps_history_unless_asked() {
+        assert_eq!(export_of(&["diskwatch", "export"]).unwrap(), (false, false));
+        assert_eq!(
+            export_of(&["diskwatch", "export", "--include-paths"]).unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            export_of(&["diskwatch", "export", "--summary"]).unwrap(),
+            (false, true)
+        );
+        assert_eq!(
+            export_of(&["diskwatch", "export", "--summary", "--include-paths"]).unwrap(),
+            (true, true)
+        );
+        // the old spelling of a path flag does not exist: no silent aliases
+        assert!(export_of(&["diskwatch", "export", "--paths"]).is_err());
+    }
+
+    // ---- unified filter flags (D69) ----
+
+    fn filter_of(args: &[&str]) -> Result<Filter, clap::Error> {
+        match Cli::try_parse_from(args)?.command {
+            Cmd::Export { filters, .. } | Cmd::Top { filters, .. } => Ok(filter(filters)),
+            _ => panic!("no filters"),
+        }
+    }
+
+    #[test]
+    fn filter_flag_works_on_top_and_export() {
+        for cmd in ["export", "top"] {
+            let f = filter_of(&["diskwatch", cmd, "--filter", "pid=7 pname~chr"]).unwrap();
+            assert!(f.matches_process(7, "Chrome.exe"), "{cmd}");
+            assert!(!f.matches_process(8, "Chrome.exe"), "{cmd}");
+            assert!(!f.matches_process(7, "x.exe"), "{cmd}");
+            assert!(filter_of(&["diskwatch", cmd]).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_malformed_filter_is_a_usage_error_naming_the_term() {
+        for cmd in ["export", "top"] {
+            let e = match filter_of(&["diskwatch", cmd, "--filter", "pid=1 size~2"]) {
+                Err(e) => e,
+                Ok(_) => panic!("accepted"),
+            };
+            assert_eq!(e.exit_code(), 2);
+            let m = e.to_string();
+            assert!(m.contains("invalid filter") && m.contains("term 2"), "{m}");
+        }
+        assert!(filter_of(&["diskwatch", "top", "--filter", "pid=abc"]).is_err());
+        assert!(filter_of(&["diskwatch", "top", "--filter", "\"open"]).is_err());
+        let long = "a".repeat(5000);
+        assert!(filter_of(&["diskwatch", "top", "--filter", &long]).is_err());
+    }
+
+    #[test]
+    fn legacy_process_and_path_flags_still_work_and_combine_with_filter() {
+        let f = filter_of(&["diskwatch", "top", "--process", "chrome"]).unwrap();
+        assert!(f.matches_process(1, "Chrome.exe") && !f.matches_process(1, "x"));
+        let f = filter_of(&["diskwatch", "export", "--path", "Cache"]).unwrap();
+        assert!(f.matches_file(r"C:\a\cache\x", 1, "x") && !f.matches_file(r"C:\a", 1, "x"));
+        // a literal `=` or space is text for the old flags, not syntax
+        let f = filter_of(&["diskwatch", "top", "--process", "a=b c"]).unwrap();
+        assert!(f.matches_process(1, "xa=b cx"));
+        // all three together: every one must hold
+        let f = filter_of(&[
+            "diskwatch",
+            "top",
+            "--process",
+            "chrome",
+            "--path",
+            "cache",
+            "--filter",
+            "pid=3 pid=4",
+        ])
+        .unwrap();
+        assert!(f.matches_file(r"C:\Cache\x", 4, "chrome.exe"));
+        assert!(!f.matches_file(r"C:\Cache\x", 5, "chrome.exe"));
+        assert!(!f.matches_file(r"C:\Cache\x", 4, "other.exe"));
+        assert!(!f.matches_file(r"C:\other\x", 4, "chrome.exe"));
+        let e = filter_of(&[
+            "diskwatch",
+            "top",
+            "--process",
+            &"a".repeat(diskwatch_core::filter::MAX_VALUE_LEN + 1),
+        ]);
+        assert!(e.is_err());
+        assert!(e.err().unwrap().to_string().contains("--process"));
+    }
+
+    #[test]
+    fn export_args_reach_every_option() {
+        let a = ExportArgs {
+            seconds: 7,
+            top: 3,
+            by: SortBy::Iops,
+            filter: parse_filter("pname~p").unwrap(),
+            disk: Some(2),
+            volume: Some("D:".into()),
+            include_paths: true,
+            summary: true,
+        };
+        let o = a.options(1234);
+        assert_eq!((o.now_ms, o.secs, o.top, o.disk), (1234, 7, 3, Some(2)));
+        assert_eq!(o.by, SortBy::Iops);
+        assert!(o.filter.matches_process(1, "xpx"));
+        assert!(!o.filter.matches_process(1, "x"));
+        assert_eq!(o.volume.as_deref(), Some("D:"));
+        assert!(o.include_paths && o.summary);
+        let b = ExportArgs {
+            seconds: 1,
+            top: 1,
+            by: SortBy::Bytes,
+            filter: Filter::default(),
+            disk: None,
+            volume: None,
+            include_paths: false,
+            summary: false,
+        };
+        let o = b.options(0);
+        assert!(!o.include_paths && !o.summary);
+    }
 
     fn profile_of(args: &[&str]) -> Result<ProfileChoice, clap::Error> {
         let cli = Cli::try_parse_from(args)?;
@@ -777,5 +1067,61 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         let e = profile_of(&["diskwatch", "mcp", "--profile"]).unwrap_err();
         assert_eq!(e.exit_code(), 2);
+    }
+
+    // ---- reconcile flags (D67): opt-in, and DiskIo only together with --reconcile ----
+
+    fn reconcile_of(args: &[&str]) -> Result<(bool, bool), clap::Error> {
+        let cli = Cli::try_parse_from(args)?;
+        match cli.command {
+            Cmd::Top { reconcile, .. } | Cmd::Disks { reconcile, .. } => {
+                Ok((reconcile.reconcile, reconcile.disk_io))
+            }
+            _ => panic!("not a reconcile command"),
+        }
+    }
+
+    #[test]
+    fn reconcile_and_disk_io_are_off_by_default() {
+        assert_eq!(reconcile_of(&["diskwatch", "top"]).unwrap(), (false, false));
+        assert_eq!(
+            reconcile_of(&["diskwatch", "disks"]).unwrap(),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn reconcile_alone_does_not_turn_disk_io_on() {
+        for cmd in ["top", "disks"] {
+            assert_eq!(
+                reconcile_of(&["diskwatch", cmd, "--reconcile"]).unwrap(),
+                (true, false)
+            );
+            assert_eq!(
+                reconcile_of(&["diskwatch", cmd, "--reconcile", "--disk-io"]).unwrap(),
+                (true, true)
+            );
+        }
+    }
+
+    #[test]
+    fn disk_io_and_the_disks_window_need_reconcile() {
+        for cmd in ["top", "disks"] {
+            let e = reconcile_of(&["diskwatch", cmd, "--disk-io"]).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{cmd}");
+        }
+        let e = reconcile_of(&["diskwatch", "disks", "--window", "3"]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(reconcile_of(&["diskwatch", "disks", "--reconcile", "--window", "3"]).is_ok());
+    }
+
+    #[test]
+    fn mcp_disk_io_is_a_plain_opt_in_flag() {
+        let on = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Cmd::Mcp { disk_io, .. } => disk_io,
+            _ => panic!("not mcp"),
+        };
+        assert!(!on(&["diskwatch", "mcp"]));
+        assert!(on(&["diskwatch", "mcp", "--disk-io"]));
     }
 }

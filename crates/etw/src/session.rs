@@ -8,9 +8,13 @@ use crate::decode::{
     DecodeStats, Decoder, RawEvent, EVENT_CREATE, EVENT_NAME_CREATE, EVENT_OP_END, EVENT_READ,
     EVENT_WRITE,
 };
+use crate::diskio::{
+    record_disk_io, EVENT_DISK_READ, EVENT_DISK_WRITE, KERNEL_DISK_GUID, KERNEL_DISK_KEYWORDS,
+};
 use crate::elevation::is_elevated;
 use crate::sessions::{cleanup_stale_sessions, next_session_name, release_session_name};
-use diskwatch_core::{IoEvent, IoKind, VolumeMap};
+use diskwatch_core::reconcile::PhysicalHistory;
+use diskwatch_core::{IoEvent, IoKind, VolumeMap, VolumeNotes};
 use ferrisetw::parser::{Parser, Pointer};
 use ferrisetw::provider::Provider;
 use ferrisetw::schema_locator::SchemaLocator;
@@ -23,7 +27,8 @@ use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::System::Diagnostics::Etw::{
     ControlTraceW, EnableTraceEx2, CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_CAPTURE_STATE,
-    EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
+    EVENT_HEADER_FLAG_32_BIT_HEADER, EVENT_RECORD, EVENT_TRACE_CONTROL_QUERY,
+    EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
 };
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Threading::{
@@ -88,6 +93,17 @@ struct Shared {
     tx: SyncSender<IoEvent>,
     /// Events dropped because the consumer was too slow (channel full).
     backpressure: AtomicU64,
+    /// Bytes per disk from the Kernel-Disk provider; `Some` only when the user opted in (D67).
+    physical: Option<Arc<Mutex<PhysicalHistory>>>,
+}
+
+/// What the collector traces beyond the default. Every field is off by default, so the default
+/// session is exactly the Kernel-File one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CollectorOptions {
+    /// Also enable `Microsoft-Windows-Kernel-Disk` and count the bytes that reach each physical
+    /// disk (`Collector::physical`). Administrator only, like the rest of the session.
+    pub disk_io: bool,
 }
 
 /// Counters of what the collector could not use.
@@ -98,6 +114,8 @@ pub struct CollectorStats {
     pub backpressure_drops: u64,
     /// Events the kernel dropped because ETW buffers overflowed; `None` if unavailable.
     pub etw_lost: Option<u64>,
+    /// Kind and span of every volume the decoder knows (D70); empty if the lock is poisoned.
+    pub volume_notes: VolumeNotes,
 }
 
 pub struct Collector {
@@ -135,6 +153,16 @@ fn real_stop(name: &str) {
 impl Collector {
     /// Start tracing; decoded events are sent to `tx` (non-blocking, drops are counted).
     pub fn start(volumes: VolumeMap, tx: SyncSender<IoEvent>) -> Result<Self, Error> {
+        Self::start_with(volumes, tx, CollectorOptions::default())
+    }
+
+    /// `start` with options. With `disk_io` the same session also enables the Kernel-Disk
+    /// provider; it is stopped and deleted with the session like the file provider.
+    pub fn start_with(
+        volumes: VolumeMap,
+        tx: SyncSender<IoEvent>,
+        options: CollectorOptions,
+    ) -> Result<Self, Error> {
         if !is_elevated() {
             return Err(Error::NotElevated);
         }
@@ -147,6 +175,9 @@ impl Collector {
             procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
             tx,
             backpressure: AtomicU64::new(0),
+            physical: options
+                .disk_io
+                .then(|| Arc::new(Mutex::new(PhysicalHistory::new(now_ms())))),
         });
         let cb_shared = Arc::clone(&shared);
         let provider = Provider::by_guid(KERNEL_FILE_GUID)
@@ -155,10 +186,21 @@ impl Collector {
                 on_event(&cb_shared, rec, loc)
             })
             .build();
-        let trace = UserTrace::new()
+        let mut session = UserTrace::new()
             .named(name.clone())
             .set_trace_properties(trace_properties())
-            .enable(provider)
+            .enable(provider);
+        if let Some(history) = shared.physical.as_ref().map(Arc::clone) {
+            let hz = qpc_frequency();
+            let disk = Provider::by_guid(KERNEL_DISK_GUID)
+                .any(KERNEL_DISK_KEYWORDS)
+                .add_callback(move |rec: &EventRecord, _: &SchemaLocator| {
+                    on_disk_event(&history, rec, hz)
+                })
+                .build();
+            session = session.enable(disk);
+        }
+        let trace = session
             .start_and_process()
             .map_err(|e| Error::Trace(format!("{e:?}")))?;
         // Best effort (D10): ask the provider to replay names of files that are already open,
@@ -173,16 +215,22 @@ impl Collector {
     }
 
     pub fn stats(&self) -> CollectorStats {
-        let (decode, name_evictions) = match self.shared.decoder.lock() {
-            Ok(d) => (d.stats().clone(), d.name_evictions()),
-            Err(_) => (DecodeStats::default(), 0),
+        let (decode, name_evictions, volume_notes) = match self.shared.decoder.lock() {
+            Ok(d) => (d.stats().clone(), d.name_evictions(), d.volume_notes()),
+            Err(_) => (DecodeStats::default(), 0, VolumeNotes::new()),
         };
         CollectorStats {
             decode,
             name_evictions,
             backpressure_drops: self.shared.backpressure.load(Ordering::Relaxed),
             etw_lost: query_events_lost(&self.name, &query_session),
+            volume_notes,
         }
+    }
+
+    /// The per-disk physical bytes, when started with `CollectorOptions::disk_io`.
+    pub fn physical(&self) -> Option<Arc<Mutex<PhysicalHistory>>> {
+        self.shared.physical.as_ref().map(Arc::clone)
     }
 
     /// Handle to swap the volume map later (drive plugged in or re-lettered).
@@ -300,6 +348,41 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
             shared.backpressure.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// `payload_of` casts a `&EventRecord` (a `#[repr(transparent)]` wrapper) to the Win32 record:
+/// the sizes must match.
+const _: () = assert!(std::mem::size_of::<EventRecord>() == std::mem::size_of::<EVENT_RECORD>());
+
+/// The user data bytes of a record and the pointer size of the event.
+fn payload_of(rec: &EventRecord) -> (&[u8], usize) {
+    let ptr_size = if u32::from(rec.event_flags()) & EVENT_HEADER_FLAG_32_BIT_HEADER != 0 {
+        4
+    } else {
+        8
+    };
+    // SAFETY: `EventRecord` is `#[repr(transparent)]` over the Win32 `EVENT_RECORD` it wraps (the
+    // size is asserted equal above) and `rec` is a live reference, so reading the struct through
+    // this pointer is valid; it is only read.
+    let raw: &EVENT_RECORD = unsafe { &*(rec as *const EventRecord).cast::<EVENT_RECORD>() };
+    let len = usize::from(raw.UserDataLength);
+    if raw.UserData.is_null() || len == 0 {
+        return (&[], ptr_size);
+    }
+    // SAFETY: ETW gives the callback `UserDataLength` readable bytes at `UserData`, valid for as
+    // long as the record; the returned slice borrows `rec`, so it cannot outlive the callback.
+    let bytes = unsafe { std::slice::from_raw_parts(raw.UserData.cast::<u8>(), len) };
+    (bytes, ptr_size)
+}
+
+/// Callback of the Kernel-Disk provider (opt-in): count DiskRead and DiskWrite events.
+fn on_disk_event(history: &Mutex<PhysicalHistory>, rec: &EventRecord, ticks_per_sec: u64) {
+    let id = rec.event_id();
+    if id != EVENT_DISK_READ && id != EVENT_DISK_WRITE {
+        return;
+    }
+    let (payload, ptr_size) = payload_of(rec);
+    record_disk_io(history, id, ptr_size, payload, ticks_per_sec, now_ms());
 }
 
 fn process_name(shared: &Shared, pid: u32) -> Arc<str> {
@@ -485,10 +568,25 @@ mod tests {
                 procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
                 tx,
                 backpressure: AtomicU64::new(0),
+                physical: None,
             }),
             name: name.to_string(),
             stop_fn: Box::new(move |n| log.lock().unwrap().push(n.to_string())),
         }
+    }
+
+    #[test]
+    fn stats_carry_the_volume_notes_of_the_current_map() {
+        // A fake collector: no trace is started; the loss query of an unknown name finds nothing.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let c = fake_collector("diskwatch-test-no-such-session", log);
+        assert!(c.stats().volume_notes.is_empty());
+        let mut map = VolumeMap::new();
+        map.insert("C:", vec![0, 1]);
+        assert!(c.volume_handle().set_volumes(map));
+        let s = c.stats();
+        assert_eq!(s.volume_notes["C:"].spans, 2);
+        assert_eq!(s.decode, DecodeStats::default());
     }
 
     #[test]
@@ -584,6 +682,123 @@ mod tests {
         );
         let q2 = |n: &str| Some((1, n.len() as u64));
         assert_eq!(query_events_lost("abc", &q2), Some(3));
+    }
+
+    /// A zeroed Win32 record with the given id, flags and user data.
+    fn raw_record(id: u16, flags: u16, data: &[u8], len: u16) -> EVENT_RECORD {
+        // SAFETY: `EVENT_RECORD` is plain C data; all zero bytes (null pointers, zero counts) is a
+        // valid value for every field.
+        let mut r: EVENT_RECORD = unsafe { std::mem::zeroed() };
+        r.EventHeader.EventDescriptor.Id = id;
+        r.EventHeader.Flags = flags;
+        r.UserData = if data.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            data.as_ptr().cast_mut().cast()
+        };
+        r.UserDataLength = len;
+        r
+    }
+
+    /// The ferrisetw view of a raw record (a test stand-in for what ETW hands the callback).
+    fn as_event(r: &EVENT_RECORD) -> &EventRecord {
+        // SAFETY: `EventRecord` is `#[repr(transparent)]` over the Win32 record (size asserted
+        // equal at the top of this file) and `r` outlives the returned reference.
+        unsafe { &*(r as *const EVENT_RECORD).cast::<EventRecord>() }
+    }
+
+    const FLAG_32: u16 = EVENT_HEADER_FLAG_32_BIT_HEADER as u16;
+
+    #[test]
+    fn payload_of_returns_the_user_data_and_the_pointer_size() {
+        let data = [1u8, 2, 3, 4, 5];
+        for (flags, ptr) in [
+            (0u16, 8usize),
+            (FLAG_32, 4),
+            (0x0001, 8),
+            (FLAG_32 | 0x0001, 4),
+        ] {
+            let r = raw_record(10, flags, &data, 5);
+            let (bytes, p) = payload_of(as_event(&r));
+            assert_eq!((bytes, p), (&data[..], ptr), "flags {flags:#x}");
+        }
+        // a shorter declared length cuts the slice
+        let r = raw_record(10, 0, &data, 3);
+        assert_eq!(payload_of(as_event(&r)).0, &data[..3]);
+    }
+
+    #[test]
+    fn payload_of_is_empty_without_data_or_length() {
+        let data = [9u8; 4];
+        let no_len = raw_record(10, 0, &data, 0);
+        assert!(payload_of(as_event(&no_len)).0.is_empty());
+        let null = raw_record(10, 0, &[], 5);
+        assert!(payload_of(as_event(&null)).0.is_empty());
+        assert_eq!(payload_of(as_event(&null)).1, 8);
+    }
+
+    /// A DiskRead/DiskWrite payload for disk `d` and `size` bytes with a file object.
+    fn disk_payload(d: u32, size: u32) -> Vec<u8> {
+        let mut p = vec![0u8; 24 + 16 + 4];
+        p[0..4].copy_from_slice(&d.to_le_bytes());
+        p[8..12].copy_from_slice(&size.to_le_bytes());
+        p[24..32].copy_from_slice(&7u64.to_le_bytes());
+        p
+    }
+
+    #[test]
+    fn disk_events_are_counted_by_disk_and_direction_and_others_are_ignored() {
+        let h = Mutex::new(PhysicalHistory::new(0));
+        let pl = disk_payload(3, 4096);
+        let len = u16::try_from(pl.len()).unwrap();
+        on_disk_event(
+            &h,
+            as_event(&raw_record(EVENT_DISK_READ, 0, &pl, len)),
+            10_000_000,
+        );
+        on_disk_event(
+            &h,
+            as_event(&raw_record(EVENT_DISK_WRITE, 0, &pl, len)),
+            10_000_000,
+        );
+        on_disk_event(
+            &h,
+            as_event(&raw_record(EVENT_DISK_WRITE, 0, &pl, len)),
+            10_000_000,
+        );
+        // other ids carry the same payload shape but are not DiskRead / DiskWrite
+        for id in [0u16, 9, 12, 14, 15] {
+            on_disk_event(&h, as_event(&raw_record(id, 0, &pl, len)), 10_000_000);
+        }
+        let w = h.lock().unwrap().window(3, now_ms(), 3).unwrap();
+        assert_eq!((w.read, w.write, w.no_file), (4096, 8192, 0));
+    }
+
+    #[test]
+    fn disk_io_is_off_by_default() {
+        assert!(!CollectorOptions::default().disk_io);
+        let c = fake_collector(
+            "diskwatch-kernel-file-4-1",
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        assert!(c.physical().is_none());
+    }
+
+    #[test]
+    fn physical_handle_is_the_one_the_callback_fills() {
+        let h = Arc::new(Mutex::new(PhysicalHistory::new(0)));
+        let mut c = fake_collector(
+            "diskwatch-kernel-file-4-2",
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        c.shared = Arc::new(Shared {
+            decoder: Mutex::new(Decoder::new(VolumeMap::new(), 8, 10_000_000)),
+            procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
+            tx: sync_channel(1).0,
+            backpressure: AtomicU64::new(0),
+            physical: Some(Arc::clone(&h)),
+        });
+        assert!(Arc::ptr_eq(&c.physical().expect("handle"), &h));
     }
 
     /// Two collectors in one process coexist; stopping one leaves the other (needs admin).

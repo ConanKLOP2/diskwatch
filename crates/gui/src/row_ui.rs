@@ -447,7 +447,7 @@ pub fn menu(
     st.rows.menu = None;
     match choice {
         Choice::FilterBy(text) => {
-            st.filter = text;
+            st.filter = diskwatch_core::filter::quote_word(&text);
             st.rows.select(m.target.selection(), pass);
         }
         Choice::Hide(image) => st.rows.hide(&image),

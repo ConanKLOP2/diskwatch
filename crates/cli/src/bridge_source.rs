@@ -4,6 +4,7 @@
 //! Local collection is started lazily and only when needed: a second elevated ETW session would
 //! compete with the app's own.
 
+use crate::live::LiveOptions;
 use crate::monitor::LiveSource;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::report::Report;
@@ -21,6 +22,8 @@ pub struct ChainSource {
     bridge: Mutex<BridgeState<BridgeClient>>,
     local: OnceLock<LiveSource>,
     profile: Profile,
+    /// What the lazily started local collection traces (`--disk-io`, D67).
+    live_options: LiveOptions,
 }
 
 struct BridgeState<C> {
@@ -74,11 +77,19 @@ impl ChainSource {
             bridge: Mutex::new(BridgeState::new()),
             local: OnceLock::new(),
             profile,
+            live_options: LiveOptions::default(),
         }
     }
 
+    /// Options for the local collection, should it be started (the bridge's app decides its own).
+    pub fn with_live_options(mut self, live_options: LiveOptions) -> Self {
+        self.live_options = live_options;
+        self
+    }
+
     fn local(&self) -> &LiveSource {
-        self.local.get_or_init(|| LiveSource::start(self.profile))
+        self.local
+            .get_or_init(|| LiveSource::start_with(self.profile, self.live_options))
     }
 
     /// Run `f` on the bridge client when there is one (connecting when due). `Local` means "use

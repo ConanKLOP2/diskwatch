@@ -24,6 +24,7 @@ fn main() {
     let report = Report {
         window_secs: 5,
         disks: vec![DiskReport {
+            reconcile: None,
             volumes: Vec::new(),
             disk: 0,
             label: "X:".into(),

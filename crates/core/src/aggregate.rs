@@ -1,5 +1,6 @@
 //! Per-disk ring buffers of one-second buckets with per-process and per-file counters.
 
+pub use crate::filter::Filter;
 use crate::model::{Counters, IoEvent, Totals};
 use crate::volume::{canonical_volume, is_canonical_volume};
 use std::collections::{HashMap, VecDeque};
@@ -33,29 +34,6 @@ impl Default for Config {
 pub enum SortBy {
     Bytes,
     Iops,
-}
-
-/// Case-insensitive substring filters; `None` means no filter.
-#[derive(Debug, Clone, Default)]
-pub struct Filter {
-    pub process: Option<String>,
-    pub path: Option<String>,
-}
-
-impl Filter {
-    fn proc_ok(&self, name: &str) -> bool {
-        contains_ci(name, self.process.as_deref())
-    }
-    fn path_ok(&self, path: &str) -> bool {
-        contains_ci(path, self.path.as_deref())
-    }
-}
-
-fn contains_ci(hay: &str, needle: Option<&str>) -> bool {
-    match needle {
-        None => true,
-        Some(n) => hay.to_lowercase().contains(&n.to_lowercase()),
-    }
 }
 
 /// One row of a process ranking.
@@ -407,7 +385,7 @@ impl Aggregator {
         let mut acc: HashMap<ProcKey, Counters> = HashMap::new();
         for b in self.window(scope, now_ms, secs) {
             for (k, c) in &b.procs {
-                if filter.proc_ok(&k.1) {
+                if filter.matches_process(k.0, &k.1) {
                     acc.entry(k.clone()).or_default().merge(c);
                 }
             }
@@ -455,7 +433,7 @@ impl Aggregator {
         let mut acc: HashMap<FileKey, Counters> = HashMap::new();
         for b in self.window(scope, now_ms, secs) {
             for (k, c) in &b.files {
-                if filter.path_ok(&k.0) && filter.proc_ok(&k.2) {
+                if filter.matches_file(&k.0, k.1, &k.2) {
                     acc.entry(k.clone()).or_default().merge(c);
                 }
             }
@@ -801,17 +779,11 @@ mod tests {
             IoKind::Read,
             9,
         ));
-        let p = Filter {
-            process: Some("chrome".into()),
-            path: None,
-        };
+        let p = Filter::legacy(Some("chrome"), None).unwrap();
         let rows = a.top_processes(0, 1000, 5, SortBy::Bytes, 10, &p);
         assert_eq!(rows.len(), 1);
         assert_eq!(&*rows[0].process, "Chrome.exe");
-        let f = Filter {
-            process: None,
-            path: Some("GAMES".into()),
-        };
+        let f = Filter::legacy(None, Some("GAMES")).unwrap();
         let rows = a.top_files(0, 1000, 5, SortBy::Bytes, 10, &f);
         assert_eq!(rows.len(), 1);
         assert_eq!(&*rows[0].path, "D:\\Games\\b");
@@ -1110,10 +1082,7 @@ mod tests {
         // the disk view still ranks all three
         assert_eq!(a.top_processes(0, 1500, 10, SortBy::Bytes, 5, &f).len(), 3);
         // process filter applies inside the volume
-        let only = Filter {
-            process: Some("zzz".into()),
-            path: None,
-        };
+        let only = Filter::legacy(Some("zzz"), None).unwrap();
         assert!(a
             .top_processes_volume("D:", 1500, 10, SortBy::Bytes, 5, &only)
             .is_empty());

@@ -14,6 +14,7 @@ use std::sync::Arc;
 fn extension_pattern(path: &str) -> String {
     let report = Report {
         disks: vec![DiskReport {
+            reconcile: None,
             volumes: Vec::new(),
             disk: 0,
             label: String::new(),

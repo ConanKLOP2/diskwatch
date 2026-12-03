@@ -16,9 +16,30 @@ pub fn human_bytes(v: f64) -> String {
     }
 }
 
+/// `+1.5 KB`, `-2.0 MB`, `0 B`: a byte difference with its sign (the unit text of `human_bytes`).
+pub fn signed_bytes(v: i64) -> String {
+    let b = human_bytes(v.unsigned_abs() as f64);
+    match v.cmp(&0) {
+        std::cmp::Ordering::Less => format!("-{b}"),
+        std::cmp::Ordering::Equal => b,
+        std::cmp::Ordering::Greater => format!("+{b}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_bytes_carries_the_sign_and_survives_the_extremes() {
+        assert_eq!(signed_bytes(0), "0 B");
+        assert_eq!(signed_bytes(1536), "+1.5 KB");
+        assert_eq!(signed_bytes(-1536), "-1.5 KB");
+        assert_eq!(signed_bytes(1), "+1 B");
+        assert_eq!(signed_bytes(-1), "-1 B");
+        assert!(signed_bytes(i64::MIN).starts_with('-'));
+        assert!(signed_bytes(i64::MAX).starts_with('+'));
+    }
 
     #[test]
     fn exact_text() {
