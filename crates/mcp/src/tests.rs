@@ -2462,3 +2462,435 @@ fn the_reconcile_numbers_survive_every_privacy_ceiling() {
         assert_eq!(v["disks"][0]["reconcile"]["read"]["file_bytes"], 1000);
     }
 }
+
+// ------------------------------------------------------------ filter argument (D69)
+
+fn pids_of(r: &Value, key: &str) -> Vec<u64> {
+    r[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["pid"].as_u64().unwrap())
+        .collect()
+}
+
+fn filtered(tool: &str, args: Value) -> Value {
+    tool_json(&call(tool, args))
+}
+
+#[test]
+fn top_processes_takes_the_unified_filter() {
+    let f = |text: &str| {
+        pids_of(
+            &filtered("top_processes", json!({"disk": 0, "filter": text})),
+            "processes",
+        )
+    };
+    // fixture: pid 1 small.exe, pid 2 big.exe, pid 3 chatty.exe (ranked by bytes: 2, 3, 1)
+    assert_eq!(f(""), vec![2, 3, 1]);
+    assert_eq!(f("pid=2"), vec![2]);
+    assert_eq!(f("pid=1 pid=3"), vec![3, 1]);
+    assert_eq!(f("PNAME=BIG.EXE"), vec![2]);
+    assert_eq!(f("pname=big"), Vec::<u64>::new());
+    assert_eq!(f("pname~a"), vec![3, 1]);
+    assert_eq!(f("pname~a pid=1"), vec![1]);
+    assert_eq!(f("pname~a pname=big.exe"), vec![2, 3, 1]);
+    assert_eq!(f("chatty"), vec![3]);
+    // a path term does not apply to a table without paths
+    assert_eq!(f("path~zzz"), vec![2, 3, 1]);
+    // the limit counts matching rows, not the rows before the filter
+    let r = filtered(
+        "top_processes",
+        json!({"disk": 0, "filter": "pname~a", "limit": 1}),
+    );
+    assert_eq!(pids_of(&r, "processes"), vec![3]);
+    // a different window or sort still works with it
+    let r = filtered(
+        "top_processes",
+        json!({"disk": 0, "filter": "pid=3 pid=2", "sort_by": "iops"}),
+    );
+    assert_eq!(pids_of(&r, "processes"), vec![3, 2]);
+}
+
+#[test]
+fn the_filter_applies_inside_a_volume() {
+    let r = tool_json(&call_with(
+        &vol_fake(),
+        &ServerOptions::default(),
+        "top_processes",
+        json!({"disk": 0, "volume": "C", "filter": "pname=nobody.exe"}),
+    ));
+    assert_eq!(r["processes"], json!([]));
+    let r = tool_json(&call_with(
+        &vol_fake(),
+        &ServerOptions::default(),
+        "top_processes",
+        json!({"disk": 0, "volume": "C", "filter": "pid=2"}),
+    ));
+    assert_eq!(pids_of(&r, "processes"), vec![2]);
+    let r = tool_json(&call_with(
+        &vol_fake(),
+        &ServerOptions::default(),
+        "top_files",
+        json!({"disk": 0, "volume": "D", "filter": "pid=3"}),
+    ));
+    assert_eq!(pids_of(&r, "files"), vec![3]);
+}
+
+#[test]
+fn a_bad_filter_is_invalid_params_naming_the_term() {
+    for tool in ["top_processes", "top_files", "find_anomalies"] {
+        for bad in ["size~1", "pid=abc", "pid~1", "\"open", "pname=", "a\u{0}"] {
+            let args = if tool == "find_anomalies" {
+                json!({"filter": bad})
+            } else {
+                json!({"disk": 0, "filter": bad})
+            };
+            let r = send(&fake(), &ServerOptions::default(), &call_line(tool, args)).unwrap();
+            assert_eq!(code(&r), -32602, "{tool} {bad:?}");
+            let m = r["error"]["message"].as_str().unwrap();
+            assert!(m.contains("invalid filter"), "{m}");
+            assert!(m.contains("term 1") || m.contains("position"), "{m}");
+        }
+        // not a string
+        for bad in [json!(1), json!(null), json!(["a"]), json!({"a": 1})] {
+            let args = if tool == "find_anomalies" {
+                json!({"filter": bad})
+            } else {
+                json!({"disk": 0, "filter": bad})
+            };
+            let r = send(&fake(), &ServerOptions::default(), &call_line(tool, args)).unwrap();
+            assert_eq!(code(&r), -32602, "{tool} {bad}");
+            assert!(r["error"]["message"].as_str().unwrap().contains("string"));
+        }
+        // longer than the limit
+        let args = if tool == "find_anomalies" {
+            json!({"filter": "x".repeat(diskwatch_core::filter::MAX_LEN + 1)})
+        } else {
+            json!({"disk": 0, "filter": "x".repeat(diskwatch_core::filter::MAX_LEN + 1)})
+        };
+        let r = send(&fake(), &ServerOptions::default(), &call_line(tool, args)).unwrap();
+        assert_eq!(code(&r), -32602, "{tool}");
+        // an empty filter is no filter
+        let args = if tool == "find_anomalies" {
+            json!({"filter": ""})
+        } else {
+            json!({"disk": 0, "filter": "  "})
+        };
+        let r = send(&fake(), &ServerOptions::default(), &call_line(tool, args)).unwrap();
+        assert!(r.get("error").is_none(), "{tool}");
+    }
+    // the other tools do not take it
+    for tool in ["get_status", "list_disks", "get_alerts"] {
+        let r = send(
+            &fake(),
+            &ServerOptions::default(),
+            &call_line(tool, json!({"filter": "pid=1"})),
+        )
+        .unwrap();
+        assert_eq!(code(&r), -32602, "{tool}");
+    }
+    let r = send(
+        &fake(),
+        &ServerOptions::default(),
+        &call_line("disk_history", json!({"disk": 0, "filter": "pid=1"})),
+    )
+    .unwrap();
+    assert_eq!(code(&r), -32602);
+}
+
+#[test]
+fn every_tool_that_takes_a_filter_says_so_in_its_schema() {
+    let r = send(
+        &fake(),
+        &ServerOptions::default(),
+        &rpc("tools/list", json!({})),
+    )
+    .unwrap();
+    for t in r["result"]["tools"].as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        let prop = &t["inputSchema"]["properties"]["filter"];
+        if ["top_processes", "top_files", "find_anomalies"].contains(&name) {
+            assert_eq!(prop["type"], "string", "{name}");
+            assert_eq!(prop["maxLength"], diskwatch_core::filter::MAX_LEN, "{name}");
+            let d = prop["description"].as_str().unwrap();
+            assert!(
+                d.contains("pid=1234") && d.contains("pname") && d.contains("path~"),
+                "{d}"
+            );
+            assert!(d.contains("never reveals"), "{d}");
+        } else {
+            assert!(prop.is_null(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_path_filter_sees_only_what_the_answer_may_show() {
+    let files =
+        |opts: &ServerOptions, args: Value| tool_json(&call_with(&fake(), opts, "top_files", args));
+    let o = ServerOptions::default();
+    // default (extension): the shown path is `C:\*.mkv`
+    let shown = files(&o, json!({"disk": 0, "filter": "path~mkv"}));
+    assert_eq!(shown["files"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["files"][0]["path"], r"C:\*.mkv");
+    // the real folders and names cannot be searched: same answer whether they exist or not
+    let hidden_real = files(&o, json!({"disk": 0, "filter": "path~holiday"}));
+    let hidden_real2 = files(&o, json!({"disk": 0, "filter": "path~private"}));
+    let hidden_real3 = files(
+        &o,
+        json!({"disk": 0, "filter": "path=c:\\users\\alice\\private\\holiday.mkv"}),
+    );
+    let not_there = files(&o, json!({"disk": 0, "filter": "path~qqqqqqqq"}));
+    assert_eq!(hidden_real, not_there);
+    assert_eq!(hidden_real2, not_there);
+    assert_eq!(hidden_real3, not_there);
+    assert_eq!(not_there["files"], json!([]));
+    // same for a bare word: it reads the process name and the SHOWN path only
+    let word_real = files(&o, json!({"disk": 0, "filter": "alice"}));
+    let word_none = files(&o, json!({"disk": 0, "filter": "qqqqqqqq"}));
+    assert_eq!(word_real, word_none);
+    // an exact match on the real path does not work either, so a guess is never confirmed
+    let exact = files(
+        &o,
+        json!({"disk": 0, "filter": format!("path=\"{SECRET_PATH}\"")}),
+    );
+    assert_eq!(exact, not_there);
+    // pid and process name still work
+    let by_pid = files(&o, json!({"disk": 0, "filter": "pid=3"}));
+    assert_eq!(by_pid["files"].as_array().unwrap().len(), 1);
+    assert_eq!(by_pid["files"][0]["path"], r"C:\*.txt");
+
+    // paths none: no file rows at all, and the answer does not depend on the filter
+    let plain = files(&o, json!({"disk": 0, "paths": "none"}));
+    for text in [
+        "path~holiday",
+        "pid=2",
+        "pname=big.exe",
+        "qqqqqqqq",
+        "path~mkv",
+    ] {
+        let with = files(&o, json!({"disk": 0, "paths": "none", "filter": text}));
+        assert_eq!(with, plain, "{text}");
+    }
+    assert_eq!(plain["files"], json!([]));
+
+    // full paths allowed by the user: now the real path can be searched
+    let allowed = ServerOptions {
+        allow_full_paths: true,
+        ..ServerOptions::default()
+    };
+    let full = files(
+        &allowed,
+        json!({"disk": 0, "paths": "full", "filter": "path~holiday"}),
+    );
+    assert_eq!(full["files"][0]["path"], SECRET_PATH);
+    let none = files(
+        &allowed,
+        json!({"disk": 0, "paths": "full", "filter": "path~qqqq"}),
+    );
+    assert_eq!(none["files"], json!([]));
+    // ... but asking for the extension level on that same server stays at the shown level
+    let ext = files(
+        &allowed,
+        json!({"disk": 0, "paths": "extension", "filter": "path~holiday"}),
+    );
+    assert_eq!(ext["files"], json!([]));
+    // refused full paths stay refused, filter or not
+    let r = call_with(
+        &fake(),
+        &o,
+        "top_files",
+        json!({"disk": 0, "paths": "full", "filter": "path~holiday"}),
+    );
+    assert_eq!(r["result"]["isError"], true);
+    assert!(!tool_text(&r).contains("holiday"));
+}
+
+#[test]
+fn a_process_filter_sees_only_the_names_the_answer_may_show() {
+    let hide = ServerOptions {
+        process_names: false,
+        ..ServerOptions::default()
+    };
+    let run = |args: Value| tool_json(&call_with(&fake(), &hide, "top_processes", args));
+    // the real names cannot be searched, hidden or not
+    let real = run(json!({"disk": 0, "filter": "pname=big.exe"}));
+    let real_sub = run(json!({"disk": 0, "filter": "pname~chatty"}));
+    let real_word = run(json!({"disk": 0, "filter": "chatty"}));
+    let not_there = run(json!({"disk": 0, "filter": "pname=qqqqqqq.exe"}));
+    assert_eq!(real, not_there);
+    assert_eq!(real_sub, not_there);
+    assert_eq!(real_word, not_there);
+    assert_eq!(not_there["processes"], json!([]));
+    // the shown alias and the pid still work
+    let alias = run(json!({"disk": 0, "filter": "pname=process-1"}));
+    assert_eq!(alias["processes"].as_array().unwrap().len(), 1);
+    assert_eq!(alias["processes"][0]["process"], "process-1");
+    assert!(!tool_text(&call_with(
+        &fake(),
+        &hide,
+        "top_processes",
+        json!({"disk": 0, "filter": "pname=big.exe"})
+    ))
+    .contains("big.exe"));
+    // pids are forgotten with the names (redaction sets them to 0), so a real pid cannot be
+    // searched either: the answer is the same as for a pid that does not exist
+    let by_pid = run(json!({"disk": 0, "filter": "pid=2"}));
+    assert_eq!(by_pid, run(json!({"disk": 0, "filter": "pid=999999"})));
+    assert_eq!(by_pid["processes"], json!([]));
+    assert_eq!(
+        run(json!({"disk": 0, "filter": "pid=0"}))["processes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    // files: the process name column is the alias too
+    let f = tool_json(&call_with(
+        &fake(),
+        &hide,
+        "top_files",
+        json!({"disk": 0, "filter": "pname=big.exe"}),
+    ));
+    assert_eq!(f["files"], json!([]));
+}
+
+/// A disk with one dominant process, one slow process and one slow file.
+fn findings_fake() -> Fake {
+    let slow = Counters {
+        read_bytes: 10,
+        write_bytes: 0,
+        read_ops: 5,
+        write_ops: 0,
+        latency_us_sum: 5_000_000,
+        latency_ops: 5,
+    };
+    let mut d = disk(0, "C:");
+    d.top_processes = vec![
+        proc_row(42, "hog.exe", counters(500_000_000, 0, 10, 0)),
+        proc_row(43, "slowpoke.exe", slow),
+    ];
+    // find_anomalies never sees file rows (its report has paths none), so this one cannot
+    // produce a finding: the case stays covered at the unit level (`finding_keys`).
+    d.top_files = vec![file_row(r"C:\data\slow.bin", 44, "reader.exe", slow)];
+    Fake {
+        report: Report {
+            window_secs: 10,
+            disks: vec![d],
+            etw_available: true,
+            ..Report::default()
+        },
+    }
+}
+
+fn finding_codes(src: &Fake, opts: &ServerOptions, args: Value) -> Vec<String> {
+    let r = tool_json(&call_with(src, opts, "find_anomalies", args));
+    r["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn find_anomalies_filters_findings_that_name_a_process_or_a_file() {
+    let o = ServerOptions::default();
+    let src = findings_fake();
+    let all = finding_codes(&src, &o, json!({}));
+    assert!(all.contains(&"dominant_process".to_string()), "{all:?}");
+    assert!(all.contains(&"slow_file_response".to_string()), "{all:?}");
+    // an empty filter changes nothing
+    assert_eq!(finding_codes(&src, &o, json!({"filter": ""})), all);
+    // pid / name pick the findings of that process only; machine-wide ones never match
+    assert_eq!(
+        finding_codes(&src, &o, json!({"filter": "pid=42"})),
+        vec!["dominant_process"]
+    );
+    assert_eq!(
+        finding_codes(&src, &o, json!({"filter": "pname=SLOWPOKE.EXE"})),
+        vec!["slow_file_response"]
+    );
+    assert_eq!(
+        finding_codes(&src, &o, json!({"filter": "pid=42 pid=43"})).len(),
+        2
+    );
+    assert_eq!(
+        finding_codes(&src, &o, json!({"filter": "pname~hog pid=43"})),
+        Vec::<String>::new()
+    );
+    // a word matches the process name
+    assert_eq!(
+        finding_codes(&src, &o, json!({"filter": "hog"})),
+        vec!["dominant_process"]
+    );
+    // find_anomalies never shows paths, so no finding can be matched on one (a path term
+    // finds nothing, whether the file exists or not) and nothing reveals a file name
+    let a = finding_codes(&src, &o, json!({"filter": "path~slow.bin"}));
+    let b = finding_codes(&src, &o, json!({"filter": "path~qqqqq"}));
+    assert_eq!(a, b);
+    assert!(a.is_empty());
+    assert!(finding_codes(&src, &o, json!({"filter": "pid=44"})).is_empty());
+    let r = call_with(&src, &o, "find_anomalies", json!({"filter": "pid=43"}));
+    assert!(!tool_text(&r).contains("slow.bin"));
+    assert_eq!(tool_json(&r)["findings"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn find_anomalies_filter_cannot_find_a_hidden_process_name() {
+    let hide = ServerOptions {
+        process_names: false,
+        ..ServerOptions::default()
+    };
+    let src = findings_fake();
+    let real = finding_codes(&src, &hide, json!({"filter": "pname=hog.exe"}));
+    let word = finding_codes(&src, &hide, json!({"filter": "hog"}));
+    let none = finding_codes(&src, &hide, json!({"filter": "pname=qqqqqqq"}));
+    assert_eq!(real, none);
+    assert_eq!(word, none);
+    assert!(none.is_empty());
+    // pids are forgotten with the names: a real pid finds nothing, like one that is not there
+    assert_eq!(
+        finding_codes(&src, &hide, json!({"filter": "pid=42"})),
+        none
+    );
+    assert!(!finding_codes(&src, &hide, json!({"filter": "pid=0"})).is_empty());
+}
+
+#[test]
+fn finding_keys_reads_the_limited_params() {
+    use diskwatch_core::report::{FindingParams, SlowKind};
+    assert_eq!(tools::finding_keys(None), (None, None, None));
+    let dom = FindingParams::DominantProcess {
+        process: Some("a.exe".into()),
+        pid: 7,
+        share_percent: 90,
+        disk_bps: 1.0,
+        window_secs: 5,
+    };
+    assert_eq!(
+        tools::finding_keys(Some(&dom)),
+        (Some(7), Some("a.exe"), None)
+    );
+    let slow = |kind| FindingParams::SlowResponse {
+        kind,
+        name: Some("n".into()),
+        pid: 8,
+        avg_ms: 1.0,
+        ops: 5,
+        threshold_ms: 1.0,
+    };
+    assert_eq!(
+        tools::finding_keys(Some(&slow(SlowKind::Process))),
+        (Some(8), Some("n"), None)
+    );
+    assert_eq!(
+        tools::finding_keys(Some(&slow(SlowKind::File))),
+        (Some(8), None, Some("n"))
+    );
+    assert_eq!(
+        tools::finding_keys(Some(&FindingParams::EtwUnavailable)),
+        (None, None, None)
+    );
+}
