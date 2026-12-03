@@ -1,9 +1,10 @@
 //! Terminal UI: one tab per disk. State, snapshot and drawing are pure (unit-tested with
 //! ratatui's `TestBackend`); the event loop at the bottom is Windows-only glue.
 
+use crate::cumulative::{active_files, active_processes, Cumulative, Scope};
 use crate::render::{human_bytes, shorten_path};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
-use diskwatch_core::{Aggregator, Filter, SortBy};
+use diskwatch_core::{Aggregator, Counters, Filter, SortBy};
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Modifier, Style};
@@ -30,6 +31,12 @@ pub struct App {
     pub quit: bool,
     /// Snapshot refresh is frozen (Space); keys still work and redraw the frozen data.
     pub paused: bool,
+    /// Hide rows, and the tabs of other disks, with no I/O in the window (`a`, D72).
+    pub active_only: bool,
+    /// Totals since the start are being collected (`--cumulative`), so `t` can show them.
+    pub has_totals: bool,
+    /// Show those totals instead of rates over the window.
+    pub totals: bool,
 }
 
 impl Default for App {
@@ -43,6 +50,9 @@ impl Default for App {
             editing: false,
             quit: false,
             paused: false,
+            active_only: false,
+            has_totals: false,
+            totals: false,
         }
     }
 }
@@ -73,6 +83,8 @@ impl App {
                 }
             }
             KeyCode::Char(' ') => self.paused = !self.paused,
+            KeyCode::Char('a') => self.active_only = !self.active_only,
+            KeyCode::Char('t') if self.has_totals => self.totals = !self.totals,
             KeyCode::Char('/') => self.editing = true,
             KeyCode::Char('c') => self.filter.clear(),
             KeyCode::Char('+') => self.window = (self.window.saturating_add(5)).min(300),
@@ -111,6 +123,9 @@ pub struct DiskView {
     pub history: Vec<u64>,
     pub procs: Vec<ProcessRow>,
     pub files: Vec<FileRow>,
+    /// Totals since the start and the seconds they cover, when the view shows totals; the
+    /// rows then hold totals too.
+    pub totals: Option<(Counters, u64)>,
 }
 
 pub struct Snapshot {
@@ -129,17 +144,47 @@ pub fn build_snapshot(
     rows: usize,
     status: String,
 ) -> Snapshot {
+    build_snapshot_with(agg, None, now_ms, app, labels, rows, status)
+}
+
+/// `build_snapshot` with the totals since the start, shown when `app.totals`.
+pub fn build_snapshot_with(
+    agg: &Aggregator,
+    cumulative: Option<&Cumulative>,
+    now_ms: u64,
+    app: &App,
+    labels: &HashMap<u32, String>,
+    rows: usize,
+    status: String,
+) -> Snapshot {
     let w = app.window.max(1);
     // Same language as `--filter` (D69). A malformed text filters nothing and says why.
     let (filter, filter_error) = match Filter::parse(&app.filter) {
         Ok(f) => (f, None),
         Err(e) => (Filter::default(), Some(e.to_string())),
     };
-    let disks = agg
-        .disks()
+    let totals = cumulative.filter(|_| app.totals);
+    let numbers = match totals {
+        Some(c) => c.disks(),
+        None => agg.disks(),
+    };
+    let disks = numbers
         .into_iter()
+        // The selected tab stays while idle, so the screen does not jump away from it.
+        .filter(|d| {
+            !app.active_only
+                || app.selected == Some(*d)
+                || agg.disk_totals(*d, now_ms, w).counters.ops() > 0
+        })
         .map(|d| {
             let t = agg.disk_totals(d, now_ms, w);
+            let (procs, files) = match totals {
+                Some(c) => totals_rows(agg, c, d, now_ms, app, &filter, rows),
+                None => (
+                    agg.top_processes(d, now_ms, w, app.sort, rows, &filter),
+                    agg.top_files(d, now_ms, w, app.sort, rows, &filter),
+                ),
+            };
             DiskView {
                 disk: d,
                 label: labels.get(&d).cloned().unwrap_or_default(),
@@ -151,8 +196,9 @@ pub fn build_snapshot(
                     .iter()
                     .map(|(_, c)| c.bytes())
                     .collect(),
-                procs: agg.top_processes(d, now_ms, w, app.sort, rows, &filter),
-                files: agg.top_files(d, now_ms, w, app.sort, rows, &filter),
+                procs,
+                files,
+                totals: totals.map(|c| (c.totals(Scope::Disk(d)), c.elapsed_secs(now_ms))),
             }
         })
         .collect();
@@ -160,6 +206,45 @@ pub fn build_snapshot(
         disks,
         status,
         filter_error,
+    }
+}
+
+/// The process and file rows of one disk in the totals view. With `active_only` only the
+/// rows that also had I/O in the window stay.
+fn totals_rows(
+    agg: &Aggregator,
+    c: &Cumulative,
+    disk: u32,
+    now_ms: u64,
+    app: &App,
+    filter: &Filter,
+    rows: usize,
+) -> (Vec<ProcessRow>, Vec<FileRow>) {
+    let (w, all) = (app.window.max(1), usize::MAX);
+    let n = if app.active_only { all } else { rows };
+    let mut procs = c.processes(Scope::Disk(disk), app.sort, n, filter);
+    let mut files = c.files(Scope::Disk(disk), app.sort, n, filter);
+    if app.active_only {
+        let seen = agg.top_processes(disk, now_ms, w, app.sort, all, filter);
+        procs = active_processes(procs, &seen, rows);
+        let seen = agg.top_files(disk, now_ms, w, app.sort, all, filter);
+        files = active_files(files, &seen, rows);
+    }
+    (procs, files)
+}
+
+/// The totals a refresh shows: the running ones, or the copy taken when the pause began (so
+/// totals stay put while paused, like the windowed numbers).
+pub fn effective_totals<'a>(
+    paused: bool,
+    frozen: &'a mut Option<Cumulative>,
+    live: &'a Cumulative,
+) -> &'a Cumulative {
+    if paused {
+        frozen.get_or_insert_with(|| live.clone())
+    } else {
+        *frozen = None;
+        live
     }
 }
 
@@ -216,26 +301,38 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
     );
 
     let Some(dv) = snap.disks.get(idx) else {
-        f.render_widget(Paragraph::new("Waiting for disk activity..."), table_a);
+        let text = if app.active_only {
+            "No disk had I/O in the window (active only: press a to show everything)"
+        } else {
+            "Waiting for disk activity..."
+        };
+        f.render_widget(Paragraph::new(text), table_a);
         f.render_widget(Paragraph::new(snap.status.as_str()), foot_a);
         return;
     };
 
-    f.render_widget(
-        Paragraph::new(format!(
-            "read {}/s   write {}/s   {:.0} IOPS   (window {}s, sort {})",
+    let sort = if app.sort == SortBy::Bytes {
+        "bytes"
+    } else {
+        "iops"
+    };
+    let active = if app.active_only { ", active only" } else { "" };
+    let summary = match &dv.totals {
+        Some((c, secs)) => format!(
+            "total read {}   write {}   {} ops   (since start {secs}s, sort {sort}{active})",
+            human_bytes(c.read_bytes as f64),
+            human_bytes(c.write_bytes as f64),
+            c.ops(),
+        ),
+        None => format!(
+            "read {}/s   write {}/s   {:.0} IOPS   (window {}s, sort {sort}{active})",
             human_bytes(dv.read_bps),
             human_bytes(dv.write_bps),
             dv.iops,
             app.window,
-            if app.sort == SortBy::Bytes {
-                "bytes"
-            } else {
-                "iops"
-            }
-        )),
-        sum_a,
-    );
+        ),
+    };
+    f.render_widget(Paragraph::new(summary), sum_a);
     f.render_widget(
         Sparkline::default()
             .block(Block::default().borders(Borders::ALL).title("last 60 s"))
@@ -244,16 +341,35 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
     );
 
     let w = app.window;
+    let totals = dv.totals.is_some();
+    // Read, write and operation cells: rates over the window, or totals since the start.
+    let cells = |c: &Counters| {
+        if totals {
+            [
+                human_bytes(c.read_bytes as f64),
+                human_bytes(c.write_bytes as f64),
+                c.ops().to_string(),
+            ]
+        } else {
+            [
+                rate(c.read_bytes, w),
+                rate(c.write_bytes, w),
+                format!("{:.1}", c.ops() as f64 / w.max(1) as f64),
+            ]
+        }
+    };
+    let ops_header = if totals { "OPS" } else { "IOPS" };
     let header_style = Style::default().add_modifier(Modifier::BOLD);
     let table = match app.view {
         View::Files => Table::new(
             dv.files.iter().map(|r| {
+                let [rd, wr, ops] = cells(&r.counters);
                 Row::new(vec![
                     Cell::from(shorten_path(&r.path, 60)),
                     Cell::from(shorten_path(&r.process, 20)),
-                    Cell::from(rate(r.counters.read_bytes, w)),
-                    Cell::from(rate(r.counters.write_bytes, w)),
-                    Cell::from(format!("{:.1}", r.counters.ops() as f64 / w.max(1) as f64)),
+                    Cell::from(rd),
+                    Cell::from(wr),
+                    Cell::from(ops),
                 ])
             }),
             [
@@ -264,15 +380,16 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
                 Constraint::Length(7),
             ],
         )
-        .header(Row::new(["PATH", "PROCESS", "READ", "WRITE", "IOPS"]).style(header_style)),
+        .header(Row::new(["PATH", "PROCESS", "READ", "WRITE", ops_header]).style(header_style)),
         View::Processes => Table::new(
             dv.procs.iter().map(|r| {
+                let [rd, wr, ops] = cells(&r.counters);
                 Row::new(vec![
                     Cell::from(r.pid.to_string()),
                     Cell::from(shorten_path(&r.process, 30)),
-                    Cell::from(rate(r.counters.read_bytes, w)),
-                    Cell::from(rate(r.counters.write_bytes, w)),
-                    Cell::from(format!("{:.1}", r.counters.ops() as f64 / w.max(1) as f64)),
+                    Cell::from(rd),
+                    Cell::from(wr),
+                    Cell::from(ops),
                 ])
             }),
             [
@@ -283,7 +400,7 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
                 Constraint::Length(7),
             ],
         )
-        .header(Row::new(["PID", "PROCESS", "READ", "WRITE", "IOPS"]).style(header_style)),
+        .header(Row::new(["PID", "PROCESS", "READ", "WRITE", ops_header]).style(header_style)),
     };
     let title = match app.view {
         View::Files => "files",
@@ -298,13 +415,14 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
         format!("filter: {}_   (Enter/Esc to finish)", app.filter)
     } else {
         format!(
-            "←/→ disk  f files  p processes  s sort  / filter{}  +/- window  space pause  q quit{}",
+            "{}←/→ disk  f files  p processes  s sort  / filter{}  +/- window  a active{}  space pause  q quit",
+            if app.paused { "[PAUSED]  " } else { "" },
             if app.filter.is_empty() {
                 String::new()
             } else {
                 format!(" [{}]", app.filter)
             },
-            if app.paused { "  [PAUSED]" } else { "" }
+            if app.has_totals { "  t totals" } else { "" },
         )
     };
     f.render_widget(
@@ -315,13 +433,19 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
 
 /// Event loop. Restores the terminal on exit and on panic (`ratatui::init` installs the hook).
 #[cfg(windows)]
-pub fn run(live: &crate::live::Live, labels: &HashMap<u32, String>) -> std::io::Result<()> {
+pub fn run(
+    live: &crate::live::Live,
+    labels: &HashMap<u32, String>,
+    mut app: App,
+    cumulative: Option<std::sync::Arc<std::sync::Mutex<Cumulative>>>,
+) -> std::io::Result<()> {
     use ratatui::crossterm::event::{self, Event, KeyEventKind};
     use std::time::Duration;
 
     let mut terminal = ratatui::init();
-    let mut app = App::default();
+    app.has_totals = cumulative.is_some();
     let mut frozen: Option<u64> = None;
+    let mut frozen_totals: Option<Cumulative> = None;
     let result = (|| {
         while !app.quit {
             let status = live
@@ -344,7 +468,12 @@ pub fn run(live: &crate::live::Live, labels: &HashMap<u32, String>) -> std::io::
             let snap = live
                 .with(|agg, now| {
                     let at = effective_now(app.paused, &mut frozen, now);
-                    build_snapshot(agg, at, &app, labels, 50, status)
+                    // Lock order: the aggregator (held here) before the totals.
+                    let running = cumulative.as_ref().and_then(|c| c.lock().ok());
+                    let totals = running
+                        .as_deref()
+                        .map(|c| effective_totals(app.paused, &mut frozen_totals, c));
+                    build_snapshot_with(agg, totals, at, &app, labels, 50, status)
                 })
                 .unwrap_or(Snapshot {
                     disks: Vec::new(),
@@ -655,5 +784,130 @@ mod tests {
         let s = render(&app, &a);
         assert!(s.contains("409.6 KB/s"), "row a missing");
         assert!(s.contains("204.8 KB/s"), "row b missing");
+    }
+
+    fn event(disk: u32, ts_ms: u64, pid: u32, file: &str, bytes: u64) -> IoEvent {
+        IoEvent {
+            volume: None,
+            latency_us: None,
+            ts_ms,
+            disk,
+            pid,
+            process: Arc::from(format!("p{pid}.exe")),
+            file: Some(Arc::from(file)),
+            kind: IoKind::Write,
+            bytes,
+        }
+    }
+
+    /// Disk 0: an old heavy write and a fresh small one. Disk 2: only old traffic.
+    fn old_and_new() -> (Aggregator, Cumulative) {
+        let mut a = Aggregator::new(Config::default());
+        let mut c = Cumulative::new(0);
+        for e in [
+            event(0, 1_000, 1, "C:\\old.bin", 3 * 1_048_576),
+            event(2, 1_000, 3, "E:\\gone.bin", 1_048_576),
+            event(0, 100_000, 2, "C:\\new.bin", 1_048_576),
+        ] {
+            a.record(&e);
+            c.record(&e);
+        }
+        (a, c)
+    }
+
+    fn render_at(app: &App, a: &Aggregator, c: &Cumulative) -> String {
+        let labels = HashMap::new();
+        let snap = build_snapshot_with(a, Some(c), 100_000, app, &labels, 20, String::new());
+        let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        t.draw(|f| draw(f, app, &snap)).unwrap();
+        let buf = t.backend().buffer().clone();
+        buf.content().iter().map(|c| c.symbol()).collect::<String>()
+    }
+
+    #[test]
+    fn the_totals_view_shows_totals_since_the_start_without_rates() {
+        let (a, c) = old_and_new();
+        let mut app = App {
+            has_totals: true,
+            ..App::default()
+        };
+        let windowed = render_at(&app, &a, &c);
+        assert!(windowed.contains("new.bin") && !windowed.contains("old.bin"));
+        assert!(
+            windowed.contains("IOPS") && windowed.contains("t totals"),
+            "{windowed}"
+        );
+        app.on_key(KeyCode::Char('t'), &[0, 2]);
+        let s = render_at(&app, &a, &c);
+        assert!(s.contains("old.bin") && s.contains("new.bin"), "{s}");
+        assert!(s.contains("total read 0 B   write 4.0 MB   2 ops"), "{s}");
+        assert!(s.contains("since start 100s"), "{s}");
+        assert!(s.contains("3.0 MB") && !s.contains("MB/s"), "{s}");
+        assert!(s.contains("OPS") && !s.contains("IOPS"), "{s}");
+    }
+
+    #[test]
+    fn t_does_nothing_without_collected_totals() {
+        let mut app = App::default();
+        app.on_key(KeyCode::Char('t'), &[0]);
+        assert!(!app.totals);
+        assert!(!render(&app, &agg()).contains("t totals"));
+    }
+
+    #[test]
+    fn active_only_hides_idle_rows_and_idle_tabs_but_keeps_the_selected_one() {
+        let (a, c) = old_and_new();
+        let mut app = App {
+            has_totals: true,
+            totals: true,
+            ..App::default()
+        };
+        assert!(render_at(&app, &a, &c).contains("Disk 2"));
+        app.on_key(KeyCode::Char('a'), &[0, 2]);
+        assert!(app.active_only);
+        let s = render_at(&app, &a, &c);
+        assert!(s.contains("new.bin") && !s.contains("old.bin"), "{s}");
+        assert!(!s.contains("Disk 2"), "{s}");
+        assert!(s.contains("active only"), "{s}");
+        // the totals of the disk still include what is hidden
+        assert!(s.contains("write 4.0 MB"), "{s}");
+        app.selected = Some(2);
+        let s = render_at(&app, &a, &c);
+        assert!(s.contains("Disk 2") && !s.contains("gone.bin"), "{s}");
+        // window view: an aggregator with nothing recent says why nothing is listed
+        app.selected = None;
+        app.totals = false;
+        let snap = build_snapshot(&a, 200_000, &app, &HashMap::new(), 5, String::new());
+        assert!(snap.disks.is_empty());
+        let mut t = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        t.draw(|f| draw(f, &app, &snap)).unwrap();
+        let text: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("No disk had I/O in the window"), "{text}");
+    }
+
+    #[test]
+    fn paused_totals_are_a_frozen_copy_until_resumed() {
+        let mut live = Cumulative::new(0);
+        live.record(&event(0, 1_000, 1, "C:\\a", 1));
+        let mut frozen = None;
+        let at_pause = effective_totals(true, &mut frozen, &live)
+            .totals(Scope::Disk(0))
+            .write_bytes;
+        live.record(&event(0, 2_000, 1, "C:\\a", 10));
+        let held = effective_totals(true, &mut frozen, &live)
+            .totals(Scope::Disk(0))
+            .write_bytes;
+        assert_eq!((at_pause, held), (1, 1));
+        let resumed = effective_totals(false, &mut frozen, &live)
+            .totals(Scope::Disk(0))
+            .write_bytes;
+        assert_eq!(resumed, 11);
+        assert!(frozen.is_none());
     }
 }

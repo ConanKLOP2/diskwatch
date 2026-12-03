@@ -15,6 +15,7 @@ pub mod report;
 pub mod target;
 pub mod volume;
 pub mod watch;
+pub mod watch_presets;
 
 pub use aggregate::{Aggregator, Config, Filter, SortBy};
 pub use model::{Counters, IoEvent, IoKind, Totals};

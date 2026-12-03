@@ -88,6 +88,63 @@ pub fn file_table(rows: &[FileRow], secs: u64, path_width: usize) -> String {
     out
 }
 
+fn totals_cells(c: &Counters) -> (String, String, String) {
+    (
+        human_bytes(c.read_bytes as f64),
+        human_bytes(c.write_bytes as f64),
+        c.ops().to_string(),
+    )
+}
+
+/// `process_table` for totals since a start (D72): bytes and operation counts, no rates.
+pub fn process_totals_table(rows: &[ProcessRow]) -> String {
+    let mut out = format!(
+        "{:>7}  {:<28} {:>12} {:>12} {:>9} {:>9}\n",
+        "PID", "PROCESS", "READ", "WRITE", "RESPONSE", "OPS"
+    );
+    for r in rows {
+        let (rd, wr, ops) = totals_cells(&r.counters);
+        out.push_str(&format!(
+            "{:>7}  {:<28} {:>12} {:>12} {:>9} {:>9}\n",
+            r.pid,
+            shorten_path(&printable(&r.process, false), 28),
+            rd,
+            wr,
+            latency_text(&r.counters),
+            ops
+        ));
+    }
+    out
+}
+
+/// `file_table` for totals since a start (D72).
+pub fn file_totals_table(rows: &[FileRow], path_width: usize) -> String {
+    let mut out = format!(
+        "{:<w$}  {:<20} {:>12} {:>12} {:>9} {:>9}\n",
+        "PATH",
+        "PROCESS",
+        "READ",
+        "WRITE",
+        "RESPONSE",
+        "OPS",
+        w = path_width
+    );
+    for r in rows {
+        let (rd, wr, ops) = totals_cells(&r.counters);
+        out.push_str(&format!(
+            "{:<w$}  {:<20} {:>12} {:>12} {:>9} {:>9}\n",
+            shorten_path(&printable(&r.path, false), path_width),
+            shorten_path(&printable(&r.process, false), 20),
+            rd,
+            wr,
+            latency_text(&r.counters),
+            ops,
+            w = path_width
+        ));
+    }
+    out
+}
+
 /// Upper-case tag of a severity as printed by `diskwatch watch`.
 pub fn severity_tag(s: Severity) -> &'static str {
     match s {
@@ -110,7 +167,7 @@ pub fn clock_utc(ms: u64) -> String {
 
 /// Process names and paths come from the system: show control characters (escape sequences...)
 /// as `?` so they cannot drive the terminal. Newlines survive only when `keep_newlines`.
-fn printable(text: &str, keep_newlines: bool) -> String {
+pub(crate) fn printable(text: &str, keep_newlines: bool) -> String {
     text.chars()
         .map(|c| {
             if c == '\n' && keep_newlines {
@@ -208,10 +265,15 @@ pub fn alert_text(a: &Alert, ts_text: &str) -> String {
         Some(l) => format!("{process} ({})", printable(l, false)),
         None => process,
     };
-    out.push_str(&format!(
-        "    Process: {who}, pid {}, disk {}\n",
-        a.pid, a.disk
-    ));
+    if a.process.is_empty() {
+        // A disk or volume rule (watch presets, D72): there is no process to name.
+        out.push_str(&format!("    Disk:    {}\n", a.disk));
+    } else {
+        out.push_str(&format!(
+            "    Process: {who}, pid {}, disk {}\n",
+            a.pid, a.disk
+        ));
+    }
     if let Some(f) = &a.file {
         out.push_str(&format!("    File:    {}\n", printable(f, false)));
     }
