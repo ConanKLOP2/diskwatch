@@ -649,3 +649,243 @@ fn help_documents_the_filter_flag() {
         );
     }
 }
+
+// ---- D72: top / tui views, run, compare, watch presets ----
+
+fn stderr_of(o: &std::process::Output) -> String {
+    String::from_utf8_lossy(&o.stderr).to_string()
+}
+
+#[test]
+fn help_documents_the_new_commands_and_flags() {
+    let help = |args: &[&str]| String::from_utf8_lossy(&run(args).stdout).to_string();
+    let main = help(&["--help"]);
+    assert!(main.contains("run") && main.contains("compare"), "{main}");
+    let top = help(&["top", "--help"]);
+    for flag in ["--active-only", "--cumulative", "-n,", "-d,"] {
+        assert!(top.contains(flag), "{flag}: {top}");
+    }
+    let tui = help(&["tui", "--help"]);
+    assert!(
+        tui.contains("--active-only") && tui.contains("--cumulative"),
+        "{tui}"
+    );
+    let watch = help(&["watch", "--help"]);
+    assert!(
+        watch.contains("--preset") && watch.contains("--list-presets"),
+        "{watch}"
+    );
+}
+
+#[test]
+fn top_with_the_new_flags_reaches_the_collector_start() {
+    if elevated() {
+        return; // it would really start tracing
+    }
+    let o = run(&[
+        "top",
+        "-n",
+        "1",
+        "-d",
+        "100ms",
+        "--cumulative",
+        "--active-only",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr_of(&o).contains("administrator"), "{}", stderr_of(&o));
+}
+
+#[test]
+fn run_starts_the_command_only_with_administrator_rights_and_passes_its_exit_code() {
+    // The command is diskwatch itself: `watch --list-presets` prints and exits 0, an unknown
+    // command exits 2.
+    let ok = run(&["run", "--", EXE, "watch", "--list-presets"]);
+    let failing = run(&["run", "--count", "0", "--", EXE, "no-such-command"]);
+    let out = String::from_utf8_lossy(&ok.stdout);
+    if elevated() {
+        assert_eq!(ok.status.code(), Some(0), "{}", stderr_of(&ok));
+        assert!(out.contains("low-free-space"), "{out}");
+        let err = stderr_of(&ok);
+        assert!(err.contains("== diskwatch run"), "{err}");
+        assert!(err.contains("runs with Administrator rights"), "{err}");
+        assert_eq!(failing.status.code(), Some(2), "{}", stderr_of(&failing));
+    } else {
+        for o in [&ok, &failing] {
+            assert_eq!(o.status.code(), Some(1));
+            let err = stderr_of(o);
+            assert!(err.contains("administrator"), "{err}");
+            assert!(err.contains("not started"), "{err}");
+            assert!(!err.contains("no-such-command"), "the command ran: {err}");
+        }
+        assert!(out.is_empty(), "the command ran: {out}");
+    }
+}
+
+#[test]
+fn run_rejects_a_missing_command_and_batch_files_before_anything_starts() {
+    for args in [
+        &["run"][..],
+        &["run", "--"][..],
+        &["run", EXE][..],
+        &["run", "--", "build.bat"][..],
+        &["run", "--", "build.CMD", "a&b"][..],
+    ] {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr_of(&o));
+        assert!(!stderr_of(&o).contains("administrator"), "{args:?}");
+    }
+}
+
+#[test]
+fn run_help_warns_about_administrator_rights() {
+    let o = run(&["run", "--help"]);
+    let help = String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        help.contains("every process it starts run with Administrator rights"),
+        "{help}"
+    );
+}
+
+#[test]
+fn run_does_not_look_for_a_bare_name_next_to_diskwatch() {
+    // `diskwatch.exe` is in the folder of the binary under test and in no folder of this PATH.
+    // The lookup comes before tracing, so the answer is the same with and without rights.
+    let o = Command::new(EXE)
+        .args(["run", "--", "diskwatch", "version"])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(127), "{}", stderr_of(&o));
+    let err = stderr_of(&o);
+    assert!(err.contains("not found in System32 or PATH"), "{err}");
+}
+
+/// A folder of its own for one test, removed at the end.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("diskwatch-e2e-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).expect("scratch folder");
+        Scratch(p)
+    }
+
+    fn file(&self, name: &str, content: &str) -> String {
+        let p = self.0.join(name);
+        std::fs::write(&p, content).expect("write");
+        p.to_str().expect("utf-8 path").to_string()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn capture(read: u64, paths: bool) -> String {
+    let files = if paths {
+        json!([{"path": "X:\\sample\\data.bin", "pid": 1, "process": "demo.exe",
+                "counters": {"read_bytes": read, "write_bytes": 0}}])
+    } else {
+        json!([])
+    };
+    json!({
+        "window_secs": 10, "paths_included": paths, "summary": true,
+        "lost_events": 0, "late_dropped": 0,
+        "disks": [{
+            "disk": 0, "volume": null, "volumes": [], "history": [], "files": files,
+            "totals": {"read_bytes": read, "write_bytes": 0},
+            "processes": [{"pid": 1, "process": "demo.exe",
+                           "counters": {"read_bytes": read, "write_bytes": 0}}],
+        }],
+    })
+    .to_string()
+}
+
+#[test]
+fn compare_prints_the_changes_between_two_captures() {
+    let dir = Scratch::new("compare");
+    let a = dir.file("a.json", &capture(1024, true));
+    let b = dir.file("b.json", &capture(3072, true));
+    let o = run(&["compare", &a, &b]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr_of(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    for want in [
+        "== Disks",
+        "== Processes",
+        "== Files",
+        "demo.exe",
+        "data.bin",
+        "+2.0 KB",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    let c = dir.file("c.json", &capture(3072, false));
+    let out = String::from_utf8_lossy(&run(&["compare", &a, &c]).stdout).to_string();
+    assert!(out.contains("Files are not compared"), "{out}");
+    assert!(!out.contains("data.bin"), "{out}");
+}
+
+#[test]
+fn compare_rejects_bad_input_with_a_message() {
+    let dir = Scratch::new("compare-bad");
+    let good = dir.file("good.json", &capture(1, false));
+    let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+    for (name, content, want) in [
+        ("broken.json", "{\"disks\":", "not valid JSON"),
+        ("empty.json", "{}", "missing"),
+        ("deep.json", deep.as_str(), "nested deeper"),
+        ("x.csv", "disk,kind,name\n", "CSV"),
+    ] {
+        let bad = dir.file(name, content);
+        for args in [["compare", &good, &bad], ["compare", &bad, &good]] {
+            let o = run(&args);
+            assert_eq!(o.status.code(), Some(1), "{name}");
+            let err = stderr_of(&o);
+            assert!(err.contains(want) && err.contains(name), "{name}: {err}");
+            assert!(o.stdout.is_empty(), "{name}");
+        }
+    }
+    let missing = dir.0.join("missing.json");
+    let o = run(&["compare", &good, missing.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr_of(&o).contains("cannot open"), "{}", stderr_of(&o));
+    assert_eq!(run(&["compare", &good]).status.code(), Some(2));
+}
+
+#[test]
+fn watch_lists_the_presets_without_tracing() {
+    let o = run(&["watch", "--list-presets"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr_of(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    for name in ["low-free-space", "long-queue", "busy-disk"] {
+        assert!(out.contains(name), "{name}: {out}");
+    }
+}
+
+#[test]
+fn watch_preset_values_are_validated_before_tracing_starts() {
+    for args in [
+        &["watch", "--preset", "nope"][..],
+        &["watch", "--min-free-percent", "0"][..],
+        &["watch", "--min-free-percent", "101"][..],
+        &["watch", "--queue-length", "-1"][..],
+        &["watch", "--preset", "busy-disk", "--busy-percent", "NaN"][..],
+        &["watch", "--preset", "busy-disk", "--sustain-secs", "1"][..],
+        &["watch", "--sustain-secs", "60"][..],
+    ] {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr_of(&o));
+        assert!(!stderr_of(&o).contains("administrator"), "{args:?}");
+    }
+    if !elevated() {
+        let o = run(&["watch", "--preset", "low-free-space", "--duration", "1"]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr_of(&o).contains("administrator"), "{}", stderr_of(&o));
+    }
+}

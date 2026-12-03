@@ -5,9 +5,11 @@ use diskwatch::duration::parse_interval;
 use diskwatch::export::{to_csv, to_json, ExportOptions};
 
 use diskwatch::filter_args::{combine, parse_filter, parse_path, parse_process};
+use diskwatch::presets::parse_preset;
 use diskwatch::volume::parse_volume;
 use diskwatch::watch_config::parse_profile_choice;
 use diskwatch_core::profile::ProfileChoice;
+use diskwatch_core::watch_presets::{Overrides, Preset};
 use diskwatch_core::{Config, Filter, SortBy};
 use std::time::Duration;
 
@@ -85,6 +87,40 @@ struct VolumeOpt {
 }
 
 #[derive(clap::Args)]
+struct PresetOpt {
+    /// Also run a named alert preset (low-free-space, long-queue, busy-disk); repeat the flag or
+    /// separate names with commas. Off by default
+    #[arg(long = "preset", value_name = "NAME", value_delimiter = ',', value_parser = parse_preset)]
+    names: Vec<Preset>,
+    /// List the alert presets and exit
+    #[arg(long)]
+    list_presets: bool,
+    /// Alert when a volume has less free space than this percentage (turns low-free-space on)
+    #[arg(long, value_name = "PERCENT", allow_negative_numbers = true)]
+    min_free_percent: Option<f64>,
+    /// Alert when a disk's queue length stays at this or above (turns long-queue on)
+    #[arg(long, value_name = "LENGTH", allow_negative_numbers = true)]
+    queue_length: Option<f64>,
+    /// Alert when a disk stays busy this percentage of the time or more (turns busy-disk on)
+    #[arg(long, value_name = "PERCENT", allow_negative_numbers = true)]
+    busy_percent: Option<f64>,
+    /// Seconds long-queue and busy-disk look back (10 to 3600, default 60)
+    #[arg(long, value_name = "SECONDS")]
+    sustain_secs: Option<u64>,
+}
+
+impl PresetOpt {
+    fn overrides(&self) -> Overrides {
+        Overrides {
+            min_free_percent: self.min_free_percent,
+            queue_length: self.queue_length,
+            busy_percent: self.busy_percent,
+            sustain_secs: self.sustain_secs,
+        }
+    }
+}
+
+#[derive(clap::Args)]
 struct ReconcileOpt {
     /// Add a line per disk that sets what the file system was asked to move (ETW) against what
     /// the physical disk moved (needs an elevated terminal; D67)
@@ -107,7 +143,8 @@ enum Cmd {
         #[arg(long, default_value_t = 5, requires = "reconcile")]
         window: u64,
     },
-    /// Live top processes or files per disk (needs an elevated terminal)
+    /// Live top processes or files per disk (needs an elevated terminal). It prints one block
+    /// after another without clearing the screen, so with -n it works as a batch command
     Top {
         /// Only this disk number (default: every disk, one block each)
         #[arg(long)]
@@ -121,7 +158,7 @@ enum Cmd {
         #[arg(long, value_enum, default_value = "bytes")]
         sort: Sort,
         /// Refresh interval, e.g. 500ms, 1s, 2m
-        #[arg(long, default_value = "1s", value_parser = parse_interval)]
+        #[arg(short = 'd', long, default_value = "1s", value_parser = parse_interval)]
         interval: Duration,
         /// Averaging window in seconds
         #[arg(long, default_value_t = 5)]
@@ -130,8 +167,15 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         count: usize,
         /// Stop after N refreshes (0 = until Ctrl+C)
-        #[arg(long, default_value_t = 0)]
+        #[arg(short = 'n', long, default_value_t = 0)]
         iterations: u64,
+        /// Hide disks, volumes and rows with no I/O in the last 3 seconds
+        #[arg(long)]
+        active_only: bool,
+        /// Show totals since the start (bytes and operations) instead of rates over the window;
+        /// with --active-only, only the rows that also had I/O in the last 3 seconds
+        #[arg(long)]
+        cumulative: bool,
         #[command(flatten)]
         filters: Filters,
     },
@@ -188,9 +232,44 @@ enum Cmd {
         /// standard (rotating disks, SATA SSDs) or nvme
         #[arg(long, value_name = "PROFILE", default_value = "auto", value_parser = parse_profile_choice)]
         profile: ProfileChoice,
+        #[command(flatten)]
+        presets: PresetOpt,
     },
     /// Interactive terminal UI with one tab per disk (needs an elevated terminal)
-    Tui,
+    Tui {
+        /// Hide rows, and the tabs of other disks, with no I/O in the last 3 seconds (key: a)
+        #[arg(long)]
+        active_only: bool,
+        /// Also keep totals since the start and show them (key t switches back and forth)
+        #[arg(long)]
+        cumulative: bool,
+    },
+    /// Start a program, count the file I/O of it and its child processes while it runs, print a
+    /// summary on stderr and exit with its exit code (needs an elevated terminal). No shell is
+    /// involved. WARNING: the program and every process it starts run with Administrator rights.
+    /// A bare name is looked up in System32, then PATH (not in diskwatch's own folder)
+    Run {
+        /// Rows per disk in the process and file tables (0: totals only; at most 1000)
+        #[arg(long, default_value_t = 10)]
+        count: usize,
+        /// The program and its arguments, after `--`
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        command: Vec<std::ffi::OsString>,
+    },
+    /// Compare two JSON captures written by `export`: changes per disk, volume, process and,
+    /// when both files contain paths, per file (reads the two files only)
+    Compare {
+        /// The earlier (baseline) capture
+        a: std::path::PathBuf,
+        /// The later capture; changes are B minus A
+        b: std::path::PathBuf,
+        /// Rows per section, biggest change first
+        #[arg(long, default_value_t = 20)]
+        count: usize,
+        /// Compare bytes per second, each capture divided by its own window
+        #[arg(long)]
+        per_second: bool,
+    },
     /// Print the version, git commit and build time (same as --version)
     Version,
     /// Collect for a while, then print CSV or JSON (stdout unless --output is given)
@@ -233,6 +312,23 @@ fn sort_by(s: Sort) -> SortBy {
 
 fn filter(f: Filters) -> Filter {
     combine(f.filter, f.process, f.path)
+}
+
+/// `compare A B`: read the two captures and print the differences.
+#[cfg(windows)]
+fn compare(a: &std::path::Path, b: &std::path::Path, options: diskwatch::compare::Options) -> i32 {
+    use diskwatch::compare::{load, render};
+    match load(a).and_then(|a| render(&a, &load(b)?, &options)) {
+        Ok(text) => {
+            print!("{text}");
+            0
+        }
+        // Not written to the error log: the message names the user's files.
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
 }
 
 /// `0.2.0 (7f63581, built 2026-12-01 07:49)`: version, git commit and the executable's file time
@@ -286,7 +382,17 @@ fn run(_: Cmd) -> i32 {
 fn run(cmd: Cmd) -> i32 {
     match cmd {
         Cmd::Disks { reconcile, window } => disks(reconcile, window.clamp(1, 300)),
-        Cmd::Tui => tui(),
+        Cmd::Tui {
+            active_only,
+            cumulative,
+        } => tui(active_only, cumulative),
+        Cmd::Run { count, command } => run_command(count, &command),
+        Cmd::Compare {
+            a,
+            b,
+            count,
+            per_second,
+        } => compare(&a, &b, diskwatch::compare::Options { count, per_second }),
         Cmd::Version => 0,
         Cmd::Watch {
             duration,
@@ -298,7 +404,12 @@ fn run(cmd: Cmd) -> i32 {
             crit_mib_s,
             repeat_read_mib,
             profile: profile_choice,
+            presets,
         } => {
+            if presets.list_presets {
+                print!("{}", diskwatch::presets::list_presets());
+                return 0;
+            }
             // Detecting the disk type needs no administrator rights and starts no tracing.
             let profile = resolve_profile_live(profile_choice);
             eprintln!("profile: {} ({})", profile.name(), profile_choice.name());
@@ -315,11 +426,23 @@ fn run(cmd: Cmd) -> i32 {
                     return 2;
                 }
             };
+            let rules = match diskwatch_core::watch_presets::PresetRules::build(
+                &presets.names,
+                profile,
+                &presets.overrides(),
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            };
             watch(
                 duration,
                 min_severity.level(),
                 alert_log(log, no_log, log_paths),
                 cfg,
+                rules,
             )
         }
         Cmd::Mcp {
@@ -345,6 +468,8 @@ fn run(cmd: Cmd) -> i32 {
             window,
             count,
             iterations,
+            active_only,
+            cumulative,
             filters,
         } => top(
             disk,
@@ -357,6 +482,8 @@ fn run(cmd: Cmd) -> i32 {
             count,
             iterations,
             filter(filters),
+            active_only,
+            cumulative,
         ),
         Cmd::Export {
             format,
@@ -540,16 +667,21 @@ fn top(
     count: usize,
     iterations: u64,
     filter: Filter,
+    active_only: bool,
+    cumulative: bool,
 ) -> i32 {
     use diskwatch::live::LiveOptions;
     use diskwatch::live::{disk_labels, Live};
     use std::sync::atomic::Ordering;
     let stop = install_ctrlc();
-    let live = match Live::start_with(
+    // Totals since the start are only collected when asked for.
+    let (totals, observer) = totals_observer(cumulative);
+    let live = match Live::start_observed(
         Config::default(),
         LiveOptions {
             disk_io: reconcile.disk_io,
         },
+        observer,
     ) {
         Ok(l) => l,
         Err(e) => {
@@ -574,6 +706,8 @@ fn top(
                     let r = recorder.as_ref()?;
                     live.gap_in(agg, now, d, window, &r.history(d))
                 };
+                // Lock order: the aggregator (held here) before the totals.
+                let running = totals.as_ref().and_then(|t| t.lock().ok());
                 diskwatch::volume::top_text(
                     agg,
                     now,
@@ -586,6 +720,8 @@ fn top(
                         count,
                         filter: &filter,
                         gap: recorder.as_ref().map(|_| &gap_of as &dyn Fn(u32) -> _),
+                        active_only,
+                        cumulative: running.as_deref(),
                     },
                     &labels,
                 )
@@ -599,6 +735,183 @@ fn top(
         }
     }
     0
+}
+
+/// The running totals of `--cumulative` and the observer that feeds them (a no-op without).
+#[cfg(windows)]
+fn totals_observer(
+    wanted: bool,
+) -> (
+    Option<std::sync::Arc<std::sync::Mutex<diskwatch::cumulative::Cumulative>>>,
+    diskwatch::live::Observer,
+) {
+    use diskwatch::cumulative::Cumulative;
+    use std::sync::{Arc, Mutex};
+    if !wanted {
+        return (None, Box::new(|_| {}));
+    }
+    let totals = Arc::new(Mutex::new(Cumulative::new(diskwatch::live::now_ms())));
+    let feed = Arc::clone(&totals);
+    (
+        Some(totals),
+        Box::new(move |ev| {
+            if let Ok(mut t) = feed.lock() {
+                t.record(ev);
+            }
+        }),
+    )
+}
+
+/// Exit code when the command of `run` cannot be started.
+#[cfg(windows)]
+const CANNOT_START: i32 = 127;
+
+/// `run -- program args`: collect, start the program directly (no shell), follow it and its
+/// descendants through a job object, print the summary and return the program's exit code.
+#[cfg(windows)]
+fn run_command(count: usize, command: &[std::ffi::OsString]) -> i32 {
+    use diskwatch::job::JobWatch;
+    use diskwatch::live::{disk_labels, now_ms, Live, LiveOptions};
+    use diskwatch::proctree::{Change, LATE_MS};
+    use diskwatch::run::{
+        launch, program_exists, reject_batch_file, resolve_program, summary, Outcome, Session,
+        INTERRUPTED,
+    };
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Instant;
+    let Some((program, args)) = command.split_first() else {
+        eprintln!("no command given: diskwatch run -- <command> [args]");
+        return 2;
+    };
+    if let Err(e) = reject_batch_file(program) {
+        eprintln!("{e}");
+        return 2;
+    }
+    let system_dir =
+        std::env::var_os("SystemRoot").map(|root| std::path::PathBuf::from(root).join("System32"));
+    let path_var = std::env::var_os("PATH");
+    let program = match resolve_program(
+        program,
+        system_dir.as_deref(),
+        path_var.as_deref(),
+        program_exists,
+    ) {
+        Ok(p) => p,
+        // Not written to the error log: the message names the user's program.
+        Err(e) => {
+            eprintln!("{e}");
+            return CANNOT_START;
+        }
+    };
+    // The first Ctrl+C reaches the command too (same console): wait for it to react. A second
+    // one stops waiting.
+    let interrupts = Arc::new(AtomicU32::new(0));
+    let pressed = Arc::clone(&interrupts);
+    let _ = ctrlc::set_handler(move || {
+        pressed.fetch_add(1, Ordering::SeqCst);
+    });
+    let session = Arc::new(Mutex::new(Session::new(std::process::id(), now_ms())));
+    let job: Arc<OnceLock<JobWatch>> = Arc::new(OnceLock::new());
+    let (s, j) = (Arc::clone(&session), Arc::clone(&job));
+    // Tracing starts first: without administrator rights the command is never started.
+    let live = match Live::start_observed(
+        diskwatch::run::collector_config(),
+        LiveOptions::default(),
+        Box::new(move |ev| {
+            if let Ok(mut s) = s.lock() {
+                // Starts and exits queued before this event was delivered are applied first.
+                if let Some(job) = j.get() {
+                    job.drain(|c| s.change(c, now_ms()));
+                }
+                s.event(ev);
+            }
+        }),
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            report_live_error(&e);
+            eprintln!("the command was not started");
+            return 1;
+        }
+    };
+    match JobWatch::attach_current() {
+        Ok(w) => {
+            let _ = job.set(w);
+        }
+        Err(e) => {
+            report_error(&format!("cannot track child processes: {e}"));
+            eprintln!("the command was not started");
+            return 1;
+        }
+    }
+    let follow = || {
+        if let (Ok(mut s), Some(job)) = (session.lock(), job.get()) {
+            job.drain(|c| s.change(c, now_ms()));
+        }
+    };
+    let started = now_ms();
+    let Some(spawned) = launch(
+        &program,
+        &interrupts,
+        |line| eprintln!("{line}"),
+        || std::process::Command::new(&program).args(args).spawn(),
+    ) else {
+        return INTERRUPTED; // dropping `live` stops the ETW session
+    };
+    let mut child = match spawned {
+        Ok(c) => c,
+        // Not written to the error log: the message names the user's program.
+        Err(e) => {
+            eprintln!("cannot start {}: {e}", program.display());
+            return CANNOT_START;
+        }
+    };
+    if let Ok(mut s) = session.lock() {
+        s.command_started(child.id(), started);
+    }
+    let outcome = loop {
+        follow();
+        match child.try_wait() {
+            Ok(Some(status)) => break Outcome::Exited(status.code().unwrap_or(1)),
+            Ok(None) => {}
+            Err(e) => {
+                report_error(&format!("cannot wait for the command: {e}"));
+                break Outcome::Abandoned;
+            }
+        }
+        if interrupts.load(Ordering::SeqCst) >= 2 {
+            break Outcome::Abandoned;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    follow();
+    let ended = now_ms();
+    if let Ok(mut s) = session.lock() {
+        s.command_exited(ended);
+        if matches!(outcome, Outcome::Exited(_)) {
+            s.change(Change::Exited(child.id()), ended);
+        }
+    }
+    // Events of the last moments are still on their way through the ETW buffers.
+    let end = Instant::now() + Duration::from_millis(LATE_MS);
+    while Instant::now() < end && interrupts.load(Ordering::SeqCst) < 2 {
+        follow();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stats = live.stats();
+    drop(live); // stops the ETW session
+    let labels = disk_labels();
+    if let Ok(s) = session.lock() {
+        eprint!("{}", summary(&s, outcome, ended, count, &labels));
+    }
+    if let Some(s) = stats {
+        eprint!("whole system: {}", stats_line(Some(&s)));
+    }
+    match outcome {
+        Outcome::Exited(code) => code,
+        Outcome::Abandoned => INTERRUPTED,
+    }
 }
 
 #[cfg(windows)]
@@ -713,12 +1026,73 @@ fn alert_log(
     Some(diskwatch_core::alert_log::AlertLog::new(path, log_paths))
 }
 
+/// The performance counters behind the alert presets.
+#[cfg(windows)]
+struct PresetSampler {
+    disks: diskwatch_pdh::Sampler,
+    /// Free space per drive letter; `None` without the `LogicalDisk` counters.
+    volumes: Option<diskwatch_pdh::VolumeSampler>,
+    watch: diskwatch_core::watch_presets::PresetWatch,
+    failed: bool,
+}
+
+#[cfg(windows)]
+impl PresetSampler {
+    /// `Ok(None)` when no rule is on.
+    fn start(
+        rules: diskwatch_core::watch_presets::PresetRules,
+    ) -> Result<Option<Self>, diskwatch_pdh::PdhError> {
+        if rules.is_empty() {
+            return Ok(None);
+        }
+        let mut disks = diskwatch_pdh::Sampler::new()?;
+        let _ = disks.sample(); // rate counters need two collections
+        let volumes = match diskwatch_pdh::VolumeSampler::new() {
+            Ok(mut v) => {
+                let _ = v.sample();
+                Some(v)
+            }
+            Err(e) => {
+                eprintln!("per-volume counters unavailable, no free-space alerts: {e}");
+                None
+            }
+        };
+        Ok(Some(Self {
+            disks,
+            volumes,
+            watch: diskwatch_core::watch_presets::PresetWatch::new(rules),
+            failed: false,
+        }))
+    }
+
+    fn tick(&mut self, now_ms: u64) -> Vec<diskwatch_core::watch::Alert> {
+        let disks = match self.disks.sample() {
+            Ok(d) => d,
+            Err(e) => {
+                if !self.failed {
+                    report_error(&format!("cannot read the disk counters: {e}"));
+                    self.failed = true;
+                }
+                return Vec::new();
+            }
+        };
+        let volumes = self
+            .volumes
+            .as_mut()
+            .and_then(|v| v.sample().ok())
+            .unwrap_or_default();
+        self.watch
+            .observe(now_ms, &diskwatch::presets::reading(&disks, &volumes))
+    }
+}
+
 #[cfg(windows)]
 fn watch(
     duration: u64,
     min_severity: diskwatch_core::report::Severity,
     log: Option<diskwatch_core::alert_log::AlertLog>,
     cfg: diskwatch_core::watch::WatchConfig,
+    rules: diskwatch_core::watch_presets::PresetRules,
 ) -> i32 {
     use diskwatch::live::{now_ms, Live};
     use diskwatch::monitor::{watch_tick, SizeCache};
@@ -733,6 +1107,14 @@ fn watch(
         Ok(l) => l,
         Err(e) => {
             report_live_error(&e);
+            return 1;
+        }
+    };
+    // Performance counters are only read when a preset asked for them.
+    let mut presets = match PresetSampler::start(rules) {
+        Ok(p) => p,
+        Err(e) => {
+            report_error(&e);
             return 1;
         }
     };
@@ -751,7 +1133,10 @@ fn watch(
     let mut log_failed = false;
     while !stop.load(Ordering::SeqCst) {
         watch_tick(&live, &mut watchdog, &labeler, &sizes);
-        let new = watchdog.take_new();
+        let mut new = watchdog.take_new();
+        if let Some(p) = &mut presets {
+            new.extend(p.tick(now_ms()));
+        }
         if let Some(l) = &log {
             // The log keeps every new alert, whatever `--min-severity` shows on screen.
             if let Err(e) = l.record(&new) {
@@ -774,7 +1159,11 @@ fn watch(
         }
         let elapsed = start.elapsed();
         if elapsed >= next_status {
-            eprintln!("watching... {} active alerts", watchdog.alerts().len());
+            let of_presets = presets.as_ref().map_or(0, |p| p.watch.active());
+            eprintln!(
+                "watching... {} active alerts",
+                watchdog.alerts().len().saturating_add(of_presets)
+            );
             next_status = next_status.saturating_add(Duration::from_secs(WATCH_STATUS_SECS));
         }
         if duration != 0 && elapsed >= Duration::from_secs(duration) {
@@ -792,10 +1181,21 @@ fn watch(
     0
 }
 
+/// The state `tui` starts in: the views its flags asked for.
 #[cfg(windows)]
-fn tui() -> i32 {
-    use diskwatch::live::{disk_labels, Live};
-    let live = match Live::start(Config::default()) {
+fn tui_app(active_only: bool, cumulative: bool) -> diskwatch::tui::App {
+    diskwatch::tui::App {
+        active_only,
+        totals: cumulative,
+        ..diskwatch::tui::App::default()
+    }
+}
+
+#[cfg(windows)]
+fn tui(active_only: bool, cumulative: bool) -> i32 {
+    use diskwatch::live::{disk_labels, Live, LiveOptions};
+    let (totals, observer) = totals_observer(cumulative);
+    let live = match Live::start_observed(Config::default(), LiveOptions::default(), observer) {
         Ok(l) => l,
         Err(e) => {
             report_live_error(&e);
@@ -804,7 +1204,8 @@ fn tui() -> i32 {
     };
     let labels = disk_labels();
     // The TUI reads keys itself (raw mode), so Ctrl+C arrives as a key; `q` quits.
-    let result = diskwatch::tui::run(&live, &labels);
+    let app = tui_app(active_only, cumulative);
+    let result = diskwatch::tui::run(&live, &labels, app, totals);
     drop(live);
     match result {
         Ok(()) => 0,
@@ -1123,5 +1524,176 @@ mod tests {
         };
         assert!(!on(&["diskwatch", "mcp"]));
         assert!(on(&["diskwatch", "mcp", "--disk-io"]));
+    }
+
+    // ---- D72: top / tui flags, run, watch presets ----
+
+    fn top_of(args: &[&str]) -> Result<(u64, Duration, bool, bool), clap::Error> {
+        match Cli::try_parse_from(args)?.command {
+            Cmd::Top {
+                iterations,
+                interval,
+                active_only,
+                cumulative,
+                ..
+            } => Ok((iterations, interval, active_only, cumulative)),
+            _ => panic!("not top"),
+        }
+    }
+
+    #[test]
+    fn top_views_are_off_by_default_and_the_short_flags_are_the_long_ones() {
+        let one = Duration::from_secs(1);
+        assert_eq!(
+            top_of(&["diskwatch", "top"]).unwrap(),
+            (0, one, false, false)
+        );
+        let long = top_of(&["diskwatch", "top", "--iterations", "3", "--interval", "2s"]).unwrap();
+        let short = top_of(&["diskwatch", "top", "-n", "3", "-d", "2s"]).unwrap();
+        assert_eq!(long, short);
+        assert_eq!(short, (3, Duration::from_secs(2), false, false));
+        assert_eq!(
+            top_of(&["diskwatch", "top", "--active-only"]).unwrap(),
+            (0, one, true, false)
+        );
+        assert_eq!(
+            top_of(&["diskwatch", "top", "--cumulative"]).unwrap(),
+            (0, one, false, true)
+        );
+        // one flag, two spellings: giving both is a repeat, not a second setting
+        assert!(top_of(&["diskwatch", "top", "-n", "1", "--iterations", "2"]).is_err());
+        assert!(top_of(&["diskwatch", "top", "-d", "0"]).is_err());
+    }
+
+    #[test]
+    fn tui_views_are_off_by_default() {
+        let of = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Cmd::Tui {
+                active_only,
+                cumulative,
+            } => (active_only, cumulative),
+            _ => panic!("not tui"),
+        };
+        assert_eq!(of(&["diskwatch", "tui"]), (false, false));
+        assert_eq!(of(&["diskwatch", "tui", "--active-only"]), (true, false));
+        assert_eq!(of(&["diskwatch", "tui", "--cumulative"]), (false, true));
+    }
+
+    #[test]
+    fn run_takes_everything_after_the_separator_untouched() {
+        let of = |args: &[&str]| match Cli::try_parse_from(args)?.command {
+            Cmd::Run { count, command } => Ok::<_, clap::Error>((count, command)),
+            _ => panic!("not run"),
+        };
+        let (count, command) = of(&[
+            "diskwatch",
+            "run",
+            "--count",
+            "3",
+            "--",
+            "prog",
+            "--count",
+            "--help",
+            "a b",
+            "&",
+            "--",
+        ])
+        .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(command, ["prog", "--count", "--help", "a b", "&", "--"]);
+        assert!(of(&["diskwatch", "run"]).is_err());
+        assert!(of(&["diskwatch", "run", "--"]).is_err());
+        // without the separator nothing is guessed
+        assert!(of(&["diskwatch", "run", "prog"]).is_err());
+    }
+
+    fn presets_of(args: &[&str]) -> Result<PresetOpt, clap::Error> {
+        match Cli::try_parse_from(args)?.command {
+            Cmd::Watch { presets, .. } => Ok(presets),
+            _ => panic!("not watch"),
+        }
+    }
+
+    #[test]
+    fn watch_presets_are_opt_in_and_listable() {
+        let p = presets_of(&["diskwatch", "watch"]).unwrap();
+        assert!(p.names.is_empty() && !p.list_presets);
+        assert_eq!(p.overrides(), Overrides::default());
+        let p = presets_of(&[
+            "diskwatch",
+            "watch",
+            "--preset",
+            "long-queue,busy-disk",
+            "--preset",
+            "low-free-space",
+        ])
+        .unwrap();
+        assert_eq!(
+            p.names,
+            [Preset::LongQueue, Preset::BusyDisk, Preset::LowFreeSpace]
+        );
+        assert!(
+            presets_of(&["diskwatch", "watch", "--list-presets"])
+                .unwrap()
+                .list_presets
+        );
+        assert!(presets_of(&["diskwatch", "watch", "--preset", "x"]).is_err());
+    }
+
+    #[test]
+    fn preset_flags_reach_the_overrides() {
+        let p = presets_of(&[
+            "diskwatch",
+            "watch",
+            "--min-free-percent",
+            "3",
+            "--queue-length",
+            "7",
+            "--busy-percent",
+            "55",
+            "--sustain-secs",
+            "30",
+        ])
+        .unwrap();
+        assert_eq!(
+            p.overrides(),
+            Overrides {
+                min_free_percent: Some(3.0),
+                queue_length: Some(7.0),
+                busy_percent: Some(55.0),
+                sustain_secs: Some(30),
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn totals_are_only_collected_when_asked_for() {
+        assert!(totals_observer(false).0.is_none());
+        let (totals, mut observer) = totals_observer(true);
+        let totals = totals.expect("totals");
+        observer(&diskwatch_core::IoEvent {
+            ts_ms: 1,
+            disk: 3,
+            pid: 1,
+            process: std::sync::Arc::from("p"),
+            file: None,
+            kind: diskwatch_core::IoKind::Read,
+            bytes: 9,
+            latency_us: None,
+            volume: None,
+        });
+        let t = totals.lock().unwrap();
+        let disk = diskwatch::cumulative::Scope::Disk(3);
+        assert_eq!(t.totals(disk).read_bytes, 9);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_tui_starts_with_the_views_the_flags_asked_for() {
+        for (active, cumulative) in [(false, false), (true, false), (false, true)] {
+            let app = tui_app(active, cumulative);
+            assert_eq!((app.active_only, app.totals), (active, cumulative));
+        }
     }
 }

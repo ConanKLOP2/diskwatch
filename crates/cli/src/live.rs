@@ -1,7 +1,7 @@
 //! Live collection: ETW collector feeding a shared `Aggregator`, and PDH disk labels.
 
 use diskwatch_core::reconcile::{DiskGap, PhysicalHistory};
-use diskwatch_core::{Aggregator, Config};
+use diskwatch_core::{Aggregator, Config, IoEvent};
 use diskwatch_etw::session::{Collector, CollectorOptions, CollectorStats, Error};
 use diskwatch_etw::volumes::build_volume_map;
 use diskwatch_pdh::Sampler;
@@ -31,6 +31,9 @@ pub struct LiveOptions {
     pub disk_io: bool,
 }
 
+/// A second consumer of the events, see `Live::start_observed`.
+pub type Observer = Box<dyn FnMut(&IoEvent) + Send>;
+
 /// ETW collector plus the thread that drains it into an aggregator (memory only).
 pub struct Live {
     agg: Arc<Mutex<Aggregator>>,
@@ -50,6 +53,17 @@ impl Live {
 
     /// `start` with options; the default options give exactly the plain session.
     pub fn start_with(cfg: Config, options: LiveOptions) -> Result<Self, Error> {
+        Self::start_observed(cfg, options, Box::new(|_| {}))
+    }
+
+    /// `start_with`, plus `observer`: called once for every event, right after the aggregator
+    /// recorded it and while it is still locked (so `with` and the observer's own data stay
+    /// consistent). The observer must never call back into this `Live`.
+    pub fn start_observed(
+        cfg: Config,
+        options: LiveOptions,
+        mut observer: Observer,
+    ) -> Result<Self, Error> {
         let (tx, rx) = sync_channel(200_000);
         let collector = Collector::start_with(
             build_volume_map(),
@@ -74,9 +88,10 @@ impl Live {
                 |v| {
                     let _ = volumes.set_volumes(v);
                 },
-                |ev| {
+                |ev: IoEvent| {
                     if let Ok(mut g) = a.lock() {
                         g.record(&ev);
+                        observer(&ev);
                     }
                 },
             );

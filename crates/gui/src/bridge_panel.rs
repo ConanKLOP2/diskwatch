@@ -417,6 +417,7 @@ mod tests {
                         ..Counters::default()
                     },
                 }],
+                ..Default::default()
             },
         );
         Snapshot {
@@ -431,6 +432,7 @@ mod tests {
                 latency_ms: 0.0,
                 active_percent: None,
                 space: None,
+                older: Vec::new(),
                 history: Vec::new(),
             }],
             tables,

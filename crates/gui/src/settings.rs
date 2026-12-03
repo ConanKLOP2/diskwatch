@@ -12,6 +12,7 @@
 //! Everything takes the folder as an argument, so tests only ever use temp folders.
 
 use crate::app::Preset;
+use crate::graph_zoom::Span;
 use crate::i18n::Lang;
 use crate::section_resize::SectionHeights;
 use diskwatch_core::profile::ProfileChoice;
@@ -91,6 +92,10 @@ pub struct Saved {
     pub show_tips: Option<bool>,
     pub sizes: SectionHeights,
     pub preset: Option<Preset>,
+    /// The panels' view choices (D73): the graph's time range and the two table switches.
+    pub graph_span: Option<Span>,
+    pub active_only: Option<bool>,
+    pub cumulative: Option<bool>,
 }
 
 fn height_in(v: &Value, key: &str) -> Option<f32> {
@@ -121,6 +126,9 @@ impl Saved {
         put("procs_height", self.sizes.procs.map(|h| json!(h)));
         put("files_height", self.sizes.files.map(|h| json!(h)));
         put("layout", self.preset.map(|p| json!(preset_code(p))));
+        put("graph_span", self.graph_span.map(|s| json!(s.secs())));
+        put("active_only", self.active_only.map(|b| json!(b)));
+        put("cumulative", self.cumulative.map(|b| json!(b)));
         serde_json::to_string_pretty(&Value::Object(o)).unwrap_or_default()
     }
 
@@ -154,6 +162,12 @@ impl Saved {
                 files: height_in(&v, "files_height"),
             },
             preset: text("layout").and_then(preset_parse),
+            graph_span: v
+                .get("graph_span")
+                .and_then(Value::as_u64)
+                .and_then(Span::from_secs),
+            active_only: flag("active_only"),
+            cumulative: flag("cumulative"),
         }
     }
 }
@@ -359,6 +373,9 @@ mod tests {
                 files: Some(300.5),
             },
             preset: Some(Preset::Monitor),
+            graph_span: Some(Span::S300),
+            active_only: Some(true),
+            cumulative: Some(true),
         }
     }
 
@@ -455,6 +472,9 @@ mod tests {
             "procs_height": 99999,
             "files_height": 250,
             "layout": "monitor",
+            "graph_span": 45,
+            "active_only": "true",
+            "cumulative": true,
             "from_the_future": {"deep": [1, 2, {"x": null}]}
         }"#;
         let s = Saved::parse(text.as_bytes());
@@ -469,6 +489,9 @@ mod tests {
         assert_eq!(s.sizes.procs, None);
         assert_eq!(s.sizes.files, Some(250.0));
         assert_eq!(s.preset, Some(Preset::Monitor));
+        assert_eq!(s.graph_span, None, "45 s is not an offered range");
+        assert_eq!(s.active_only, None);
+        assert_eq!(s.cumulative, Some(true));
     }
 
     #[test]
@@ -504,11 +527,14 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "active_only",
                 "alerts_on",
                 "appearance",
+                "cumulative",
                 "files_height",
                 "flash",
                 "graph_height",
+                "graph_span",
                 "lang",
                 "layout",
                 "log_on",

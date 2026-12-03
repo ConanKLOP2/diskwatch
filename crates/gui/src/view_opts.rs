@@ -1,0 +1,346 @@
+//! What a disk panel shows (D73): the graph's time range and the two table switches, "Active
+//! only" and "Cumulative since start". The choices are per disk panel; both switches are off
+//! unless the user turns them on.
+
+use crate::cumulative::TotalRows;
+use crate::graph_zoom::Span;
+use crate::i18n::{t, Lang, Text};
+use crate::source::{DiskTables, ACTIVE_SECS};
+use crate::states::{fill, table_empty_text, DataState};
+use crate::theme::secondary;
+use eframe::egui::{self, Ui};
+use std::borrow::Cow;
+
+/// The view choices of a disk panel: interface choices only, so "Remember settings" may keep
+/// them. The default shows what the panel always showed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewChoice {
+    pub span: Span,
+    pub active_only: bool,
+    pub cumulative: bool,
+}
+
+/// The rows the tables of a panel work on: the window rows or the totals, and with "Active
+/// only" just those that did I/O in the last `ACTIVE_SECS` seconds. The default choice borrows
+/// the tables as they are.
+pub fn view_tables(all: &DiskTables, view: ViewChoice) -> Cow<'_, DiskTables> {
+    if !view.active_only && !view.cumulative {
+        return Cow::Borrowed(all);
+    }
+    let (procs, files) = match (view.cumulative, &all.totals) {
+        // window rows (past the early return this means "active only"), like the totals below
+        // picked before they were cut for display
+        (false, _) => (all.active_procs.clone(), all.active_files.clone()),
+        // the totals picked their active rows before they were cut for display
+        (true, Some(t)) if view.active_only => (t.active_procs.clone(), t.active_files.clone()),
+        (true, Some(t)) => (t.procs.clone(), t.files.clone()),
+        // switched on just now: nothing is counted yet
+        (true, None) => (Vec::new(), Vec::new()),
+    };
+    Cow::Owned(DiskTables {
+        procs,
+        files,
+        totals: all.totals.clone(),
+        ..DiskTables::default()
+    })
+}
+
+/// The message under an empty table. `all` is what the disk has before the two switches.
+pub fn empty_message(
+    lang: Lang,
+    state: &DataState,
+    filter: &str,
+    window: u64,
+    view: ViewChoice,
+    all: &DiskTables,
+) -> String {
+    let collecting = matches!(state, DataState::Idle | DataState::Active);
+    if collecting && filter.is_empty() {
+        let had_rows = if view.cumulative {
+            all.totals
+                .as_ref()
+                .is_some_and(|t| !t.procs.is_empty() || !t.files.is_empty())
+        } else {
+            !all.procs.is_empty() || !all.files.is_empty()
+        };
+        if view.active_only && had_rows {
+            return fill(t(lang, Text::ActiveEmpty), &[&ACTIVE_SECS.to_string()]);
+        }
+        if view.cumulative {
+            return t(lang, Text::TotalsEmpty).to_string();
+        }
+    }
+    table_empty_text(lang, state, filter, window)
+}
+
+/// `45 s`, `3 min 20 s`, `2 h 5 min`.
+pub fn duration_text(lang: Lang, secs: u64) -> String {
+    let sep = if matches!(lang, Lang::Zh | Lang::Ja) {
+        ""
+    } else {
+        " "
+    };
+    let part = |n: u64, unit: Text| format!("{n}{sep}{}", t(lang, unit));
+    if secs < 60 {
+        part(secs, Text::Seconds)
+    } else if secs < 3600 {
+        format!(
+            "{} {}",
+            part(secs / 60, Text::Minutes),
+            part(secs % 60, Text::Seconds)
+        )
+    } else {
+        format!(
+            "{} {}",
+            part(secs / 3600, Text::Hours),
+            part(secs % 3600 / 60, Text::Minutes)
+        )
+    }
+}
+
+/// A count short enough for a narrow column: `9999`, `12.3k`, `4.5M`, `7.0G`.
+pub fn compact_count(n: u64) -> String {
+    // precision loss above 2^53 is irrelevant for one decimal of a display count
+    let f = n as f64;
+    match n {
+        0..=9_999 => n.to_string(),
+        10_000..=999_999 => format!("{:.1}k", f / 1e3),
+        1_000_000..=999_999_999 => format!("{:.1}M", f / 1e6),
+        _ => format!("{:.1}G", f / 1e9),
+    }
+}
+
+/// The lines under the switches in cumulative mode.
+pub fn totals_lines(lang: Lang, totals: Option<&TotalRows>) -> Vec<String> {
+    let secs = totals.map_or(0, |t| t.secs);
+    let mut lines = vec![fill(
+        t(lang, Text::TotalsFor),
+        &[&duration_text(lang, secs)],
+    )];
+    if let Some(tr) = totals {
+        if tr.missed_secs > 0 {
+            lines.push(fill(
+                t(lang, Text::TotalsMissed),
+                &[&duration_text(lang, tr.missed_secs)],
+            ));
+        }
+        if tr.merged {
+            lines.push(t(lang, Text::TotalsMerged).to_string());
+        }
+    }
+    lines
+}
+
+/// The two switches of a panel, drawn into the row of the filter box so that a wide panel
+/// loses no height to them.
+pub fn switches(ui: &mut Ui, lang: Lang, view: &mut ViewChoice) {
+    ui.checkbox(&mut view.active_only, t(lang, Text::ActiveOnly))
+        .on_hover_text(fill(
+            t(lang, Text::ActiveOnlyTip),
+            &[&ACTIVE_SECS.to_string()],
+        ));
+    ui.checkbox(&mut view.cumulative, t(lang, Text::Cumulative))
+        .on_hover_text(t(lang, Text::CumulativeTip));
+}
+
+/// Under that row, in cumulative mode: what the totals cover and "Reset totals". Returns true
+/// when the button was pressed.
+pub fn totals_note(ui: &mut Ui, lang: Lang, view: ViewChoice, tables: Option<&DiskTables>) -> bool {
+    if !view.cumulative {
+        return false;
+    }
+    let mut reset = false;
+    ui.horizontal_wrapped(|ui| {
+        for line in totals_lines(lang, tables.and_then(|t| t.totals.as_deref())) {
+            ui.add(egui::Label::new(secondary(ui, line)).wrap());
+        }
+        reset = ui
+            .add(egui::Button::new(t(lang, Text::ResetTotals)).small())
+            .clicked();
+    });
+    reset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diskwatch_core::aggregate::{FileRow, ProcessRow};
+    use diskwatch_core::Counters;
+    use std::sync::Arc;
+
+    fn proc_(pid: u32) -> ProcessRow {
+        ProcessRow {
+            pid,
+            process: Arc::from("p"),
+            counters: Counters::default(),
+        }
+    }
+
+    fn file(path: &str) -> FileRow {
+        FileRow {
+            path: Arc::from(path),
+            pid: 1,
+            process: Arc::from("p"),
+            counters: Counters::default(),
+        }
+    }
+
+    fn tables() -> DiskTables {
+        DiskTables {
+            procs: vec![proc_(1), proc_(2)],
+            files: vec![file("a"), file("b")],
+            active_procs: vec![proc_(2)],
+            active_files: vec![file("b")],
+            totals: Some(Arc::new(TotalRows {
+                procs: vec![proc_(1), proc_(3), proc_(4)],
+                files: vec![file("old")],
+                active_procs: vec![proc_(3)],
+                secs: 90,
+                ..TotalRows::default()
+            })),
+        }
+    }
+
+    fn pids(t: &DiskTables) -> Vec<u32> {
+        t.procs.iter().map(|r| r.pid).collect()
+    }
+
+    fn view(active_only: bool, cumulative: bool) -> ViewChoice {
+        ViewChoice {
+            active_only,
+            cumulative,
+            ..ViewChoice::default()
+        }
+    }
+
+    #[test]
+    fn both_switches_are_off_by_default_and_the_tables_are_untouched() {
+        assert_eq!(ViewChoice::default(), view(false, false));
+        let all = tables();
+        let shown = view_tables(&all, ViewChoice::default());
+        assert!(matches!(shown, Cow::Borrowed(_)));
+        assert_eq!(pids(&shown), vec![1, 2]);
+    }
+
+    #[test]
+    fn the_switches_choose_the_rows() {
+        let all = tables();
+        let active = view_tables(&all, view(true, false));
+        assert_eq!(pids(&active), vec![2]);
+        assert_eq!(active.files.len(), 1);
+        assert_eq!(&*active.files[0].path, "b");
+        let total = view_tables(&all, view(false, true));
+        assert_eq!(pids(&total), vec![1, 3, 4]);
+        assert_eq!(&*total.files[0].path, "old");
+        // the line under the switches reads how long the totals span from the shown tables
+        assert_eq!(total.totals.as_ref().map(|t| t.secs), Some(90));
+        let both = view_tables(&all, view(true, true));
+        assert_eq!(pids(&both), vec![3]);
+        assert!(both.files.is_empty());
+        let mut waiting = tables();
+        waiting.totals = None;
+        let shown = view_tables(&waiting, view(false, true));
+        assert!(shown.procs.is_empty() && shown.files.is_empty());
+    }
+
+    #[test]
+    fn the_empty_message_says_why() {
+        let all = tables();
+        let msg = |v, filter: &str, state: DataState, all: &DiskTables| {
+            empty_message(Lang::En, &state, filter, 5, v, all)
+        };
+        let plain = table_empty_text(Lang::En, &DataState::Active, "", 5);
+        assert_eq!(msg(view(false, false), "", DataState::Active, &all), plain);
+        assert_eq!(
+            msg(view(true, false), "", DataState::Active, &all),
+            "No process or file had I/O in the last 3 s."
+        );
+        let nothing = DiskTables::default();
+        assert_eq!(
+            msg(view(true, false), "", DataState::Active, &nothing),
+            plain
+        );
+        assert_eq!(
+            msg(view(false, true), "", DataState::Idle, &nothing),
+            "Nothing counted yet."
+        );
+        // a filter or a state without data keeps its own message
+        for (filter, state) in [("x", DataState::Active), ("", DataState::NoAdmin)] {
+            assert_eq!(
+                msg(view(true, true), filter, state.clone(), &all),
+                table_empty_text(Lang::En, &state, filter, 5)
+            );
+        }
+    }
+
+    #[test]
+    fn durations_and_counts_stay_short() {
+        assert_eq!(duration_text(Lang::En, 0), "0 s");
+        assert_eq!(duration_text(Lang::En, 59), "59 s");
+        assert_eq!(duration_text(Lang::En, 200), "3 min 20 s");
+        assert_eq!(duration_text(Lang::En, 7500), "2 h 5 min");
+        assert_eq!(duration_text(Lang::Vi, 61), "1 phút 1 giây");
+        assert_eq!(duration_text(Lang::Zh, 3600), "1小时 0分");
+        assert!(duration_text(Lang::En, u64::MAX).ends_with("min"));
+        assert_eq!(compact_count(9_999), "9999");
+        assert_eq!(compact_count(12_345), "12.3k");
+        assert_eq!(compact_count(4_500_000), "4.5M");
+        assert_eq!(compact_count(7_000_000_000), "7.0G");
+        assert!(compact_count(u64::MAX).ends_with('G'));
+    }
+
+    #[test]
+    fn the_totals_lines_name_what_is_incomplete() {
+        let mut tr = TotalRows {
+            secs: 125,
+            ..TotalRows::default()
+        };
+        assert_eq!(
+            totals_lines(Lang::En, Some(&tr)),
+            vec!["Totals over 2 min 5 s (amounts, not rates)."]
+        );
+        tr.missed_secs = 7;
+        tr.merged = true;
+        let lines = totals_lines(Lang::En, Some(&tr));
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].contains("7 s"), "{lines:?}");
+        assert!(lines[2].contains("<other>"), "{lines:?}");
+        assert_eq!(totals_lines(Lang::En, None).len(), 1);
+    }
+
+    #[test]
+    fn the_empty_message_looks_at_both_tables_of_the_view() {
+        let only_files = DiskTables {
+            files: vec![file("a")],
+            ..DiskTables::default()
+        };
+        let only_procs = DiskTables {
+            procs: vec![proc_(1)],
+            ..DiskTables::default()
+        };
+        let totals = |procs: Vec<ProcessRow>, files: Vec<FileRow>| DiskTables {
+            totals: Some(Arc::new(TotalRows {
+                procs,
+                files,
+                ..TotalRows::default()
+            })),
+            ..DiskTables::default()
+        };
+        let said = |v, all: &DiskTables| empty_message(Lang::En, &DataState::Active, "", 5, v, all);
+        let quiet = "No process or file had I/O in the last 3 s.";
+        for all in [&only_files, &only_procs] {
+            assert_eq!(said(view(true, false), all), quiet);
+        }
+        for all in [
+            totals(vec![proc_(1)], Vec::new()),
+            totals(Vec::new(), vec![file("a")]),
+        ] {
+            assert_eq!(said(view(true, true), &all), quiet);
+        }
+        assert_eq!(
+            said(view(true, true), &totals(Vec::new(), Vec::new())),
+            "Nothing counted yet."
+        );
+        assert_eq!(duration_text(Lang::En, 60), "1 min 0 s");
+    }
+}

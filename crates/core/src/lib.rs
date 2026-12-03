@@ -1,9 +1,11 @@
 //! Pure aggregation of disk I/O events. No Windows dependency.
 
+pub mod activity;
 pub mod aggregate;
 pub mod alert_log;
 pub mod buildinfo;
 pub mod cache;
+pub mod capped;
 pub mod clock;
 pub mod error_log;
 pub mod filter;
@@ -15,6 +17,7 @@ pub mod report;
 pub mod target;
 pub mod volume;
 pub mod watch;
+pub mod watch_presets;
 
 pub use aggregate::{Aggregator, Config, Filter, SortBy};
 pub use model::{Counters, IoEvent, IoKind, Totals};

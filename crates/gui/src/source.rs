@@ -2,8 +2,11 @@
 //! the ETW collector (process and file tables, admin) or a synthetic demo.
 
 use crate::clock::now_ms;
+use crate::cumulative::{DiskTotals, TotalRows};
 use diskwatch::export::{self, ExportFormat};
 use diskwatch::live::{disk_labels, Live};
+use diskwatch_core::activity::{active_files, active_processes};
+pub use diskwatch_core::activity::{ActiveKeys, ACTIVE_SECS};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
@@ -18,8 +21,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// Seconds of history kept for the graphs.
+/// Seconds of history kept in the aggregator, and the graph's default time range.
 pub const HISTORY_SECS: usize = 120;
+/// Seconds of per-disk rates kept for the graphs alone: the longest time range (D73). Numbers
+/// only; no process or file name is kept longer because of it.
+pub const GRAPH_SECS: usize = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EtwState {
@@ -42,8 +48,11 @@ pub struct DiskInfo {
     pub active_percent: Option<f64>,
     /// Free and total bytes of the disk's volumes; `None` when not readable.
     pub space: Option<(u64, u64)>,
-    /// `(read, write)` bytes per second, oldest first.
+    /// `(read, write)` bytes per second, oldest first, at most `HISTORY_SECS` of them.
     pub history: Vec<(f64, f64)>,
+    /// The seconds before `history`, oldest first, up to `GRAPH_SECS` with it: only the graph's
+    /// longer time ranges look here (reports, exports and the bridge do not).
+    pub older: Vec<(f64, f64)>,
     /// The drive letters on this disk with their own rates (`crate::volumes`).
     pub volumes: Vec<crate::volumes::VolumeInfo>,
     /// File-level against physical bytes over the averaging window (D67); `None` when ETW is not
@@ -56,6 +65,13 @@ pub struct DiskInfo {
 pub struct DiskTables {
     pub procs: Vec<ProcessRow>,
     pub files: Vec<FileRow>,
+    /// The rows "Active only" shows (`core::activity`): those with I/O in the last
+    /// `ACTIVE_SECS` seconds, picked from every row of the window before the cut to
+    /// `TABLE_ROWS`.
+    pub active_procs: Vec<ProcessRow>,
+    pub active_files: Vec<FileRow>,
+    /// "Cumulative since start" totals; `None` unless the user switched it on for this disk.
+    pub totals: Option<Arc<TotalRows>>,
 }
 
 pub struct Snapshot {
@@ -405,7 +421,7 @@ pub struct SourceOptions {
 
 enum Mode {
     Real(Box<Result<Live, EtwState>>),
-    Demo(Mutex<Demo>),
+    Demo(Box<Mutex<Demo>>),
 }
 
 pub struct Source {
@@ -420,6 +436,8 @@ pub struct Source {
     watch: Mutex<Box<dyn AlertEngine + Send>>,
     sizes: Arc<Mutex<SizeBook>>,
     labeler: Box<dyn ProcessLabeler + Send + Sync>,
+    /// The disks whose totals the user switched on (D73). Empty by default.
+    totals: Mutex<BTreeMap<u32, DiskTotals>>,
 }
 
 impl Source {
@@ -478,6 +496,7 @@ impl Source {
             watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
             sizes,
             labeler: Box::new(ServiceLabeler::new()),
+            totals: Mutex::default(),
         }
     }
 
@@ -490,10 +509,11 @@ impl Source {
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             labels: HashMap::new(),
-            mode: Mode::Demo(Mutex::new(Demo::new())),
+            mode: Mode::Demo(Box::new(Mutex::new(Demo::new()))),
             watch: Mutex::new(make(demo_watch_config())),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
+            totals: Mutex::default(),
         }
     }
 
@@ -519,6 +539,7 @@ impl Source {
             watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
+            totals: Mutex::default(),
         }
     }
 
@@ -600,6 +621,38 @@ impl Source {
         .flatten()
     }
 
+    /// Switch the totals of a disk on or off (D73). Off drops them at once.
+    pub fn set_cumulative(&self, disk: u32, on: bool) {
+        if let Ok(mut t) = self.totals.lock() {
+            if on {
+                t.entry(disk).or_default();
+            } else {
+                t.remove(&disk);
+            }
+        }
+    }
+
+    /// Start the totals of a disk again (nothing happens while they are off).
+    pub fn reset_cumulative(&self, disk: u32) {
+        if let Ok(mut t) = self.totals.lock() {
+            if let Some(d) = t.get_mut(&disk) {
+                d.reset();
+            }
+        }
+    }
+
+    /// Bring the switched-on totals up to date and hang them on the tables.
+    fn add_totals(&self, tables: &mut HashMap<u32, DiskTables>, agg: &Aggregator, now: u64) {
+        let Ok(mut totals) = self.totals.lock() else {
+            return;
+        };
+        for (disk, t) in totals.iter_mut() {
+            if let Some(tb) = tables.get_mut(disk) {
+                tb.totals = Some(Arc::new(t.advance(agg, *disk, now, HISTORY_SECS as u64)));
+            }
+        }
+    }
+
     /// `snapshot` with an injected clock (the demo and the watchdog follow it).
     fn snapshot_at(&self, window: u64, now: u64) -> Snapshot {
         self.snapshot_inner(window, now, true)
@@ -629,7 +682,10 @@ impl Source {
                         None,
                     );
                 }
-                let tables = all_tables(&d.agg, &disks, now, window);
+                let mut tables = all_tables(&d.agg, &disks, now, window);
+                if tick {
+                    self.add_totals(&mut tables, &d.agg, now);
+                }
                 let (alerts, new_alerts) = self.alerts_for(&d.agg, now, tick);
                 Snapshot {
                     disks,
@@ -655,7 +711,11 @@ impl Source {
                                 for d in &mut disks {
                                     d.gap = l.gap_in(agg, n, d.disk, window, &d.history);
                                 }
-                                (all_tables(agg, &disks, n, window), a, na)
+                                let mut tables = all_tables(agg, &disks, n, window);
+                                if tick {
+                                    self.add_totals(&mut tables, agg, n);
+                                }
+                                (tables, a, na)
                             })
                             .unwrap_or_default();
                         let cs = l.stats();
@@ -793,31 +853,31 @@ impl Source {
             diskwatch_pdh::owned_letters(g.latest.iter().map(|s| (s.disk, s.volumes.as_slice())));
         g.latest
             .iter()
-            .map(|s| DiskInfo {
-                volumes: crate::volumes::infos(
-                    owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
-                    &g.vol_latest,
-                    &g.vol_space,
-                    &g.vol_notes,
-                ),
-                disk: s.disk,
-                label: if s.volumes.is_empty() {
-                    self.labels.get(&s.disk).cloned().unwrap_or_default()
-                } else {
-                    s.volumes.join(" ")
-                },
-                read_bps: s.read_bytes_per_sec,
-                write_bps: s.write_bytes_per_sec,
-                queue: s.queue_length,
-                latency_ms: s.sec_per_transfer * 1000.0,
-                active_percent: s.active_percent,
-                space: g.space.get(&s.disk).copied().flatten(),
-                history: g
-                    .hist
-                    .get(&s.disk)
-                    .map(|h| h.iter().copied().collect())
-                    .unwrap_or_default(),
-                gap: None,
+            .map(|s| {
+                let (older, history) = g.hist.get(&s.disk).map(split_history).unwrap_or_default();
+                DiskInfo {
+                    volumes: crate::volumes::infos(
+                        owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
+                        &g.vol_latest,
+                        &g.vol_space,
+                        &g.vol_notes,
+                    ),
+                    disk: s.disk,
+                    label: if s.volumes.is_empty() {
+                        self.labels.get(&s.disk).cloned().unwrap_or_default()
+                    } else {
+                        s.volumes.join(" ")
+                    },
+                    read_bps: s.read_bytes_per_sec,
+                    write_bps: s.write_bytes_per_sec,
+                    queue: s.queue_length,
+                    latency_ms: s.sec_per_transfer * 1000.0,
+                    active_percent: s.active_percent,
+                    space: g.space.get(&s.disk).copied().flatten(),
+                    history,
+                    older,
+                    gap: None,
+                }
             })
             .collect()
     }
@@ -858,19 +918,57 @@ fn all_tables(
     now: u64,
     window: u64,
 ) -> HashMap<u32, DiskTables> {
-    let none = Filter::default();
     disks
         .iter()
-        .map(|d| {
-            (
-                d.disk,
-                DiskTables {
-                    procs: agg.top_processes(d.disk, now, window, SortBy::Bytes, 500, &none),
-                    files: agg.top_files(d.disk, now, window, SortBy::Bytes, 500, &none),
-                },
-            )
-        })
+        .map(|d| (d.disk, disk_tables(agg, d.disk, now, window)))
         .collect()
+}
+
+/// Most rows a table of a disk holds.
+pub(crate) const TABLE_ROWS: usize = 500;
+
+fn disk_tables(agg: &Aggregator, disk: u32, now: u64, window: u64) -> DiskTables {
+    let none = Filter::default();
+    let mut procs = agg.top_processes(disk, now, window, SortBy::Bytes, usize::MAX, &none);
+    let mut files = agg.top_files(disk, now, window, SortBy::Bytes, usize::MAX, &none);
+    let running = ActiveKeys::of_disk(agg, disk, now, &none);
+    // the rule needs the uncut lists: a light row that is running now may rank below the cut
+    let mut active_procs = active_processes(procs.clone(), &running.procs, TABLE_ROWS);
+    let mut active_files = active_files(files.clone(), &running.files, TABLE_ROWS);
+    procs.truncate(TABLE_ROWS);
+    files.truncate(TABLE_ROWS);
+    // the snapshot is kept: do not keep the room of the full lists with it
+    procs.shrink_to_fit();
+    files.shrink_to_fit();
+    active_procs.shrink_to_fit();
+    active_files.shrink_to_fit();
+    DiskTables {
+        procs,
+        files,
+        active_procs,
+        active_files,
+        totals: None,
+    }
+}
+
+/// Add one second of rates to a disk's graph ring, which keeps `GRAPH_SECS` of them.
+fn push_history(ring: &mut VecDeque<(f64, f64)>, rates: (f64, f64)) {
+    ring.push_back(rates);
+    let excess = ring.len().saturating_sub(GRAPH_SECS);
+    ring.drain(..excess);
+}
+
+/// Per-second `(read, write)` rates, oldest first.
+type Rates = Vec<(f64, f64)>;
+
+/// A graph ring as `(older, history)`: the newest `HISTORY_SECS` samples are the history, what
+/// came before them is only for the longer time ranges.
+fn split_history(ring: &VecDeque<(f64, f64)>) -> (Rates, Rates) {
+    let cut = ring.len().saturating_sub(HISTORY_SECS);
+    (
+        ring.iter().take(cut).copied().collect(),
+        ring.iter().skip(cut).copied().collect(),
+    )
 }
 
 /// Consecutive PDH errors before the sampler is dropped and re-created.
@@ -999,11 +1097,10 @@ fn pdh_loop(
                         }
                         if let Ok(mut g) = shared.lock() {
                             for r in &rows {
-                                let h = g.hist.entry(r.disk).or_default();
-                                h.push_back((r.read_bytes_per_sec, r.write_bytes_per_sec));
-                                while h.len() > HISTORY_SECS {
-                                    h.pop_front();
-                                }
+                                push_history(
+                                    g.hist.entry(r.disk).or_default(),
+                                    (r.read_bytes_per_sec, r.write_bytes_per_sec),
+                                );
                             }
                             for r in &rows {
                                 g.volumes.insert(r.disk, r.volumes.clone());
@@ -1132,6 +1229,8 @@ fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
 /// Synthetic activity on three disks, so the UI can be seen without administrator rights.
 pub struct Demo {
     agg: Aggregator,
+    /// The same events kept `GRAPH_SECS` long for the graphs, with next to no names.
+    long: Aggregator,
     last_sec: u64,
     rng: u64,
 }
@@ -1144,6 +1243,10 @@ impl Demo {
             agg: Aggregator::new(Config {
                 history_secs: HISTORY_SECS as u64,
                 ..Config::default()
+            }),
+            long: Aggregator::new(Config {
+                history_secs: GRAPH_SECS as u64,
+                max_keys_per_bucket: 1,
             }),
             last_sec: 0,
             rng: 0x9E37_79B9_7F4A_7C15,
@@ -1163,7 +1266,7 @@ impl Demo {
         if self.last_sec == 0 {
             self.last_sec = now.saturating_sub(60);
         }
-        let from = self.last_sec.max(now.saturating_sub(HISTORY_SECS as u64));
+        let from = self.last_sec.max(now.saturating_sub(GRAPH_SECS as u64));
         for sec in (from + 1)..=now {
             self.second(sec);
         }
@@ -1251,7 +1354,7 @@ impl Demo {
                 let bytes = (self.next() % (avg.max(1) * 2 / 3 + 1)).max(512);
                 // 0.3 ms .. 12 ms, slower on the disks that are busier
                 let latency = 300 + self.next() % (4_000 + u64::from(disk) * 4_000);
-                self.agg.record(&IoEvent {
+                let ev = IoEvent {
                     // the drive letter of the path, as the real collector reports it
                     volume: diskwatch_core::split_volume(file).map(|(k, _)| Arc::from(k.as_str())),
                     latency_us: Some(latency),
@@ -1262,7 +1365,9 @@ impl Demo {
                     file: Some(Arc::from(file)),
                     kind,
                     bytes,
-                });
+                };
+                self.agg.record(&ev);
+                self.long.record(&ev);
             }
         }
     }
@@ -1278,6 +1383,13 @@ impl Demo {
                     .map(|(_, c)| (c.read_bytes as f64, c.write_bytes as f64))
                     .collect();
                 let last = hist.last().copied().unwrap_or((0.0, 0.0));
+                let older: Vec<(f64, f64)> = self
+                    .long
+                    .history(*d, now_ms, GRAPH_SECS as u64)
+                    .iter()
+                    .take(GRAPH_SECS - HISTORY_SECS)
+                    .map(|(_, c)| (c.read_bytes as f64, c.write_bytes as f64))
+                    .collect();
                 DiskInfo {
                     volumes: crate::volumes::from_aggregator(&self.agg, *d, now_ms),
                     disk: *d,
@@ -1292,6 +1404,7 @@ impl Demo {
                         500_000_000_000 + u64::from(*d) * 500_000_000_000,
                     )),
                     history: hist,
+                    older,
                     gap: None,
                 }
             })
@@ -1308,6 +1421,7 @@ impl Default for Demo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diskwatch_core::aggregate::OTHER;
 
     #[test]
     fn the_volume_notes_are_rebuilt_on_the_first_round_and_then_every_n() {
@@ -1402,7 +1516,8 @@ mod tests {
     #[test]
     fn pdh_disks_give_each_letter_the_note_of_the_volume_map() {
         use diskwatch_core::{VolumeKind, VolumeNote};
-        let disk = diskwatch_pdh::DiskSample::new(1, vec!["D:".into(), "E:".into()]);
+        let mut disk = diskwatch_pdh::DiskSample::new(1, vec!["D:".into(), "E:".into()]);
+        disk.sec_per_transfer = 0.002;
         let src = Source::fixed_state(EtwState::Demo, vec![disk]);
         let note = VolumeNote {
             kind: VolumeKind::Removable,
@@ -1415,6 +1530,7 @@ mod tests {
             .insert("E:".to_string(), note);
         let snap = src.snapshot_readonly(5);
         assert_eq!(snap.disks.len(), 1);
+        assert_eq!(snap.disks[0].latency_ms, 2.0);
         let v = &snap.disks[0].volumes;
         assert_eq!(
             (v[0].letter.as_str(), v[0].note),
@@ -2064,5 +2180,217 @@ mod tests {
         let active = wd.alerts();
         let svc = active.iter().filter(|a| a.process == "svchost.exe").count();
         assert!((1..=2).contains(&svc), "svchost alerts: {svc}");
+    }
+
+    #[test]
+    fn the_graph_ring_keeps_five_minutes_and_the_history_stays_two() {
+        let mut ring = VecDeque::new();
+        for i in 0..400u32 {
+            push_history(&mut ring, (f64::from(i), 0.0));
+        }
+        assert_eq!(ring.len(), GRAPH_SECS);
+        let (older, history) = split_history(&ring);
+        assert_eq!((older.len(), history.len()), (180, HISTORY_SECS));
+        assert_eq!((older[0].0, older[179].0), (100.0, 279.0));
+        assert_eq!((history[0].0, history[119].0), (280.0, 399.0));
+        // a short ring is all history
+        let short: VecDeque<(f64, f64)> = (0..3).map(|_| (1.0, 1.0)).collect();
+        let (older, history) = split_history(&short);
+        assert_eq!((older.len(), history.len()), (0, 3));
+    }
+
+    #[test]
+    fn active_only_picks_from_every_row_of_the_window_before_the_cut() {
+        const HEAVY: usize = TABLE_ROWS + 100;
+        let mut agg = Aggregator::new(Config {
+            // the last names of the heavy second fold into a heavy `<other>`
+            max_keys_per_bucket: HEAVY,
+            ..live_config()
+        });
+        let put = |agg: &mut Aggregator, sec: u64, pid: u32, bytes: u64| {
+            agg.record(&IoEvent {
+                ts_ms: sec * 1000,
+                disk: 0,
+                pid,
+                process: Arc::from("p"),
+                file: Some(Arc::from(format!("C:\\f{pid}"))),
+                kind: IoKind::Write,
+                bytes,
+                latency_us: None,
+                volume: None,
+            });
+        };
+        let heavy = u32::try_from(HEAVY).unwrap();
+        for pid in 1..=heavy + 50 {
+            put(&mut agg, 70, pid, 1_000_000);
+        }
+        put(&mut agg, 100, 9_999, 1);
+        let t = disk_tables(&agg, 0, 100_500, 60);
+        assert_eq!((t.procs.len(), t.files.len()), (TABLE_ROWS, TABLE_ROWS));
+        // the stopped `<other>` ranks first, the running row below the cut
+        assert!(t.procs.iter().any(|r| &*r.process == OTHER));
+        assert!(t.files.iter().any(|r| &*r.path == OTHER));
+        assert!(t.procs.iter().all(|r| r.pid != 9_999));
+        assert!(t.files.iter().all(|r| r.pid != 9_999));
+        let view = crate::view_opts::ViewChoice {
+            active_only: true,
+            ..Default::default()
+        };
+        let shown = crate::view_opts::view_tables(&t, view);
+        let procs: Vec<u32> = shown.procs.iter().map(|r| r.pid).collect();
+        let files: Vec<u32> = shown.files.iter().map(|r| r.pid).collect();
+        assert_eq!((procs, files), (vec![9_999], vec![9_999]));
+        // more running rows than a table holds: cut like any table
+        for pid in 1..=heavy {
+            put(&mut agg, 100, pid, 10);
+        }
+        let t = disk_tables(&agg, 0, 100_500, 60);
+        assert_eq!(
+            (t.active_procs.len(), t.active_files.len()),
+            (TABLE_ROWS, TABLE_ROWS)
+        );
+    }
+
+    #[test]
+    fn the_demo_older_seconds_are_the_ones_before_the_history() {
+        let mut demo = Demo::new();
+        let now = 1_000_000u64;
+        for sec in now - 310..=now {
+            demo.step(sec * 1000);
+        }
+        // a peak at the oldest second of the graph, and a different one further in
+        for (age, bytes) in [(299u64, 1u64 << 50), (200, 1 << 52)] {
+            demo.long.record(&IoEvent {
+                ts_ms: (now - age) * 1000,
+                disk: 0,
+                pid: 1,
+                process: Arc::from("peak"),
+                file: None,
+                kind: IoKind::Read,
+                bytes,
+                latency_us: None,
+                volume: None,
+            });
+        }
+        let disks = demo.disks(now * 1000);
+        let older = &disks[0].older;
+        let peaks: Vec<(usize, bool)> = older
+            .iter()
+            .enumerate()
+            .filter(|(_, (r, _))| *r >= (1u64 << 50) as f64)
+            .map(|(i, (r, _))| (i, *r >= (1u64 << 52) as f64))
+            .collect();
+        assert_eq!(peaks, vec![(0, false), (99, true)]);
+    }
+
+    #[test]
+    fn the_demo_keeps_older_seconds_for_the_graph_only() {
+        let src = Source::new(true);
+        let start = 10_000_000_000u64;
+        src.snapshot_at(5, start);
+        let mut snap = src.snapshot_at(5, start + 1000);
+        for t in 2..=320u64 {
+            snap = src.snapshot_at(5, start + t * 1000);
+        }
+        for d in &snap.disks {
+            assert_eq!(d.history.len(), HISTORY_SECS);
+            assert_eq!(d.older.len(), GRAPH_SECS - HISTORY_SECS);
+            assert!(d.older.iter().all(|(r, w)| r + w > 0.0), "disk {}", d.disk);
+        }
+        // reports (AI, copy, bridge) do not grow with it
+        let report = crate::report_build::build_report(&snap, 5);
+        assert!(report.disks.iter().all(|d| d.history.len() == HISTORY_SECS));
+    }
+
+    #[test]
+    fn active_rows_are_those_with_io_in_the_last_three_seconds() {
+        let mut agg = Aggregator::new(live_config());
+        let mut put = |sec: u64, pid: u32, file: &str| {
+            agg.record(&IoEvent {
+                ts_ms: sec * 1000,
+                disk: 0,
+                pid,
+                process: Arc::from("p"),
+                file: Some(Arc::from(file)),
+                kind: IoKind::Read,
+                bytes: 1,
+                latency_us: None,
+                volume: None,
+            });
+        };
+        put(96, 1, "old");
+        put(97, 2, "edge-out");
+        put(98, 3, "edge-in");
+        put(100, 4, "now");
+        let a = ActiveKeys::of_disk(&agg, 0, 100_500, &Filter::default());
+        let mut pids: Vec<u32> = a.procs.iter().map(|k| k.0).collect();
+        pids.sort_unstable();
+        assert_eq!(pids, vec![3, 4]);
+        assert_eq!(a.files.len(), 2);
+        assert!(a.files.contains(&(Arc::from("now"), 4, Arc::from("p"))));
+        let other = ActiveKeys::of_disk(&agg, 7, 100_500, &Filter::default());
+        assert!(other.procs.is_empty());
+    }
+
+    #[test]
+    fn totals_exist_only_for_switched_on_disks_and_only_for_the_ui() {
+        let src = Source::new(true);
+        let start = 10_000_000_000u64;
+        let snap = src.snapshot_at(5, start);
+        assert!(
+            snap.tables.values().all(|t| t.totals.is_none()),
+            "off by default"
+        );
+        // reset while off does nothing
+        src.reset_cumulative(0);
+        src.set_cumulative(0, true);
+        let snap = src.snapshot_at(5, start + 1000);
+        assert!(snap.tables[&0].totals.is_some());
+        assert!(snap.tables[&1].totals.is_none());
+        let first = snap.tables[&0].totals.as_ref().unwrap().secs;
+        assert!(first >= 60, "the kept history counts: {first}");
+        // other threads (the bridge) neither get them nor move them on
+        let other = src.snapshot_inner(5, start + 1000, false);
+        assert!(other.tables.values().all(|t| t.totals.is_none()));
+        let snap = src.snapshot_at(5, start + 2000);
+        let t = snap.tables[&0].totals.as_ref().unwrap();
+        assert_eq!((t.secs, t.missed_secs), (first + 1, 0));
+        src.reset_cumulative(0);
+        let snap = src.snapshot_at(5, start + 3000);
+        assert_eq!(snap.tables[&0].totals.as_ref().unwrap().secs, 0);
+        src.set_cumulative(0, false);
+        let snap = src.snapshot_at(5, start + 4000);
+        assert!(snap.tables[&0].totals.is_none());
+        // switched on again it starts over from what the history holds, not from before
+        src.set_cumulative(0, true);
+        let snap = src.snapshot_at(5, start + 5000);
+        let t = snap.tables[&0].totals.as_ref().unwrap();
+        assert!(t.secs <= HISTORY_SECS as u64 && !t.procs.is_empty());
+    }
+
+    #[test]
+    fn the_graph_ring_keeps_the_newest_graph_seconds() {
+        let mut ring = VecDeque::new();
+        for i in 0..GRAPH_SECS + 3 {
+            push_history(&mut ring, (i as f64, 0.0));
+            assert_eq!(ring.len(), (i + 1).min(GRAPH_SECS));
+        }
+        assert_eq!(ring.front(), Some(&(3.0, 0.0)));
+    }
+
+    #[test]
+    fn demo_latencies_stay_in_their_range_and_grow_with_the_disk_number() {
+        let mut d = Demo::new();
+        for s in 1..200u64 {
+            d.step(1_000_000 + s * 1000);
+        }
+        let end = 1_000_000 + 199_000;
+        for disk in [0u32, 2] {
+            let c = d.agg.disk_totals(disk, end, 120).counters;
+            let mean = c.latency_us_sum / c.ops().max(1);
+            // uniform in 300 .. 300 + 4000 * (disk + 1) microseconds
+            let middle = 300 + 2_000 * (u64::from(disk) + 1);
+            assert!(mean.abs_diff(middle) < 600, "disk {disk}: {mean}");
+        }
     }
 }
