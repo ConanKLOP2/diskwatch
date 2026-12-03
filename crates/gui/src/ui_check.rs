@@ -5495,7 +5495,8 @@ mod helper {
         // the default of every app that `main` did not make: no test can raise a prompt
         let mut h = without_collector(Lang::En, BIG, EtwState::NeedsAdmin);
         click_exact(&mut h, button());
-        assert!(count_label(&h, t(Lang::En, Text::HelperNotStarted)) >= 1);
+        // in the status bar and under the buttons of the panel
+        assert_eq!(count_label(&h, t(Lang::En, Text::HelperNotStarted)), 2);
         assert_eq!(h.state().source.etw_state(), EtwState::NeedsAdmin);
         assert!(!h.state().bridge.blocked());
     }
@@ -5536,6 +5537,19 @@ mod helper {
         release.send(()).unwrap();
         click_exact(&mut h, again);
         assert_eq!(asked.load(Ordering::SeqCst), before + 1, "a new prompt");
+    }
+
+    #[test]
+    fn starting_the_helper_shows_at_once_unless_the_view_is_paused() {
+        for paused in [false, true] {
+            let (mut h, _) = app_with(|| Box::new(|_| Err(Fault::LaunchCancelled)));
+            h.state_mut().paused = paused;
+            let ctx = h.ctx.clone();
+            h.state_mut().start_helper(&ctx);
+            // no frame has run: only start_helper itself can have taken a new snapshot
+            let shown = h.state().snap.etw.clone();
+            assert_eq!(matches!(shown, EtwState::Helper(_)), !paused, "{shown:?}");
+        }
     }
 
     #[test]
