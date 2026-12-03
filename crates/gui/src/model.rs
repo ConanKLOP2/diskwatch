@@ -135,25 +135,6 @@ pub fn nice_max(data_max: f64, floor: f64) -> f64 {
     10.0 * base
 }
 
-/// Map `values` (oldest first) to `(x, y)` fractions in `0..=1` for a graph `slots` wide.
-/// The newest value sits at the right edge; missing history leaves the left side empty.
-pub fn graph_points(values: &[f64], slots: usize, max: f64) -> Vec<(f32, f32)> {
-    if slots < 2 || max <= 0.0 {
-        return Vec::new();
-    }
-    let n = values.len().min(slots);
-    let tail = &values[values.len() - n..];
-    let denom = (slots - 1) as f32;
-    tail.iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let x = (slots - n + i) as f32 / denom;
-            let y = (v / max).clamp(0.0, 1.0) as f32;
-            (x, y)
-        })
-        .collect()
-}
-
 /// Pause the live view: while `paused` the shown snapshot is kept (a fresh one is only taken
 /// when nothing has been shown yet). Returns the snapshot to show.
 pub fn next_snapshot<T>(paused: bool, current: Option<T>, fresh: T) -> T {
@@ -392,20 +373,6 @@ mod tests {
         assert_eq!(nice_max(5001.0, 0.0), 10000.0);
         assert_eq!(nice_max(f64::NAN, 100.0), 100.0);
         assert_eq!(nice_max(0.0, 0.0), 1.0);
-    }
-
-    #[test]
-    fn graph_points_right_align_and_clamp() {
-        assert!(graph_points(&[1.0], 1, 1.0).is_empty());
-        assert!(graph_points(&[1.0], 5, 0.0).is_empty());
-        let pts = graph_points(&[0.0, 5.0, 20.0], 5, 10.0);
-        assert_eq!(pts.len(), 3);
-        assert_eq!(pts[0], (0.5, 0.0));
-        assert_eq!(pts[1], (0.75, 0.5));
-        assert_eq!(pts[2], (1.0, 1.0)); // clamped
-        let many = graph_points(&[1.0; 10], 4, 1.0);
-        assert_eq!(many.len(), 4);
-        assert_eq!(many[0].0, 0.0);
     }
 
     #[test]

@@ -103,6 +103,7 @@ mod tests {
             latency_ms: 4.5,
             active_percent: Some(55.5),
             space: Some((100, 400)),
+            older: Vec::new(),
             history: vec![(1.0, 2.0), (3.0, 4.0)],
         }
     }
@@ -169,6 +170,7 @@ mod tests {
             DiskTables {
                 procs: vec![proc_row(5, 10)],
                 files: vec![file_row("C:\\a", 5, 10)],
+                ..Default::default()
             },
         );
         let r = build_report(&snap(EtwState::Running, tables), 30);
@@ -202,7 +204,14 @@ mod tests {
             .map(|i| file_row(&format!("C:\\f{i:02}"), i, u64::from(i)))
             .collect();
         let mut tables = HashMap::new();
-        tables.insert(0, DiskTables { procs, files });
+        tables.insert(
+            0,
+            DiskTables {
+                procs,
+                files,
+                ..Default::default()
+            },
+        );
         let r = build_report(&snap(EtwState::Demo, tables), 5);
         let d = &r.disks[0];
         assert_eq!(d.top_processes.len(), TOP_ROWS);
@@ -224,6 +233,7 @@ mod tests {
             DiskTables {
                 procs: vec![proc_row(9, 5), proc_row(2, 5)],
                 files: vec![file_row("C:\\b", 1, 5), file_row("C:\\a", 1, 5)],
+                ..Default::default()
             },
         );
         let r = build_report(&snap(EtwState::Running, tables), 5);
@@ -240,6 +250,7 @@ mod tests {
                 DiskTables {
                     procs: vec![proc_row(1, 1)],
                     files: vec![file_row("C:\\a", 1, 1)],
+                    ..Default::default()
                 },
             );
             let r = build_report(&snap(state, tables), 5);
@@ -293,6 +304,7 @@ mod tests {
             DiskTables {
                 procs: vec![proc_row(2, 5), a],
                 files: Vec::new(),
+                ..Default::default()
             },
         );
         let r = build_report(&snap(EtwState::Running, tables), 5);

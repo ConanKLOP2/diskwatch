@@ -526,7 +526,11 @@ pub fn handle_keys(
     let Some(st) = panels.get_mut(&d) else {
         return;
     };
-    let tb = tables.get(&d);
+    // the rows the panel shows: the totals and "Active only" choose them (D73)
+    let view = tables
+        .get(&d)
+        .map(|t| crate::view_opts::view_tables(t, st.view));
+    let tb = view.as_deref();
     if ctx.input(|i| i.key_pressed(Key::Escape)) && st.rows.esc_pass != pass {
         if st.rows.menu.is_some() {
             st.rows.menu = None;
