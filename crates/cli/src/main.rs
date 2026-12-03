@@ -356,6 +356,12 @@ fn version_line() -> String {
     b.cli_line(b.built_text(diskwatch::localtime::offset_secs).as_deref())
 }
 
+/// Whether this run keeps an error log: not when asked not to, and never the elevated helper,
+/// which writes no file (D75).
+fn wants_error_log(no_error_log: bool, cmd: &Cmd) -> bool {
+    !no_error_log && !matches!(cmd, Cmd::Collector { .. })
+}
+
 fn main() {
     diskwatch_core::buildinfo::init(env!("DW_GIT"));
     // clap wants a 'static version string; the process runs this once and exits.
@@ -366,9 +372,7 @@ fn main() {
         println!("diskwatch {version}");
         std::process::exit(0);
     }
-    // The elevated helper writes no file (D75).
-    let helper = matches!(cli.command, Cmd::Collector { .. });
-    if !cli.no_error_log && !helper {
+    if wants_error_log(cli.no_error_log, &cli.command) {
         // Panics and collector failures go to errors.jsonl (see D35); `--no-error-log` skips it.
         diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "cli");
     }
@@ -1340,6 +1344,20 @@ fn mcp(
 mod tests {
     use super::*;
     use diskwatch_core::profile::Profile;
+
+    #[test]
+    fn only_the_helper_and_a_refusal_leave_no_error_log() {
+        let other = Cmd::Version;
+        assert!(wants_error_log(false, &other));
+        assert!(!wants_error_log(true, &other));
+        let helper = Cmd::Collector {
+            pipe_id: "0".repeat(32),
+            client_pid: 1,
+            client_start: 1,
+        };
+        assert!(!wants_error_log(false, &helper));
+        assert!(!wants_error_log(true, &helper));
+    }
 
     // ---- stats line (D70): what could not be put on a disk is said under it ----
 

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::live::{HelperPlan, HelperState, Link, Live, RowObserver};
+use diskwatch_core::delta::DeltaLimits;
 use diskwatch_core::{Config, Counters, IoKind, KindTally, Tally};
 use diskwatch_ipc::collector::proto::Fault;
 use diskwatch_ipc::collector::{
@@ -404,6 +405,22 @@ fn the_pump_fills_the_buffer_and_notices_that_nothing_more_can_come() {
     assert!(late.rows.is_empty(), "expired before taking");
     drop(tx);
     until("the end of the thread", || !pump.healthy());
+}
+
+#[test]
+fn the_pump_says_what_it_had_to_fold() {
+    let (tx, rx) = channel();
+    let pump = quiet_pump(rx);
+    let t = now_ms();
+    let keys = u32::try_from(DeltaLimits::default().keys).unwrap();
+    for pid in 0..keys + 3 {
+        tx.send(IoEvent { pid, ..event(t) }).unwrap();
+    }
+    until("the folded rows", || {
+        pump.buffer.lock().unwrap().folded() == 3
+    });
+    let batch = pump.take(t, 1, &mut |_| true).unwrap();
+    assert_eq!((batch.stats.folded, batch.stats.dropped), (3, 0));
 }
 
 #[test]

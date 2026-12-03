@@ -149,4 +149,16 @@ exclude_re = [
   # token_info(): the size limit only matters for a token record near 64 KiB, which Windows
   # cannot be made to return.
   'win/sec\.rs:\d+:\d+: replace > with (==|>=) in token_info',
+  # connect_helper(): past the terminal check it raises the real Windows prompt, so no test may
+  # reach it; the check itself (`may_start_helper`) is tested.
+  'main\.rs:\d+:\d+: delete ! in connect_helper',
+  # EtwFeed is the live data source of the elevated helper: it needs a real ETW session. What it
+  # is built from (`Pump`, `wire_stats`) and the server it feeds are tested with fake sources.
+  '<impl Feed for EtwFeed>',
+  # harden_dll_search(): a process-wide loader setting that a test cannot observe without
+  # planting a DLL, and setting it in a test process would change every other test.
+  'collector\.rs:\d+:\d+: replace harden_dll_search -> bool with true',
+  # Drop for Live only does something for the local ETW session (Collector::drop would stop it
+  # anyway); the order it keeps is tested in `shutdown`.
+  'live\.rs:\d+:\d+: replace <impl Drop for Live>::drop with \(\)',
 ]
