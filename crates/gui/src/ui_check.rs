@@ -6558,7 +6558,12 @@ fn the_process_table_shows_five_rows_or_more_by_default_with_crowded_data() {
     crowd(&mut h, Crowded::Tabs);
     let with_banner = visible_process_rows(&h);
     assert!(with_banner >= 5, "{with_banner} rows with the banner");
-    println!("process rows at 1296x839: {plain}, with the banner {with_banner}");
+    // the room the compact header gives back: the same at 950x670, where there were three
+    let mut h = alerted(Lang::En, MID, Preset::Tabs);
+    crowd(&mut h, Crowded::Tabs);
+    let mid = visible_process_rows(&h);
+    assert!(mid >= 5, "{mid} rows at {MID:?}");
+    println!("process rows: 1296x839 {plain}, with the banner {with_banner}; 950x670 {mid}");
 }
 
 /// Columns narrower than this show next to nothing.
