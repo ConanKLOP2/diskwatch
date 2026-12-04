@@ -2080,7 +2080,7 @@ impl App {
                 }
             }
             _ => match &self.snap.etw.clone() {
-                // all is well: a dot is enough (D95); trouble is still said in words
+                // all is well: a dot is enough (D96); trouble is still said in words
                 EtwState::Running => {
                     status_dot(ui, t(self.lang, Text::EtwRunning));
                 }
@@ -2135,7 +2135,7 @@ impl App {
 /// Width of the hit area of the status dot.
 const STATUS_DOT_W: f32 = 18.0;
 
-/// The status of a working collector as a coloured dot (D95): the full text is the tooltip (also
+/// The status of a working collector as a coloured dot (D96): the full text is the tooltip (also
 /// shown while the dot has the keyboard focus) and the accessible name.
 fn status_dot(ui: &mut Ui, text: &str) {
     let size = egui::vec2(STATUS_DOT_W, 24.0);
@@ -3065,7 +3065,7 @@ fn disk_panel(
         }
         // The visible height: the sections may add up to more than this (the body then scrolls).
         let viewport = resize::sane_viewport(ui.available_height());
-        // Sideways too: a panel narrower than its tables can still reach every column (D93).
+        // Sideways too: a panel narrower than its tables can still reach every column (D95).
         egui::ScrollArea::both()
             .id_salt("disk-body")
             .auto_shrink([false, false])
@@ -3132,7 +3132,7 @@ fn disk_body(
         let empty = DiskTables::default();
         let all = tables.unwrap_or(&empty);
 
-        // The heading of the process table also holds the filter and the view switches (D95);
+        // The heading of the process table also holds the filter and the view switches (D96);
         // they act on both tables and stay when a section is closed.
         let mut tb = view_tables(all, st.view);
         let mut procs = visible_procs(&tb.procs, st);
@@ -3251,7 +3251,7 @@ const HEADING_MIN_WRAP: f32 = 130.0;
 /// The narrowest filter box that stays on a row before the row breaks.
 const FILTER_MIN_W: f32 = 150.0;
 
-/// The heading row of the process table in a disk panel (D95): the heading that opens and closes
+/// The heading row of the process table in a disk panel (D96): the heading that opens and closes
 /// the section with the "(?)" hint, the filter box and the two view switches. A narrow panel puts
 /// the groups on further rows. Returns the response of the heading (the body goes under it).
 fn procs_heading(
@@ -3435,7 +3435,7 @@ fn status_cells(lang: Lang, disk: &DiskInfo, sample: bool) -> [StatusCell; 5] {
     ]
 }
 
-/// The first header row of a disk panel (D95): the title, the five summary cells and, at the
+/// The first header row of a disk panel (D96): the title, the five summary cells and, at the
 /// right, the icon button for a window of its own. Every cell keeps its label, value and unit
 /// together (it never wraps inside) and takes at least the width of a worst-case value, so the
 /// rows do not change while the numbers do; in a narrow panel the cells go on to further rows,
@@ -3573,7 +3573,7 @@ fn status_value(ui: &Ui, c: &StatusCell) -> RichText {
 const OPEN_ICON_W: f32 = 28.0;
 const OPEN_ICON_H: f32 = 22.0;
 
-/// "Open in new window" as an icon (D95), painted so that no font needs a glyph for it: the text
+/// "Open in new window" as an icon (D96), painted so that no font needs a glyph for it: the text
 /// is its tooltip and its accessible name.
 fn open_window_icon(ui: &mut Ui, lang: Lang) -> bool {
     let full = t(lang, Text::OpenWindow);
@@ -3608,7 +3608,7 @@ fn open_window_icon(ui: &mut Ui, lang: Lang) -> bool {
 }
 
 /// The second header row of a disk panel: file-level against physical bytes (D67) in short form
-/// (D95). Hidden while there is nothing to compare (no ETW, nothing measured yet). The full line
+/// (D96). Hidden while there is nothing to compare (no ETW, nothing measured yet). The full line
 /// and the explanation are the tooltip (also shown while the line has the keyboard focus) and the
 /// accessible name. A narrow panel wraps it between two values, and keeps the room that long
 /// numbers would take, so the graph below does not move while the numbers change.

@@ -363,7 +363,7 @@ pub fn help_text(lang: Lang) -> String {
     )
 }
 
-/// The "(?)" beside the table heading (D95): the text is the tooltip and the accessible name; a
+/// The "(?)" beside the table heading (D96): the text is the tooltip and the accessible name; a
 /// click, or Enter / Space while it has the keyboard focus, shows it in a popup.
 pub fn help(ui: &mut Ui, lang: Lang) {
     let text = help_text(lang);

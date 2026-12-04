@@ -225,7 +225,7 @@ fn click_exact(h: &mut H, label: &str) {
     h.run_steps(3);
 }
 
-/// Open the overflow menu of the alert banner (D95): the "ignore" action is in it.
+/// Open the overflow menu of the alert banner (D96): the "ignore" action is in it.
 #[track_caller]
 fn open_banner_menu(h: &mut H, lang: Lang) {
     click_exact(h, t(lang, Text::MoreActions));
@@ -6077,7 +6077,7 @@ mod helper {
 }
 
 // ---------------------------------------------------------------------------------------------
-// D93: nothing under a scroll bar, every column reachable
+// D95: nothing under a scroll bar, every column reachable
 // ---------------------------------------------------------------------------------------------
 
 /// The size of the disk window of the report this check came from.
@@ -6249,7 +6249,7 @@ fn a_window_narrower_than_its_tables_scrolls_sideways_to_the_last_column() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// the compact layout (D95): geometry
+// the compact layout (D96): geometry
 // ---------------------------------------------------------------------------------------------
 
 /// Everything labelled exactly `label` whose centre lies in `area`.

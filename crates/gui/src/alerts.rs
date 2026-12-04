@@ -553,7 +553,7 @@ fn banner_summary(ui: &mut Ui, text: &str, cache: Option<&str>) {
     });
 }
 
-/// The banner: one row when there is room (the description cut to what is left, D95), else the
+/// The banner: one row when there is room (the description cut to what is left, D96), else the
 /// buttons go on a row of their own and wrap there. "Ignore alerts" sits in the overflow menu
 /// with its full wording. Returns what the user pressed.
 pub fn banner_ui(ui: &mut Ui, lang: Lang, b: &Banner, snooze_secs: u64) -> Vec<AlertAction> {
