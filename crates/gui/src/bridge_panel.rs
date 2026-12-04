@@ -13,6 +13,7 @@ use crate::source::{EtwState, Snapshot, Source};
 use crate::theme::secondary;
 use diskwatch_core::report::{PathDetail, Report};
 use diskwatch_core::watch::Alert;
+use diskwatch_etw::session::NameDiag;
 use diskwatch_ipc::{BridgeLimits, BridgeProvider, BridgeServer, PIPE_NAME};
 use eframe::egui::{self, Ui};
 use std::io;
@@ -28,6 +29,10 @@ pub trait BridgeSource: Send + Sync {
     fn snapshot_readonly(&self, window: u64) -> Snapshot;
     fn alerts_now(&self) -> Vec<Alert>;
     fn etw_state(&self) -> EtwState;
+    /// Counters about events without a file name, for a trace of this process.
+    fn name_diag(&self) -> Option<NameDiag> {
+        None
+    }
 }
 
 impl BridgeSource for Source {
@@ -40,6 +45,9 @@ impl BridgeSource for Source {
     fn etw_state(&self) -> EtwState {
         Source::etw_state(self)
     }
+    fn name_diag(&self) -> Option<NameDiag> {
+        Source::name_diag(self)
+    }
 }
 
 /// Generic status text for the bridge: no paths, no error details, nothing about the user.
@@ -51,6 +59,14 @@ pub fn status_text(state: &EtwState) -> &'static str {
             "per-disk totals only (no administrator rights)"
         }
     }
+}
+
+/// The name counters as one line of the status text: numbers only.
+fn name_status(d: &NameDiag) -> String {
+    format!(
+        "name table losses: {}, unnamed events since the first: {}, unnamed bytes: {}, system rundown: {}",
+        d.table_clears, d.unnamed_after_clear, d.unnamed_bytes, d.system
+    )
 }
 
 struct Cached {
@@ -146,7 +162,11 @@ impl BridgeProvider for AppProvider {
     }
 
     fn status(&self) -> String {
-        status_text(&self.source.etw_state()).to_string()
+        let state = status_text(&self.source.etw_state());
+        match self.source.name_diag() {
+            Some(d) => format!("{state}; {}", name_status(&d)),
+            None => state.to_string(),
+        }
     }
 }
 
@@ -748,6 +768,22 @@ mod tests {
         assert_eq!(
             src.windows.lock().unwrap().as_slice(),
             [HISTORY_SECS as u64]
+        );
+    }
+
+    #[test]
+    fn the_status_line_carries_the_name_counters_as_numbers() {
+        let line = name_status(&NameDiag {
+            unnamed_bytes: 11,
+            unnamed_after_clear: 22,
+            table_clears: 33,
+            startup_names: 0,
+            rundown: 0,
+            system: diskwatch_etw::rundown::SystemRundown::Done(44),
+        });
+        assert_eq!(
+            line,
+            "name table losses: 33, unnamed events since the first: 22, unnamed bytes: 11, system rundown: 44 names"
         );
     }
 
