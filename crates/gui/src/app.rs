@@ -14,6 +14,7 @@ use crate::alerts::{
 use crate::bridge_panel::{bridge_ui, real_start, BridgeState, BridgeStatus};
 use crate::buildline::build_line;
 use crate::clock::now_ms;
+use crate::column_resize::{Col, Columns};
 use crate::elevate::{feedback_text, relaunch_as_admin, Relaunch};
 use crate::findings::{basis_for, findings_ui, Basis};
 use crate::findings_keep::KeepLog;
@@ -3462,25 +3463,30 @@ fn process_table(
     };
     let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
     ui.push_id("proc-table", |ui| {
+        let mut shown = Vec::new();
+        if show_pid {
+            shown.push((Col::Pid, if full { 46.0 } else { 42.0 }));
+        }
+        shown.push((Col::Read, if full { 80.0 } else { 76.0 }));
+        shown.push((Col::Write, if full { 80.0 } else { 76.0 }));
+        if full {
+            shown.extend([
+                (Col::Total, 80.0),
+                (Col::Response, RESP_W),
+                (Col::Ops, 46.0),
+            ]);
+        }
+        let cols = Columns::new(ui, "widths", shown, name_w);
         let mut tb = TableBuilder::new(ui)
             .striped(true)
-            .resizable(true)
+            .resizable(false)
             .sense(egui::Sense::click());
         if let Some(i) = scroll_to {
             tb = tb.scroll_to_row(i, Some(egui::Align::Center));
         }
-        tb = fixed_body(tb, height, fixed).column(Column::exact(name_w).clip(true));
-        if show_pid {
-            tb = tb.column(Column::exact(if full { 46.0 } else { 42.0 }));
-        }
-        tb = tb
-            .column(Column::exact(if full { 80.0 } else { 76.0 }))
-            .column(Column::exact(if full { 80.0 } else { 76.0 }));
-        if full {
-            tb = tb
-                .column(Column::exact(80.0))
-                .column(Column::exact(RESP_W))
-                .column(Column::exact(46.0));
+        tb = fixed_body(tb, height, fixed).column(Column::exact(cols.name_w).clip(true));
+        for w in cols.widths() {
+            tb = tb.column(Column::exact(*w).clip(true));
         }
         tb.header(header_height(units), |mut h| {
             h.col(|ui| header_cell(ui, t(lang, Text::ColName), ProcCol::Image, sort, true));
@@ -3589,6 +3595,7 @@ fn process_table(
                 });
             });
         });
+        cols.borders(ui, ui.min_rect().bottom());
         if rows.is_empty() && !empty.is_empty() {
             ui.label(secondary(ui, empty));
         }
@@ -3635,28 +3642,33 @@ fn file_table(
     };
     let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
     ui.push_id("file-table", |ui| {
+        let mut shown = Vec::new();
+        if show_proc {
+            shown.push((Col::Process, proc_w));
+        }
+        if show_pid {
+            shown.push((Col::Pid, if full { 46.0 } else { 42.0 }));
+        }
+        shown.push((Col::Read, if full { 80.0 } else { 76.0 }));
+        shown.push((Col::Write, if full { 80.0 } else { 76.0 }));
+        if full {
+            shown.extend([
+                (Col::Total, 80.0),
+                (Col::Response, RESP_W),
+                (Col::Ops, 46.0),
+            ]);
+        }
+        let cols = Columns::new(ui, "widths", shown, path_w);
         let mut tb = TableBuilder::new(ui)
             .striped(true)
-            .resizable(true)
+            .resizable(false)
             .sense(egui::Sense::click());
         if let Some(i) = scroll_to {
             tb = tb.scroll_to_row(i, Some(egui::Align::Center));
         }
-        tb = fixed_body(tb, height, fixed).column(Column::exact(path_w).clip(true));
-        if show_proc {
-            tb = tb.column(Column::exact(proc_w).clip(true));
-        }
-        if show_pid {
-            tb = tb.column(Column::exact(if full { 46.0 } else { 42.0 }));
-        }
-        tb = tb
-            .column(Column::exact(if full { 80.0 } else { 76.0 }))
-            .column(Column::exact(if full { 80.0 } else { 76.0 }));
-        if full {
-            tb = tb
-                .column(Column::exact(80.0))
-                .column(Column::exact(RESP_W))
-                .column(Column::exact(46.0));
+        tb = fixed_body(tb, height, fixed).column(Column::exact(cols.name_w).clip(true));
+        for w in cols.widths() {
+            tb = tb.column(Column::exact(*w).clip(true));
         }
         tb.header(header_height(units), |mut h| {
             h.col(|ui| header_cell(ui, t(lang, Text::ColFile), FileCol::File, sort, true));
@@ -3780,6 +3792,7 @@ fn file_table(
                 });
             });
         });
+        cols.borders(ui, ui.min_rect().bottom());
         if rows.is_empty() && !empty.is_empty() {
             ui.label(secondary(ui, empty));
         }

@@ -1399,6 +1399,47 @@ fn drag_by(h: &mut H, from: egui::Pos2, dy: f32) {
     h.run_steps(3);
 }
 
+/// D84: the border left of a column follows the pointer, the columns before it move with it, and
+/// a double click restores the width.
+#[test]
+fn dragging_a_column_border_resizes_that_column_in_both_tables() {
+    for pane in [Pane::Processes(0), Pane::Files(0)] {
+        let mut h = demo(Lang::En, BIG, Preset::Tabs);
+        h.state_mut().dock = DockState::new(vec![pane]);
+        h.run_steps(3);
+        let pid = rect_named(&h, "PID");
+        // the gap after the PID column is the left border of the Read column
+        let border = egui::pos2(pid.right() + 4.0, pid.center().y);
+        let by = |h: &mut H, from: egui::Pos2, dx: f32| {
+            h.input_mut().events.push(egui::Event::PointerMoved(from));
+            h.step();
+            h.input_mut().events.push(button_event(from, true));
+            h.step();
+            for i in 1..=8 {
+                let to = from + egui::vec2(dx * i as f32 / 8.0, 0.0);
+                h.input_mut().events.push(egui::Event::PointerMoved(to));
+                h.step();
+            }
+            h.input_mut()
+                .events
+                .push(button_event(from + egui::vec2(dx, 0.0), false));
+            h.run_steps(3);
+        };
+        by(&mut h, border, -40.0);
+        let wider = rect_named(&h, "PID");
+        assert!(
+            (pid.right() - wider.right() - 40.0).abs() <= 2.0,
+            "{pane:?}: {pid:?} -> {wider:?}"
+        );
+        double_click_at(&mut h, border - egui::vec2(40.0, 0.0));
+        let back = rect_named(&h, "PID");
+        assert!(
+            (back.right() - pid.right()).abs() <= 0.5,
+            "{pane:?}: {back:?}"
+        );
+    }
+}
+
 /// Double-click at `at` (both clicks in one frame, so they count as a double click).
 fn double_click_at(h: &mut H, at: egui::Pos2) {
     h.input_mut().events.push(egui::Event::PointerMoved(at));
