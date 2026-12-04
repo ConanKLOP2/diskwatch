@@ -2,6 +2,7 @@
 //! fixed colour goes through `Palette::of(dark)` so it stays readable in both: read/write
 //! colours, status text, the notice frames, the graph, and the colours of the Settings sheet.
 
+use eframe::egui::style::ScrollStyle;
 use eframe::egui::{Color32, RichText, Ui};
 
 #[derive(Clone, Copy, Debug)]
@@ -152,6 +153,13 @@ impl Palette {
 /// contrast of at least 4.5:1, instead of egui's fainter `weak` colour (D62).
 pub fn secondary(ui: &Ui, text: impl Into<String>) -> RichText {
     RichText::new(text.into()).color(pal(ui).muted)
+}
+
+/// Scroll bars that take room of their own (D90): egui's default floats them over the right
+/// edge, where they covered the range buttons of the graph and the last column of the tables,
+/// and showed nothing until the pointer was there.
+pub fn scroll_style() -> ScrollStyle {
+    ScrollStyle::solid()
 }
 
 /// `Palette` of the theme the context is drawing with now.
