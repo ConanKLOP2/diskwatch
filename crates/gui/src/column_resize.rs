@@ -1,7 +1,8 @@
 //! Dragging the column borders of the process and file tables (D86). The first column (name or
 //! path) takes what the others leave, so every other column is sized by the border on its LEFT:
-//! the border follows the pointer and only the first column gives or takes the room. The widths
-//! are kept in memory for the run; a double click on a border restores that column.
+//! the border follows the pointer and only the first column gives or takes the room. A double
+//! click on a border restores that column. All process tables share their widths, and all file
+//! tables theirs; they are saved only with Remember settings.
 
 use crate::layout::NAME_FLOOR;
 use eframe::egui::{self, Id, Rect, Ui};
@@ -26,7 +27,65 @@ pub enum Col {
 const COLS: usize = 7;
 
 /// What the user added to (or took from) the default width of each column.
-type Extra = [f32; COLS];
+pub type Extra = [f32; COLS];
+
+/// The largest change of a width that is taken from a settings file.
+const MAX_EXTRA: f32 = 2000.0;
+
+/// The saved form of one table's widths, if it is one: a number for every column, in reason.
+pub fn extra_from(values: &[f64]) -> Option<Extra> {
+    let mut e = Extra::default();
+    if values.len() != e.len() {
+        return None;
+    }
+    for (to, v) in e.iter_mut().zip(values) {
+        let v = *v as f32;
+        if !v.is_finite() || v.abs() > MAX_EXTRA {
+            return None;
+        }
+        *to = v;
+    }
+    Some(e)
+}
+
+/// The two kinds of table that have widths of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Table {
+    Processes,
+    Files,
+}
+
+impl Table {
+    fn id(self) -> Id {
+        Id::new(("column-widths", self == Table::Files))
+    }
+}
+
+/// The widths of both kinds of table, as kept and saved. All zero = the defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Widths {
+    pub processes: Extra,
+    pub files: Extra,
+}
+
+impl Widths {
+    /// What the tables of this window use now.
+    pub fn read(ctx: &egui::Context) -> Self {
+        let get = |t: Table| ctx.data(|d| d.get_temp(t.id())).unwrap_or_default();
+        Self {
+            processes: get(Table::Processes),
+            files: get(Table::Files),
+        }
+    }
+
+    /// Give the tables these widths.
+    pub fn write(&self, ctx: &egui::Context) {
+        ctx.data_mut(|d| {
+            d.insert_temp(Table::Processes.id(), self.processes);
+            d.insert_temp(Table::Files.id(), self.files);
+        });
+    }
+}
 
 /// Widths of the shown columns for these defaults and drags, and of the first column, which has
 /// `name_w` when nothing was dragged. When a narrower panel no longer has room for what was
@@ -75,6 +134,8 @@ fn borders_x(left: f32, name_w: f32, widths: &[f32], gap: f32) -> Vec<f32> {
 
 /// The column widths of one table for this frame.
 pub struct Columns {
+    table: Table,
+    /// Of this table on screen: its borders' ids.
     id: Id,
     shown: Vec<(Col, f32)>,
     widths: Vec<f32>,
@@ -86,12 +147,13 @@ pub struct Columns {
 
 impl Columns {
     /// `shown`: the columns after the first, in order, with their default widths.
-    pub fn new(ui: &Ui, salt: &str, shown: Vec<(Col, f32)>, name_w: f32) -> Self {
-        let id = ui.id().with(salt);
-        let extra: Extra = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    pub fn new(ui: &Ui, table: Table, shown: Vec<(Col, f32)>, name_w: f32) -> Self {
+        let id = ui.id().with("column-borders");
+        let extra: Extra = ui.data(|d| d.get_temp(table.id())).unwrap_or_default();
         let (name_w, widths) = fit(&shown, &extra, name_w);
         let at = ui.cursor().min;
         Self {
+            table,
             id,
             shown,
             widths,
@@ -116,7 +178,8 @@ impl Columns {
             &self.widths,
             ui.spacing().item_spacing.x,
         );
-        let mut extra: Extra = ui.data(|d| d.get_temp(self.id)).unwrap_or_default();
+        let key = self.table.id();
+        let mut extra: Extra = ui.data(|d| d.get_temp(key)).unwrap_or_default();
         for (i, (col, base)) in self.shown.iter().enumerate() {
             let x = xs[i];
             let strip = Rect::from_x_y_ranges(x - GRAB..=x + GRAB, top..=bottom);
@@ -127,7 +190,7 @@ impl Columns {
             );
             if r.double_clicked() {
                 extra[*col as usize] = 0.0;
-                ui.data_mut(|d| d.insert_temp(self.id, extra));
+                ui.data_mut(|d| d.insert_temp(key, extra));
                 ui.ctx().request_repaint();
             } else if let Some(at) = r.interact_pointer_pos().filter(|_| r.dragged()) {
                 // from where the border is, not the frame's delta: nothing is lost to the
@@ -135,7 +198,7 @@ impl Columns {
                 let dx = at.x - x;
                 if dx.abs() > 0.1 {
                     extra[*col as usize] = dragged(self.widths[i], dx, self.name_w) - base;
-                    ui.data_mut(|d| d.insert_temp(self.id, extra));
+                    ui.data_mut(|d| d.insert_temp(key, extra));
                     ui.ctx().request_repaint();
                 }
             }
@@ -196,6 +259,19 @@ mod tests {
             borders_x(10.0, 200.0, &[80.0, 60.0], 8.0),
             vec![214.0, 302.0]
         );
+    }
+
+    #[test]
+    fn saved_widths_are_taken_only_whole_and_in_reason() {
+        assert_eq!(extra_from(&[0.0; COLS]), Some(Extra::default()));
+        assert_eq!(extra_from(&[-20.5; COLS]), Some([-20.5; COLS]));
+        assert_eq!(extra_from(&[0.0; COLS - 1]), None);
+        assert_eq!(extra_from(&[0.0; COLS + 1]), None);
+        for bad in [f64::NAN, f64::INFINITY, 1e30, -2001.0] {
+            let mut v = [0.0; COLS];
+            v[3] = bad;
+            assert_eq!(extra_from(&v), None, "{bad}");
+        }
     }
 
     #[test]

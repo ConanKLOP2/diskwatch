@@ -12,6 +12,7 @@
 //! Everything takes the folder as an argument, so tests only ever use temp folders.
 
 use crate::app::Preset;
+use crate::column_resize::{extra_from, Extra};
 use crate::graph_zoom::Span;
 use crate::i18n::Lang;
 use crate::section_resize::SectionHeights;
@@ -86,6 +87,9 @@ pub struct Saved {
     pub appearance: Option<Appearance>,
     /// Where the tables write byte units (D82).
     pub units: Option<ByteUnits>,
+    /// What dragging added to the table columns (D86); absent while nothing was dragged.
+    pub proc_columns: Option<Extra>,
+    pub file_columns: Option<Extra>,
     pub profile: Option<ProfileChoice>,
     pub window: Option<u64>,
     pub alerts_on: Option<bool>,
@@ -107,6 +111,12 @@ fn height_in(v: &Value, key: &str) -> Option<f32> {
     (h.is_finite() && h > 0.0 && h <= MAX_HEIGHT).then_some(h as f32)
 }
 
+fn widths_in(v: &Value, key: &str) -> Option<Extra> {
+    let list = v.get(key)?.as_array()?;
+    let numbers: Option<Vec<f64>> = list.iter().map(Value::as_f64).collect();
+    extra_from(&numbers?)
+}
+
 impl Saved {
     /// The text of the settings file. Only the whitelisted fields exist here.
     pub fn to_json(&self) -> String {
@@ -120,6 +130,8 @@ impl Saved {
         put("lang", self.lang.map(|l| json!(l.code())));
         put("appearance", self.appearance.map(|a| json!(a.code())));
         put("units", self.units.map(|u| json!(u.code())));
+        put("proc_columns", self.proc_columns.map(|e| json!(e)));
+        put("file_columns", self.file_columns.map(|e| json!(e)));
         put("profile", self.profile.map(|p| json!(p.name())));
         put("window", self.window.map(|w| json!(w)));
         put("alerts_on", self.alerts_on.map(|b| json!(b)));
@@ -153,6 +165,8 @@ impl Saved {
             lang: text("lang").and_then(Lang::parse),
             appearance: text("appearance").and_then(Appearance::parse),
             units: text("units").and_then(ByteUnits::parse),
+            proc_columns: widths_in(&v, "proc_columns"),
+            file_columns: widths_in(&v, "file_columns"),
             profile: text("profile").and_then(ProfileChoice::parse),
             window: v
                 .get("window")
@@ -369,6 +383,8 @@ mod tests {
             lang: Some(Lang::Zh),
             appearance: Some(Appearance::Light),
             units: Some(ByteUnits::Column),
+            proc_columns: Some([0.0, 12.0, -8.5, 0.0, 40.0, 0.0, 0.0]),
+            file_columns: Some([60.0, 0.0, 0.0, 0.0, 0.0, 0.0, -4.0]),
             profile: Some(ProfileChoice::Fixed(Profile::Nvme)),
             window: Some(30),
             alerts_on: Some(false),
@@ -541,6 +557,7 @@ mod tests {
                 "alerts_on",
                 "appearance",
                 "cumulative",
+                "file_columns",
                 "files_height",
                 "flash",
                 "graph_height",
@@ -549,6 +566,7 @@ mod tests {
                 "lang",
                 "layout",
                 "log_on",
+                "proc_columns",
                 "profile",
                 "same_scale",
                 "show_tips",
@@ -561,6 +579,7 @@ mod tests {
         for (k, val) in v.as_object().unwrap() {
             match val {
                 Value::Bool(_) | Value::Number(_) => {}
+                Value::Array(a) => assert!(a.iter().all(Value::is_number), "{k}"),
                 Value::String(s) => assert!(s.len() <= 8, "{k}={s}"),
                 other => panic!("{k}: {other:?}"),
             }

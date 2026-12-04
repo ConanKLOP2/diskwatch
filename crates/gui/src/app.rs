@@ -14,7 +14,7 @@ use crate::alerts::{
 use crate::bridge_panel::{bridge_ui, real_start, BridgeState, BridgeStatus};
 use crate::buildline::build_line;
 use crate::clock::now_ms;
-use crate::column_resize::{Col, Columns};
+use crate::column_resize::{Col, Columns, Extra, Table, Widths};
 use crate::elevate::{feedback_text, relaunch_as_admin, Relaunch};
 use crate::findings::{basis_for, findings_ui, Basis};
 use crate::findings_keep::KeepLog;
@@ -421,6 +421,10 @@ pub struct App {
     appearance: Appearance,
     units: ByteUnits,
     applied_appearance: Option<Appearance>,
+    /// The dragged table columns (D86), as last drawn.
+    widths: Widths,
+    /// Widths read from the settings file, to be given to the tables.
+    load_widths: bool,
     /// "Remember settings" (D59): off at every start unless the settings file exists.
     remember: Remember,
     /// Section heights last dragged on any disk (what "Remember settings" keeps and new panels
@@ -607,6 +611,8 @@ impl App {
             appearance: Appearance::System,
             units: ByteUnits::default(),
             applied_appearance: None,
+            widths: Widths::default(),
+            load_widths: false,
             remember: Remember::new(None),
             size_pref: SectionHeights::default(),
             sizes_seen: HashMap::new(),
@@ -694,6 +700,13 @@ impl App {
         if let Some(u) = s.units {
             self.units = u;
         }
+        if let Some(e) = s.proc_columns {
+            self.widths.processes = e;
+        }
+        if let Some(e) = s.file_columns {
+            self.widths.files = e;
+        }
+        self.load_widths = true;
         if let Some(w) = s.window {
             self.window = w;
         }
@@ -768,6 +781,8 @@ impl App {
             lang: Some(self.lang),
             appearance: Some(self.appearance),
             units: Some(self.units),
+            proc_columns: Some(self.widths.processes).filter(|e| *e != Extra::default()),
+            file_columns: Some(self.widths.files).filter(|e| *e != Extra::default()),
             profile: Some(self.profile.choice),
             window: Some(self.window),
             alerts_on: Some(self.alerts_on),
@@ -1419,6 +1434,9 @@ impl eframe::App for App {
             self.layout_undo = None;
         }
         let snooze_secs = self.source.snooze_secs();
+        if std::mem::take(&mut self.load_widths) {
+            self.widths.write(ctx);
+        }
         if self.applied_appearance != Some(self.appearance) {
             ctx.set_theme(self.appearance.preference());
             self.applied_appearance = Some(self.appearance);
@@ -1782,6 +1800,7 @@ impl eframe::App for App {
                 self.about_copied_until = Some(now_ms().saturating_add(COPIED_MS));
             }
         }
+        self.widths = Widths::read(ctx);
         if self.remember.is_on() {
             let now = self.saved();
             self.remember.tick(&now, now_ms());
@@ -3476,7 +3495,7 @@ fn process_table(
                 (Col::Ops, 46.0),
             ]);
         }
-        let cols = Columns::new(ui, "widths", shown, name_w);
+        let cols = Columns::new(ui, Table::Processes, shown, name_w);
         let mut tb = TableBuilder::new(ui)
             .striped(true)
             .resizable(false)
@@ -3658,7 +3677,7 @@ fn file_table(
                 (Col::Ops, 46.0),
             ]);
         }
-        let cols = Columns::new(ui, "widths", shown, path_w);
+        let cols = Columns::new(ui, Table::Files, shown, path_w);
         let mut tb = TableBuilder::new(ui)
             .striped(true)
             .resizable(false)

@@ -1440,6 +1440,46 @@ fn dragging_a_column_border_resizes_that_column_in_both_tables() {
     }
 }
 
+/// D86: dragged widths are among the saved choices and come back at the next start.
+#[test]
+fn column_widths_are_saved_and_come_back() {
+    let mut plain = demo(Lang::En, BIG, Preset::Tabs);
+    plain.state_mut().dock = DockState::new(vec![Pane::Processes(0)]);
+    plain.run_steps(3);
+    assert_eq!(plain.state().saved().proc_columns, None, "nothing dragged");
+    let default = rect_named(&plain, "PID");
+
+    let dir = temp_dir("columns");
+    let store = Store::in_dir(dir.clone());
+    let mut widths = crate::column_resize::Extra::default();
+    widths[crate::column_resize::Col::Read as usize] = 40.0;
+    store
+        .save(&Saved {
+            proc_columns: Some(widths),
+            ..Saved::default()
+        })
+        .unwrap();
+    fresh_clock();
+    let app = App::new(
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        Lang::En,
+        ProfileChoice::Auto,
+    )
+    .with_settings(Some(store), crate::app::Given::default());
+    let mut h = harness_for(app, BIG);
+    h.state_mut().dock = DockState::new(vec![Pane::Processes(0)]);
+    h.run_steps(4);
+    let pid = rect_named(&h, "PID");
+    assert!(
+        (default.right() - pid.right() - 40.0).abs() <= 0.5,
+        "{default:?} -> {pid:?}"
+    );
+    assert_eq!(h.state().saved().proc_columns, Some(widths));
+    assert_eq!(h.state().saved().file_columns, None);
+}
+
 /// Double-click at `at` (both clicks in one frame, so they count as a double click).
 fn double_click_at(h: &mut H, at: egui::Pos2) {
     h.input_mut().events.push(egui::Event::PointerMoved(at));
