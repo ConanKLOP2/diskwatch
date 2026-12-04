@@ -88,6 +88,7 @@ pub struct Saved {
     pub alerts_on: Option<bool>,
     pub flash: Option<bool>,
     pub log_on: Option<bool>,
+    pub keep_log: Option<bool>,
     pub same_scale: Option<bool>,
     pub show_tips: Option<bool>,
     pub sizes: SectionHeights,
@@ -120,6 +121,7 @@ impl Saved {
         put("alerts_on", self.alerts_on.map(|b| json!(b)));
         put("flash", self.flash.map(|b| json!(b)));
         put("log_on", self.log_on.map(|b| json!(b)));
+        put("keep_log", self.keep_log.map(|b| json!(b)));
         put("same_scale", self.same_scale.map(|b| json!(b)));
         put("show_tips", self.show_tips.map(|b| json!(b)));
         put("graph_height", self.sizes.graph.map(|h| json!(h)));
@@ -154,6 +156,7 @@ impl Saved {
             alerts_on: flag("alerts_on"),
             flash: flag("flash"),
             log_on: flag("log_on"),
+            keep_log: flag("keep_log"),
             same_scale: flag("same_scale"),
             show_tips: flag("show_tips"),
             sizes: SectionHeights {
@@ -365,6 +368,7 @@ mod tests {
             alerts_on: Some(false),
             flash: Some(false),
             log_on: Some(true),
+            keep_log: Some(true),
             same_scale: Some(true),
             show_tips: Some(false),
             sizes: SectionHeights {
@@ -535,6 +539,7 @@ mod tests {
                 "flash",
                 "graph_height",
                 "graph_span",
+                "keep_log",
                 "lang",
                 "layout",
                 "log_on",
