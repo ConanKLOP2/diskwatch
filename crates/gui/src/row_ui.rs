@@ -413,6 +413,17 @@ pub fn menu(
                             b = b.shortcut_text(k);
                         }
                         let mut r = ui.add_enabled(e.enabled, b);
+                        // the accessible name is the entry alone, without the shortcut (D90)
+                        if e.shortcut.is_some() {
+                            r.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::Button,
+                                    e.enabled,
+                                    cursor == Some(i),
+                                    e.label.as_str(),
+                                )
+                            });
+                        }
                         if let Some(tip) = &e.tip {
                             r = r.on_hover_text(tip).on_disabled_hover_text(tip);
                         }

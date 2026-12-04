@@ -16,7 +16,7 @@ use crate::alert_ux::UndoKind;
 use crate::graph_zoom::Span;
 use crate::source::AlertEngine;
 use diskwatch_core::watch::{ProcessLabeler, Watchdog};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 
 type H = Harness<'static, App>;
@@ -154,11 +154,11 @@ fn press_on_a_card(h: &mut H, lang: Lang, label: &str) {
     // a button, not any text that happens to contain the word
     let Some(node) = h
         .query_all_by_label_contains(label)
-        .find(|n| n.role() == egui::accesskit::Role::Button)
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
     else {
         panic!("no button with a label containing {label:?}");
     };
-    node.click();
+    node.click_accesskit();
     h.run_steps(3);
 }
 
@@ -179,7 +179,7 @@ fn is_active(dock: &DockState<Pane>, pane: Pane) -> bool {
     let Some((surface, node, tab)) = dock.find_tab(&pane) else {
         return false;
     };
-    matches!(&dock[surface][node], Node::Leaf { active, .. } if *active == tab)
+    matches!(&dock[surface][node], Node::Leaf(leaf) if leaf.active == tab)
 }
 
 /// The text a button shows, without its `{}` placeholder: enough to find it in any language.
@@ -207,7 +207,7 @@ fn click_contains(h: &mut H, label: &str) {
     let Some(node) = h.query_all_by_label_contains(label).next() else {
         panic!("no widget with a label containing {label:?}");
     };
-    node.click();
+    node.click_accesskit();
     h.run_steps(3);
 }
 
@@ -216,7 +216,7 @@ fn click_exact(h: &mut H, label: &str) {
     let Some(node) = h.query_all_by_label(label).next() else {
         panic!("no widget labelled {label:?}");
     };
-    node.click();
+    node.click_accesskit();
     h.run_steps(3);
 }
 
@@ -226,7 +226,7 @@ fn click_and_copy(h: &mut H, label: &str) -> Vec<String> {
     let Some(node) = h.query_all_by_label(label).next() else {
         panic!("no widget labelled {label:?}");
     };
-    node.click();
+    node.click_accesskit();
     let mut copied = Vec::new();
     for _ in 0..3 {
         h.step();
@@ -1026,7 +1026,7 @@ fn the_filter_box_shrinks_with_the_room_and_is_never_clipped() {
     h.run_steps(3);
     let right = h
         .query_all_by(|n| n.role() == egui::accesskit::Role::TextInput)
-        .filter_map(|n| n.raw_bounds())
+        .filter_map(|n| n.accesskit_node().raw_bounds())
         .map(|b| b.x1 as f32)
         .fold(0.0_f32, f32::max);
     assert!(right > 0.0 && right <= SMALL.0, "text box ends at {right}");
@@ -1041,7 +1041,7 @@ fn the_build_line_is_clickable_and_a_click_copies_the_full_text() {
             .query_all_by_label_contains(&label)
             .next()
             .expect("the build line");
-        node.click();
+        node.click_accesskit();
         let mut copied = Vec::new();
         for _ in 0..3 {
             h.step();
@@ -1069,7 +1069,7 @@ fn a_narrow_status_bar_shortens_the_build_line_to_version_and_commit() {
         .query_all_by_label_contains(&label)
         .next()
         .expect("the build line");
-    let text = node.label().unwrap_or_default();
+    let text = node.accesskit_node().label().unwrap_or_default();
     assert!(!text.contains("built"), "short at 400 px: {text}");
 }
 
@@ -1320,8 +1320,8 @@ fn handle_rects(h: &H, lang: Lang) -> Vec<egui::Rect> {
         .flat_map(|s| {
             h.query_all_by_label(t(lang, s.name()))
                 // the hover tooltip shows the name as a label: only the handles themselves count
-                .filter(|n| n.role() != egui::accesskit::Role::Label)
-                .filter_map(|n| n.bounding_box())
+                .filter(|n| n.accesskit_node().role() != egui::accesskit::Role::Label)
+                .filter_map(|n| n.accesskit_node().bounding_box())
                 .map(|b| {
                     egui::Rect::from_min_max(
                         egui::pos2(b.x0 as f32, b.y0 as f32),
@@ -1340,7 +1340,7 @@ fn handle_rects(h: &H, lang: Lang) -> Vec<egui::Rect> {
 fn focus_handle(h: &mut H, lang: Lang, s: resize::Section) {
     let node = h
         .query_all_by_label(t(lang, s.name()))
-        .find(|n| n.role() != egui::accesskit::Role::Label)
+        .find(|n| n.accesskit_node().role() != egui::accesskit::Role::Label)
         .unwrap_or_else(|| panic!("no handle {s:?}"));
     node.focus();
     h.run_steps(3);
@@ -2421,7 +2421,7 @@ fn the_sheet_fits_a_narrow_window_in_every_language() {
         let done = h
             .query_all_by_label(t(lang, Text::SettingsDone))
             .next()
-            .and_then(|n| n.bounding_box())
+            .and_then(|n| n.accesskit_node().bounding_box())
             .expect("Done is on screen");
         assert!(done.x1 <= f64::from(SMALL.0), "{lang:?} Done at {done:?}");
         assert!(done.x0 >= 0.0);
@@ -2429,7 +2429,7 @@ fn the_sheet_fits_a_narrow_window_in_every_language() {
         let card = h
             .query_all_by_label(t(lang, Text::AlertsSwitch))
             .next()
-            .and_then(|n| n.bounding_box())
+            .and_then(|n| n.accesskit_node().bounding_box())
             .expect("a row is on screen");
         assert!(
             done.x1 < f64::from(SMALL.0) - 40.0,
@@ -2440,7 +2440,7 @@ fn the_sheet_fits_a_narrow_window_in_every_language() {
             let b = h
                 .query_all_by_label(t(lang, text))
                 .next()
-                .and_then(|n| n.bounding_box())
+                .and_then(|n| n.accesskit_node().bounding_box())
                 .unwrap_or_else(|| panic!("{lang:?} {text:?} missing"));
             assert!(
                 b.x0 >= 0.0 && b.x1 <= f64::from(SMALL.0),
@@ -2462,7 +2462,7 @@ fn focused_label(h: &H) -> Option<String> {
         egui::accesskit::Role::Label,
     ] {
         if let Some(n) = h.query_all_by_role(role).find(|n| n.is_focused()) {
-            return n.label();
+            return n.accesskit_node().label();
         }
     }
     None
@@ -2866,8 +2866,8 @@ fn panel0(h: &mut H) -> &mut PanelState {
     h.state_mut().panels.get_mut(&0).expect("disk 0 panel")
 }
 
-fn rect_of(n: &egui_kittest::kittest::Node<'_>) -> Option<egui::Rect> {
-    n.bounding_box().map(|b| {
+fn rect_of(n: &egui_kittest::Node<'_>) -> Option<egui::Rect> {
+    n.accesskit_node().bounding_box().map(|b| {
         egui::Rect::from_min_max(
             egui::pos2(b.x0 as f32, b.y0 as f32),
             egui::pos2(b.x1 as f32, b.y1 as f32),
@@ -2879,7 +2879,7 @@ fn rect_of(n: &egui_kittest::kittest::Node<'_>) -> Option<egui::Rect> {
 #[track_caller]
 fn rect_named(h: &H, name: &str) -> egui::Rect {
     h.query_all_by_label(name)
-        .filter(|n| n.role() != egui::accesskit::Role::Label)
+        .filter(|n| n.accesskit_node().role() != egui::accesskit::Role::Label)
         .find_map(|n| rect_of(&n))
         .unwrap_or_else(|| panic!("no widget {name:?}"))
 }
@@ -3022,7 +3022,7 @@ fn copy_from_menu(h: &mut H, from: egui::Pos2, entry: &str) -> Vec<String> {
     let Some(n) = h.query_all_by_label(entry).next() else {
         panic!("no menu entry {entry:?}");
     };
-    n.click();
+    n.click_accesskit();
     copied_during(h, 3)
 }
 
@@ -3164,7 +3164,7 @@ fn selecting_a_process_softly_lights_its_files_and_the_reverse() {
 /// Every node id of the accessibility tree.
 fn node_ids(h: &H) -> Vec<u64> {
     h.query_all_by_label_contains("")
-        .map(|n| n.id().0)
+        .map(|n| n.accesskit_node().id().0)
         .collect()
 }
 
@@ -3456,7 +3456,7 @@ fn open_containing_folder_is_not_offered_for_a_path_explorer_must_not_get() {
         .query_all_by_label("Open containing folder")
         .next()
         .expect("the entry is there");
-    n.click();
+    n.click_accesskit();
     h.run_steps(3);
     assert!(
         REVEALED.with(|r| r.borrow().is_empty()),
@@ -4031,7 +4031,8 @@ fn share_of(dock: &DockState<Pane>, pane: Pane) -> f32 {
     let (surface, node, _) = dock.find_tab(&pane).expect("the tab");
     let parent = node.parent().expect("a split");
     match &dock[surface][parent] {
-        Node::Vertical { fraction, .. } | Node::Horizontal { fraction, .. } => {
+        Node::Vertical(split) | Node::Horizontal(split) => {
+            let fraction = &split.fraction;
             if node.is_left() {
                 *fraction
             } else {
@@ -4636,7 +4637,7 @@ fn show_on_disk_says_which_filter_it_set_and_clear_filter_undoes_it() {
 /// The top of the first widget labelled exactly `label` that is not a tooltip label.
 fn top_of(h: &H, label: &str) -> f32 {
     h.query_all_by_label(label)
-        .filter_map(|n| n.bounding_box())
+        .filter_map(|n| n.accesskit_node().bounding_box())
         .map(|b| b.y0 as f32)
         .fold(f32::INFINITY, f32::min)
 }
@@ -4841,7 +4842,7 @@ fn a_scrolled_settings_sheet_never_paints_over_its_header() {
 // "Export history..." in the Settings sheet (D68)
 // ---------------------------------------------------------------------------------------------
 
-fn export_button(h: &H) -> egui_kittest::kittest::Node<'_> {
+fn export_button(h: &H) -> egui_kittest::Node<'_> {
     h.get_by_label(t(Lang::En, Text::ExportButton))
 }
 
@@ -4866,12 +4867,12 @@ fn export_history_is_disabled_without_data_says_why_and_writes_nothing() {
     h.state_mut().export.path = export_path_in(&dir, "none.csv");
     h.run_steps(3);
     assert!(
-        export_button(&h).is_disabled(),
+        export_button(&h).accesskit_node().is_disabled(),
         "no data: the button is off"
     );
     assert_eq!(count_contains(&h, "nothing to export"), 1);
     // even a click on the (disabled) button writes nothing
-    export_button(&h).click();
+    export_button(&h).click_accesskit();
     h.run_steps(3);
     assert_eq!(entries(&dir), 0, "no file without data");
     assert!(h.state().export.last.is_none());
@@ -4883,10 +4884,10 @@ fn export_history_writes_only_when_pressed_and_drops_paths_by_default() {
     let mut h = export_scene(&dir, "history.csv");
     // typing a valid path and opening the sheet writes nothing
     assert_eq!(entries(&dir), 0, "never auto-writes");
-    assert!(!export_button(&h).is_disabled());
+    assert!(!export_button(&h).accesskit_node().is_disabled());
     assert_eq!(count_contains(&h, "nothing to export"), 0);
     assert!(!h.state().export.include_paths, "paths are off by default");
-    export_button(&h).click();
+    export_button(&h).click_accesskit();
     h.run_steps(3);
     let text = std::fs::read_to_string(dir.join("history.csv")).expect("the file");
     assert!(text.starts_with("disk,kind,name,pid,process,"), "{text}");
@@ -4896,7 +4897,7 @@ fn export_history_writes_only_when_pressed_and_drops_paths_by_default() {
     assert_eq!(entries(&dir), 1);
     // the result is told, and the file now exists: pressing again needs Replace
     assert_eq!(count_contains(&h, "Saved "), 1);
-    assert!(export_button(&h).is_disabled());
+    assert!(export_button(&h).accesskit_node().is_disabled());
     assert_eq!(count_label(&h, "Replace the existing file"), 1);
 }
 
@@ -4914,14 +4915,14 @@ fn export_history_with_paths_switched_on_and_json_format() {
     );
     // CSV is the chosen format to start with, and the selection follows the click
     let on = |h: &H, label: &str| {
-        h.get_by_label(label).toggled() == Some(egui::accesskit::Toggled::True)
+        h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
     };
     assert!(on(&h, "CSV") && !on(&h, "JSON"));
     click_exact(&mut h, "JSON");
     assert!(on(&h, "JSON") && !on(&h, "CSV"));
     // the typed extension follows the format
     assert_eq!(h.state().export.path, export_path_in(&dir, "history.json"));
-    export_button(&h).click();
+    export_button(&h).click_accesskit();
     h.run_steps(3);
     let text = std::fs::read_to_string(dir.join("history.json")).expect("the file");
     let v: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
@@ -4934,7 +4935,7 @@ fn export_history_with_paths_switched_on_and_json_format() {
     click_exact(&mut h, "Include file paths");
     h.state_mut().export.path = export_path_in(&dir, "again.json");
     h.run_steps(3);
-    export_button(&h).click();
+    export_button(&h).click_accesskit();
     h.run_steps(3);
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("again.json")).unwrap()).unwrap();
@@ -4948,30 +4949,33 @@ fn export_history_never_replaces_a_file_unless_confirmed() {
     let file = dir.join("keep.csv");
     std::fs::write(&file, "precious").unwrap();
     let mut h = export_scene(&dir, "keep.csv");
-    assert!(export_button(&h).is_disabled(), "an existing file blocks");
+    assert!(
+        export_button(&h).accesskit_node().is_disabled(),
+        "an existing file blocks"
+    );
     assert_eq!(count_contains(&h, "already exists"), 1);
-    export_button(&h).click();
+    export_button(&h).click_accesskit();
     h.run_steps(3);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "precious");
     // confirm: the button opens
     click_exact(&mut h, "Replace the existing file");
-    assert!(!export_button(&h).is_disabled());
+    assert!(!export_button(&h).accesskit_node().is_disabled());
     // changing the path withdraws the confirmation
     let other = dir.join("other.csv");
     std::fs::write(&other, "also precious").unwrap();
     h.state_mut().export.path = export_path_in(&dir, "other.csv");
     h.run_steps(3);
-    assert!(export_button(&h).is_disabled());
+    assert!(export_button(&h).accesskit_node().is_disabled());
     h.state_mut().export.path = export_path_in(&dir, "keep.csv");
     h.run_steps(3);
     // the same text again is the same agreement; press it
-    export_button(&h).click();
+    export_button(&h).click_accesskit();
     h.run_steps(3);
     let now = std::fs::read_to_string(&file).unwrap();
     assert!(now.starts_with("disk,kind,"), "replaced: {now}");
     assert_eq!(std::fs::read_to_string(&other).unwrap(), "also precious");
     // the agreement is spent
-    assert!(export_button(&h).is_disabled());
+    assert!(export_button(&h).accesskit_node().is_disabled());
 }
 
 #[test]
@@ -4996,7 +5000,7 @@ fn export_history_validates_the_typed_path_and_names_the_problem() {
         }
         h.state_mut().export.path = typed.clone();
         h.run_steps(3);
-        assert!(export_button(&h).is_disabled(), "{typed}");
+        assert!(export_button(&h).accesskit_node().is_disabled(), "{typed}");
         let want = if shown.is_empty() {
             "is a folder"
         } else {
@@ -5008,7 +5012,7 @@ fn export_history_validates_the_typed_path_and_names_the_problem() {
     // an empty box is silent and disabled
     h.state_mut().export.path.clear();
     h.run_steps(3);
-    assert!(export_button(&h).is_disabled());
+    assert!(export_button(&h).accesskit_node().is_disabled());
 }
 
 #[test]
@@ -5036,7 +5040,7 @@ fn the_export_path_box_takes_typed_text_and_stays_inside_the_card() {
     let label = t(Lang::En, Text::ExportPathField);
     let field_of = |h: &H| {
         h.query_all_by_label(label)
-            .find(|n| n.role() == egui::accesskit::Role::TextInput)
+            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
             .and_then(|n| rect_of(&n))
     };
     let rect = field_of(&h).expect("the path box is a text input named by its caption");
@@ -5058,7 +5062,7 @@ fn the_export_path_box_takes_typed_text_and_stays_inside_the_card() {
     let typed = export_path_in(&dir, "typed.csv");
     let node = h
         .query_all_by_label(label)
-        .find(|n| n.role() == egui::accesskit::Role::TextInput)
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
         .expect("text input");
     node.focus();
     h.run_steps(2);
@@ -5069,7 +5073,10 @@ fn the_export_path_box_takes_typed_text_and_stays_inside_the_card() {
         h.state().export.last.is_none(),
         "editing clears the old result"
     );
-    assert!(!export_button(&h).is_disabled(), "the typed path is usable");
+    assert!(
+        !export_button(&h).accesskit_node().is_disabled(),
+        "the typed path is usable"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1111,7 +1111,10 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
             egui::ScrollArea::vertical()
                 .id_salt("settings-scroll")
                 // no invisible drag area: it would be a stop for Tab (D64)
-                .drag_to_scroll(false)
+                .scroll_source(egui::scroll_area::ScrollSource {
+                    drag: false,
+                    ..Default::default()
+                })
                 .auto_shrink([false, false])
                 .show(&mut body_ui, |ui| {
                     egui::Frame::new()
