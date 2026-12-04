@@ -1,7 +1,7 @@
 //! Monotonic wall-clock: `SystemTime` is read once, later readings add the `Instant` elapsed.
 //! A system clock step (NTP, manual change) then cannot freeze or wipe the aggregator/watchdog.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy)]
 pub struct MonoClock {
@@ -17,11 +17,7 @@ impl Default for MonoClock {
 
 impl MonoClock {
     pub fn new() -> Self {
-        let base_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| u64::try_from(d.as_millis()).ok())
-            .unwrap_or(0);
+        let base_ms = crate::buildinfo::unix_ms(SystemTime::now()).unwrap_or(0);
         Self::from_base(base_ms, Instant::now())
     }
 

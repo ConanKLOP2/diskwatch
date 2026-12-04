@@ -1,6 +1,6 @@
 //! Live check of the ETW collector. Run from an elevated terminal:
 //! `cargo run -p diskwatch-etw --example trace -- 10`
-//! Prints per-disk totals and the top file of each disk after N seconds.
+//! Prints per-disk totals, the top 3 files of each disk and the collector counters after N seconds.
 
 use diskwatch_core::{Aggregator, Config, Filter, SortBy};
 use diskwatch_etw::session::Collector;

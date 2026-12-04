@@ -512,7 +512,11 @@ fn save_scene(name: &str, lang: Lang, size: (f32, f32), path: &std::path::Path) 
 fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
     match name {
         "storage-banner" => alerted(lang, size, Preset::Tabs),
-        "cache-badge" => cache_badge(lang, size),
+        "cache-badge" => {
+            let mut h = cache_badge(lang, size);
+            scroll_findings(&mut h, size, 360.0);
+            h
+        }
         "findings-cards" => {
             let mut h = alerted(lang, size, Preset::Tabs);
             show_findings_expanded(&mut h, lang);

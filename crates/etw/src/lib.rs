@@ -1,5 +1,5 @@
-//! ETW collector (M3). Pure decoding lives in `decode` and `names`; the thin
-//! `unsafe` Windows glue lives in `volumes`, `elevation` and `session`.
+//! ETW collector (M3). Pure decoding lives in `decode`, `diskio` and `names`; the Windows glue
+//! lives in `volumes`, `elevation`, `services`, `session`, `sessions` and `rundown`.
 
 pub mod decode;
 pub mod diskio;

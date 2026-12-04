@@ -1,15 +1,13 @@
 //! Facts about the process at the other end of the collector pipe, and about the pipe itself.
 
+use crate::win::image_path;
 use crate::win::io::raw;
-use crate::win::sec::{local_free, token_info, token_user_sid};
+use crate::win::sec::{local_free, sid_to_string, token_info, token_user_sid};
 use std::io;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use windows::core::PWSTR;
 use windows::Win32::Foundation::{FILETIME, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
-use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
-};
+use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, TokenIntegrityLevel, TokenIsAppContainer,
@@ -17,13 +15,9 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE,
+    GetProcessTimes, OpenProcess, OpenProcessToken, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
-
-/// Longest image path asked for, in UTF-16 units; a longer one fails the query.
-const PATH_UNITS: usize = 32 * 1024;
 
 /// A process we hold open: while we do, its pid cannot be given to another one.
 pub(crate) struct Process(OwnedHandle);
@@ -60,21 +54,7 @@ impl Process {
 
     /// The full Win32 path of the executable; `None` when it cannot be read whole.
     pub(crate) fn image_path(&self) -> Option<Vec<u16>> {
-        let mut buf = vec![0u16; PATH_UNITS];
-        let mut len = u32::try_from(buf.len()).ok()?;
-        // SAFETY: `buf` holds `len` u16s and outlives the call; `len` is a valid in/out slot.
-        unsafe {
-            QueryFullProcessImageNameW(
-                raw(&self.0),
-                PROCESS_NAME_WIN32,
-                PWSTR(buf.as_mut_ptr()),
-                &mut len,
-            )
-        }
-        .ok()?;
-        let n = usize::try_from(len).ok().filter(|n| *n < buf.len())?;
-        buf.truncate(n);
-        (n > 0).then_some(buf)
+        image_path(&self.0)
     }
 
     fn token(&self) -> Option<OwnedHandle> {
@@ -156,16 +136,8 @@ pub(crate) fn owner_sid(handle: &OwnedHandle) -> Option<String> {
     if r.0 != 0 {
         return None;
     }
-    let mut s = PWSTR::null();
-    // SAFETY: `owner` points into `sd`, still allocated; `s` is a valid out slot.
-    let converted = unsafe { ConvertSidToStringSidW(owner, &mut s) };
-    let text = if converted.is_ok() {
-        // SAFETY: on success `s` is a NUL-terminated wide string, copied before it is freed.
-        unsafe { s.to_string() }.ok()
-    } else {
-        None
-    };
-    local_free(s.0.cast());
+    // SAFETY: `owner` points into `sd`, which is freed only after the call.
+    let text = unsafe { sid_to_string(owner) }.ok();
     local_free(sd.0);
     text
 }

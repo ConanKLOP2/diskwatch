@@ -33,7 +33,7 @@ somewhere, and the user decides how much.**
 - Start-up cleanup treats a session whose owner pid is alive but whose image is not `diskwatch.exe` / `diskwatch-gui.exe` as dead (it guards against pid reuse). A renamed copy of diskwatch can therefore have its session stopped by another instance; keep the original file names (found by an independent Codex review, kept on purpose, D32).
 - ETW data is file-level: it includes cache hits and cannot see everything the disk does.
 - Process names are taken by pid when first seen; a reused pid can show a stale name.
-- Alert titles and details are produced in English only.
+- `core` produces alert titles and details in English only (alert log, CLI, MCP); the GUI phrases them in its own language from `Alert::params` (D61).
 - The Anthropic API was never called with a real key by the authors; it is tested with fake
   transports and a loopback server.
 - ETW and the bridge across an elevation boundary were verified on a CI runner (which is elevated)

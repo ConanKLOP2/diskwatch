@@ -3,21 +3,23 @@
 //! build has no console, so without this file such a failure would leave no trace.
 //!
 //! JSON Lines in `<log_dir>\errors.jsonl`, rotated like the alert log. Best effort: logging
-//! never fails the caller. An identical message repeated within `DEDUP_SECS` is written once
-//! (a collector that fails every second must not fill the file). Messages are truncated and
-//! control characters are escaped. Callers must pass only text that is already safe to show
-//! (never an API key); file names the OS puts in its own error text are not filtered.
+//! never fails the caller. A message identical to the previous one (same level, component and
+//! text) within `DEDUP_MS` is not written again (a collector that fails every second must not
+//! fill the file). Messages are truncated and control characters are escaped. Callers must pass
+//! only text that is already safe to show (never an API key); file names the OS puts in its own
+//! error text are not filtered.
 
 use crate::alert_log::{append_rotating, log_dir, push_json_str};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 /// Size cap of the live file in bytes (one rotated generation is kept: about 1 MB in total).
 pub const MAX_BYTES: u64 = 512 * 1024;
 /// Longest message stored, in characters.
 pub const MAX_MESSAGE_CHARS: usize = 1000;
-/// An identical (component, message) pair within this many milliseconds is not written again.
+/// A record identical to the previous one (level, component, message) within this many
+/// milliseconds is not written again.
 pub const DEDUP_MS: u64 = 60_000;
 
 /// Where `errors.jsonl` lives by default.
@@ -63,7 +65,8 @@ impl ErrorLog {
     }
 
     /// Override the size cap (at least 1 KB).
-    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+    #[cfg(test)]
+    fn with_max_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = max_bytes.max(1024);
         self
     }
@@ -95,16 +98,9 @@ impl ErrorLog {
 
     /// Write one record stamped with the current time.
     pub fn record(&self, level: &str, component: &str, message: &str) -> bool {
-        self.record_at(now_ms(), level, component, message)
+        let now_ms = crate::buildinfo::unix_ms(SystemTime::now()).unwrap_or(0);
+        self.record_at(now_ms, level, component, message)
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 static GLOBAL: OnceLock<ErrorLog> = OnceLock::new();

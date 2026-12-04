@@ -90,7 +90,7 @@ pub struct Snapshot {
     /// Named I/O that cannot be put on a physical disk, by kind (D70); empty in demo or without
     /// ETW. Part of no disk's numbers.
     pub not_attributable: KindTally,
-    /// Why events have no file name (D78); `None` in demo, without ETW or through the helper.
+    /// Why events have no file name (D80); `None` in demo, without ETW or through the helper.
     pub name_diag: Option<diskwatch_etw::session::NameDiag>,
     /// The processes behind the unnamed events (D89); empty wherever `name_diag` is `None`.
     pub unnamed_processes: Vec<diskwatch_etw::decode::UnnamedProcess>,

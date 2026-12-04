@@ -855,7 +855,7 @@ pub fn disk_title(lang: Lang, disk: u32, label: &str) -> String {
         .to_string()
 }
 
-/// Why events have no file name (D78): shown under the findings basis and in copied reports.
+/// Why events have no file name (D80): shown under the findings basis and in copied reports.
 pub fn name_diag_line(lang: Lang, d: &diskwatch_etw::session::NameDiag) -> String {
     let size = diskwatch_core::fmt::human_bytes(d.unnamed_bytes as f64);
     let (after, clears, startup) = (d.unnamed_after_clear, d.table_clears, d.startup_names);

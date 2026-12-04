@@ -208,7 +208,7 @@ mod sampler;
 #[cfg(windows)]
 mod space;
 #[cfg(windows)]
-pub use bus::{detect_nvme, disk_is_nvme};
+pub use bus::detect_nvme;
 #[cfg(windows)]
 pub use logical::VolumeSampler;
 #[cfg(windows)]

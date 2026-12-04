@@ -152,14 +152,6 @@ pub fn report_to_json(r: &Report) -> Value {
     Value::Object(m)
 }
 
-fn severity_str(s: Severity) -> &'static str {
-    match s {
-        Severity::Info => "info",
-        Severity::Warning => "warning",
-        Severity::Critical => "critical",
-    }
-}
-
 /// `SuggestionKind` -> JSON: a `kind` word plus the names it needs.
 fn suggestion_to_json(k: &SuggestionKind) -> Value {
     match k {
@@ -234,7 +226,7 @@ pub fn alerts_to_json(a: &[Alert]) -> Value {
             .map(|x| {
                 let mut m = Map::new();
                 m.insert("key".into(), Value::from(x.key.as_str()));
-                m.insert("severity".into(), Value::from(severity_str(x.severity)));
+                m.insert("severity".into(), Value::from(x.severity.as_str()));
                 m.insert("code".into(), Value::from(x.code));
                 m.insert("disk".into(), Value::from(x.disk));
                 m.insert("process".into(), Value::from(x.process.as_str()));
@@ -796,7 +788,7 @@ pub fn findings_to_json(f: &[Finding]) -> Value {
         f.iter()
             .map(|x| {
                 let mut m = Map::new();
-                m.insert("severity".into(), Value::from(severity_str(x.severity)));
+                m.insert("severity".into(), Value::from(x.severity.as_str()));
                 m.insert("disk".into(), x.disk.map_or(Value::Null, Value::from));
                 m.insert("code".into(), Value::from(x.code));
                 m.insert("title".into(), Value::from(x.title.as_str()));

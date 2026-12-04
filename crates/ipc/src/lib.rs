@@ -6,19 +6,23 @@
 //! when the user turns the bridge on in the app (default off), (2) the user chooses the CEILING of
 //! what is exposed (`BridgeLimits`: path detail, process names) and the server enforces it with
 //! `diskwatch_core::report::redact` before anything is written, whatever the client asks for,
-//! (3) only the current user can connect (DACL), network clients are rejected, the first pipe
-//! instance flag prevents name squatting, (4) requests and responses are size-capped and
-//! time-limited, (5) nothing is written to disk.
+//! (3) only the current user (and administrators when the app is elevated) can connect (DACL),
+//! network clients are rejected, the first pipe instance flag prevents name squatting,
+//! (4) requests and responses are size-capped and time-limited, (5) nothing is written to disk.
 //!
 //! How each point is met:
 //! - The ceiling is read from the shared `Mutex<BridgeLimits>` at the moment of EACH request
 //!   (`proto::respond`), so a change by the user applies to the next response. Requests carry no
 //!   privacy options at all; unknown request fields are ignored.
-//! - The pipe is created with the SDDL `D:(A;;GA;;;<current user SID>)` (a single ACE: no
-//!   Everyone, no Authenticated Users, no ANONYMOUS), `PIPE_REJECT_REMOTE_CLIENTS`, and
-//!   `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance, so starting fails when another
-//!   process already owns the name. At most 4 instances exist; with all in use the OS answers
-//!   "busy" to further clients. The name never lapses while the server runs.
+//! - The pipe DACL (see `win::sec::sddl_for`) grants the current user read and write (never
+//!   `WRITE_DAC` or `WRITE_OWNER`) and OWNER RIGHTS only `READ_CONTROL`. When the app is
+//!   elevated, BUILTIN\Administrators may read and write and are the only ones who may create
+//!   more instances; not elevated, the user has that right. Nothing is granted to Everyone,
+//!   Authenticated Users or ANONYMOUS. The pipe is created with `PIPE_REJECT_REMOTE_CLIENTS`,
+//!   and `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance, so starting fails when another
+//!   process already owns the name. At most 4 connections are served; the pipe has one instance
+//!   more, and a client that lands on it while all slots are taken gets a "too many
+//!   connections" error line. The name never lapses while the server runs.
 //!   (`GetNamedPipeInfo` does not report the remote-clients flag, so that flag is covered by a
 //!   test of the mode constant only; the SDDL is read back from the live pipe in tests.)
 //! - Request lines are capped at 64 KB, response lines at `MAX_LINE_BYTES` (rows are dropped
@@ -152,9 +156,10 @@ impl BridgeServer {
     }
 }
 
-/// Why a bridge call failed. `Server` is a well-formed refusal from the app (busy, refused by the
-/// ceiling, ...): the connection is healthy. `Io` is a broken or unusable connection (I/O,
-/// framing, undecodable data): the client must be replaced. `Display` shows the bare message.
+/// Why a bridge call failed. `Server` is a well-formed refusal from the app (too many
+/// connections, internal error, ...): the connection is healthy. `Io` is a broken or unusable
+/// connection (I/O, framing, undecodable data): the client must be replaced. `Display` shows the
+/// bare message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeError {
     Server(String),
@@ -231,7 +236,7 @@ impl BridgeClient {
             self.paths = data
                 .get("paths")
                 .and_then(serde_json::Value::as_str)
-                .and_then(proto::paths_from_word);
+                .and_then(PathDetail::from_word);
             report_from_json(data).map_err(BridgeError::Io)
         }
         #[cfg(not(windows))]

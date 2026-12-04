@@ -22,3 +22,7 @@ Things known but not done. Remove a line when the change that settles it lands; 
 ## Install and sessions
 - Replacing a running `diskwatch-gui.exe` by renaming it makes the next instance treat the old
   window's trace as a leftover (the image name no longer matches) and stop it (D32).
+
+## Tests
+- On one Windows 10 PC, six row selection checks in `ui_check` fail when run in parallel (also on
+  unchanged `master`, d6d7c84) and pass with `--test-threads=1`; CI is green. Cause unknown.

@@ -131,7 +131,8 @@ impl DeltaBuffer {
     }
 
     /// Bytes of distinct names held.
-    pub fn name_bytes(&self) -> usize {
+    #[cfg(test)]
+    fn name_bytes(&self) -> usize {
         self.name_bytes
     }
 

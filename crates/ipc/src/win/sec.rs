@@ -8,8 +8,8 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+    GetTokenInformation, TokenElevation, TokenUser, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -73,8 +73,17 @@ pub(crate) fn token_user_sid(token: &OwnedHandle) -> io::Result<String> {
     let buf = token_info(token, TokenUser)?;
     // SAFETY: the call above filled `buf` with a TOKEN_USER; its alignment is that of u64.
     let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    // SAFETY: `sid` points into `buf`, alive until the end of this function.
+    unsafe { sid_to_string(sid) }
+}
+
+/// A SID in string form (`S-1-...`).
+///
+/// # Safety
+/// `sid` must point to a SID that stays alive for the whole call.
+pub(crate) unsafe fn sid_to_string(sid: PSID) -> io::Result<String> {
     let mut s = PWSTR::null();
-    // SAFETY: `sid` points into `buf`, alive here; `s` is a valid out slot.
+    // SAFETY: `sid` is a live SID (the caller's contract); `s` is a valid out slot.
     unsafe { ConvertSidToStringSidW(sid, &mut s) }.map_err(io::Error::from)?;
     // SAFETY: on success `s` is a NUL-terminated wide string that we free right after copying.
     let out = unsafe { s.to_string() };
@@ -153,9 +162,8 @@ pub(crate) fn collector_sddl(owner: &str, sid: &str) -> io::Result<String> {
     ))
 }
 
-/// The security attributes handed to `CreateNamedPipeW`: a DACL that grants the current user
-/// read and write (see [`sddl_for`]). Nobody else (not Everyone, not Authenticated Users, not
-/// ANONYMOUS) can open the pipe, and nobody can rewrite the DACL.
+/// An owned security descriptor for `CreateNamedPipeW`, built from SDDL: [`sddl_for`] for the
+/// bridge, [`collector_sddl`] for the collector.
 pub(crate) struct PipeSecurity {
     sd: PSECURITY_DESCRIPTOR,
 }
