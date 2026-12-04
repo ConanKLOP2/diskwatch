@@ -183,7 +183,10 @@ pub(crate) fn definitions() -> Value {
     label (the Windows services a shared host such as svchost.exe runs, null when unknown), file \
     (for repeated_read), first_seen_ms / last_seen_ms (milliseconds timestamps) and duration_secs. \
     `params` (when known) holds the numbers behind detail and suggestion, so a client can phrase \
-    them in its own language. `watching` tells whether the watchdog is running (it needs ETW, \
+    them in its own language. For repeated_read, `params.modified_between_reads` true means the \
+    file was modified after the first of the counted reads (false also when unknown), and \
+    `params.process_count` is a lower bound of the processes of that name that read it (null \
+    when unknown or hidden). `watching` tells whether the watchdog is running (it needs ETW, \
     i.e. administrator rights). \
     Process names, labels and file names follow the user's privacy options; with hidden process \
     names the text fields are generic. An empty list means nothing suspicious right now.",
@@ -1150,6 +1153,8 @@ fn alert_params_json(p: &AlertParams) -> Value {
             window_secs,
             file_size,
             ratio,
+            modified_between_reads,
+            process_count,
             suggestion,
         } => json!({
             "kind": "repeated_read",
@@ -1157,6 +1162,8 @@ fn alert_params_json(p: &AlertParams) -> Value {
             "window_secs": window_secs,
             "file_size": file_size,
             "ratio": ratio,
+            "modified_between_reads": modified_between_reads,
+            "process_count": process_count,
             "suggestion": suggestion.as_ref().map(suggestion_params_json),
         }),
     }

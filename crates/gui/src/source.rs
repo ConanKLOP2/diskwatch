@@ -11,7 +11,7 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::delta::SETTLE_SECS;
 use diskwatch_core::profile::Profile;
-use diskwatch_core::watch::{Alert, ProcessLabeler, WatchConfig, Watchdog};
+use diskwatch_core::watch::{changed_ms, Alert, FileFacts, ProcessLabeler, WatchConfig, Watchdog};
 use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, KindTally, SortBy, VolumeNotes};
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Seconds of history kept in the aggregator, and the graph's default time range.
 pub const HISTORY_SECS: usize = 120;
@@ -123,6 +123,19 @@ pub trait AlertEngine {
     ) {
         self.observe(now_ms, agg, labeler, file_size);
     }
+    /// `observe_with_disk_reads` with the time a file changed next to its size (D97). Fakes
+    /// without a use for it keep this default.
+    fn observe_files(
+        &mut self,
+        now_ms: u64,
+        agg: &Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_facts: &dyn Fn(&str) -> FileFacts,
+        disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+    ) {
+        let size = |p: &str| file_facts(p).len;
+        self.observe_with_disk_reads(now_ms, agg, labeler, &size, disk_reads);
+    }
     fn alerts(&self) -> Vec<Alert>;
     fn take_new(&mut self) -> Vec<Alert>;
     fn dismiss(&mut self, key: &str, now_ms: u64);
@@ -172,6 +185,16 @@ impl AlertEngine for Watchdog {
     ) {
         Watchdog::observe_with_disk_reads(self, now_ms, agg, labeler, file_size, disk_reads);
     }
+    fn observe_files(
+        &mut self,
+        now_ms: u64,
+        agg: &Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_facts: &dyn Fn(&str) -> FileFacts,
+        disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+    ) {
+        Watchdog::observe_files(self, now_ms, agg, labeler, file_facts, disk_reads);
+    }
     fn alerts(&self) -> Vec<Alert> {
         Watchdog::alerts(self)
     }
@@ -218,10 +241,10 @@ pub fn tick_watchdog_with_reads<E: AlertEngine + ?Sized>(
     now_ms: u64,
     agg: &Aggregator,
     labeler: &dyn ProcessLabeler,
-    file_size: &dyn Fn(&str) -> Option<u64>,
+    file_facts: &dyn Fn(&str) -> FileFacts,
     disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
 ) -> (Vec<Alert>, Vec<Alert>) {
-    engine.observe_with_disk_reads(now_ms, agg, labeler, file_size, disk_reads);
+    engine.observe_files(now_ms, agg, labeler, file_facts, disk_reads);
     (engine.alerts(), engine.take_new())
 }
 
@@ -236,12 +259,26 @@ pub fn is_local_drive_path(p: &str) -> bool {
     matches!(p.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic())
 }
 
+/// How long a file's change time is trusted before it is asked again (D97).
+pub const CHANGED_TTL_MS: u64 = 30_000;
+
+#[derive(Clone, Copy)]
+struct CachedFile {
+    /// When the size was taken, in ms.
+    at: u64,
+    size: Option<u64>,
+    /// When the change time was last asked for (or queued).
+    changed_at: u64,
+    /// The newest answer that knew it: a change once seen is kept.
+    changed_ms: Option<u64>,
+}
+
 /// Bounded, expiring cache of file sizes for the watchdog. `None` (unknown) is cached too, so a
-/// vanished file is not asked about every second. Time is passed in.
+/// vanished file is not asked about every second. Each entry also holds when the file changed,
+/// refreshed on its own, shorter clock (D97). Time is passed in.
 #[derive(Default)]
 pub struct FileSizeCache {
-    /// path -> (time inserted in ms, size)
-    map: HashMap<String, (u64, Option<u64>)>,
+    map: HashMap<String, CachedFile>,
 }
 
 impl FileSizeCache {
@@ -253,28 +290,64 @@ impl FileSizeCache {
     /// Cached answer for `path` while fresh: `Some(size)` is a known answer (the inner `None`
     /// means "unknown", cached too). `None` means not cached or expired. Never touches the disk.
     pub fn peek(&self, path: &str, now_ms: u64) -> Option<Option<u64>> {
-        let (at, size) = self.map.get(path)?;
-        (now_ms.saturating_sub(*at) < SIZE_CACHE_TTL_MS).then_some(*size)
+        let f = self.map.get(path)?;
+        (now_ms.saturating_sub(f.at) < SIZE_CACHE_TTL_MS).then_some(f.size)
+    }
+
+    /// The last known change time of `path`, however old the entry is.
+    fn changed(&self, path: &str) -> Option<u64> {
+        self.map.get(path)?.changed_ms
+    }
+
+    /// True when the change time of a cached `path` should be asked again.
+    fn changed_due(&self, path: &str, now_ms: u64) -> bool {
+        self.map
+            .get(path)
+            .is_some_and(|f| now_ms.saturating_sub(f.changed_at) >= CHANGED_TTL_MS)
+    }
+
+    /// The question was queued: not due again for another `CHANGED_TTL_MS`.
+    fn mark_asked(&mut self, path: &str, now_ms: u64) {
+        if let Some(f) = self.map.get_mut(path) {
+            f.changed_at = now_ms;
+        }
+    }
+
+    /// Store the answer about the change time of a cached `path`; the size is untouched.
+    fn set_changed(&mut self, path: &str, now_ms: u64, changed_ms: Option<u64>) {
+        if let Some(f) = self.map.get_mut(path) {
+            f.changed_at = now_ms;
+            f.changed_ms = changed_ms.or(f.changed_ms);
+        }
     }
 
     /// Remember `size` for `path` (bounded: expired entries go first, then the oldest).
     pub fn insert(&mut self, path: &str, now_ms: u64, size: Option<u64>) {
         if self.map.len() >= SIZE_CACHE_MAX && !self.map.contains_key(path) {
             self.map
-                .retain(|_, (at, _)| now_ms.saturating_sub(*at) < SIZE_CACHE_TTL_MS);
+                .retain(|_, f| now_ms.saturating_sub(f.at) < SIZE_CACHE_TTL_MS);
             if self.map.len() >= SIZE_CACHE_MAX {
                 // still full: drop the oldest entry (ties broken by path, deterministic)
                 let oldest = self
                     .map
                     .iter()
-                    .min_by(|a, b| a.1 .0.cmp(&b.1 .0).then_with(|| a.0.cmp(b.0)))
+                    .min_by(|a, b| a.1.at.cmp(&b.1.at).then_with(|| a.0.cmp(b.0)))
                     .map(|(k, _)| k.clone());
                 if let Some(k) = oldest {
                     self.map.remove(&k);
                 }
             }
         }
-        self.map.insert(path.to_string(), (now_ms, size));
+        let changed_ms = self.changed(path);
+        self.map.insert(
+            path.to_string(),
+            CachedFile {
+                at: now_ms,
+                size,
+                changed_at: now_ms,
+                changed_ms,
+            },
+        );
     }
 }
 
@@ -287,47 +360,84 @@ pub const SIZE_PENDING_MAX: usize = 256;
 pub struct SizeBook {
     cache: FileSizeCache,
     pending: VecDeque<String>,
+    /// Paths whose size is still fresh but whose change time is due (D97).
+    pending_changed: VecDeque<String>,
 }
 
 impl SizeBook {
-    /// Non-blocking lookup. Non-local paths answer `None` and are ignored; a miss answers
-    /// `None` now and queues the path (bounded, no duplicates) for the worker.
+    /// The size part of `facts`.
+    #[cfg(test)]
     pub fn lookup(&mut self, path: &str, now_ms: u64) -> Option<u64> {
+        self.facts(path, now_ms).len
+    }
+
+    /// Non-blocking lookup. Non-local paths answer nothing and are ignored; a miss answers an
+    /// unknown size now and queues the path (bounded, no duplicates) for the worker. A change
+    /// time that is due is queued once while the old one is still served.
+    pub fn facts(&mut self, path: &str, now_ms: u64) -> FileFacts {
         if !is_local_drive_path(path) {
-            return None;
+            return FileFacts::default();
         }
-        if let Some(known) = self.cache.peek(path, now_ms) {
-            return known;
+        let changed_ms = self.cache.changed(path);
+        if let Some(len) = self.cache.peek(path, now_ms) {
+            if self.cache.changed_due(path, now_ms) && self.pending_changed.len() < SIZE_PENDING_MAX
+            {
+                self.pending_changed.push_back(path.to_string());
+                self.cache.mark_asked(path, now_ms);
+            }
+            return FileFacts { len, changed_ms };
         }
         if self.pending.len() < SIZE_PENDING_MAX && !self.pending.iter().any(|p| p == path) {
             self.pending.push_back(path.to_string());
         }
-        None
+        FileFacts {
+            len: None,
+            changed_ms,
+        }
     }
 
     /// Take the whole queue.
     fn take_pending(&mut self) -> Vec<String> {
         self.pending.drain(..).collect()
     }
+
+    /// Take the whole queue of change times.
+    fn take_pending_changed(&mut self) -> Vec<String> {
+        self.pending_changed.drain(..).collect()
+    }
 }
 
-/// Answer the queued paths. The blocking calls (`fixed`, `len`) run with NO lock held; only the
+/// Answer the queued paths. The blocking calls (`fixed`, `stat`) run with NO lock held; only the
 /// short cache insert takes the lock. Paths on drives that are not fixed local disks (network,
 /// removable, optical, RAM) are never asked about and are cached as unknown.
 pub fn resolve_pending(
     book: &Mutex<SizeBook>,
     now_ms: u64,
     fixed: &dyn Fn(&str) -> bool,
-    len: &dyn Fn(&str) -> Option<u64>,
+    stat: &dyn Fn(&str) -> FileFacts,
 ) {
-    let paths = match book.lock() {
-        Ok(mut b) => b.take_pending(),
+    let (paths, due) = match book.lock() {
+        Ok(mut b) => (b.take_pending(), b.take_pending_changed()),
         Err(_) => return,
     };
+    let ask = |p: &str| {
+        if fixed(p) {
+            stat(p)
+        } else {
+            FileFacts::default()
+        }
+    };
     for p in paths {
-        let size = if fixed(&p) { len(&p) } else { None };
+        let facts = ask(&p);
         if let Ok(mut b) = book.lock() {
-            b.cache.insert(&p, now_ms, size);
+            b.cache.insert(&p, now_ms, facts.len);
+            b.cache.set_changed(&p, now_ms, facts.changed_ms);
+        }
+    }
+    for p in due {
+        let facts = ask(&p);
+        if let Ok(mut b) = book.lock() {
+            b.cache.set_changed(&p, now_ms, facts.changed_ms);
         }
     }
 }
@@ -348,13 +458,30 @@ fn is_fixed_drive(path: &str) -> bool {
 /// Worker: resolve queued sizes every 200 ms, off the UI thread and outside every lock.
 fn size_loop(book: Arc<Mutex<SizeBook>>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
-        resolve_pending(&book, now_ms(), &is_fixed_drive, &fs_len);
+        resolve_pending(&book, now_ms(), &is_fixed_drive, &fs_facts);
         std::thread::sleep(Duration::from_millis(200));
     }
 }
 
-fn fs_len(path: &str) -> Option<u64> {
-    std::fs::metadata(path).ok().map(|m| m.len())
+fn fs_facts(path: &str) -> FileFacts {
+    let Ok(m) = std::fs::metadata(path) else {
+        return FileFacts::default();
+    };
+    let changed_ms = m
+        .is_file()
+        .then(|| {
+            changed_ms(
+                m.modified().ok(),
+                m.created().ok(),
+                SystemTime::now(),
+                now_ms(),
+            )
+        })
+        .flatten();
+    FileFacts {
+        len: Some(m.len()),
+        changed_ms,
+    }
 }
 
 /// Watchdog thresholds of the demo: an alert appears within two minutes.
@@ -898,7 +1025,12 @@ impl Source {
         };
         // Cache-only: never touches the disk here (the aggregator lock is held by the caller).
         let sizes = &self.sizes;
-        let size = |p: &str| sizes.lock().ok().and_then(|mut b| b.lookup(p, now));
+        let facts = |p: &str| {
+            sizes
+                .lock()
+                .map(|mut b| b.facts(p, now))
+                .unwrap_or_default()
+        };
         // Cache-only as well: a short lock on the PDH read history, nothing else held.
         let reads = &self.reads;
         let disk_reads =
@@ -908,7 +1040,7 @@ impl Source {
             now,
             agg,
             self.labeler.as_ref(),
-            &size,
+            &facts,
             &disk_reads,
         )
     }
@@ -1860,7 +1992,7 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         resolve_pending(&book, 100, &|p| p.starts_with("C:"), &|p| {
             asked.borrow_mut().push(p.to_string());
-            (p == r"C:\a").then_some(64)
+            sized((p == r"C:\a").then_some(64))
         });
         // the network drive was never asked about
         assert_eq!(*asked.borrow(), [r"C:\a", r"C:\gone"]);
@@ -1878,9 +2010,86 @@ mod tests {
         book.lock().unwrap().lookup(r"C:\a", 0);
         resolve_pending(&book, 0, &|_| true, &|_| {
             assert!(book.try_lock().is_ok(), "lock held during a blocking call");
-            Some(1)
+            sized(Some(1))
         });
         assert_eq!(book.lock().unwrap().lookup(r"C:\a", 1), Some(1));
+    }
+
+    fn sized(len: Option<u64>) -> FileFacts {
+        FileFacts {
+            len,
+            changed_ms: None,
+        }
+    }
+
+    #[test]
+    fn the_change_time_is_refreshed_apart_from_the_size_and_queued_once() {
+        let book = Mutex::new(SizeBook::default());
+        let path = r"C:\f";
+        let ask = |now| book.lock().unwrap().facts(path, now);
+        let answer = |now, len, changed_ms| {
+            let stats = std::cell::Cell::new(0);
+            resolve_pending(&book, now, &|_| true, &|_| {
+                stats.set(stats.get() + 1);
+                FileFacts { len, changed_ms }
+            });
+            stats.get()
+        };
+        assert_eq!(ask(0), FileFacts::default());
+        assert_eq!(answer(0, Some(10), Some(5)), 1);
+        let first = FileFacts {
+            len: Some(10),
+            changed_ms: Some(5),
+        };
+        assert_eq!(ask(CHANGED_TTL_MS - 1), first);
+        assert_eq!(answer(CHANGED_TTL_MS - 1, Some(99), Some(99)), 0);
+        // Due: the old values are served (never an "unknown" tick), one question is queued.
+        for t in 0..5 {
+            assert_eq!(ask(CHANGED_TTL_MS + t), first);
+        }
+        assert_eq!(answer(CHANGED_TTL_MS + 5, Some(999), Some(20_000)), 1);
+        // Only the change time moved: the size keeps its own ten minutes.
+        let second = FileFacts {
+            len: Some(10),
+            changed_ms: Some(20_000),
+        };
+        assert_eq!(ask(CHANGED_TTL_MS + 6), second);
+        // A vanished file keeps what was seen of it.
+        assert_eq!(ask(3 * CHANGED_TTL_MS), second);
+        assert_eq!(answer(3 * CHANGED_TTL_MS, None, None), 1);
+        assert_eq!(ask(3 * CHANGED_TTL_MS + 1), second);
+        // The size expires when it did before: unknown, while the change time stays.
+        let later = ask(SIZE_CACHE_TTL_MS);
+        assert_eq!((later.len, later.changed_ms), (None, Some(20_000)));
+        assert_eq!(answer(SIZE_CACHE_TTL_MS, Some(11), Some(30_000)), 1);
+        assert_eq!(ask(SIZE_CACHE_TTL_MS + 1).len, Some(11));
+    }
+
+    #[test]
+    fn a_drive_that_is_not_fixed_is_not_asked_when_the_change_time_is_due() {
+        let book = Mutex::new(SizeBook::default());
+        book.lock().unwrap().facts(r"Z:\f", 0);
+        resolve_pending(&book, 0, &|_| false, &|_| panic!("asked"));
+        book.lock().unwrap().facts(r"Z:\f", CHANGED_TTL_MS);
+        resolve_pending(&book, CHANGED_TTL_MS, &|_| false, &|_| panic!("asked"));
+    }
+
+    #[test]
+    fn the_tick_hands_the_change_time_to_the_watchdog() {
+        let (src, seen) = rec_source(r"C:\f");
+        src.snapshot_at(5, 1_000);
+        resolve_pending(&src.sizes, 1_000, &|_| true, &|_| FileFacts {
+            len: Some(3),
+            changed_ms: Some(77),
+        });
+        src.snapshot_at(5, 2_000);
+        assert_eq!(
+            seen.lock().unwrap().local_facts,
+            Some(FileFacts {
+                len: Some(3),
+                changed_ms: Some(77)
+            })
+        );
     }
 
     #[test]
@@ -2049,6 +2258,7 @@ mod tests {
         camsvc_label: Option<Option<String>>,
         unc_size: Option<Option<u64>>,
         local_size: Option<Option<u64>>,
+        local_facts: Option<FileFacts>,
         dismissed: Vec<(String, u64)>,
         /// Every config the engine was given by `set_config`.
         swapped: Vec<WatchConfig>,
@@ -2075,6 +2285,17 @@ mod tests {
             s.camsvc_label = Some(labeler.label(DEMO_SVCHOST_PID, "svchost.exe"));
             s.unc_size = Some(file_size(r"\\nas\share\x"));
             s.local_size = Some(file_size(&self.probe));
+        }
+        fn observe_files(
+            &mut self,
+            now_ms: u64,
+            agg: &Aggregator,
+            labeler: &dyn ProcessLabeler,
+            file_facts: &dyn Fn(&str) -> FileFacts,
+            _disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+        ) {
+            self.seen.lock().unwrap().local_facts = Some(file_facts(&self.probe));
+            self.observe(now_ms, agg, labeler, &|p| file_facts(p).len);
         }
         fn alerts(&self) -> Vec<Alert> {
             self.seen.lock().unwrap().alerts.clone()

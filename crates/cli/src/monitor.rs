@@ -7,7 +7,7 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::report::{DiskReport, Report};
-use diskwatch_core::watch::{Alert, ProcessLabeler, Watchdog};
+use diskwatch_core::watch::{changed_ms, Alert, FileFacts, ProcessLabeler, Watchdog};
 use diskwatch_core::{Config, Filter, SortBy};
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Seconds of history kept per disk (also the longest `disk_history` request).
 const HISTORY_SECS: usize = 300;
@@ -30,11 +30,23 @@ const FIRST_SAMPLE_WAIT: Duration = Duration::from_secs(5);
 /// How many file sizes the watchdog's size cache keeps before it starts over.
 const SIZE_CACHE_MAX: usize = 1024;
 
+/// How long a file's change time is trusted before it is asked again (D97).
+const CHANGED_TTL_MS: u64 = 30_000;
+
+/// What `SizeCache` remembers of one path.
+#[derive(Clone, Copy)]
+struct Cached {
+    facts: FileFacts,
+    /// When the file was last looked at.
+    asked_ms: u64,
+}
+
 /// File sizes for the watchdog, read with `std::fs::metadata` and remembered (also when the file
-/// is missing), so a file that is read over and over is looked up once. Only paths on a local
-/// drive letter (`C:\...`) are looked at: never a UNC path, a device path or a relative path.
+/// is missing), so the size of a file that is read over and over is taken once. The time the file
+/// changed is asked again every `CHANGED_TTL_MS` (D97). Only paths on a local drive letter
+/// (`C:\...`) are looked at: never a UNC path, a device path or a relative path.
 pub struct SizeCache {
-    sizes: RefCell<HashMap<String, Option<u64>>>,
+    sizes: RefCell<HashMap<String, Cached>>,
 }
 
 impl SizeCache {
@@ -46,22 +58,57 @@ impl SizeCache {
 
     /// The size of `path`, or `None` when it is not a plain drive-letter path or cannot be read.
     pub fn get(&self, path: &str) -> Option<u64> {
+        self.facts(path, diskwatch_core::clock::now_ms()).len
+    }
+
+    /// The size and change time of `path` at `now_ms` (the watchdog's clock).
+    pub fn facts(&self, path: &str, now_ms: u64) -> FileFacts {
+        self.facts_with(path, now_ms, &|p| stat_file(p, now_ms))
+    }
+
+    fn facts_with(&self, path: &str, now_ms: u64, stat: &dyn Fn(&str) -> FileFacts) -> FileFacts {
         if !is_drive_path(path) {
-            return None;
+            return FileFacts::default();
         }
         let mut map = self.sizes.borrow_mut();
-        if let Some(v) = map.get(path) {
-            return *v;
+        if let Some(c) = map.get_mut(path) {
+            if now_ms.saturating_sub(c.asked_ms) >= CHANGED_TTL_MS {
+                // Only the change time moves: the size decides whether there is an alert at
+                // all, so it stays as first seen. A change once seen is kept when the file
+                // cannot be asked any more.
+                c.facts.changed_ms = stat(path).changed_ms.or(c.facts.changed_ms);
+                c.asked_ms = now_ms;
+            }
+            return c.facts;
         }
-        let size = std::fs::metadata(path)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len());
+        let facts = stat(path);
         if map.len() >= SIZE_CACHE_MAX {
             map.clear();
         }
-        map.insert(path.to_string(), size);
-        size
+        map.insert(
+            path.to_string(),
+            Cached {
+                facts,
+                asked_ms: now_ms,
+            },
+        );
+        facts
+    }
+}
+
+/// The metadata of a file; nothing for a directory or what cannot be read.
+fn stat_file(path: &str, now_ms: u64) -> FileFacts {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => FileFacts {
+            len: Some(m.len()),
+            changed_ms: changed_ms(
+                m.modified().ok(),
+                m.created().ok(),
+                SystemTime::now(),
+                now_ms,
+            ),
+        },
+        _ => FileFacts::default(),
     }
 }
 
@@ -93,7 +140,13 @@ pub fn watch_tick_with_reads(
     disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
 ) {
     let _ = live.with(|agg, now| {
-        wd.observe_with_disk_reads(now, agg, labeler, &|p: &str| sizes.get(p), disk_reads)
+        wd.observe_files(
+            now,
+            agg,
+            labeler,
+            &|p: &str| sizes.facts(p, now),
+            disk_reads,
+        )
     });
 }
 
@@ -759,6 +812,57 @@ mod tests {
         assert_eq!(c.get(&dir.to_string_lossy()), None);
         assert_eq!(c.get(&format!("{path}.missing")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_change_time_is_asked_again_and_the_size_stays_remembered() {
+        use std::cell::Cell;
+        let c = SizeCache::new();
+        let calls = Cell::new(0u32);
+        let disk = Cell::new(FileFacts {
+            len: Some(100),
+            changed_ms: Some(1),
+        });
+        let ask = |now| {
+            c.facts_with(r"C:\x\f.log", now, &|_| {
+                calls.set(calls.get() + 1);
+                disk.get()
+            })
+        };
+        assert_eq!(ask(1_000), disk.get());
+        // The file grows and is written again.
+        disk.set(FileFacts {
+            len: Some(900),
+            changed_ms: Some(2_000),
+        });
+        assert_eq!(ask(1_000 + CHANGED_TTL_MS - 1).changed_ms, Some(1));
+        assert_eq!(calls.get(), 1);
+        let new = ask(1_000 + CHANGED_TTL_MS);
+        // The size decides whether there is an alert at all: it is not refreshed.
+        assert_eq!((new.len, new.changed_ms), (Some(100), Some(2_000)));
+        assert_eq!(calls.get(), 2);
+        // A file that vanished keeps what was seen of it.
+        disk.set(FileFacts::default());
+        let gone = ask(1_000 + 3 * CHANGED_TTL_MS);
+        assert_eq!(gone, new);
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn a_real_file_reports_when_it_changed_and_a_directory_does_not() {
+        let dir = std::env::temp_dir().join(format!("dw-changed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.bin");
+        std::fs::write(&file, [0u8; 7]).unwrap();
+        let now = u64::MAX / 2;
+        let f = SizeCache::new().facts(&file.to_string_lossy(), now);
+        let d = SizeCache::new().facts(&dir.to_string_lossy(), now);
+        let unc = SizeCache::new().facts(r"\\server\share\x.exe", now);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(f.len, Some(7));
+        assert!(f.changed_ms.is_some_and(|at| at <= now), "{f:?}");
+        assert_eq!(d, FileFacts::default());
+        assert_eq!(unc, FileFacts::default());
     }
 
     #[test]

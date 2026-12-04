@@ -11,6 +11,7 @@ use crate::aggregate::{Aggregator, Filter, SortBy, OTHER, UNKNOWN_FILE};
 use crate::cache::{classify, CacheClass, CacheEvidence};
 use crate::report::Severity;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::time::SystemTime;
 
 /// Seconds that must be observed before anything is raised (also scaled by `window_secs / 5`).
 pub const MIN_WARMUP_SECS: u64 = 60;
@@ -162,6 +163,13 @@ pub enum AlertParams {
         file_size: Option<u64>,
         /// `read_bytes / file_size`, when the size is known.
         ratio: Option<f64>,
+        /// The file was modified or created after the first read second of the series ended,
+        /// so the reads may not all be of the same contents (D97). `false` also when unknown:
+        /// it never means the file did not change.
+        modified_between_reads: bool,
+        /// Distinct process ids of this image name seen reading the file in the window, a
+        /// lower bound (D97). `None` when unknown or hidden.
+        process_count: Option<u32>,
         suggestion: Option<SuggestionKind>,
     },
 }
@@ -207,6 +215,8 @@ impl AlertParams {
                 window_secs: *window_secs,
                 file_size: None,
                 ratio: None,
+                modified_between_reads: false,
+                process_count: None,
                 suggestion: None,
             },
         }
@@ -249,6 +259,8 @@ impl AlertParams {
                 window_secs,
                 file_size,
                 ratio,
+                modified_between_reads,
+                process_count,
                 ..
             } => {
                 let mut who_text = match label {
@@ -272,6 +284,18 @@ impl AlertParams {
                     ));
                 }
                 detail.push('.');
+                if let Some(n) = process_count.filter(|n| *n > 1) {
+                    detail.push_str(&format!(
+                        " At least {n} processes with this name read it in this time; the amount \
+                         is for all of them together, and the PID shown is only one of them."
+                    ));
+                }
+                if *modified_between_reads {
+                    detail.push_str(
+                        " The file was modified after the first of these reads, so they may not \
+                         all be reads of the same contents.",
+                    );
+                }
                 detail
             }
         }
@@ -290,9 +314,14 @@ impl SuggestionKind {
                 file_name: base,
                 reader: image,
             } => format!(
-                "{base} is a program file read by {image}, not by itself. Often this is a \
-                 one-off check after an install or update; if it keeps repeating for more than \
-                 an hour, stop {base} for a minute: if the reads stop, update or reinstall it."
+                "{base} is a program file read by {image}, not by itself. Windows and security \
+                 services read program files, for example after an install or update or while \
+                 programs are being built or started. If you do not recognise {image}, check \
+                 where it comes from. If the reads go on for more than an hour with none of that \
+                 happening, close {base} or pause what starts it for a minute: if the reads stop, \
+                 running {base} is what triggers them, which alone does not mean it is damaged. \
+                 Check for updates of both programs; reinstalling {base} is worth trying only if \
+                 it also misbehaves."
             ),
             Self::RestartService { name } => {
                 format!("Restart the service from an elevated PowerShell: Restart-Service {name}")
@@ -306,6 +335,9 @@ impl SuggestionKind {
         }
     }
 }
+
+/// Most process ids a file series remembers (D97); more are not counted.
+const MAX_SERIES_PIDS: usize = 1024;
 
 /// (disk, image lower-case, label or file path)
 type SeriesKey = (u32, String, String);
@@ -322,6 +354,8 @@ struct Series {
     label: Option<String>,
     path: Option<String>,
     pid: u32,
+    /// File series only: process id -> last second it read the file.
+    pids: HashMap<u32, u64>,
     /// (second, bytes, read bytes) for seconds with traffic only, oldest first.
     entries: VecDeque<(u64, u64, u64)>,
     total: u128,
@@ -338,10 +372,27 @@ impl Series {
             label,
             path,
             pid,
+            pids: HashMap::new(),
             entries: VecDeque::new(),
             total: 0,
             read: 0,
             cache_class: None,
+        }
+    }
+
+    /// Remember that process `pid` read the file in second `sec`. When `MAX_SERIES_PIDS` are
+    /// remembered a new one is not added: the count is a lower bound anyway.
+    fn saw_pid(&mut self, pid: u32, sec: u64) {
+        if self.pids.len() < MAX_SERIES_PIDS || self.pids.contains_key(&pid) {
+            self.pids.insert(pid, sec);
+        }
+    }
+
+    /// Whether the file changed after the first read second still in the window had ended.
+    fn changed_after_first_read(&self, changed_ms: Option<u64>) -> bool {
+        match (self.entries.front(), changed_ms) {
+            (Some(&(sec, _, _)), Some(at)) => at >= sec.saturating_add(1).saturating_mul(1000),
+            _ => false,
         }
     }
 
@@ -352,6 +403,7 @@ impl Series {
     }
 
     fn evict(&mut self, cur: u64, window: u64) {
+        self.pids.retain(|_, sec| sec.saturating_add(window) > cur);
         while let Some(&(sec, bytes, read)) = self.entries.front() {
             if sec.saturating_add(window) > cur {
                 break;
@@ -372,6 +424,32 @@ enum Verdict {
     Hold(Box<Alert>),
     Zone,
     Below,
+}
+
+/// What a front end cheaply knows about a file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileFacts {
+    /// Size in bytes.
+    pub len: Option<u64>,
+    /// When the file was last modified or created, in ms on the watchdog's clock (see
+    /// [`changed_ms`]).
+    pub changed_ms: Option<u64>,
+}
+
+/// The newer of a file's `modified` and `created` times, moved to the watchdog's clock by the
+/// file's age: `now_ms - (sys_now - time)`.
+///
+/// `None` when neither time is known, when the newer one lies in the future (set on purpose, or
+/// the system clock moved) or when the age is larger than `now_ms`.
+pub fn changed_ms(
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    sys_now: SystemTime,
+    now_ms: u64,
+) -> Option<u64> {
+    let newest = modified.into_iter().chain(created).max()?;
+    let age = sys_now.duration_since(newest).ok()?;
+    now_ms.checked_sub(u64::try_from(age.as_millis()).ok()?)
 }
 
 /// Watches the aggregator over time. Call `observe` about once per second.
@@ -467,6 +545,23 @@ impl Watchdog {
         file_size: &dyn Fn(&str) -> Option<u64>,
         disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
     ) {
+        let facts = |path: &str| FileFacts {
+            len: file_size(path),
+            changed_ms: None,
+        };
+        self.observe_files(now_ms, agg, labeler, &facts, disk_reads);
+    }
+
+    /// Like `observe_with_disk_reads`, with the time the file was modified next to its size:
+    /// it only adds a sentence to a `repeated_read` alert (D97). `file_facts` must not block.
+    pub fn observe_files(
+        &mut self,
+        now_ms: u64,
+        agg: &Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_facts: &dyn Fn(&str) -> FileFacts,
+        disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+    ) {
         self.now_ms = self.now_ms.max(now_ms);
         self.snoozed.retain(|_, until| *until > self.now_ms);
         let Some(target) = (now_ms / 1000).checked_sub(self.settle_secs.saturating_add(1)) else {
@@ -489,7 +584,7 @@ impl Watchdog {
             self.ingest(sec, agg, labeler);
             self.seen_io |= !self.procs.is_empty() || !self.files.is_empty();
             self.evict_and_cap(sec);
-            self.evaluate(file_size, disk_reads);
+            self.evaluate(file_facts, disk_reads);
         }
     }
 
@@ -538,6 +633,7 @@ impl Watchdog {
             }
 
             let mut files: HashMap<SeriesKey, Acc> = HashMap::new();
+            let mut readers: Vec<(SeriesKey, u32)> = Vec::new();
             for row in agg.top_files(disk, at_ms, 1, SortBy::Bytes, TOP_ROWS, &f) {
                 let read = row.counters.read_bytes;
                 if &*row.process == OTHER
@@ -556,7 +652,9 @@ impl Watchdog {
                     continue;
                 }
                 let label = clean_label(labeler.label(row.pid, raw_image));
-                let e = files.entry((disk, lc, clean_path)).or_insert((
+                let key = (disk, lc, clean_path);
+                readers.push((key.clone(), row.pid));
+                let e = files.entry(key).or_insert((
                     0,
                     0,
                     row.pid,
@@ -582,6 +680,11 @@ impl Watchdog {
                 s.image = image;
                 s.label = label;
                 s.push(sec, read, read);
+            }
+            for (key, pid) in readers {
+                if let Some(s) = self.files.get_mut(&key) {
+                    s.saw_pid(pid, sec);
+                }
             }
         }
     }
@@ -616,7 +719,7 @@ impl Watchdog {
 
     fn evaluate(
         &mut self,
-        file_size: &dyn Fn(&str) -> Option<u64>,
+        file_facts: &dyn Fn(&str) -> FileFacts,
         disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
     ) {
         let warm = MIN_WARMUP_SECS.max(self.window() / 5);
@@ -636,7 +739,7 @@ impl Watchdog {
         }
         for (key, s) in &mut self.files {
             let mut n = self.unknown_ticks.get(key).copied().unwrap_or(0);
-            let mut v = repeated_verdict(&self.cfg, s, denom, now, file_size, &mut n);
+            let mut v = repeated_verdict(&self.cfg, s, denom, now, file_facts, &mut n);
             if let Verdict::Hold(a) = &mut v {
                 a.cache_served = cache_evidence(s, false, secs, disk_reads);
             }
@@ -1031,7 +1134,7 @@ fn repeated_verdict(
     s: &Series,
     denom: f64,
     now: u64,
-    file_size: &dyn Fn(&str) -> Option<u64>,
+    file_facts: &dyn Fn(&str) -> FileFacts,
     unknown_ticks: &mut u32,
 ) -> Verdict {
     let read = u64::try_from(s.read).unwrap_or(u64::MAX);
@@ -1040,7 +1143,8 @@ fn repeated_verdict(
         *unknown_ticks = 0;
         return if below { Verdict::Below } else { Verdict::Zone };
     };
-    let size = file_size(path).filter(|sz| *sz > 0);
+    let facts = file_facts(path);
+    let size = facts.len.filter(|sz| *sz > 0);
     match size {
         Some(sz) => {
             *unknown_ticks = 0;
@@ -1089,6 +1193,8 @@ fn repeated_verdict(
         window_secs: denom,
         file_size: size,
         ratio: size.map(|sz| read as f64 / sz as f64),
+        modified_between_reads: s.changed_after_first_read(facts.changed_ms),
+        process_count: u32::try_from(s.pids.len()).ok().filter(|n| *n > 0),
         suggestion: Some(suggestion_kind(
             "repeated_read",
             &s.image,
@@ -2949,6 +3055,7 @@ mod tests {
             file_size,
             ratio,
             suggestion,
+            ..
         }) = a.params()
         else {
             panic!()
@@ -3014,6 +3121,8 @@ mod tests {
             window_secs: 60.0,
             file_size: Some(7),
             ratio: Some(0.7),
+            modified_between_reads: true,
+            process_count: Some(9),
             suggestion: Some(SuggestionKind::ProgramFileOther {
                 file_name: "x.exe".into(),
                 reader: "y.exe".into(),
@@ -3026,6 +3135,8 @@ mod tests {
                 window_secs: 60.0,
                 file_size: None,
                 ratio: None,
+                modified_between_reads: false,
+                process_count: None,
                 suggestion: None
             }
         );
@@ -3072,11 +3183,224 @@ mod tests {
                 window_secs: v,
                 file_size: Some(u64::MAX),
                 ratio: Some(v),
+                modified_between_reads: true,
+                process_count: Some(u32::MAX),
                 suggestion: None,
             };
             let _ = p.english_detail("a.exe", Some("x, y"), u32::MAX, Some("C:\\f"));
             assert_eq!(p.english_suggestion(), None);
         }
+    }
+
+    // ---- D97: a file modified between the reads, and many processes of one name ---------
+
+    const MODIFIED: &str = "The file was modified after the first of these reads, so they may not all be reads of the same contents.";
+
+    /// One tick whose file facts are `size` 1000 and `changed_ms`.
+    fn observe_changed(r: &mut Rig, changed_ms: Option<u64>) {
+        let now = r.now();
+        r.wd.observe_files(
+            now,
+            &r.agg,
+            &r.labels,
+            &move |_| FileFacts {
+                len: Some(1000),
+                changed_ms,
+            },
+            &|_, _| None,
+        );
+    }
+
+    /// 60 seconds of reads (the first in second `START_SEC`), then judged with `changed_ms`.
+    fn judged_with_change(changed_ms: Option<u64>) -> Alert {
+        let mut r = Rig::new(WatchConfig {
+            window_secs: 60,
+            ..small_read_cfg()
+        });
+        for _ in 0..60 {
+            r.record(&[rd(10, "a.exe", r"C:\x\f.dat", 1000)]);
+            r.sec += 1;
+            observe_changed(&mut r, changed_ms);
+        }
+        only(&r, "repeated_read")
+    }
+
+    fn flags(a: &Alert) -> (bool, Option<u32>) {
+        match a.params() {
+            Some(AlertParams::RepeatedRead {
+                modified_between_reads,
+                process_count,
+                ..
+            }) => (*modified_between_reads, *process_count),
+            p => panic!("{p:?}"),
+        }
+    }
+
+    #[test]
+    fn a_write_after_the_first_read_second_is_said_and_changes_nothing_else() {
+        let plain = judged_with_change(None);
+        let changed = judged_with_change(Some((START_SEC + 30) * 1000));
+        assert!(!flags(&plain).0);
+        assert!(flags(&changed).0);
+        assert_eq!(changed.detail, format!("{} {MODIFIED}", plain.detail));
+        assert_texts_come_from_params(&changed);
+        assert_eq!(
+            (&changed.key, changed.severity, &changed.title),
+            (&plain.key, plain.severity, &plain.title)
+        );
+        assert_eq!(changed.suggestion, plain.suggestion);
+    }
+
+    #[test]
+    fn a_write_before_or_within_the_first_read_second_is_not_flagged() {
+        let plain = judged_with_change(None);
+        for at in [0, (START_SEC - 100) * 1000, (START_SEC + 1) * 1000 - 1] {
+            let a = judged_with_change(Some(at));
+            assert!(!flags(&a).0, "{at}");
+            assert_eq!(a.detail, plain.detail, "{at}");
+        }
+        assert!(flags(&judged_with_change(Some((START_SEC + 1) * 1000))).0);
+    }
+
+    #[test]
+    fn the_flag_goes_once_the_reads_before_the_write_left_the_window() {
+        let mut r = Rig::new(WatchConfig {
+            window_secs: 60,
+            ..small_read_cfg()
+        });
+        let at = Some((START_SEC + 30) * 1000);
+        let second = |r: &mut Rig| {
+            r.record(&[rd(10, "a.exe", r"C:\x\f.dat", 2000)]);
+            r.sec += 1;
+            observe_changed(r, at);
+        };
+        // The last second read is S; the window holds S-59..=S, and its first second must have
+        // ended by the write: S-59+1 <= 30, so S <= START+88.
+        for _ in 0..89 {
+            second(&mut r);
+        }
+        assert!(flags(&only(&r, "repeated_read")).0);
+        second(&mut r);
+        assert!(!flags(&only(&r, "repeated_read")).0);
+    }
+
+    #[test]
+    fn the_flag_does_not_depend_on_the_settling_time() {
+        let mut r = Rig::new(WatchConfig {
+            window_secs: 60,
+            ..small_read_cfg()
+        });
+        r.wd.set_settle_secs(3);
+        let at = Some((START_SEC + 30) * 1000);
+        for _ in 0..70 {
+            r.record(&[rd(10, "a.exe", r"C:\x\f.dat", 3000)]);
+            r.sec += 1;
+            observe_changed(&mut r, at);
+        }
+        assert!(flags(&only(&r, "repeated_read")).0);
+    }
+
+    #[test]
+    fn changed_ms_takes_the_newer_time_and_moves_it_by_the_age() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let sys = UNIX_EPOCH + Duration::from_secs(10_000);
+        let ago = |s: u64| Some(sys - Duration::from_secs(s));
+        // The watchdog's clock is not the system clock: only the age is carried over.
+        assert_eq!(changed_ms(ago(30), ago(90), sys, 500_000), Some(470_000));
+        assert_eq!(changed_ms(ago(90), ago(30), sys, 500_000), Some(470_000));
+        assert_eq!(changed_ms(None, ago(30), sys, 500_000), Some(470_000));
+        assert_eq!(changed_ms(ago(30), None, sys, 500_000), Some(470_000));
+        assert_eq!(changed_ms(ago(0), None, sys, 500_000), Some(500_000));
+        assert_eq!(changed_ms(None, None, sys, 500_000), None);
+        // A time in the future (set on purpose, or the clock moved) says nothing.
+        let future = Some(sys + Duration::from_millis(1));
+        assert_eq!(changed_ms(future, ago(30), sys, 500_000), None);
+        // Older than the watchdog's clock can express.
+        assert_eq!(changed_ms(ago(501), None, sys, 500_000), None);
+    }
+
+    /// 60 seconds in which every pid of `pids(second)` reads the font once.
+    fn font_reads(pids: impl Fn(u64) -> Vec<u32>) -> Alert {
+        let mut r = Rig::new(WatchConfig {
+            window_secs: 60,
+            ..small_read_cfg()
+        });
+        for s in 0..60 {
+            let evs: Vec<IoEvent> = pids(s)
+                .into_iter()
+                .map(|p| rd(p, "t.exe", r"C:\Windows\Fonts\msyh.ttc", 1000))
+                .collect();
+            r.tick(&evs);
+        }
+        only(&r, "repeated_read")
+    }
+
+    #[test]
+    fn many_processes_of_one_name_are_counted_and_the_alert_stays() {
+        let one = font_reads(|_| vec![10, 10]);
+        assert_eq!(flags(&one).1, Some(1));
+        assert!(!one.detail.contains("processes"), "{}", one.detail);
+        // 60 processes, one read each; the same bytes as one process reading twice a second.
+        let many = font_reads(|s| vec![100 + 2 * s as u32, 101 + 2 * s as u32]);
+        assert_eq!(flags(&many).1, Some(120));
+        assert!(
+            many.detail.ends_with(
+                " At least 120 processes with this name read it in this time; the amount is for all of them together, and the PID shown is only one of them."
+            ),
+            "{}",
+            many.detail
+        );
+        assert_texts_come_from_params(&many);
+        assert_eq!(
+            (&many.key, many.severity, &many.title, &many.suggestion),
+            (&one.key, one.severity, &one.title, &one.suggestion)
+        );
+    }
+
+    #[test]
+    fn a_process_that_left_the_window_is_not_counted() {
+        let mut r = Rig::new(WatchConfig {
+            window_secs: 60,
+            ..small_read_cfg()
+        });
+        let f = r"C:\x\f.dat";
+        r.run(30, &[rd(1, "a.exe", f, 3000), rd(2, "a.exe", f, 3000)]);
+        r.run(30, &[rd(3, "a.exe", f, 3000)]);
+        assert_eq!(flags(&only(&r, "repeated_read")).1, Some(3));
+        // pid 3 reads on; 1 and 2 age out.
+        r.run(30, &[rd(3, "a.exe", f, 3000)]);
+        assert_eq!(flags(&only(&r, "repeated_read")).1, Some(1));
+    }
+
+    #[test]
+    fn the_remembered_pids_of_a_series_are_bounded() {
+        let mut s = Series::new(0, "a.exe", None, Some(r"C:\f".into()), 1);
+        let all = u32::try_from(MAX_SERIES_PIDS).unwrap() + 10;
+        for pid in 0..all {
+            s.saw_pid(pid, 5);
+        }
+        assert_eq!(s.pids.len(), MAX_SERIES_PIDS);
+        // A known pid is still refreshed when full.
+        s.saw_pid(0, 9);
+        assert_eq!(s.pids.get(&0), Some(&9));
+    }
+
+    #[test]
+    fn the_advice_for_a_program_file_does_not_tell_to_reinstall_first() {
+        let s = suggestion(
+            "repeated_read",
+            "svchost.exe",
+            Some("InventorySvc"),
+            Some(r"C:\Program Files\R\cargo.exe"),
+        );
+        assert!(
+            s.starts_with("cargo.exe is a program file read by svchost.exe, not by itself."),
+            "{s}"
+        );
+        assert!(!s.contains("update or reinstall it"), "{s}");
+        assert!(s.contains("If you do not recognise svchost.exe"), "{s}");
+        assert!(s.contains("only if it also misbehaves"), "{s}");
+        assert!(!s.contains("  ") && !s.contains("Restart-Service"), "{s}");
     }
 
     #[test]
@@ -3099,7 +3423,11 @@ mod tests {
         let mut s = Series::new(0, "a.exe", None, Some("C:\\f.dat".into()), 10);
         s.read = u128::from(read);
         s.total = s.read;
-        repeated_verdict(&small_read_cfg(), &s, 60.0, 1_000, &|_| size, unknown_ticks)
+        let facts = |_: &str| FileFacts {
+            len: size,
+            changed_ms: None,
+        };
+        repeated_verdict(&small_read_cfg(), &s, 60.0, 1_000, &facts, unknown_ticks)
     }
 
     #[test]

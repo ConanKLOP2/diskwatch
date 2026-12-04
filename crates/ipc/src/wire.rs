@@ -203,6 +203,8 @@ pub fn params_to_json(p: &AlertParams) -> Value {
             window_secs,
             file_size,
             ratio,
+            modified_between_reads,
+            process_count,
             suggestion,
         } => {
             m.insert("kind".into(), Value::from("repeated_read"));
@@ -210,6 +212,14 @@ pub fn params_to_json(p: &AlertParams) -> Value {
             m.insert("window_secs".into(), num(*window_secs));
             m.insert("file_size".into(), opt_u64(*file_size));
             m.insert("ratio".into(), opt_num(*ratio));
+            m.insert(
+                "modified_between_reads".into(),
+                Value::from(*modified_between_reads),
+            );
+            m.insert(
+                "process_count".into(),
+                process_count.map_or(Value::Null, Value::from),
+            );
             m.insert(
                 "suggestion".into(),
                 suggestion.as_ref().map_or(Value::Null, suggestion_to_json),
@@ -639,6 +649,15 @@ fn params_from(o: &Obj) -> Result<Option<AlertParams>, String> {
                 window_secs: get_nonneg(p, "window_secs")?,
                 file_size: get_opt_u64(p, "file_size")?,
                 ratio,
+                // Absent from an older server (D97).
+                modified_between_reads: match p.get("modified_between_reads") {
+                    None | Some(Value::Null) => false,
+                    Some(_) => get_bool(p, "modified_between_reads")?,
+                },
+                process_count: match p.get("process_count") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(get_u32(p, "process_count")?),
+                },
                 suggestion: suggestion_from(p)?,
             }))
         }

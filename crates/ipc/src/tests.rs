@@ -2455,6 +2455,8 @@ fn repeated_params() -> AlertParams {
         window_secs: 60.0,
         file_size: Some(1000),
         ratio: Some(60.0),
+        modified_between_reads: false,
+        process_count: None,
         suggestion: Some(SuggestionKind::ProgramFileOther {
             file_name: "secretfile.exe".to_string(),
             reader: SECRET_PROC.to_string(),
@@ -2494,6 +2496,8 @@ fn alert_params_round_trip_every_suggestion_kind() {
             window_secs: 1.5,
             file_size: None,
             ratio: None,
+            modified_between_reads: false,
+            process_count: None,
             suggestion: Some(k),
         });
         let text = alerts_to_json(&a).to_string();
@@ -2625,6 +2629,67 @@ fn limit_alerts_params_follow_the_same_hiding_as_the_texts() {
         assert!(wire.contains("60000"));
         assert!(!wire.contains("\"file_size\":1000"));
     }
+}
+
+// ---- D97: the notes of a repeated read ------------------------------------------------------
+
+#[test]
+fn repeated_read_notes_round_trip_and_an_older_peer_has_none() {
+    let mut a = alerts_with_params();
+    if let Some(AlertParams::RepeatedRead {
+        modified_between_reads,
+        process_count,
+        ..
+    }) = a[1].params.as_mut()
+    {
+        *modified_between_reads = true;
+        *process_count = Some(37);
+    }
+    let v = alerts_to_json(&a);
+    assert_eq!(v[1]["params"]["modified_between_reads"], true);
+    assert_eq!(v[1]["params"]["process_count"], 37);
+    assert_eq!(alerts_from_json(&v).unwrap(), a);
+    // A server that predates the fields: absent (or null) means "nothing to say".
+    for edit in [false, true] {
+        let mut old = v.clone();
+        let p = old[1]["params"].as_object_mut().unwrap();
+        for name in ["modified_between_reads", "process_count"] {
+            if edit {
+                p.insert(name.into(), Value::Null);
+            } else {
+                p.remove(name);
+            }
+        }
+        let back = alerts_from_json(&old).unwrap();
+        assert!(matches!(
+            back[1].params,
+            Some(AlertParams::RepeatedRead {
+                modified_between_reads: false,
+                process_count: None,
+                ..
+            })
+        ));
+    }
+    // A field of the wrong type is refused like any other.
+    for (name, bad) in [
+        ("modified_between_reads", json!("yes")),
+        ("process_count", json!(-1)),
+        ("process_count", json!(u64::MAX)),
+    ] {
+        let mut broken = v.clone();
+        broken[1]["params"][name] = bad;
+        assert!(alerts_from_json(&broken).is_err(), "{name}");
+    }
+    // Anything hidden drops both: they are facts about a file and the processes reading it.
+    let out = limit_alerts(&a, BridgeLimits::default());
+    assert!(matches!(
+        out[1].params,
+        Some(AlertParams::RepeatedRead {
+            modified_between_reads: false,
+            process_count: None,
+            ..
+        })
+    ));
 }
 
 // ---- D63: structured finding params -------------------------------------------------------

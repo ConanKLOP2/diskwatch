@@ -17,7 +17,7 @@ use crate::graph_zoom::Span;
 use crate::row_ui;
 use crate::source::AlertEngine;
 use diskwatch_core::cache::{CacheClass, CacheEvidence};
-use diskwatch_core::watch::{ProcessLabeler, Watchdog};
+use diskwatch_core::watch::{AlertParams, FileFacts, ProcessLabeler, Watchdog};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 
@@ -386,6 +386,117 @@ impl AlertEngine for AsSvchost {
     }
 }
 
+/// A watchdog told that every file changed just now, whose re-read alerts also claim the most
+/// processes it remembers: both notes of D97 on one card (the demo has no file metadata and one
+/// process per file).
+struct Reread(Watchdog);
+
+impl Reread {
+    fn mark(mut v: Vec<Alert>) -> Vec<Alert> {
+        for a in &mut v {
+            if let Some(AlertParams::RepeatedRead { process_count, .. }) = a.params.as_mut() {
+                *process_count = Some(1024);
+            }
+        }
+        v
+    }
+}
+
+impl AlertEngine for Reread {
+    fn observe(
+        &mut self,
+        now_ms: u64,
+        agg: &diskwatch_core::Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_size: &dyn Fn(&str) -> Option<u64>,
+    ) {
+        AlertEngine::observe(&mut self.0, now_ms, agg, labeler, file_size);
+    }
+    fn observe_files(
+        &mut self,
+        now_ms: u64,
+        agg: &diskwatch_core::Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_facts: &dyn Fn(&str) -> FileFacts,
+        disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+    ) {
+        let changed = |p: &str| FileFacts {
+            changed_ms: Some(now_ms),
+            ..file_facts(p)
+        };
+        AlertEngine::observe_files(&mut self.0, now_ms, agg, labeler, &changed, disk_reads);
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        Self::mark(self.0.alerts())
+    }
+    fn take_new(&mut self) -> Vec<Alert> {
+        Self::mark(self.0.take_new())
+    }
+    fn dismiss(&mut self, key: &str, now_ms: u64) {
+        AlertEngine::dismiss(&mut self.0, key, now_ms);
+    }
+    fn ignore_process(&mut self, image: &str) {
+        AlertEngine::ignore_process(&mut self.0, image);
+    }
+}
+
+/// The widget whose label contains `part`, as a rectangle.
+fn rect_containing(h: &H, part: &str) -> egui::Rect {
+    h.query_all_by_label_contains(part)
+        .find_map(|n| rect_of(&n))
+        .unwrap_or_else(|| panic!("no widget says {part}"))
+}
+
+/// The expanded Findings pane scrolled to a re-read card that carries both notes of D97.
+fn reread_notes(lang: Lang, size: (f32, f32)) -> H {
+    fresh_clock();
+    let source = Arc::new(Source::demo(|c| Box::new(Reread(Watchdog::new(c)))));
+    let app = App::with_source(
+        source,
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        lang,
+        ProfileChoice::Auto,
+    );
+    let mut h = harness_for(app, size);
+    h.run_steps(3);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    show_findings_expanded(&mut h, lang);
+    expand_cards(&mut h, lang);
+    // bring the sentences near the top of the pane
+    let top = rect_containing(&h, t(lang, Text::AlDetModified)).top();
+    if top > 220.0 {
+        scroll_findings(&mut h, size, top - 220.0);
+    }
+    h
+}
+
+#[test]
+fn the_notes_of_a_repeated_read_are_wholly_visible_in_every_language() {
+    for size in [BIG, MID, SMALL] {
+        for lang in Lang::ALL {
+            let h = reread_notes(lang, size);
+            let detail = rect_containing(&h, t(lang, Text::AlDetModified));
+            assert!(
+                count_contains(&h, "1024") >= 1,
+                "{lang:?}: the process count"
+            );
+            let advice = crate::alert_text::fill_n(t(lang, Text::AlSugProgram), &["warp-svc.exe"]);
+            for (what, r) in [("detail", detail), ("advice", rect_containing(&h, &advice))] {
+                assert!(
+                    r.left() >= 0.0 && r.right() <= size.0 - BAR,
+                    "{lang:?} {size:?}: {what} spans {r:?}"
+                );
+                assert!(
+                    r.top() >= 0.0 && r.bottom() <= size.1,
+                    "{lang:?} {size:?}: {what} spans {r:?}"
+                );
+            }
+        }
+    }
+}
+
 /// The demo with alerts that all come from `svchost.exe`.
 fn svchost_alerted(lang: Lang, size: (f32, f32), preset: Preset) -> H {
     fresh_clock();
@@ -514,7 +625,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 55] = [
+const SCENES: [&str; 56] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -570,6 +681,7 @@ const SCENES: [&str; 55] = [
     "banner-narrow-520",
     "banner-menu",
     "help-open",
+    "alerts-reread",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -624,6 +736,7 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             show_findings_expanded(&mut h, lang);
             h
         }
+        "alerts-reread" => reread_notes(lang, size),
         "findings-grouped" => {
             fresh_clock();
             let source = Arc::new(Source::demo(|c| Box::new(Grouped(Watchdog::new(c)))));

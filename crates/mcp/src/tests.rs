@@ -1873,6 +1873,8 @@ fn repeated_with_params() -> Alert {
             window_secs: 60.0,
             file_size: Some(1000),
             ratio: Some(60.0),
+            modified_between_reads: false,
+            process_count: None,
             suggestion: Some(SuggestionKind::ProgramFileOther {
                 file_name: "holiday.mkv".into(),
                 reader: "svchost.exe".into(),
@@ -1941,6 +1943,26 @@ fn get_alerts_params_are_numbers_only_where_the_texts_are_generic() {
             assert!(p["window_secs"].as_f64().unwrap() > 0.0);
         }
     }
+}
+
+#[test]
+fn get_alerts_params_carry_the_notes_of_a_repeated_read() {
+    let mut alert = repeated_with_params();
+    if let Some(AlertParams::RepeatedRead {
+        modified_between_reads,
+        process_count,
+        ..
+    }) = alert.params.as_mut()
+    {
+        *modified_between_reads = true;
+        *process_count = Some(37);
+    }
+    let p = &alert_result(alert.clone(), &opts(true, true))["params"];
+    assert_eq!(p["modified_between_reads"], true);
+    assert_eq!(p["process_count"], 37);
+    let p = &alert_result(alert, &opts(false, true))["params"];
+    assert_eq!(p["modified_between_reads"], false);
+    assert!(p["process_count"].is_null());
 }
 
 #[test]
