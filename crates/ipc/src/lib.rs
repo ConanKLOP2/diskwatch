@@ -42,6 +42,8 @@ mod proto;
 mod win;
 mod wire;
 
+#[cfg(all(test, windows))]
+mod test_child;
 #[cfg(test)]
 mod tests;
 
@@ -176,6 +178,23 @@ impl std::fmt::Display for BridgeError {
 
 impl std::error::Error for BridgeError {}
 
+#[cfg(all(test, windows))]
+thread_local! {
+    /// Lets a test point `BridgeClient::connect` at its own pipe instead of the machine's.
+    pub(crate) static TEST_PIPE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The pipe `BridgeClient::connect` talks to: `PIPE_NAME` in the product.
+#[cfg(windows)]
+pub(crate) fn default_pipe_name() -> String {
+    #[cfg(test)]
+    if let Some(name) = TEST_PIPE.with(|p| p.borrow().clone()) {
+        return name;
+    }
+    PIPE_NAME.to_string()
+}
+
 /// A client of the bridge (used by `diskwatch mcp`).
 pub struct BridgeClient {
     #[cfg(windows)]
@@ -188,7 +207,7 @@ impl BridgeClient {
     /// Connect to the running app, `None` when there is none (or it is not a diskwatch app).
     #[cfg(windows)]
     pub fn connect() -> Option<BridgeClient> {
-        Self::connect_named(PIPE_NAME, true)
+        Self::connect_named(&default_pipe_name(), true)
     }
 
     /// Like `connect` on another pipe name. With `verify_server` the pipe's server process must

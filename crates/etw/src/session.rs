@@ -159,8 +159,12 @@ impl CollectorStats {
     }
 }
 
+/// Ends the running trace; the error is ETW's, as text. Dropping it unused ends the trace too
+/// (`UserTrace` stops on drop).
+type EndTrace = Box<dyn FnOnce() -> Result<(), String> + Send + Sync>;
+
 pub struct Collector {
-    trace: Option<UserTrace>,
+    trace: Option<EndTrace>,
     shared: Arc<Shared>,
     /// This collector's own session name; the only one it ever queries or stops.
     name: String,
@@ -264,10 +268,11 @@ impl Collector {
                 crate::rundown::collect_file_names(crate::rundown::RUN)
             })
         });
+        let end: EndTrace = Box::new(move || trace.stop().map_err(|e| format!("{e:?}")));
         Ok(Self {
             rundown,
             seeder,
-            trace: Some(trace),
+            trace: Some(end),
             shared,
             name,
             stop_fn: Box::new(real_stop),
@@ -330,7 +335,7 @@ impl Collector {
     pub fn stop(mut self) -> Result<(), Error> {
         self.join_seeder();
         let res = match self.trace.take() {
-            Some(t) => t.stop().map_err(|e| Error::Trace(format!("{e:?}"))),
+            Some(end) => end().map_err(Error::Trace),
             None => Ok(()),
         };
         // Our own name only; `Drop` repeats this harmlessly.
@@ -343,9 +348,9 @@ impl Collector {
 impl Drop for Collector {
     fn drop(&mut self) {
         self.join_seeder();
-        if let Some(t) = self.trace.take() {
+        if let Some(end) = self.trace.take() {
             // `UserTrace` also stops on drop; this makes it explicit and survives a double stop.
-            let _ = t.stop();
+            let _ = end();
         }
         // Belt and braces: make sure our own session stays dead (never another instance's).
         (self.stop_fn)(&self.name);
@@ -391,6 +396,11 @@ fn qpc_frequency() -> u64 {
     let mut freq = 0i64;
     // SAFETY: `freq` is a valid out-pointer; the call cannot fail on Windows XP and later.
     let ok = unsafe { QueryPerformanceFrequency(&mut freq) }.is_ok();
+    frequency_or_default(ok, freq)
+}
+
+/// The queried frequency, or the usual 10 MHz when the query failed or answered nonsense.
+fn frequency_or_default(ok: bool, freq: i64) -> u64 {
     u64::try_from(freq)
         .ok()
         .filter(|f| ok && *f > 0)
@@ -1079,5 +1089,243 @@ mod tests {
             Err(e) => panic!("unexpected error: {e}"),
             Ok(_) => panic!("started without admin"),
         }
+    }
+
+    #[test]
+    fn errors_say_what_went_wrong() {
+        assert_eq!(
+            Error::NotElevated.to_string(),
+            "administrator rights are required for ETW file tracing; run diskwatch from an \
+             elevated terminal (PDH totals work without admin)"
+        );
+        assert_eq!(
+            Error::Trace("no buffers".into()).to_string(),
+            "ETW session error: no buffers"
+        );
+    }
+
+    #[test]
+    fn keywords_are_the_five_of_the_events_we_decode() {
+        // FILENAME, OP_END, CREATE, READ, WRITE of the provider manifest.
+        assert_eq!(KEYWORDS, 0x3D0);
+    }
+
+    #[test]
+    fn stop_reports_what_etw_answered_and_still_stops_by_name() {
+        for answer in [Ok(()), Err("refused".to_string())] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut c = fake_collector("diskwatch-test-stop", Arc::clone(&log));
+            let ended = Arc::new(AtomicU64::new(0));
+            let count = Arc::clone(&ended);
+            let reply = answer.clone();
+            c.trace = Some(Box::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                reply
+            }));
+            match (c.stop(), answer) {
+                (Ok(()), Ok(())) => {}
+                (Err(Error::Trace(got)), Err(want)) => assert_eq!(got, want),
+                (got, want) => panic!("{got:?} for {want:?}"),
+            }
+            assert_eq!(ended.load(Ordering::Relaxed), 1);
+            assert!(log.lock().unwrap().contains(&"diskwatch-test-stop".into()));
+        }
+    }
+
+    #[test]
+    fn drop_ends_a_running_trace() {
+        let mut c = fake_collector("diskwatch-test-drop", Arc::default());
+        let ended = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&ended);
+        c.trace = Some(Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        drop(c);
+        assert_eq!(ended.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_failed_or_nonsense_frequency_query_falls_back_to_ten_megahertz() {
+        assert_eq!(frequency_or_default(true, 24_000_000), 24_000_000);
+        assert_eq!(frequency_or_default(true, 1), 1);
+        assert_eq!(frequency_or_default(false, 24_000_000), 10_000_000);
+        assert_eq!(frequency_or_default(true, 0), 10_000_000);
+        assert_eq!(frequency_or_default(true, -5), 10_000_000);
+    }
+
+    #[test]
+    fn qpc_frequency_is_the_one_windows_reports() {
+        let mut want = 0i64;
+        // SAFETY: `want` is a valid out-pointer.
+        unsafe { QueryPerformanceFrequency(&mut want) }.unwrap();
+        assert_eq!(qpc_frequency(), u64::try_from(want).unwrap());
+    }
+
+    #[test]
+    fn proc_cache_is_cleared_only_when_a_new_pid_does_not_fit() {
+        let name = |pid| resolve_name(pid, |_| None);
+        let mut c = ProcCache::new(2);
+        c.insert(1, 0, name(1));
+        assert_eq!(c.map.len(), 1, "room left: nothing is cleared");
+        c.insert(2, 0, name(2));
+        assert_eq!(c.map.len(), 2, "room left: nothing is cleared");
+        c.insert(2, 1, name(2));
+        assert_eq!(c.map.len(), 2, "a known pid needs no room");
+        c.insert(3, 1, name(3));
+        assert_eq!(c.map.len(), 1);
+        assert!(c.fresh(3, 1).is_some());
+    }
+
+    #[test]
+    fn image_names_of_pseudo_own_and_missing_processes() {
+        assert_eq!(image_name(0).as_deref(), Some("Idle"));
+        assert_eq!(image_name(4).as_deref(), Some("System"));
+        let exe = std::env::current_exe().unwrap();
+        let file = exe.file_name().unwrap().to_str().unwrap();
+        assert_eq!(image_name(std::process::id()).as_deref(), Some(file));
+        assert_eq!(image_name(u32::MAX - 1), None);
+    }
+
+    // ---- on_event on hand-built Kernel-File records (decoded with the installed manifest) ----
+
+    const DEVICE: &str = r"\Device\HarddiskVolume3";
+
+    fn file_shared(room: usize) -> (Shared, std::sync::mpsc::Receiver<IoEvent>) {
+        let mut volumes = VolumeMap::new();
+        volumes.insert(DEVICE, vec![1]);
+        let (tx, rx) = sync_channel(room);
+        let shared = Shared {
+            decoder: Mutex::new(Decoder::new(volumes, 64, 10_000_000)),
+            procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
+            tx,
+            backpressure: AtomicU64::new(0),
+            system_rundown: Mutex::default(),
+            physical: None,
+        };
+        (shared, rx)
+    }
+
+    /// Hand `on_event` a 64-bit Kernel-File record of process 4 with this payload.
+    fn deliver(shared: &Shared, id: u16, version: u8, data: &[u8]) {
+        const FLAG_64: u16 = 0x40;
+        let len = u16::try_from(data.len()).unwrap();
+        let mut r = raw_record(id, FLAG_64, data, len);
+        r.EventHeader.ProviderId =
+            windows::core::GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
+        r.EventHeader.EventDescriptor.Version = version;
+        r.EventHeader.ProcessId = 4;
+        on_event(shared, as_event(&r), &SchemaLocator::default());
+    }
+
+    fn pointers(values: &[u64]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn words(data: &mut Vec<u8>, values: &[u32]) {
+        data.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+    }
+
+    fn wide(data: &mut Vec<u8>, text: &str) {
+        data.extend(
+            text.encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes),
+        );
+    }
+
+    fn name_create(shared: &Shared, key: u64, path: &str) {
+        let mut d = pointers(&[key]); // FileKey
+        wide(&mut d, path);
+        deliver(shared, EVENT_NAME_CREATE, 0, &d);
+    }
+
+    fn create(shared: &Shared, object: u64, path: &str) {
+        let mut d = pointers(&[0x1111, object]); // Irp, FileObject
+        words(&mut d, &[1, 0, 0, 0]); // thread, options, attributes, share access
+        wide(&mut d, path);
+        deliver(shared, EVENT_CREATE, 1, &d);
+    }
+
+    fn transfer(shared: &Shared, id: u16, irp: u64, object: u64, key: u64, size: u32) {
+        let mut d = pointers(&[0, irp, object, key]); // ByteOffset, Irp, FileObject, FileKey
+        words(&mut d, &[1, size, 0, 0]); // thread, IOSize, IOFlags, ExtraFlags
+        deliver(shared, id, 1, &d);
+    }
+
+    fn op_end(shared: &Shared, irp: u64, transferred: u64, status: u32) {
+        let mut d = pointers(&[irp, transferred]); // Irp, ExtraInformation
+        words(&mut d, &[status]);
+        deliver(shared, EVENT_OP_END, 0, &d);
+    }
+
+    #[test]
+    fn reads_and_writes_are_named_by_file_key_and_sent_with_their_direction() {
+        let (shared, rx) = file_shared(8);
+        name_create(&shared, 0xBEEF, &format!(r"{DEVICE}\data\a.bin"));
+        for (id, kind, size) in [
+            (EVENT_READ, IoKind::Read, 4096u32),
+            (EVENT_WRITE, IoKind::Write, 512),
+        ] {
+            transfer(&shared, id, 0, 7, 0xBEEF, size);
+            let ev = rx.try_recv().expect("an event without Irp is sent at once");
+            assert_eq!(
+                (ev.kind, ev.bytes, ev.disk, ev.pid),
+                (kind, u64::from(size), 1, 4)
+            );
+            assert_eq!(&*ev.process, "System");
+            assert!(ev.file.as_deref().unwrap().ends_with(r"data\a.bin"));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(shared.backpressure.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_create_event_names_the_file_object() {
+        let (shared, rx) = file_shared(8);
+        create(&shared, 0xF00D, &format!(r"{DEVICE}\opened.txt"));
+        transfer(&shared, EVENT_READ, 0, 0xF00D, 0, 10);
+        let ev = rx.try_recv().expect("named through the file object");
+        assert!(ev.file.as_deref().unwrap().ends_with("opened.txt"));
+    }
+
+    #[test]
+    fn an_operation_with_an_irp_waits_for_its_end_event() {
+        let (shared, rx) = file_shared(8);
+        name_create(&shared, 5, &format!(r"{DEVICE}\f"));
+        transfer(&shared, EVENT_WRITE, 0xAA, 1, 5, 4096);
+        assert!(rx.try_recv().is_err());
+        op_end(&shared, 0xAA, 100, 0);
+        let ev = rx.try_recv().expect("finished");
+        assert_eq!((ev.bytes, ev.latency_us), (100, Some(0)));
+        // a failed operation is not sent
+        transfer(&shared, EVENT_WRITE, 0xBB, 1, 5, 4096);
+        op_end(&shared, 0xBB, 0, 0xC000_0001);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(shared.decoder.lock().unwrap().stats().failed, 1);
+    }
+
+    #[test]
+    fn events_that_do_not_fit_the_channel_are_counted() {
+        let (shared, rx) = file_shared(1);
+        name_create(&shared, 5, &format!(r"{DEVICE}\f"));
+        for _ in 0..3 {
+            transfer(&shared, EVENT_READ, 0, 1, 5, 1);
+        }
+        assert_eq!(shared.backpressure.load(Ordering::Relaxed), 2);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn other_events_and_truncated_payloads_are_ignored() {
+        let (shared, rx) = file_shared(8);
+        name_create(&shared, 5, &format!(r"{DEVICE}\f"));
+        // The name itself is counted (D80); nothing after it may change a counter.
+        let named = shared.decoder.lock().unwrap().stats().clone();
+        deliver(&shared, 11, 0, &pointers(&[5, 5]));
+        deliver(&shared, EVENT_READ, 1, &pointers(&[0]));
+        deliver(&shared, EVENT_OP_END, 0, &[0; 3]);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(*shared.decoder.lock().unwrap().stats(), named);
     }
 }

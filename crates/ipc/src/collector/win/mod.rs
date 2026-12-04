@@ -18,10 +18,7 @@ pub fn current_user_sid() -> io::Result<String> {
     crate::win::sec::current_user_sid_string()
 }
 
-/// A wait in the milliseconds Windows takes, never `INFINITE` (`u32::MAX`).
-pub(crate) fn wait_millis(d: Duration) -> u32 {
-    u32::try_from(d.as_millis()).map_or(u32::MAX - 1, |ms| ms.min(u32::MAX - 1))
-}
+pub(crate) use crate::win::io::wait_millis;
 
 /// A "stop now" flag that pipe waits can watch (a manual-reset event).
 #[derive(Clone)]

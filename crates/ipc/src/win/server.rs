@@ -15,14 +15,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
     PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    CreateNamedPipeW, DisconnectNamedPipe, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    CreateNamedPipeW, DisconnectNamedPipe, NAMED_PIPE_MODE, PIPE_REJECT_REMOTE_CLIENTS,
 };
 
 /// Most simultaneous connections served.
@@ -35,10 +33,10 @@ const BUFFER_BYTES: u32 = 64 * 1024;
 /// A request line is at most this long.
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
-/// Byte-mode pipe that refuses network clients.
-pub(crate) const PIPE_MODE: NAMED_PIPE_MODE = NAMED_PIPE_MODE(
-    PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0 | PIPE_REJECT_REMOTE_CLIENTS.0,
-);
+/// Byte-mode pipe that refuses network clients. Byte type, byte read mode and blocking mode
+/// (`PIPE_TYPE_BYTE`, `PIPE_READMODE_BYTE`, `PIPE_WAIT`) are all zero, so only the refusal has
+/// a bit to set.
+pub(crate) const PIPE_MODE: NAMED_PIPE_MODE = NAMED_PIPE_MODE(PIPE_REJECT_REMOTE_CLIENTS.0);
 
 /// The mode `create_instance` passes to `CreateNamedPipeW`; tests record it through
 /// `LAST_MODE`.
@@ -90,7 +88,8 @@ pub(crate) fn create_instance(
             Some(&attrs),
         )
     };
-    if h == INVALID_HANDLE_VALUE || h.is_invalid() {
+    // `is_invalid` covers both `INVALID_HANDLE_VALUE` and null.
+    if h.is_invalid() {
         let e = io::Error::last_os_error();
         return Err(if first {
             io::Error::new(
@@ -220,15 +219,7 @@ fn accept_loop(sh: &Arc<Shared>, first: OwnedHandle) {
             Ok(IoEnd::Done(_)) => {
                 if sh.conns.load(Ordering::SeqCst) >= MAX_CONNS {
                     // Every slot is taken: say so and close, then listen again.
-                    let deadline = Instant::now() + Duration::from_secs(1);
-                    let _ = write_all(
-                        &pipe,
-                        &error_line("too many connections"),
-                        Some(&sh.stop),
-                        deadline,
-                    );
-                    // Closed (not reset) so the client can still read the line.
-                    drop(pipe);
+                    refuse(sh, pipe);
                     listener = take_spare(sh);
                     continue;
                 }
@@ -265,6 +256,19 @@ fn accept_loop(sh: &Arc<Shared>, first: OwnedHandle) {
     for h in handlers {
         let _ = h.join();
     }
+}
+
+/// Tell a surplus client why it is turned away.
+fn refuse(sh: &Shared, pipe: OwnedHandle) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let _ = write_all(
+        &pipe,
+        &error_line("too many connections"),
+        Some(&sh.stop),
+        deadline,
+    );
+    // Closed (not reset) so the client can still read the line.
+    drop(pipe);
 }
 
 /// The next instance to listen on: a recycled one, else a new one when there is room.
@@ -319,5 +323,109 @@ fn serve(sh: &Shared, pipe: &OwnedHandle) -> End {
             }
             Err(_) => return End::Reuse,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::client::open_pipe;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{FILETIME, HANDLE};
+    use windows::Win32::System::Threading::GetThreadTimes;
+
+    struct Empty;
+
+    impl BridgeProvider for Empty {
+        fn report(&self, _: u64) -> diskwatch_core::report::Report {
+            Default::default()
+        }
+        fn alerts(&self) -> Vec<diskwatch_core::watch::Alert> {
+            Vec::new()
+        }
+        fn status(&self) -> String {
+            String::new()
+        }
+    }
+
+    fn server(test: &str) -> (String, ServerInner) {
+        let name = format!(r"\\.\pipe\diskwatch-test-{test}-{}", std::process::id());
+        let server = ServerInner::start(
+            &name,
+            Arc::new(Empty),
+            Arc::new(Mutex::new(BridgeLimits::default())),
+            ServerConfig::default(),
+        )
+        .expect("start server");
+        (name, server)
+    }
+
+    fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !f() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_stop_event_is_seen_and_cuts_a_nap_short() {
+        let (_, server) = server("napping");
+        let sh = &server.shared;
+        assert!(!stopped(sh));
+        let t = Instant::now();
+        nap(sh, Duration::from_millis(300));
+        // Windows may wake a timer tick early.
+        assert!(
+            t.elapsed() >= Duration::from_millis(200),
+            "{:?}",
+            t.elapsed()
+        );
+        set_event(&sh.stop);
+        assert!(stopped(sh));
+        let t = Instant::now();
+        nap(sh, Duration::from_secs(60));
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn the_instance_of_a_client_that_left_is_kept_for_the_next_one() {
+        let (name, server) = server("recycle");
+        let client = open_pipe(&name).expect("open pipe");
+        wait_until("connected", || server.connections() == 1);
+        assert_eq!(server.shared.spare.lock().unwrap().len(), 0);
+        drop(client);
+        wait_until("gone", || server.connections() == 0);
+        assert_eq!(server.shared.spare.lock().unwrap().len(), 1);
+    }
+
+    /// CPU time (kernel and user) the thread has used.
+    fn cpu_time(thread: &JoinHandle<()>) -> Duration {
+        let mut t = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut t;
+        // SAFETY: the handle lives as long as `thread`; the four out slots are valid.
+        unsafe {
+            GetThreadTimes(
+                HANDLE(thread.as_raw_handle()),
+                created,
+                exited,
+                kernel,
+                user,
+            )
+        }
+        .unwrap();
+        let ticks = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+        Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+    }
+
+    #[test]
+    fn a_server_nobody_talks_to_sleeps_instead_of_spinning() {
+        let (_, server) = server("idlecpu");
+        let accept = server.accept.as_ref().unwrap();
+        let before = cpu_time(accept);
+        // The window over which the use is measured, not a wait for something to happen.
+        std::thread::sleep(Duration::from_secs(3));
+        let used = cpu_time(accept) - before;
+        assert!(used < Duration::from_millis(500), "{used:?}");
     }
 }

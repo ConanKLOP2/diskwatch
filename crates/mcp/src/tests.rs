@@ -1471,6 +1471,25 @@ fn batch_response_stays_within_the_output_cap() {
 }
 
 #[test]
+fn a_batch_response_that_exactly_fills_the_budget_is_kept() {
+    // The room for responses: the cap less what is kept back for the closing error entry.
+    let budget = MAX_TOOL_OUTPUT_BYTES - 256;
+    let answer = |id_len: usize| {
+        let items = [json!({"jsonrpc":"2.0","id":"a".repeat(id_len),"method":"ping"})];
+        handle_batch(&fake(), &items, &ServerOptions::default()).unwrap()
+    };
+    // The count is the array (two brackets around the response) and one byte for a comma.
+    let fill = budget - 1 - answer(0).len();
+    let full = answer(fill);
+    assert_eq!(full.len(), budget - 1);
+    let arr: Vec<Value> = serde_json::from_str(&full).unwrap();
+    assert_eq!(arr[0]["result"], json!({}), "kept, not cut");
+    let over: Vec<Value> = serde_json::from_str(&answer(fill + 1)).unwrap();
+    assert_eq!(over.len(), 1);
+    assert_eq!(code(&over[0]), -32000);
+}
+
+#[test]
 fn many_tiny_requests_cannot_exceed_the_output_cap() {
     let items: Vec<Value> = (0..3000)
         .map(|i| json!({"jsonrpc":"2.0","id":i,"method":"ping"}))

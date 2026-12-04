@@ -68,7 +68,17 @@ pub fn append_rotating(path: &Path, max_bytes: u64, line: &str) -> io::Result<()
 
 /// Move the live file to `<path>.1`, replacing the previous generation.
 fn rotate_files(path: &Path, old: &Path) -> io::Result<()> {
-    match fs::remove_file(old) {
+    rotate_files_with(path, old, |p| fs::remove_file(p))
+}
+
+/// `rotate_files` with the removal of the old generation passed in. Only "there is none" may be
+/// ignored: after any other error nothing is renamed.
+fn rotate_files_with(
+    path: &Path,
+    old: &Path,
+    remove: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match remove(old) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -500,5 +510,130 @@ mod tests {
         assert!(append_rotating(&link, 1024, &line).is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "x".repeat(5000));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_default_cap_is_one_mebibyte() {
+        let dir = temp_dir("defcap");
+        fs::create_dir_all(&dir).unwrap();
+        let log = AlertLog::new(dir.join("alerts.jsonl"), false);
+        let line = format_line(&alert("sustained_io", None), false);
+        fs::write(log.path(), "x".repeat(1_048_576 - line.len())).unwrap();
+        log.record(&[alert("sustained_io", None)]).unwrap();
+        assert!(!log.rotated_path().exists(), "an exact fit stays");
+        assert_eq!(fs::metadata(log.path()).unwrap().len(), 1_048_576);
+        log.record(&[alert("sustained_io", None)]).unwrap();
+        assert_eq!(fs::metadata(log.rotated_path()).unwrap().len(), 1_048_576);
+        assert_eq!(fs::read_to_string(log.path()).unwrap(), line);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_generation_that_cannot_be_removed_stops_the_rotation() {
+        let dir = temp_dir("noremove");
+        fs::create_dir_all(&dir).unwrap();
+        let (live, old) = (dir.join("a"), dir.join("a.1"));
+        fs::write(&live, "live").unwrap();
+        let err = rotate_files_with(&live, &old, |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&live).unwrap(), "live");
+        assert!(!old.exists());
+        // A missing old generation is not an error.
+        rotate_files(&live, &old).unwrap();
+        assert_eq!(fs::read_to_string(&old).unwrap(), "live");
+        assert!(!live.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_size_accepts_only_a_regular_or_missing_file() {
+        let dir = temp_dir("size");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(live_size(&dir.join("none")).unwrap(), 0);
+        fs::write(dir.join("f"), "abc").unwrap();
+        assert_eq!(live_size(&dir.join("f")).unwrap(), 3);
+        let e = live_size(&dir).unwrap_err();
+        assert!(e.to_string().contains("not a regular file"), "{e}");
+        // Any other failure to look at the file is passed on, not read as "missing".
+        let e = live_size(&dir.join("a\0b")).unwrap_err();
+        assert_ne!(e.kind(), io::ErrorKind::NotFound);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_live_file_is_not_rotated_over_the_old_generation() {
+        let dir = temp_dir("emptylive");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alerts.jsonl");
+        fs::write(&path, "").unwrap();
+        fs::write(dir.join("alerts.jsonl.1"), "history").unwrap();
+        let line = "x".repeat(2000);
+        append_rotating(&path, 1024, &line).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("alerts.jsonl.1")).unwrap(),
+            "history"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), line);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_hard_cap_itself_is_still_appended_to() {
+        let dir = temp_dir("hardcap");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alerts.jsonl");
+        let line = "z".repeat(96);
+        fs::write(&path, "y".repeat(4000)).unwrap();
+        append_rotating_with(&path, 1024, &line, &failing_rotate).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 4096);
+        // One byte more would pass it: start over.
+        append_rotating_with(&path, 1024, "q", &failing_rotate).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "q");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Runs only in the child of `the_log_folder_comes_from_the_environment`.
+    #[test]
+    fn child_log_dir() {
+        let Ok(scenario) = std::env::var(crate::test_child::SCENARIO) else {
+            return;
+        };
+        let want = std::env::var_os("DW_TEST_WANT").map(PathBuf::from);
+        assert_eq!(log_dir(), want, "{scenario}");
+        assert_eq!(default_path(), want.map(|d| d.join("alerts.jsonl")));
+    }
+
+    #[test]
+    fn the_log_folder_comes_from_the_environment() {
+        let root = temp_dir("env");
+        let (own, base) = (root.join("own"), root.join("base"));
+        let (own, base) = (own.to_str().unwrap(), base.to_str().unwrap());
+        let under_base = Path::new(base).join("diskwatch");
+        let under_base = under_base.to_str().unwrap();
+        let run = |scenario: &str, env: &[(&str, &str)]| {
+            crate::test_child::run("alert_log::tests::child_log_dir", scenario, env);
+        };
+        run(
+            "the override wins",
+            &[
+                ("DISKWATCH_LOG_DIR", own),
+                ("LOCALAPPDATA", base),
+                ("DW_TEST_WANT", own),
+            ],
+        );
+        run(
+            "an empty override is ignored",
+            &[
+                ("DISKWATCH_LOG_DIR", ""),
+                ("LOCALAPPDATA", base),
+                ("DW_TEST_WANT", under_base),
+            ],
+        );
+        run("an empty base means nowhere", &[("LOCALAPPDATA", "")]);
+        run("nothing set means nowhere", &[]);
+        assert!(!root.exists(), "asking for the folder creates nothing");
     }
 }
