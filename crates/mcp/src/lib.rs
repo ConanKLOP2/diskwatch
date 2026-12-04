@@ -37,6 +37,11 @@ const SERVER_BUSY: i64 = -32000;
 pub trait ReportSource {
     /// A fresh report; `window_secs` is the averaging window for process/file rows.
     fn report(&self, window_secs: u64) -> Report;
+    /// The file name ceiling the data source itself applied to the last report, when it has
+    /// one (the running app, through the bridge).
+    fn source_path_ceiling(&self) -> Option<diskwatch_core::report::PathDetail> {
+        None
+    }
     /// Short human text about the data source, e.g. "ETW running" or
     /// "not elevated: per-disk totals only".
     fn status(&self) -> String;

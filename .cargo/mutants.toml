@@ -159,7 +159,7 @@ exclude_re = [
   # anyway); the order it keeps is tested in `shutdown`.
   'live\.rs:\d+:\d+: replace <impl Drop for Live>::drop with \(\)',
 
-  # --- D84 mutation run of the whole workspace ---
+  # --- D85 mutation run of the whole workspace ---
   # is_elevated(): in a test process without administrator rights `false` is the right answer.
   'etw/src/elevation\.rs:\d+:\d+: replace is_elevated -> bool with false',
   'ipc/src/win/sec\.rs:\d+:\d+: replace is_elevated -> bool with false',

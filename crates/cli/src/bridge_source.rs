@@ -7,7 +7,7 @@
 use crate::live::LiveOptions;
 use crate::monitor::LiveSource;
 use diskwatch_core::profile::Profile;
-use diskwatch_core::report::Report;
+use diskwatch_core::report::{PathDetail, Report};
 use diskwatch_core::watch::Alert;
 use diskwatch_ipc::{BridgeClient, BridgeError};
 use diskwatch_mcp::ReportSource;
@@ -21,6 +21,8 @@ pub struct ChainSource {
     use_bridge: bool,
     bridge: Mutex<BridgeState<BridgeClient>>,
     local: OnceLock<LiveSource>,
+    /// The file name ceiling of the app's last report; `None` for local data.
+    ceiling: Mutex<Option<PathDetail>>,
     profile: Profile,
     /// What the lazily started local collection traces (`--disk-io`, D67).
     live_options: LiveOptions,
@@ -76,6 +78,7 @@ impl ChainSource {
             use_bridge,
             bridge: Mutex::new(BridgeState::new()),
             local: OnceLock::new(),
+            ceiling: Mutex::new(None),
             profile,
             live_options: LiveOptions::default(),
         }
@@ -133,12 +136,21 @@ fn classify<R>(res: Result<R, BridgeError>) -> (Outcome<R>, bool) {
 
 impl ReportSource for ChainSource {
     fn report(&self, window_secs: u64) -> Report {
-        match self.with_bridge(|c| c.report(window_secs)) {
-            Outcome::Ok(r) => r,
+        let answer = self.with_bridge(|c| c.report(window_secs).map(|r| (r, c.path_ceiling())));
+        let (report, ceiling) = match answer {
+            Outcome::Ok(a) => a,
             // Refused by the app: an empty report now, the bridge is asked again next time.
-            Outcome::Server(_) => Report::default(),
-            Outcome::Local => self.local().report(window_secs),
+            Outcome::Server(_) => (Report::default(), None),
+            Outcome::Local => (self.local().report(window_secs), None),
+        };
+        if let Ok(mut c) = self.ceiling.lock() {
+            *c = ceiling;
         }
+        report
+    }
+
+    fn source_path_ceiling(&self) -> Option<PathDetail> {
+        self.ceiling.lock().ok().and_then(|c| *c)
     }
 
     fn alerts(&self) -> Vec<Alert> {

@@ -521,6 +521,13 @@ mod bridge {
 
         let disks = text_of(&m.call("list_disks", json!({})));
         assert_eq!(disks["disks"][0]["disk"], 7, "{disks}");
+        // the app's default ceiling hides the file names, and the answer says so
+        let files = text_of(&m.call("top_files", json!({"disk": 7})));
+        let note = files["note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("withheld by the running diskwatch app"),
+            "{files}"
+        );
 
         // ceiling: no file names by default, whatever the agent asks for
         let dump =

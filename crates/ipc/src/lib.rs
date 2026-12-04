@@ -199,6 +199,8 @@ pub(crate) fn default_pipe_name() -> String {
 pub struct BridgeClient {
     #[cfg(windows)]
     inner: win::client::ClientInner,
+    /// The file name ceiling of the last report.
+    paths: Option<PathDetail>,
 }
 
 impl BridgeClient {
@@ -212,7 +214,8 @@ impl BridgeClient {
     /// be `diskwatch-gui.exe` or `diskwatch.exe`.
     #[cfg(windows)]
     pub fn connect_named(name: &str, verify_server: bool) -> Option<BridgeClient> {
-        win::client::ClientInner::connect(name, verify_server).map(|inner| BridgeClient { inner })
+        win::client::ClientInner::connect(name, verify_server)
+            .map(|inner| BridgeClient { inner, paths: None })
     }
 
     /// The report for the last `window_secs` seconds (the server clamps it to 1..=3600), already
@@ -222,17 +225,26 @@ impl BridgeClient {
         {
             let req = serde_json::json!({"op": "report", "window_secs": window_secs});
             let resp = self.inner.call(&req.to_string())?;
-            report_from_json(
-                resp.get("data")
-                    .ok_or_else(|| BridgeError::Io("missing field data".into()))?,
-            )
-            .map_err(BridgeError::Io)
+            let data = resp
+                .get("data")
+                .ok_or_else(|| BridgeError::Io("missing field data".into()))?;
+            self.paths = data
+                .get("paths")
+                .and_then(serde_json::Value::as_str)
+                .and_then(proto::paths_from_word);
+            report_from_json(data).map_err(BridgeError::Io)
         }
         #[cfg(not(windows))]
         {
             let _ = window_secs;
             Err(BridgeError::Io("the bridge needs Windows".into()))
         }
+    }
+
+    /// How much of the file names the app put into the last report: its user's setting, not
+    /// anything the client asked for. `None` before a report, or from an app that does not say.
+    pub fn path_ceiling(&self) -> Option<PathDetail> {
+        self.paths
     }
 
     /// The active alerts, already limited to the server's ceiling.
