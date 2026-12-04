@@ -948,7 +948,7 @@ mod pipe {
     use crate::test_child;
     use crate::win::client::{image_name_allowed, open_pipe, ClientInner};
     use crate::win::io::{connect, new_event, write_all, IoEnd, LineReader, ReadErr};
-    use crate::win::sec::{current_user_sid_string, PipeSecurity, CLIENT_ACCESS};
+    use crate::win::sec::{current_user_sid_string, local_free, PipeSecurity, CLIENT_ACCESS};
     use crate::win::server::{create_instance, wide, LAST_MODE, PIPE_MODE};
     use std::io::{BufRead, BufReader};
     use std::os::windows::fs::OpenOptionsExt;
@@ -957,7 +957,7 @@ mod pipe {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     use windows::core::PWSTR;
-    use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
     };
@@ -1936,12 +1936,6 @@ mod pipe {
     }
 
     // -- Security descriptor ----------------------------------------------------------------
-
-    fn local_free(p: *mut core::ffi::c_void) {
-        // SAFETY: `p` came from a system allocation documented to be freed with LocalFree, and
-        // is freed once.
-        let _ = unsafe { LocalFree(Some(HLOCAL(p))) };
-    }
 
     /// The DACL of the live pipe, in SDDL form, read back through the OS.
     fn dacl_of(handle: HANDLE) -> String {

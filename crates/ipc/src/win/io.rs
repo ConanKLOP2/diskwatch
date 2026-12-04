@@ -12,7 +12,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::Pipes::ConnectNamedPipe;
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use windows::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 /// Size of one read.
@@ -89,6 +91,12 @@ fn start_result(r: windows::core::Result<()>) -> io::Result<Started> {
 /// A wait in the milliseconds Windows takes, never `INFINITE` (`u32::MAX`).
 pub(crate) fn wait_millis(d: Duration) -> u32 {
     u32::try_from(d.as_millis()).map_or(u32::MAX - 1, |ms| ms.min(u32::MAX - 1))
+}
+
+/// Wait up to `d` for the event `h`; true when it is signalled.
+pub(crate) fn wait_event(h: &OwnedHandle, d: Duration) -> bool {
+    // SAFETY: `h` is a valid event handle for the duration of the call.
+    unsafe { WaitForSingleObject(raw(h), wait_millis(d)) == WAIT_OBJECT_0 }
 }
 
 fn finish(h: HANDLE, ov: &OVERLAPPED, wait: bool) -> io::Result<IoEnd> {

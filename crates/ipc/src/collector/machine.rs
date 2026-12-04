@@ -143,13 +143,15 @@ impl<F: Feed> Machine<F> {
         reason.map(|r| self.end(r))
     }
 
-    /// A complete request line arrived. `wall_ms` is the Unix time sent along with the rows.
-    pub fn on_line(&mut self, line: &[u8], now: u64, wall_ms: u64) -> Step {
+    /// `on_line_unless` with a client that is never lost.
+    #[cfg(test)]
+    pub(crate) fn on_line(&mut self, line: &[u8], now: u64, wall_ms: u64) -> Step {
         self.on_line_unless(line, now, wall_ms, &|| None)
     }
 
-    /// `on_line` for a server that can lose its client while the feed prepares: `gone` is asked
-    /// right before tracing would start, and its reason ends the collector instead.
+    /// A complete request line arrived. `wall_ms` is the Unix time sent along with the rows.
+    /// `gone` is asked right before tracing would start (the client can be lost while the feed
+    /// prepares), and its reason ends the collector instead.
     pub fn on_line_unless(
         &mut self,
         line: &[u8],
