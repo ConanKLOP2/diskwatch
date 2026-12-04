@@ -21,8 +21,8 @@ use crate::findings_keep::KeepLog;
 use crate::graph_zoom::{graph, visible_peak};
 use crate::i18n::{disk_title, etw_stats, t, Lang, Text};
 use crate::layout::{
-    findings_tab_title, fit_middle, grid_columns, needs_short_label, table_layout, toolbar_rows,
-    Density, TableLayout, FILE_FIXED, PROC_FIXED, RESP_W,
+    findings_tab_title, fit_middle, needs_short_label, table_layout, toolbar_rows, Density,
+    TableLayout, FILE_FIXED, PROC_FIXED, RESP_W,
 };
 use crate::model::{
     file_row_tsv, file_table_tsv, filter_files, filter_processes, next_snapshot, process_row_tsv,
@@ -42,7 +42,8 @@ use crate::states::{self, table_empty_text, DataState};
 use crate::theme::{pal, secondary};
 use crate::units::{ByteColumn, ByteUnits};
 use crate::view_opts::{
-    compact_count, empty_message, switches, totals_note, view_tables, ViewChoice,
+    active_switch, compact_count, cumulative_switch, empty_message, switches, totals_note,
+    view_tables, ViewChoice,
 };
 use diskwatch::live::{HelperPlan, Link as HelperLink};
 use diskwatch::render::human_bytes;
@@ -1314,7 +1315,6 @@ impl TabViewer for Viewer<'_> {
                 row_ui::chips(ui, lang, st);
                 row_ui::applied_filter(ui, lang, st);
                 row_ui::notice(ui, lang, st);
-                row_ui::hint(ui, lang);
                 state_notice(ui, lang, &state, self.restart);
                 let empty = panel_empty(lang, &state, st, window, tables);
                 let Some(tb) = tables.map(|t| view_tables(t, st.view)) else {
@@ -1342,7 +1342,6 @@ impl TabViewer for Viewer<'_> {
                 row_ui::chips(ui, lang, st);
                 row_ui::applied_filter(ui, lang, st);
                 row_ui::notice(ui, lang, st);
-                row_ui::hint(ui, lang);
                 state_notice(ui, lang, &state, self.restart);
                 let empty = panel_empty(lang, &state, st, window, tables);
                 let Some(tb) = tables.map(|t| view_tables(t, st.view)) else {
@@ -2073,8 +2072,9 @@ impl App {
                 }
             }
             _ => match &self.snap.etw.clone() {
+                // all is well: a dot is enough (D95); trouble is still said in words
                 EtwState::Running => {
-                    ui.colored_label(pal(ui).ok, t(self.lang, Text::EtwRunning));
+                    status_dot(ui, t(self.lang, Text::EtwRunning));
                 }
                 EtwState::Demo => {
                     ui.colored_label(pal(ui).notice, t(self.lang, Text::Demo));
@@ -2091,8 +2091,12 @@ impl App {
                         .on_hover_text(t(self.lang, Text::HelperConnecting));
                 }
                 EtwState::Helper(HelperLink::Connected) => {
-                    ui.colored_label(pal(ui).ok, t(self.lang, Text::HelperRunning))
-                        .on_hover_text(helper_running_tip(self.lang, self.snap.helper_late));
+                    let text = format!(
+                        "{}\n{}",
+                        t(self.lang, Text::HelperRunning),
+                        helper_running_tip(self.lang, self.snap.helper_late)
+                    );
+                    status_dot(ui, &text);
                 }
                 EtwState::Helper(HelperLink::Lost(fault)) => {
                     ui.colored_label(pal(ui).err, t(self.lang, Text::HelperNoData))
@@ -2118,6 +2122,24 @@ impl App {
             },
         }
     }
+}
+
+/// Width of the hit area of the status dot.
+const STATUS_DOT_W: f32 = 18.0;
+
+/// The status of a working collector as a coloured dot (D95): the full text is the tooltip (also
+/// shown while the dot has the keyboard focus) and the accessible name.
+fn status_dot(ui: &mut Ui, text: &str) {
+    let size = egui::vec2(STATUS_DOT_W, 24.0);
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::focusable_noninteractive());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    let p = pal(ui);
+    ui.painter().circle_filled(rect.center(), 5.0, p.ok);
+    crate::settings_ui::focus_ring(ui, &p, &r, rect, 6.0);
+    if r.has_focus() {
+        r.show_tooltip_text(text);
+    }
+    r.on_hover_text(text);
 }
 
 /// Number of unbreakable groups in the toolbar (see `toolbar_group`).
@@ -2381,7 +2403,7 @@ fn filter_width(available: f32) -> f32 {
 
 /// The filter box: Esc clears it while it has focus, Ctrl+F (see `focus_filter`) focuses it, and
 /// a small x inside the box (shown while there is text) clears it with the mouse.
-fn filter_edit(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
+fn filter_edit(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id, width: f32) {
     let out = egui::TextEdit::singleline(&mut st.filter)
         .id(id)
         .hint_text(t(lang, Text::FilterHint))
@@ -2392,7 +2414,7 @@ fn filter_edit(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id) {
             top: 2,
             bottom: 2,
         })
-        .desired_width(filter_width(ui.available_width()))
+        .desired_width(width)
         .show(ui);
     let resp = out.response.on_hover_text(format!(
         "{}\n{}",
@@ -2466,7 +2488,8 @@ fn filter_error_hint(ui: &mut Ui, lang: Lang, text: &str) {
         .on_hover_text(format!("{msg}\n{}", t(lang, Text::FilterSyntax)));
 }
 
-/// The filter box and the switches of the panel (D73), wrapping in a narrow one.
+/// The filter box, the switches (D73) and the "(?)" hint of a pane with one table, wrapping in a
+/// narrow one. A disk panel has them on the heading row of its process table (`procs_heading`).
 fn filter_row(
     ui: &mut Ui,
     lang: Lang,
@@ -2478,10 +2501,12 @@ fn filter_row(
         // the label and its box stay together
         ui.horizontal(|ui| {
             ui.label(t(lang, Text::Filter));
-            filter_edit(ui, lang, st, id);
+            let width = filter_width(ui.available_width());
+            filter_edit(ui, lang, st, id, width);
             filter_error_hint(ui, lang, &st.filter);
         });
         switches(ui, lang, &mut st.view);
+        row_ui::help(ui, lang);
     });
     st.reset_totals |= totals_note(ui, lang, st.view, tables);
 }
@@ -2916,6 +2941,33 @@ fn panel_empty(
     }
 }
 
+/// A disk panel narrower than this has the reconciliation row at the top of its scrolled body.
+const RECONCILE_IN_BODY_BELOW: f32 = 300.0;
+/// A panel narrower than this is a sliver: its whole header is in the scrolled body and keeps
+/// this width.
+const SLIVER_BELOW: f32 = 200.0;
+
+/// Where the two header rows of a disk panel go, by its width.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderPlace {
+    /// Both above the scrolled body.
+    Above,
+    SecondRowInBody,
+    Sliver,
+}
+
+impl HeaderPlace {
+    fn of(width: f32) -> Self {
+        if width < SLIVER_BELOW {
+            Self::Sliver
+        } else if width < RECONCILE_IN_BODY_BELOW {
+            Self::SecondRowInBody
+        } else {
+            Self::Above
+        }
+    }
+}
+
 /// One disk: header, graph, filter and the process and file tables. Returns true when the user
 /// asks for a window of its own.
 #[allow(clippy::too_many_arguments)]
@@ -2936,14 +2988,15 @@ fn disk_panel(
     let mut detach = false;
     ui.push_id(("disk-panel", disk.disk), |ui| {
         // The disk name and its summary line stay in place while the body scrolls (D61).
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(disk_title(lang, disk.disk, &disk.label));
-            if can_detach && open_window_button(ui, lang) {
-                detach = true;
-            }
-        });
-        status_line(ui, lang, disk);
-        reconcile_line(ui, lang, disk);
+        // In a very narrow panel the wrapped rows would leave the body no room: the second row,
+        // and in a sliver the whole header, then head the body and scroll with it.
+        let place = HeaderPlace::of(ui.available_width());
+        if place != HeaderPlace::Sliver {
+            detach = status_line(ui, lang, disk, can_detach);
+        }
+        if place == HeaderPlace::Above {
+            reconcile_line(ui, lang, disk);
+        }
         // The visible height: the sections may add up to more than this (the body then scrolls).
         let viewport = resize::sane_viewport(ui.available_height());
         // Sideways too: a panel narrower than its tables can still reach every column (D93).
@@ -2951,6 +3004,21 @@ fn disk_panel(
             .id_salt("disk-body")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                match place {
+                    HeaderPlace::Above => {}
+                    HeaderPlace::SecondRowInBody => reconcile_line(ui, lang, disk),
+                    HeaderPlace::Sliver => {
+                        // as wide as it needs, sideways on its own: the graph keeps the
+                        // width of the panel
+                        egui::ScrollArea::horizontal()
+                            .id_salt("sliver-header")
+                            .show(ui, |ui| {
+                                ui.set_width(SLIVER_BELOW);
+                                detach = status_line(ui, lang, disk, can_detach);
+                                reconcile_line(ui, lang, disk);
+                            });
+                    }
+                }
                 disk_body(
                     ui,
                     lang,
@@ -2991,18 +3059,34 @@ fn disk_body(
         st.shown[Section::Graph.index()] = gh;
         let mut splits = [resize::Split::None; 3];
         splits[Section::Graph.index()] = resize::handle(ui, lang, Section::Graph, gh, false);
-        let id = egui::Id::new(("filter", disk.disk, "panel"));
-        filter_row(ui, lang, st, id, tables);
-        row_ui::chips(ui, lang, st);
-        row_ui::applied_filter(ui, lang, st);
-        row_ui::notice(ui, lang, st);
-        row_ui::hint(ui, lang);
 
         // The sections are always shown (empty when there is no data), so it is clear that
         // process and file tables exist; a notice explains why they are empty.
         state_notice(ui, lang, state, restart);
         let empty = DiskTables::default();
         let all = tables.unwrap_or(&empty);
+
+        // The heading of the process table also holds the filter and the view switches (D95);
+        // they act on both tables and stay when a section is closed.
+        let count = visible_procs(&view_tables(all, st.view).procs, st).len();
+        let mut procs_open = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            ui.make_persistent_id("procs"),
+            true,
+        );
+        let before = (st.filter.clone(), st.view);
+        let title = format!("{} ({count})", t(lang, Text::ProcessesHeader));
+        let id = egui::Id::new(("filter", disk.disk, "panel"));
+        let heading = procs_heading(ui, lang, st, id, &mut procs_open, &title);
+        filter_error_hint(ui, lang, &st.filter);
+        st.reset_totals |= totals_note(ui, lang, st.view, tables);
+        row_ui::chips(ui, lang, st);
+        row_ui::applied_filter(ui, lang, st);
+        row_ui::notice(ui, lang, st);
+        if before != (st.filter.clone(), st.view) {
+            // the count in the heading was taken before the change
+            ui.ctx().request_repaint();
+        }
         let tb = view_tables(all, st.view);
         let w = measure(st.view, window.max(1) as f64);
         let empty_msg = empty_message(lang, state, &st.filter, window, st.view, all);
@@ -3017,14 +3101,7 @@ fn disk_body(
         let table_msg = if both_empty { "" } else { empty_msg.as_str() };
         let mut open = [true, false, false];
 
-        egui::CollapsingHeader::new(format!(
-            "{} ({})",
-            t(lang, Text::ProcessesHeader),
-            procs.len()
-        ))
-        .id_salt("procs")
-        .default_open(true)
-        .show(ui, |ui| {
+        procs_open.show_body_indented(&heading, ui, |ui| {
             open[Section::Procs.index()] = true;
             let over = st.sizes.procs;
             let nominal = resize::proc_height(over, viewport);
@@ -3100,6 +3177,119 @@ fn disk_body(
     }
 }
 
+/// Space between the groups of the heading row of the process table.
+const HEADING_GAP: f32 = 14.0;
+/// The heading of a section wraps to no less than this.
+const HEADING_MIN_WRAP: f32 = 130.0;
+/// The narrowest filter box that stays on a row before the row breaks.
+const FILTER_MIN_W: f32 = 150.0;
+
+/// The heading row of the process table in a disk panel (D95): the heading that opens and closes
+/// the section with the "(?)" hint, the filter box and the two view switches. A narrow panel puts
+/// the groups on further rows. Returns the response of the heading (the body goes under it).
+fn procs_heading(
+    ui: &mut Ui,
+    lang: Lang,
+    st: &mut PanelState,
+    id: egui::Id,
+    open: &mut egui::collapsing_header::CollapsingState,
+    title: &str,
+) -> egui::Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text_w = |ui: &Ui, text: &str| {
+        ui.fonts(|f| {
+            f.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    let sp = ui.spacing().item_spacing.x;
+    let avail = ui.available_width();
+    let icon = ui.spacing().indent;
+    let help_w = row_ui::HELP_SIZE + sp;
+    let label_w = text_w(ui, t(lang, Text::Filter)) + sp;
+    let switch_w = |ui: &Ui, text: Text| {
+        ui.spacing().icon_width + ui.spacing().icon_spacing + text_w(ui, t(lang, text))
+    };
+    let widths = [
+        icon + text_w(ui, title) + help_w,
+        label_w + FILTER_MIN_W,
+        switch_w(ui, Text::ActiveOnly),
+        switch_w(ui, Text::Cumulative),
+    ];
+    let mut heading = None;
+    let mut next = 0;
+    for count in toolbar_rows(&widths, avail, HEADING_GAP) {
+        let range = next..next + count;
+        next += count;
+        // what the filter box may take: the row less everything else on it
+        let others: f32 = range
+            .clone()
+            .filter(|i| *i != 1)
+            .map(|i| widths[i] + HEADING_GAP)
+            .sum();
+        ui.horizontal(|ui| {
+            for (n, group) in range.enumerate() {
+                if n > 0 {
+                    ui.add_space((HEADING_GAP - sp).max(0.0));
+                }
+                match group {
+                    0 => {
+                        // never letter by letter: a sliver scrolls sideways instead
+                        let wrap = (avail - icon - help_w).max(HEADING_MIN_WRAP);
+                        heading = Some(section_toggle(ui, open, title, wrap));
+                        row_ui::help(ui, lang);
+                    }
+                    1 => {
+                        // a panel narrower than the heading still gives the label its room
+                        ui.label(t(lang, Text::Filter));
+                        let width = filter_width(avail - others - label_w - FILTER_X_W - 4.0);
+                        filter_edit(ui, lang, st, id, width);
+                    }
+                    2 => active_switch(ui, lang, &mut st.view),
+                    _ => cumulative_switch(ui, lang, &mut st.view),
+                }
+            }
+        });
+    }
+    heading.expect("the first group is always drawn")
+}
+
+/// The clickable heading of a section that can be closed: the arrow and the title as one button.
+fn section_toggle(
+    ui: &mut Ui,
+    open: &mut egui::collapsing_header::CollapsingState,
+    title: &str,
+    wrap: f32,
+) -> egui::Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout(title.to_string(), font, Color32::PLACEHOLDER, wrap);
+    let icon = ui.spacing().indent;
+    let size = egui::vec2(
+        icon + galley.size().x,
+        galley.size().y.max(ui.spacing().interact_size.y),
+    );
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
+    if r.clicked() {
+        open.toggle(ui);
+    }
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, true, title));
+    let color = ui.style().interact(&r).text_color();
+    let mut arrow = r.clone();
+    arrow.rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + icon / 2.0, rect.center().y),
+        egui::Vec2::splat(ui.spacing().icon_width_inner),
+    );
+    egui::collapsing_header::paint_default_icon(ui, open.openness(ui.ctx()), &arrow);
+    let at = egui::pos2(rect.left() + icon, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, color);
+    crate::settings_ui::focus_ring(ui, &pal(ui), &r, rect, 3.0);
+    open.store(ui.ctx());
+    r
+}
+
 /// Which of the two I/O colours a summary value uses.
 #[derive(Clone, Copy)]
 enum Tint {
@@ -3169,71 +3359,145 @@ fn status_cells(lang: Lang, disk: &DiskInfo, sample: bool) -> [StatusCell; 5] {
     ]
 }
 
-/// The per-disk summary as a grid. Every cell keeps its label, value and unit together (it never
-/// wraps inside); the number of columns follows the width, measured on worst-case values so it
-/// does not flip while the numbers change, and the height is reserved for all its rows, so the
-/// graphs of panels of the same width start at the same height. A grid that does not wrap
-/// widens nothing: the columns are chosen to fit `ui.available_width()`.
-fn status_line(ui: &mut Ui, lang: Lang, disk: &DiskInfo) {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let gap = ui.spacing().item_spacing.x * 2.0;
-    let widths: Vec<f32> = status_cells(lang, disk, true)
-        .iter()
-        .map(|c| {
-            ui.fonts(|f| {
-                f.layout_no_wrap(
-                    format!("{} {}", c.label, c.value),
-                    font.clone(),
-                    Color32::WHITE,
-                )
+/// The first header row of a disk panel (D95): the title, the five summary cells and, at the
+/// right, the icon button for a window of its own. Every cell keeps its label, value and unit
+/// together (it never wraps inside) and takes at least the width of a worst-case value, so the
+/// rows do not change while the numbers do; in a narrow panel the cells go on to further rows,
+/// never cut off. Returns true when the button was pressed.
+fn status_line(ui: &mut Ui, lang: Lang, disk: &DiskInfo, can_detach: bool) -> bool {
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let heading = egui::TextStyle::Heading.resolve(ui.style());
+    let inner = ui.spacing().item_spacing.x;
+    let gap = inner * 2.0;
+    let button = if can_detach { OPEN_ICON_W + inner } else { 0.0 };
+    let avail = (ui.available_width() - button).max(0.0);
+    let size_of = |ui: &Ui, text: &str, font: &egui::FontId| {
+        ui.fonts(|f| {
+            f.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
                 .size()
-                .x
-            })
         })
+    };
+    let title = disk_title(lang, disk.disk, &disk.label);
+    let title_size = size_of(ui, &title, &heading);
+    let cell_w: Vec<f32> = status_cells(lang, disk, true)
+        .iter()
+        .map(|c| size_of(ui, c.label, &body).x + inner + size_of(ui, &c.value, &body).x)
         .collect();
-    let cols = grid_columns(&widths, ui.available_width(), gap, 3);
-    let rows = widths.len().div_ceil(cols);
-    let row_h = ui.spacing().interact_size.y;
+    let mut widths = vec![title_size.x.min(avail)];
+    widths.extend(&cell_w);
+    let rows = toolbar_rows(&widths, avail, gap);
+    let row_h = title_size.y.max(OPEN_ICON_H);
     let cells = status_cells(lang, disk, false);
-    ui.vertical(|ui| {
-        ui.set_min_height(rows as f32 * row_h + (rows - 1) as f32 * ui.spacing().item_spacing.y);
-        egui::Grid::new(("status-grid", disk.disk))
-            .num_columns(cols)
-            .spacing([gap, ui.spacing().item_spacing.y])
-            .show(ui, |ui| {
-                for (i, c) in cells.iter().enumerate() {
-                    let r = ui
-                        .horizontal(|ui| {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                            ui.label(RichText::new(c.label).color(guidance_color(ui)));
-                            let v = match c.color {
-                                Some(Tint::Read) => RichText::new(&c.value).color(pal(ui).read),
-                                Some(Tint::Write) => RichText::new(&c.value).color(pal(ui).write),
-                                None => primary(ui, c.value.clone()),
-                            };
-                            ui.label(v);
-                        })
-                        .response;
-                    if let Some(tip) = c.tip {
-                        r.on_hover_text(tip);
+    let mut detach = false;
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(avail);
+            let mut next = 0;
+            for count in rows {
+                let size = egui::vec2(avail, row_h);
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(size, layout, |ui| {
+                    ui.set_min_height(row_h);
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for _ in 0..count {
+                        if next == 0 {
+                            // a very long list of drive letters wraps
+                            ui.add(egui::Label::new(RichText::new(&title).heading()).wrap());
+                        } else {
+                            status_cell(ui, &cells[next - 1], cell_w[next - 1], inner);
+                        }
+                        next += 1;
                     }
-                    if (i + 1) % cols == 0 {
-                        ui.end_row();
-                    }
-                }
-            });
+                });
+            }
+        });
+        if can_detach {
+            detach = open_window_icon(ui, lang);
+        }
     });
+    detach
 }
 
-/// One compact line under the summary: file-level against physical bytes (D67). Hidden while
-/// there is nothing to compare (no ETW, nothing measured yet). The full explanation is the tooltip.
+/// One summary cell, at least `width` wide.
+fn status_cell(ui: &mut Ui, c: &StatusCell, width: f32, inner: f32) {
+    let r = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = inner;
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.set_min_width(width);
+            ui.label(RichText::new(c.label).color(guidance_color(ui)));
+            ui.label(status_value(ui, c));
+        })
+        .response;
+    if let Some(tip) = c.tip {
+        r.on_hover_text(tip);
+    }
+}
+
+fn status_value(ui: &Ui, c: &StatusCell) -> RichText {
+    match c.color {
+        Some(Tint::Read) => RichText::new(&c.value).color(pal(ui).read),
+        Some(Tint::Write) => RichText::new(&c.value).color(pal(ui).write),
+        None => primary(ui, c.value.clone()),
+    }
+}
+
+/// Size of the icon button that opens a disk in a window of its own.
+const OPEN_ICON_W: f32 = 28.0;
+const OPEN_ICON_H: f32 = 22.0;
+
+/// "Open in new window" as an icon (D95), painted so that no font needs a glyph for it: the text
+/// is its tooltip and its accessible name.
+fn open_window_icon(ui: &mut Ui, lang: Lang) -> bool {
+    let full = t(lang, Text::OpenWindow);
+    let size = egui::vec2(OPEN_ICON_W, OPEN_ICON_H);
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, full));
+    let look = ui.style().interact(&r);
+    let (fill, border, radius) = (look.weak_bg_fill, look.bg_stroke, look.corner_radius);
+    let stroke = egui::Stroke::new(1.5_f32, ui.visuals().strong_text_color());
+    let painter = ui.painter();
+    painter.rect(rect, radius, fill, border, egui::StrokeKind::Inside);
+    let c = rect.center();
+    let at = |x: f32, y: f32| c + egui::vec2(x, y);
+    // a window with its top right corner open, and an arrow leaving through it
+    painter.add(egui::Shape::line(
+        vec![
+            at(-1.0, -4.0),
+            at(-6.0, -4.0),
+            at(-6.0, 6.0),
+            at(4.0, 6.0),
+            at(4.0, 1.0),
+        ],
+        stroke,
+    ));
+    painter.line_segment([at(-1.0, 1.0), at(6.0, -6.0)], stroke);
+    painter.add(egui::Shape::line(
+        vec![at(1.5, -6.0), at(6.0, -6.0), at(6.0, -1.5)],
+        stroke,
+    ));
+    crate::settings_ui::focus_ring(ui, &pal(ui), &r, rect, 3.0);
+    r.on_hover_text(full).clicked()
+}
+
+/// The second header row of a disk panel: file-level against physical bytes (D67) in short form
+/// (D95). Hidden while there is nothing to compare (no ETW, nothing measured yet). The full line
+/// and the explanation are the tooltip and the accessible name. A narrow panel wraps it.
 fn reconcile_line(ui: &mut Ui, lang: Lang, disk: &DiskInfo) {
     let Some(gap) = &disk.gap else {
         return;
     };
-    let text = crate::i18n::reconcile_summary(lang, gap);
-    ui.add(egui::Label::new(secondary(ui, text)).truncate())
-        .on_hover_text(t(lang, Text::ReconTip));
+    let short = crate::i18n::reconcile_compact(lang, gap);
+    let full = format!(
+        "{}\n\n{}",
+        crate::i18n::reconcile_summary(lang, gap),
+        t(lang, Text::ReconTip)
+    );
+    let r = ui.add(egui::Label::new(secondary(ui, &short).small()).wrap());
+    r.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{short}\n{full}"))
+    });
+    r.on_hover_text(full);
 }
 
 fn header_cell<C: Copy + PartialEq>(
@@ -4540,34 +4804,34 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_line_is_hidden_without_data_and_is_one_row_with_it() {
+    fn reconcile_line_is_hidden_without_data_is_one_row_when_wide_and_wraps_when_narrow() {
         let measure = |disk: &DiskInfo, lang: Lang, width: f32| {
             in_panel(width, |ui| {
                 let (top, before) = (ui.cursor().top(), ui.available_width());
                 reconcile_line(ui, lang, disk);
-                (ui.cursor().top() - top, ui.available_width() - before)
+                (ui.cursor().top() - top, ui.min_rect().width() - before)
             })
         };
         let mut d = sample_disk();
         assert_eq!(
-            measure(&d, Lang::En, 800.0),
-            (0.0, 0.0),
+            measure(&d, Lang::En, 800.0).0,
+            0.0,
             "nothing to say: nothing drawn"
         );
         d.gap = Some(sample_gap());
-        let (h, grew) = measure(&d, Lang::En, 800.0);
-        assert!(h > 0.0, "the line takes room once there is data");
+        let (one, grew) = measure(&d, Lang::En, 800.0);
+        assert!(one > 0.0 && one < 24.0, "one small row, not {one}");
         assert!(grew <= 0.5, "the panel grew by {grew}");
-        // a narrow panel and the longest language still use one row and do not widen the panel
+        // every language is one row at 800 px; a narrow panel wraps it instead of cutting it
         for lang in Lang::ALL {
-            for width in [800.0, 400.0, 200.0] {
-                let (h2, grew) = measure(&d, lang, width);
-                assert!(
-                    (h2 - h).abs() < 1.0,
-                    "{lang:?} at {width}: {h2} high instead of {h}"
-                );
-                assert!(grew <= 0.5, "{lang:?} at {width}: the panel grew by {grew}");
-            }
+            let (h, _) = measure(&d, lang, 800.0);
+            assert!(h < one * 1.5, "{lang:?}: {h} high at 800 px");
+            let (narrow, grew) = measure(&d, lang, 200.0);
+            assert!(
+                narrow > h * 1.5,
+                "{lang:?}: not wrapped at 200 px ({narrow})"
+            );
+            assert!(grew <= 0.5, "{lang:?}: the panel grew by {grew}");
         }
     }
 
@@ -4576,7 +4840,7 @@ mod tests {
         // The Vietnamese labels are the longest; at 400 px the line cannot fit on one row.
         let (before, after) = in_panel(400.0, |ui| {
             let before = ui.available_width();
-            status_line(ui, Lang::Vi, &sample_disk());
+            status_line(ui, Lang::Vi, &sample_disk(), true);
             (before, ui.available_width())
         });
         assert!(
@@ -4590,7 +4854,7 @@ mod tests {
         let height = |disk: &DiskInfo, lang: Lang, width: f32| {
             in_panel(width, |ui| {
                 let top = ui.cursor().top();
-                status_line(ui, lang, disk);
+                status_line(ui, lang, disk, true);
                 ui.cursor().top() - top
             })
         };
@@ -4615,7 +4879,7 @@ mod tests {
         for lang in Lang::ALL {
             let (before, after) = in_panel(240.0, |ui| {
                 let before = ui.available_width();
-                status_line(ui, lang, &sample_disk());
+                status_line(ui, lang, &sample_disk(), true);
                 (before, ui.min_rect().width())
             });
             assert!(after <= before + 1.0, "{lang:?}: {after} > {before}");

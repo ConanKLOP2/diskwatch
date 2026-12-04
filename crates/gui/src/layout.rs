@@ -1,6 +1,6 @@
 //! Pure layout helpers of the window (D50): middle-ellipsis of paths, how many table columns fit,
-//! the graph scale, the tab title with the alert count, the toolbar row plan and the number of
-//! columns of the per-disk summary grid. No UI here, so each one is tested without a window.
+//! the graph scale, the tab title with the alert count, the row plan of the toolbar and of
+//! the header rows of a disk panel. No UI here, so each one is tested without a window.
 
 use crate::model::nice_max;
 
@@ -169,23 +169,6 @@ pub fn toolbar_rows(widths: &[f32], avail: f32, gap: f32) -> Vec<usize> {
     rows
 }
 
-/// Columns of the summary grid: the most (up to `max_cols`) whose widest cells per column, in
-/// row-major order, fit `avail`. At least 1.
-pub fn grid_columns(widths: &[f32], avail: f32, gap: f32, max_cols: usize) -> usize {
-    for cols in (2..=max_cols.max(1)).rev() {
-        let mut col_w = vec![0.0f32; cols];
-        for (i, w) in widths.iter().enumerate() {
-            let c = i % cols;
-            col_w[c] = col_w[c].max(*w);
-        }
-        let total = col_w.iter().sum::<f32>() + gap * (cols - 1) as f32;
-        if total <= avail {
-            return cols;
-        }
-    }
-    1
-}
-
 /// Whether a button with the full label (`text_w` wide, `padding` extra) does not fit `avail`,
 /// so the short form is shown instead.
 pub fn needs_short_label(avail: f32, text_w: f32, padding: f32) -> bool {
@@ -339,17 +322,6 @@ mod tests {
         for avail in [50.0, 200.0, 400.0, 760.0, 5000.0] {
             assert_eq!(toolbar_rows(&many, avail, 20.0).iter().sum::<usize>(), 9);
         }
-    }
-
-    #[test]
-    fn summary_grid_uses_as_many_columns_as_fit() {
-        let cells = [100.0, 100.0, 170.0, 90.0, 110.0];
-        assert_eq!(grid_columns(&cells, 700.0, 8.0, 3), 3);
-        // 3 columns need 170 + 100 + 100 + 16 = 386 at least; 2 columns need 170+100+8.
-        assert_eq!(grid_columns(&cells, 300.0, 8.0, 3), 2);
-        assert_eq!(grid_columns(&cells, 200.0, 8.0, 3), 1);
-        assert_eq!(grid_columns(&cells, 0.0, 8.0, 3), 1);
-        assert_eq!(grid_columns(&[], 100.0, 8.0, 3), 3);
     }
 
     #[test]

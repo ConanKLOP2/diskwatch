@@ -350,11 +350,48 @@ pub fn step_cursor(enabled: &[bool], cur: Option<usize>, delta: i32) -> Option<u
     }
 }
 
-/// One quiet line under the filter box (D64): what the bar and the tint on a row mean and how
-/// to open the row menu from the keyboard; the tooltip has the whole key list.
-pub fn hint(ui: &mut Ui, lang: Lang) {
-    ui.add(egui::Label::new(secondary(ui, t(lang, Text::RowHint)).size(11.0)).wrap())
-        .on_hover_text(t(lang, Text::RowHintTip));
+/// Side of the "(?)" button.
+pub const HELP_SIZE: f32 = 20.0;
+
+/// What the "(?)" of the tables says: the line about the bar, the tint and the row menu, then the
+/// longer explanation with the keys.
+pub fn help_text(lang: Lang) -> String {
+    format!(
+        "{}\n\n{}",
+        t(lang, Text::RowHint),
+        t(lang, Text::RowHintTip)
+    )
+}
+
+/// The "(?)" beside the table heading (D95): the text is the tooltip and the accessible name; a
+/// click, or Enter / Space while it has the keyboard focus, shows it in a popup.
+pub fn help(ui: &mut Ui, lang: Lang) {
+    let text = help_text(lang);
+    let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(HELP_SIZE), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &text));
+    let p = pal(ui);
+    let look = ui.style().interact(&r);
+    let (fill, color) = (look.weak_bg_fill, look.text_color());
+    let radius = HELP_SIZE / 2.0 - 2.0;
+    ui.painter().circle(
+        rect.center(),
+        radius,
+        fill,
+        egui::Stroke::new(1.0_f32, p.muted),
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "?",
+        egui::FontId::proportional(12.0),
+        color,
+    );
+    crate::settings_ui::focus_ring(ui, &p, &r, rect, HELP_SIZE / 2.0);
+    let r = r.on_hover_text(&text);
+    egui::Popup::menu(&r).show(|ui| {
+        ui.set_max_width(380.0);
+        ui.add(egui::Label::new(&text).wrap());
+    });
 }
 
 /// The right-click menu (one per disk's panel), drawn at the pointer where the click happened
