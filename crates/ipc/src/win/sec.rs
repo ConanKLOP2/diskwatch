@@ -153,9 +153,8 @@ pub(crate) fn collector_sddl(owner: &str, sid: &str) -> io::Result<String> {
     ))
 }
 
-/// The security attributes handed to `CreateNamedPipeW`: a DACL that grants the current user
-/// read and write (see [`sddl_for`]). Nobody else (not Everyone, not Authenticated Users, not
-/// ANONYMOUS) can open the pipe, and nobody can rewrite the DACL.
+/// An owned security descriptor for `CreateNamedPipeW`, built from SDDL: [`sddl_for`] for the
+/// bridge, [`collector_sddl`] for the collector.
 pub(crate) struct PipeSecurity {
     sd: PSECURITY_DESCRIPTOR,
 }

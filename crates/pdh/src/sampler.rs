@@ -112,10 +112,10 @@ pub(crate) fn add(query: PDH_HQUERY, path: PCWSTR) -> Result<PDH_HCOUNTER, PdhEr
 
 /// What the size query's status means: `Ok(true)` there is data to read, `Ok(false)` there is
 /// none (no instances, or the first collection of a rate counter), `Err` a real failure.
+/// PDH reports "no data" through error statuses, which are not failures here.
 fn has_data(status: u32) -> Result<bool, PdhError> {
     match status {
         PDH_MORE_DATA => Ok(true),
-        // No data yet (first sample) is reported as an error status: treat as empty.
         0 | PDH_INVALID_DATA | PDH_NO_DATA => Ok(false),
         other => Err(PdhError(other)),
     }

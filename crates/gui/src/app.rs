@@ -419,8 +419,9 @@ pub struct App {
     focus_gear: bool,
     /// Light / dark choice, and the one last handed to egui.
     appearance: Appearance,
-    units: ByteUnits,
     applied_appearance: Option<Appearance>,
+    /// Where the byte units of the tables are written (D82).
+    units: ByteUnits,
     /// The dragged table columns (D86), as last drawn.
     widths: Widths,
     /// Widths read from the settings file, to be given to the tables.
@@ -1544,12 +1545,12 @@ impl eframe::App for App {
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Which build is this (D48): the rightmost, short and weak; hover shows
-                    // the details, a click copies them.
+                    // Which build is this (D48): the rightmost and short; hover shows the
+                    // details, a click copies them.
                     let b = &bline;
                     let shown = build_text_for(ui, &b.short, &b.compact);
-                    // underlined like a link, brighter and a hand under the pointer: it is
-                    // clickable (copies the full text)
+                    // underlined like a link, with a hand under the pointer: it is clickable
+                    // (copies the full text)
                     let r = ui.add(
                         egui::Label::new(
                             egui::RichText::new(shown)
@@ -2814,12 +2815,9 @@ fn measure(view: ViewChoice, window_secs: f64) -> Option<f64> {
     (!view.cumulative).then_some(window_secs)
 }
 
-/// A byte count as the table shows it.
+/// A byte count with its own unit (`/s` for a rate over `Some(window)`).
 fn amount(bytes: u64, w: Option<f64>) -> String {
-    match w {
-        Some(w) => rate(bytes as f64 / w),
-        None => human_bytes(bytes as f64),
-    }
+    ByteColumn::new(ByteUnits::Cell, w, std::iter::empty()).cell(bytes)
 }
 
 /// The byte columns Read, Write and Total of a table.
@@ -3371,8 +3369,9 @@ fn num_colored(ui: &mut Ui, color: Color32, text: String) {
     ui.with_layout(right_aligned(), |ui| ui.colored_label(color, text));
 }
 
-/// What a row's tooltip says: the full name, the PID and, when the table is too narrow to show
-/// them, the numbers of the hidden columns.
+/// What a row's tooltip says: the full name, the process (if given) and the PID; Read and Write
+/// when the column headers carry the units (D82); Total, response time and operations then too,
+/// or when the table is too narrow to show every column.
 #[allow(clippy::too_many_arguments)]
 fn row_hover(
     lang: Lang,
@@ -3413,7 +3412,7 @@ fn row_hover(
     s
 }
 
-/// A weak one-line cue above a table that hides columns because the panel is narrow.
+/// A one-line cue above a table that hides columns because the panel is narrow.
 fn columns_cue(ui: &mut Ui, lang: Lang, density: Density) {
     if density != Density::Full {
         ui.label(

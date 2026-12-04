@@ -16,9 +16,9 @@ D3: the whole tool runs elevated for ETW; without admin it prints a clear error 
 | Crate | Role |
 |---|---|
 | `core` | `IoEvent`; `Aggregator` = per-disk ring buffer of one-second buckets (default 300 s) with per-process and per-file counters and a key cap (overflow folds into an "other" entry, D5); `top_*` queries; `VolumeMap` (drive letter / `\Device\HarddiskVolumeN` -> disk numbers); lost/unnamed/unmapped counters; `report`, `watch`, `cache`, `profile`, `alert_log`, `error_log`, `fmt`, `buildinfo` |
-| `etw` | Kernel-File collector (`ferrisetw`), response time from OperationEnd (D23), rundown request (D15), volume map refresh (D41), service labels for `svchost.exe` (D30); `unsafe` stays here and in `pdh` |
+| `etw` | Kernel-File collector (`ferrisetw`), response time from OperationEnd (D23), rundown request (D15) and system logger name rundown (D81), volume map refresh (D41), service labels for `svchost.exe` (D30); `unsafe` is confined to Windows glue (`etw`, `pdh`, `ipc`, and a few spots in `cli` and `gui`) |
 | `pdh` | per-disk PDH counters (bytes/s, queue, latency, idle time), no admin |
-| `cli` | `disks`, `top`, `export`, `tui`, `watch`, `mcp` and the end-to-end tests that run the real binary |
+| `cli` | `disks`, `top`, `export`, `tui`, `watch`, `run`, `compare`, `mcp`, `collector` and the end-to-end tests that run the real binary |
 | `ipc` | named-pipe bridge: DACL for the current user, one first instance, size caps, opt-in; the server enforces the privacy ceiling (D33). `ipc::collector` (D75): the protocol, pure state machine, identity checks, server and client of the elevated collector; the delta buffer it drains is `core::delta` |
 | `mcp` | stdio JSON-RPC server, read-only tools (`get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`); uses the bridge when it is on, otherwise collects locally (D27, D33) |
 | `ai` | opt-in Anthropic Messages client: exact request preview, redacted report, key in memory only, rate limit (D28) |
@@ -37,7 +37,7 @@ Alerts and findings carry an optional `params` enum with the numbers and the few
 Kernel-File reports file-system reads, including cache hits. `core::cache::classify` compares the disk's physical read bytes (PDH) with the series' file-level read bytes and sets `Alert::cache_served` (`MostlyCache` below 0.5, back to `DiskBacked` at 0.7). It is only a flag: nothing is filtered, hidden or downgraded; with no PDH data there is no flag.
 
 ### Settings persistence (D59)
-Off by default, nothing written. When the user turns on "Remember settings", `%LOCALAPPDATA%\diskwatch\settings.json` holds a closed whitelist of UI choices (language, appearance, profile, window, switches, graph scale, section heights, layout preset). Never names, paths, alerts or filters. Writes are atomic and debounced; turning it off deletes the file. The other files on disk are the alert log (D34) and the error log (D35).
+Off by default, nothing written. When the user turns on "Remember settings", `%LOCALAPPDATA%\diskwatch\settings.json` holds a closed whitelist of UI choices (language, appearance, profile, window, switches, graph scale, section heights, table units, dragged column widths, layout preset). Never names, paths, alerts or filters. Writes are atomic and debounced; turning it off deletes the file. The other files diskwatch keeps on disk are the alert log (D34), the error log (D35) and, only with "Keep log" on, `findings.jsonl` (D79).
 
 ### Export (D68)
 `diskwatch::export` (the pure library half of `cli`, which the GUI already links) renders an `Aggregator` as CSV or JSON: all disks or one `--disk`, optionally one `--volume`, with a stable column order and the old columns in their old places. File paths are dropped by default (the file rows are left out; process names stay, as in `redact`); `include_paths` brings them back. `summary` leaves out the per-second history. CSV cells starting with `=`, `+`, `-` or `@` get a leading apostrophe. Two callers: `diskwatch export [--include-paths] [--summary]` (collects N seconds, then prints or writes `--output`) and the GUI's "Export history..." in the Settings sheet (the in-memory history, written only when the user presses the button, to a path typed and validated in `gui/src/export_ui.rs`, never over an existing file without an explicit per-path confirmation). The bridge was not extended: its history is a redacted list of rates, a different and lossy format, so `--from-app` would have been a second format.
@@ -55,8 +55,7 @@ Off by default, nothing written. When the user turns on "Remember settings", `%L
 - File paths of other users need admin; data stays in memory except the opt-in files above.
 
 ## Honest limits and status against docs/BRIEF.md
-Done: per-disk totals, process and file tables with a history ring, CSV/JSON export (also of the running GUI buffer, D68), filter (one syntax for CLI, TUI, GUI and MCP, D69), TUI and GUI, MCP, packaging. Still open:
-- Per-volume statistics (drive letter within a disk): in progress in a parallel branch.
+Done: per-disk totals, process and file tables with a history ring, CSV/JSON export (also of the running GUI buffer, D68), filter (one syntax for CLI, TUI, GUI and MCP, D69), per-volume (drive letter) activity (D66), TUI and GUI, MCP, packaging. Still open:
 - Reconciliation of physical I/O (PDH/DiskIo) with file I/O: done per disk (D67, next to the cache flag); still no per-file physical attribution.
 - Elevated collector split: built as an opt-in mode for the TUI and GUI (D75); the default is still the elevated app. Not done: a service, `top` / `watch` / `export` / `run` / `mcp` over the collector, `--disk-io` through it. The UAC launch itself is unverified.
 

@@ -986,7 +986,7 @@ fn stats_line(s: Option<&diskwatch_etw::session::CollectorStats>) -> String {
     }
 }
 
-/// Why events have no file name (D78).
+/// Why events have no file name (D80; the system rundown is D81).
 #[cfg(windows)]
 fn name_diag_line(d: diskwatch_etw::session::NameDiag) -> String {
     let rundown = match d.rundown {

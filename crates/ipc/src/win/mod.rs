@@ -1,4 +1,4 @@
-//! Windows named-pipe plumbing. The only place in this crate with `unsafe`.
+//! Windows named-pipe plumbing.
 
 pub(crate) mod client;
 pub(crate) mod io;

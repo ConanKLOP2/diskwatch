@@ -126,7 +126,7 @@ pub struct CollectorStats {
     pub system_rundown: SystemRundown,
 }
 
-/// Why events have no file name (D78): numbers only, no names or paths.
+/// Why events have no file name (D80): numbers only, no names or paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NameDiag {
     pub unnamed_bytes: u64,
@@ -261,8 +261,8 @@ impl Collector {
         let processing = std::thread::spawn(move || {
             let _ = UserTrace::process_from_handle(handle);
         });
-        // Best effort (D10): ask the provider to replay names of files that are already open,
-        // so I/O on them can be attributed. A failure only leaves those files unnamed.
+        // Best effort (D15): ask the provider to replay the names of open files. It delivers very
+        // few; the system logger rundown below (D81) is what names most of them.
         let rundown = request_rundown(&name, &query_session);
         let seeder = crate::rundown::enabled().then(|| {
             spawn_seeder(Arc::clone(&shared), Reseed::default(), || {

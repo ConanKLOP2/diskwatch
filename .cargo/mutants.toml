@@ -89,8 +89,8 @@ exclude_re = [
   # `core::watch_presets`, the conversion in `presets`).
   'main\.rs:\d+:\d+: replace PresetSampler::(start|tick) ->',
   'main\.rs:\d+:\d+: delete ! in PresetSampler::tick',
-  # watch(): its loop needs a running ETW session. This covers its three `>=`: the
-  # `--min-severity` filter of new alerts, the status line timer and the `--duration` end.
+  # watch(): its loop needs a running ETW session. This covers its two `>=`: the
+  # `--min-severity` filter of new alerts and the status line timer.
   'main\.rs:\d+:\d+: replace >= with < in watch$',
   # tui(): starts the ETW session and the terminal; its start state is `tui_app`.
   'main\.rs:\d+:\d+: replace tui -> i32',

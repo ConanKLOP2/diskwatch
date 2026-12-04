@@ -79,8 +79,9 @@ pub(crate) fn clamp_caps(r: &mut Report) -> bool {
     cut
 }
 
-/// Drop about half of the largest remaining category (files, then processes, then history,
-/// then disks). False when there is nothing left to drop.
+/// Drop about half of the first category that still has rows, in this order: volume files,
+/// volume processes, disk files, disk processes, history, disks. False when there is nothing
+/// left to drop.
 pub(crate) fn shrink(r: &mut Report) -> bool {
     // The volume tables repeat rows of their disk, so they go first.
     if r.disks

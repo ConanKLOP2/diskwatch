@@ -1,6 +1,7 @@
-//! Overlapped I/O on a pipe handle with a deadline and an optional stop event. Every blocking
-//! call in the crate goes through here, so no thread can be stuck forever on a silent peer: when
-//! the deadline passes (or the stop event is set) the call is cancelled with `CancelIoEx`.
+//! Overlapped I/O on a pipe handle with a deadline and an optional stop event. Every pipe read,
+//! write and server-side connect in the crate goes through here, so no thread can be stuck
+//! forever on a silent peer: when the deadline passes (or the stop event is set) the call is
+//! cancelled with `CancelIoEx`.
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
