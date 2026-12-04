@@ -18,9 +18,9 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 ## Rules
 - `cargo fmt --all` before every commit; `cargo clippy --workspace --all-targets -- -D warnings` must pass; `cargo test --workspace --no-fail-fast`.
 - Untrusted numbers (event sizes, lengths, counters) use `checked_*` / `saturating_*` / `try_from`, never a bare `+ - *` or `as`.
-- Every `unsafe` block has a `// SAFETY:` comment; keep `unsafe` small and inside `etw` / `pdh`.
+- Every `unsafe` block has a `// SAFETY:` comment; keep `unsafe` small and at the Windows boundary: `etw`, `pdh`, `ipc` (pipes and their security) and the few Win32 calls of `cli` and `gui`. `core`, `mcp` and `ai` have none.
 - Every new behaviour is an option the user chooses; defaults keep the safe behaviour.
-- File names reveal what the user does: keep data in memory, write nothing to disk unless asked (sole exceptions: the default-on alert log, D34, which records no file names unless `--log-paths`, the error log, D35, and the opt-in, off-by-default GUI `settings.json` of D59 with UI choices only), never use the network. Local IPC only (named pipe), never a TCP port.
+- File names reveal what the user does: keep data in memory, write nothing to disk unless asked (sole exceptions: the default-on alert log, D34, which records no file names unless `--log-paths`, the error log, D35, the opt-in, off-by-default GUI `settings.json` of D59 with UI choices only, and the opt-in, off-by-default "Keep log" of findings, D79, which writes redacted findings without file names to `findings.jsonl`), never use the network. Local IPC only (named pipe), never a TCP port.
 - Never leave an ETW trace session alive: stop and delete it on exit, clean stale sessions at start.
 - Record decisions in `docs/DECISIONS.md` (D1, D2, ...).
 - Tests must fail when the guarded code is broken; no fixed-sleep asserts. Tests never touch real machine state.
