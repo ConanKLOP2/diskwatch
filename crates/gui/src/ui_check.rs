@@ -521,7 +521,7 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             scroll_findings(&mut h, size, 360.0);
             h
         }
-        "window-crowded" => crowded(lang, REPORTED, Crowded::Window),
+        "window-crowded" => crowded(lang, size, Crowded::Window),
         "window-narrow" => crowded(lang, (230.0, 600.0), Crowded::Window),
         "crowded-tabs" => crowded(lang, size, Crowded::Tabs),
         "crowded-side-by-side" => crowded(lang, size, Crowded::SideBySide),
@@ -5961,7 +5961,7 @@ mod helper {
 }
 
 // ---------------------------------------------------------------------------------------------
-// D91: nothing under a scroll bar, every column reachable
+// D92: nothing under a scroll bar, every column reachable
 // ---------------------------------------------------------------------------------------------
 
 /// The size of the disk window of the report this check came from.
@@ -6042,7 +6042,9 @@ fn a_crowded_disk_window_draws_nothing_under_its_scroll_bars() {
             // the window's margin, then the bar of the panel
             let panel = width - 8.0 - BAR;
             let range = crate::graph_zoom::range_button_name(lang, Span::S300);
-            for r in rights(&h, &range) {
+            let buttons = rights(&h, &range);
+            assert!(!buttons.is_empty(), "{lang:?} {width}: no {range}");
+            for r in buttons {
                 assert!(r <= panel, "{lang:?} {width}: range button ends at {r}");
             }
             // the last column of both tables also stays clear of the table's own bar
@@ -6079,12 +6081,16 @@ fn a_crowded_disk_panel_in_the_main_window_draws_nothing_under_its_scroll_bars()
         for r in last {
             assert!(r <= panel - BAR + 0.5, "a column ends at {r}");
         }
+        let mut buttons = 0;
         for span in Span::ALL {
             let name = crate::graph_zoom::range_button_name(Lang::En, span);
             for r in rights(&h, &name) {
+                buttons += 1;
                 assert!(r <= panel + 0.5, "{name} ends at {r}");
             }
         }
+        // a narrow graph shows only the chosen range, but never none
+        assert!(buttons > 0, "no range button");
     }
 }
 

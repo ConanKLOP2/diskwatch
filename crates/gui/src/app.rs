@@ -2946,7 +2946,7 @@ fn disk_panel(
         reconcile_line(ui, lang, disk);
         // The visible height: the sections may add up to more than this (the body then scrolls).
         let viewport = resize::sane_viewport(ui.available_height());
-        // Sideways too: a panel narrower than its tables can still reach every column (D91).
+        // Sideways too: a panel narrower than its tables can still reach every column (D92).
         egui::ScrollArea::both()
             .id_salt("disk-body")
             .auto_shrink([false, false])

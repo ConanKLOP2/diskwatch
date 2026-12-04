@@ -157,7 +157,7 @@ pub fn secondary(ui: &Ui, text: impl Into<String>) -> RichText {
     RichText::new(text.into()).color(pal(ui).muted)
 }
 
-/// Scroll bars that take room of their own (D91): egui's default floats them over the right
+/// Scroll bars that take room of their own (D92): egui's default floats them over the right
 /// edge, where they covered the range buttons of the graph and the last column of the tables,
 /// and showed nothing until the pointer was there.
 pub fn scroll_style() -> ScrollStyle {
