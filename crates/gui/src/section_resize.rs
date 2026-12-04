@@ -297,11 +297,11 @@ pub fn handle(ui: &mut Ui, lang: Lang, s: Section, shown: f32, fit: bool) -> Spl
     resp.context_menu(|ui| {
         if fit && ui.button(t(lang, Text::FitToContent)).clicked() {
             split = Split::Fit;
-            ui.close_menu();
+            ui.close();
         }
         if ui.button(t(lang, Text::ResetHeights)).clicked() {
             split = Split::Reset;
-            ui.close_menu();
+            ui.close();
         }
     });
     let focused = resp.has_focus();

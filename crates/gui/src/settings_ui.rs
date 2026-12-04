@@ -1108,13 +1108,16 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
             // the scrolling cards are cut at the hairline under the header, so a row that
             // scrolls up never runs under the title or Done
             body_ui.set_clip_rect(body.intersect(full).intersect(screen));
-            // the one scroll bar that floats (D90): it lies in the empty margin right of the
+            // the one scroll bar that floats (D91): it lies in the empty margin right of the
             // cards, which stay centred under the header
             body_ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
             egui::ScrollArea::vertical()
                 .id_salt("settings-scroll")
                 // no invisible drag area: it would be a stop for Tab (D64)
-                .drag_to_scroll(false)
+                .scroll_source(egui::scroll_area::ScrollSource {
+                    drag: false,
+                    ..Default::default()
+                })
                 .auto_shrink([false, false])
                 .show(&mut body_ui, |ui| {
                     egui::Frame::new()

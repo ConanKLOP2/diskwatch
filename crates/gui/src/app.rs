@@ -98,12 +98,17 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(|style| {
+        style.visuals.text_alpha_from_coverage = TEXT_COVERAGE;
         style.spacing.scroll = crate::theme::scroll_style();
         if let Some(small) = style.text_styles.get_mut(&egui::TextStyle::Small) {
             small.size = SMALL_TEXT;
         }
     });
 }
+
+/// Glyph coverage to alpha, in both themes: egui 0.31 used this for all text, and the later
+/// per-theme defaults draw the small text thinner (D90).
+const TEXT_COVERAGE: egui::epaint::AlphaFromCoverage = egui::epaint::AlphaFromCoverage::Gamma(0.55);
 
 /// One dockable panel. Every kind can be opened any number of times per disk.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -184,7 +189,8 @@ pub fn set_tab_share(dock: &mut DockState<Pane>, tab: &Pane, share: f32) -> Opti
     let parent = node.parent()?;
     let share = share.clamp(0.05, 0.95);
     match &mut dock[surface][parent] {
-        Node::Vertical { fraction, .. } | Node::Horizontal { fraction, .. } => {
+        Node::Vertical(split) | Node::Horizontal(split) => {
+            let fraction = &mut split.fraction;
             let old = if node.is_left() {
                 *fraction
             } else {
@@ -216,8 +222,8 @@ pub fn prioritise_leaf(
     let mut cur = node;
     while let Some(parent) = cur.parent() {
         match &mut dock[surface][parent] {
-            Node::Vertical { fraction, .. } | Node::Horizontal { fraction, .. } => {
-                *fraction = if cur.is_left() { share } else { 1.0 - share };
+            Node::Vertical(split) | Node::Horizontal(split) => {
+                split.fraction = if cur.is_left() { share } else { 1.0 - share };
             }
             _ => break,
         }
@@ -984,11 +990,11 @@ struct LayoutUndo {
 fn layout_signature(dock: &DockState<Pane>, with_fractions: bool) -> Vec<String> {
     dock.iter_all_nodes()
         .map(|(_, node)| match node {
-            Node::Leaf { tabs, .. } => format!("{tabs:?}"),
-            Node::Vertical { fraction, .. } if with_fractions => format!("v{fraction:.2}"),
-            Node::Horizontal { fraction, .. } if with_fractions => format!("h{fraction:.2}"),
-            Node::Vertical { .. } => "v".to_string(),
-            Node::Horizontal { .. } => "h".to_string(),
+            Node::Leaf(leaf) => format!("{:?}", leaf.tabs),
+            Node::Vertical(split) if with_fractions => format!("v{:.2}", split.fraction),
+            Node::Horizontal(split) if with_fractions => format!("h{:.2}", split.fraction),
+            Node::Vertical(_) => "v".to_string(),
+            Node::Horizontal(_) => "h".to_string(),
             Node::Empty => "-".to_string(),
         })
         .collect()
@@ -1370,7 +1376,7 @@ impl TabViewer for Viewer<'_> {
             for (text, pane) in ADD_MENU {
                 if ui.button(t(lang, text)).clicked() {
                     self.added.push((surface, node, pane));
-                    ui.close_menu();
+                    ui.close();
                 }
             }
         });
@@ -1387,7 +1393,7 @@ impl TabViewer for Viewer<'_> {
                 for (text, pane) in kinds {
                     if ui.small_button(t(lang, text)).clicked() {
                         self.added.push((surface, node, pane));
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });
@@ -2940,7 +2946,7 @@ fn disk_panel(
         reconcile_line(ui, lang, disk);
         // The visible height: the sections may add up to more than this (the body then scrolls).
         let viewport = resize::sane_viewport(ui.available_height());
-        // Sideways too: a panel narrower than its tables can still reach every column (D90).
+        // Sideways too: a panel narrower than its tables can still reach every column (D91).
         egui::ScrollArea::both()
             .id_salt("disk-body")
             .auto_shrink([false, false])

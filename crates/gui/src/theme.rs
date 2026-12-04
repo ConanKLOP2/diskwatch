@@ -97,7 +97,8 @@ impl Palette {
                 control_border: Color32::from_rgb(142, 142, 147),
                 primary_fill: Color32::from_rgb(16, 110, 225),
                 scrim: Color32::from_black_alpha(130),
-                row_link: Color32::from_rgba_unmultiplied(90, 160, 230, 46),
+                // (90, 160, 230) at alpha 46, premultiplied in linear light (D90)
+                row_link: Color32::from_rgba_premultiplied(37, 71, 106, 46),
                 muted: Color32::from_gray(190),
                 body: Color32::from_gray(225),
                 label: Color32::from_gray(232),
@@ -135,7 +136,8 @@ impl Palette {
                 control_border: Color32::from_rgb(118, 118, 124),
                 primary_fill: Color32::from_rgb(0, 95, 204),
                 scrim: Color32::from_black_alpha(70),
-                row_link: Color32::from_rgba_unmultiplied(0, 100, 220, 40),
+                // (0, 100, 220) at alpha 40, premultiplied in linear light (D90)
+                row_link: Color32::from_rgba_premultiplied(0, 39, 94, 40),
                 muted: Color32::from_gray(75),
                 body: Color32::from_gray(30),
                 label: Color32::from_gray(28),
@@ -155,7 +157,7 @@ pub fn secondary(ui: &Ui, text: impl Into<String>) -> RichText {
     RichText::new(text.into()).color(pal(ui).muted)
 }
 
-/// Scroll bars that take room of their own (D90): egui's default floats them over the right
+/// Scroll bars that take room of their own (D91): egui's default floats them over the right
 /// edge, where they covered the range buttons of the graph and the last column of the tables,
 /// and showed nothing until the pointer was there.
 pub fn scroll_style() -> ScrollStyle {

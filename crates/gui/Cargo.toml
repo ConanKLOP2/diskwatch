@@ -19,13 +19,13 @@ diskwatch-core = { version = "0.2.0", path = "../core" }
 diskwatch-etw = { version = "0.2.0", path = "../etw" }
 diskwatch-ipc = { path = "../ipc" }
 diskwatch-pdh = { version = "0.2.0", path = "../pdh" }
-eframe = "0.31.1"
+eframe = "0.32"
 serde_json = "1"
-egui_dock = "0.16.0"
-egui_extras = "0.31.1"
+egui_dock = "0.17"
+egui_extras = "0.32"
 windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # Headless UI checks (D53): the real App is rendered to an image on a software adapter, driven by
 # synthetic egui events. Never opens a window and never uses the real mouse or keyboard.
-egui_kittest = { version = "0.31.1", features = ["eframe", "wgpu"] }
+egui_kittest = { version = "0.32", features = ["eframe", "wgpu"] }
