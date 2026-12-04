@@ -580,7 +580,8 @@ mod tests {
             (100, 0)
         );
         name(&mut d, 1, "a");
-        name(&mut d, 2, "b"); // the table holds one name: cleared
+        name(&mut d, 2, "b");
+        name(&mut d, 3, "c"); // both halves are full: the oldest name is dropped
         feed(&mut d, 0, io(IoKind::Write, 5, 5, 20, 0));
         let s = d.stats();
         assert_eq!(
@@ -612,7 +613,7 @@ mod tests {
     fn name_table_evictions_are_reported() {
         let mut d = Decoder::new(VolumeMap::new(), 1, HZ);
         assert_eq!(d.name_evictions(), 0);
-        for k in 0..3 {
+        for k in 0..4 {
             name(&mut d, k, "x");
         }
         assert_eq!(d.name_evictions(), 2);

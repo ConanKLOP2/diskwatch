@@ -25,9 +25,10 @@ use ferrisetw::trace::{stop_trace_by_name, TraceProperties, TraceTrait, UserTrac
 use ferrisetw::EventRecord;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::System::Diagnostics::Etw::{
     ControlTraceW, EnableTraceEx2, CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_CAPTURE_STATE,
@@ -176,7 +177,7 @@ pub struct Collector {
     rundown: u32,
     /// Collects and seeds the names of open files (D81); joined on stop, so its session never
     /// outlives the collector.
-    seeder: Option<JoinHandle<()>>,
+    seeder: Option<Seeder>,
 }
 
 /// Lets another thread replace the collector's volume map while it runs.
@@ -264,7 +265,7 @@ impl Collector {
         // so I/O on them can be attributed. A failure only leaves those files unnamed.
         let rundown = request_rundown(&name, &query_session);
         let seeder = crate::rundown::enabled().then(|| {
-            spawn_seeder(Arc::clone(&shared), || {
+            spawn_seeder(Arc::clone(&shared), Reseed::default(), || {
                 crate::rundown::collect_file_names(crate::rundown::RUN)
             })
         });
@@ -286,8 +287,9 @@ impl Collector {
     }
 
     fn join_seeder(&mut self) {
-        if let Some(t) = self.seeder.take() {
-            let _ = t.join();
+        if let Some(seeder) = self.seeder.take() {
+            drop(seeder.stop);
+            let _ = seeder.thread.join();
         }
     }
 
@@ -364,25 +366,75 @@ fn seed(shared: &Shared, names: Vec<(u64, String)>) {
     }
 }
 
-/// Run `collect` on its own thread, so tracing starts at once, and seed what it brings.
+/// How often the seeder looks whether the name table dropped names, and the least time between
+/// two rundowns (D87).
+#[derive(Debug, Clone, Copy)]
+struct Reseed {
+    poll: Duration,
+    gap: Duration,
+}
+
+impl Default for Reseed {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_secs(5),
+            gap: Duration::from_secs(60),
+        }
+    }
+}
+
+/// The thread that seeds names; dropping `stop` ends it.
+struct Seeder {
+    stop: Sender<()>,
+    thread: JoinHandle<()>,
+}
+
+/// Run `collect` on its own thread, so tracing starts at once, and seed what it brings. Run it
+/// again after the name table had to drop names: files that stayed open meanwhile get theirs
+/// back.
 fn spawn_seeder(
     shared: Arc<Shared>,
-    collect: impl FnOnce() -> Result<Vec<(u64, String)>, Failure> + Send + 'static,
-) -> JoinHandle<()> {
+    timing: Reseed,
+    mut collect: impl FnMut() -> Result<Vec<(u64, String)>, Failure> + Send + 'static,
+) -> Seeder {
     set_system_rundown(&shared, SystemRundown::Running);
-    std::thread::spawn(move || match collect() {
+    let (stop, stopped) = channel::<()>();
+    let thread = std::thread::spawn(move || loop {
+        // Read before collecting: names dropped while it runs ask for another one.
+        let seen = name_evictions(&shared);
+        run_seed(&shared, collect());
+        let ran = Instant::now();
+        loop {
+            match stopped.recv_timeout(timing.poll) {
+                Err(RecvTimeoutError::Timeout) => {}
+                _ => return,
+            }
+            if name_evictions(&shared) > seen && ran.elapsed() >= timing.gap {
+                break;
+            }
+        }
+    });
+    Seeder { stop, thread }
+}
+
+fn name_evictions(shared: &Shared) -> u64 {
+    shared.decoder.lock().map_or(0, |d| d.name_evictions())
+}
+
+fn run_seed(shared: &Shared, names: Result<Vec<(u64, String)>, Failure>) {
+    match names {
         Ok(names) => {
             let n = u64::try_from(names.len()).unwrap_or(u64::MAX);
-            seed(&shared, names);
-            set_system_rundown(&shared, SystemRundown::Done(n));
+            seed(shared, names);
+            set_system_rundown(shared, SystemRundown::Done(n));
         }
         // Not an application error (D35): the diagnostics say it.
-        Err(Failure::NoFreeLogger) => set_system_rundown(&shared, SystemRundown::NoFreeLogger),
+        Err(Failure::NoFreeLogger) => set_system_rundown(shared, SystemRundown::NoFreeLogger),
         Err(e) => {
             diskwatch_core::error_log::log_error("etw-rundown", &e.to_string());
-            set_system_rundown(&shared, SystemRundown::Failed);
+            set_system_rundown(shared, SystemRundown::Failed);
         }
-    })
+    }
 }
 
 fn set_system_rundown(shared: &Shared, state: SystemRundown) {
@@ -736,9 +788,11 @@ mod tests {
     fn the_seeder_names_io_on_open_files_and_reports_how_it_went() {
         let mut c = fake_collector("diskwatch-test-seed", Arc::default());
         assert_eq!(c.stats().system_rundown, SystemRundown::Off);
-        c.seeder = Some(spawn_seeder(Arc::clone(&c.shared), || {
-            Ok(vec![(7, r"\Device\Nowhere\f".to_string())])
-        }));
+        c.seeder = Some(spawn_seeder(
+            Arc::clone(&c.shared),
+            Reseed::default(),
+            || Ok(vec![(7, r"\Device\Nowhere\f".to_string())]),
+        ));
         c.join_seeder();
         assert_eq!(c.stats().system_rundown, SystemRundown::Done(1));
         let mut out = Vec::new();
@@ -759,16 +813,59 @@ mod tests {
         // Named now: it fails later, on the unknown volume.
         let s = c.stats().decode;
         assert_eq!((s.unnamed, s.unmapped), (0, 1));
-        c.seeder = Some(spawn_seeder(Arc::clone(&c.shared), || {
-            Err(Failure::Error(Error::NotElevated))
-        }));
+        c.seeder = Some(spawn_seeder(
+            Arc::clone(&c.shared),
+            Reseed::default(),
+            || Err(Failure::Error(Error::NotElevated)),
+        ));
         c.join_seeder();
         assert_eq!(c.stats().system_rundown, SystemRundown::Failed);
-        c.seeder = Some(spawn_seeder(Arc::clone(&c.shared), || {
-            Err(Failure::NoFreeLogger)
-        }));
+        c.seeder = Some(spawn_seeder(
+            Arc::clone(&c.shared),
+            Reseed::default(),
+            || Err(Failure::NoFreeLogger),
+        ));
         c.join_seeder();
         assert_eq!(c.stats().system_rundown, SystemRundown::NoFreeLogger);
+    }
+
+    #[test]
+    fn the_names_are_collected_again_after_the_table_dropped_some() {
+        let mut c = fake_collector("diskwatch-test-reseed", Arc::default());
+        let (ran_tx, ran) = std::sync::mpsc::channel();
+        let timing = Reseed {
+            poll: Duration::from_millis(5),
+            gap: Duration::ZERO,
+        };
+        c.seeder = Some(spawn_seeder(Arc::clone(&c.shared), timing, move || {
+            let _ = ran_tx.send(());
+            Ok(vec![(7, r"\Device\Nowhere\f".to_string())])
+        }));
+        let wait = Duration::from_secs(10);
+        ran.recv_timeout(wait).expect("the first rundown");
+        assert!(
+            ran.recv_timeout(Duration::from_millis(100)).is_err(),
+            "nothing was dropped yet"
+        );
+        {
+            let mut d = c.shared.decoder.lock().unwrap();
+            let mut out = Vec::new();
+            for key in 100..130 {
+                d.feed(
+                    0,
+                    0,
+                    RawEvent::NameCreate {
+                        file_key: key,
+                        name: "x".to_string(),
+                    },
+                    |_| Arc::from("p"),
+                    &mut out,
+                );
+            }
+            assert!(d.name_evictions() > 0);
+        }
+        ran.recv_timeout(wait).expect("a rundown after the loss");
+        c.join_seeder();
     }
 
     #[test]

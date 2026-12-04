@@ -3,55 +3,104 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Maps `FileKey` and `FileObject` to a path. Bounded: when a table is full it is
-/// cleared (counted in `evictions`), so memory stays fixed under any load (D5).
+/// One bounded map kept in two generations: names that were set or used since the last turn, and
+/// the ones from before it. When the young half is full it becomes the old half and the previous
+/// old half is dropped, so a name in use survives for as long as it keeps being used (D87).
+#[derive(Debug, Default)]
+struct Aged {
+    young: HashMap<u64, Arc<str>>,
+    old: HashMap<u64, Arc<str>>,
+}
+
+impl Aged {
+    /// Store `name`; true when older names had to be dropped for it.
+    fn set(&mut self, id: u64, name: Arc<str>, half: usize) -> bool {
+        let mut lost = false;
+        self.old.remove(&id);
+        if self.young.len() >= half && !self.young.contains_key(&id) {
+            let full = std::mem::take(&mut self.young);
+            lost = !std::mem::replace(&mut self.old, full).is_empty();
+        }
+        self.young.insert(id, name);
+        lost
+    }
+
+    /// The name of `id` (an old one moves back among the young), and whether that move dropped
+    /// older names.
+    fn get(&mut self, id: u64, half: usize) -> (Option<Arc<str>>, bool) {
+        if let Some(name) = self.young.get(&id) {
+            return (Some(Arc::clone(name)), false);
+        }
+        let Some(name) = self.old.remove(&id) else {
+            return (None, false);
+        };
+        let lost = self.set(id, Arc::clone(&name), half);
+        (Some(name), lost)
+    }
+
+    /// Add `name` only where there is room and no name yet.
+    fn seed(&mut self, id: u64, name: Arc<str>, half: usize) {
+        if self.young.contains_key(&id) || self.old.contains_key(&id) {
+            return;
+        }
+        if self.young.len() < half {
+            self.young.insert(id, name);
+        } else if self.old.len() < half {
+            self.old.insert(id, name);
+        }
+    }
+}
+
+/// Maps `FileKey` and `FileObject` to a path. Bounded: each table holds at most the cap, dropping
+/// its least recently used half when it is full (counted in `evictions`), so memory stays fixed
+/// under any load (D5, D87).
 #[derive(Debug)]
 pub struct NameTable {
-    by_key: HashMap<u64, Arc<str>>,
-    by_obj: HashMap<u64, Arc<str>>,
-    cap: usize,
+    by_key: Aged,
+    by_obj: Aged,
+    half: usize,
     evictions: u64,
 }
 
 impl NameTable {
     pub fn new(cap: usize) -> Self {
         Self {
-            by_key: HashMap::new(),
-            by_obj: HashMap::new(),
-            cap: cap.max(1),
+            by_key: Aged::default(),
+            by_obj: Aged::default(),
+            half: (cap / 2).max(1),
             evictions: 0,
         }
     }
 
-    pub fn set_key(&mut self, key: u64, name: Arc<str>) {
-        if self.by_key.len() >= self.cap && !self.by_key.contains_key(&key) {
-            self.by_key.clear();
+    fn count(&mut self, lost: bool) {
+        if lost {
             self.evictions = self.evictions.saturating_add(1);
         }
-        self.by_key.insert(key, name);
+    }
+
+    pub fn set_key(&mut self, key: u64, name: Arc<str>) {
+        let lost = self.by_key.set(key, name, self.half);
+        self.count(lost);
     }
 
     pub fn set_object(&mut self, obj: u64, name: Arc<str>) {
-        if self.by_obj.len() >= self.cap && !self.by_obj.contains_key(&obj) {
-            self.by_obj.clear();
-            self.evictions = self.evictions.saturating_add(1);
-        }
-        self.by_obj.insert(obj, name);
+        let lost = self.by_obj.set(obj, name, self.half);
+        self.count(lost);
     }
 
-    /// `set_key` unless the key already has a name, and never past the cap (D81).
+    /// `set_key` unless the key already has a name, and never dropping anything (D81).
     pub fn seed_key(&mut self, key: u64, name: Arc<str>) {
-        if self.by_key.len() < self.cap {
-            self.by_key.entry(key).or_insert(name);
-        }
+        self.by_key.seed(key, name, self.half);
     }
 
     /// File object first (exact open), then file key.
-    pub fn lookup(&self, obj: u64, key: u64) -> Option<Arc<str>> {
-        self.by_obj
-            .get(&obj)
-            .or_else(|| self.by_key.get(&key))
-            .cloned()
+    pub fn lookup(&mut self, obj: u64, key: u64) -> Option<Arc<str>> {
+        let (mut name, mut lost) = self.by_obj.get(obj, self.half);
+        if name.is_none() {
+            (name, lost) = self.by_key.get(key, self.half);
+        }
+        self.count(lost);
+        name
     }
 
     pub fn evictions(&self) -> u64 {
@@ -111,5 +160,28 @@ mod tests {
         assert_eq!(t.evictions(), 1);
         assert_eq!(t.lookup(0, 1), None);
         assert_eq!(t.lookup(0, 3).as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn a_name_in_use_outlives_any_number_of_new_ones() {
+        let mut t = NameTable::new(4);
+        t.seed_key(1, Arc::from("open for hours"));
+        t.set_key(2, Arc::from("idle"));
+        for key in 100..200 {
+            t.set_key(key, Arc::from("passing"));
+            assert_eq!(t.lookup(0, 1).as_deref(), Some("open for hours"), "{key}");
+        }
+        assert_eq!(t.lookup(0, 2), None, "an unused name is dropped");
+        assert!(t.evictions() > 0);
+        assert!(t.by_key.young.len() + t.by_key.old.len() <= 4);
+    }
+
+    #[test]
+    fn a_new_name_replaces_the_one_in_the_old_half() {
+        let mut t = NameTable::new(2);
+        t.set_key(1, Arc::from("before"));
+        t.set_key(2, Arc::from("other"));
+        t.set_key(1, Arc::from("after"));
+        assert_eq!(t.lookup(0, 1).as_deref(), Some("after"));
     }
 }

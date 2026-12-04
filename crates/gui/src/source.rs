@@ -608,6 +608,14 @@ impl Source {
     }
 
     /// What the collector is doing, without taking a snapshot.
+    /// Counters about events without a file name (D80), for a trace of this process.
+    pub fn name_diag(&self) -> Option<diskwatch_etw::session::NameDiag> {
+        match &self.mode {
+            Mode::Real(live) => live.as_ref().as_ref().ok()?.stats()?.name_diag(),
+            Mode::Demo(_) => None,
+        }
+    }
+
     pub fn etw_state(&self) -> EtwState {
         match &self.mode {
             Mode::Demo(_) => EtwState::Demo,
