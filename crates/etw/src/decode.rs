@@ -61,7 +61,8 @@ pub struct DecodeStats {
     pub unnamed: u64,
     /// Requested bytes of the `unnamed` events: how much traffic is missing from every view.
     pub unnamed_bytes: u64,
-    /// The `unnamed` events seen after a name table was first cleared for being full (D80).
+    /// The `unnamed` events seen after a name table first dropped old names for being full
+    /// (D80, D87).
     pub unnamed_after_clear: u64,
     /// File-key names received in the first `STARTUP_MS` of the trace: close to zero means the
     /// Kernel-File rundown (D15) of already open files delivered nothing (D80).

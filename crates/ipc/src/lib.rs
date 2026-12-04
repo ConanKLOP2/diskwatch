@@ -7,8 +7,8 @@
 //! what is exposed (`BridgeLimits`: path detail, process names) and the server enforces it with
 //! `diskwatch_core::report::redact` before anything is written, whatever the client asks for,
 //! (3) only the current user (and administrators when the app is elevated) can connect (DACL),
-//! network clients are rejected, the first pipe instance flag prevents name squatting, (4) requests and responses are size-capped and
-//! time-limited, (5) nothing is written to disk.
+//! network clients are rejected, the first pipe instance flag prevents name squatting,
+//! (4) requests and responses are size-capped and time-limited, (5) nothing is written to disk.
 //!
 //! How each point is met:
 //! - The ceiling is read from the shared `Mutex<BridgeLimits>` at the moment of EACH request

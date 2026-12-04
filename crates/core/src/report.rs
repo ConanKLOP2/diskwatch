@@ -1953,6 +1953,24 @@ mod tests {
     }
 
     #[test]
+    fn severity_and_path_detail_words() {
+        assert_eq!(Severity::Info.as_str(), "info");
+        assert_eq!(Severity::Warning.as_str(), "warning");
+        assert_eq!(Severity::Critical.as_str(), "critical");
+        for (detail, word) in [
+            (PathDetail::None, "none"),
+            (PathDetail::Extension, "extension"),
+            (PathDetail::Full, "full"),
+        ] {
+            assert_eq!(detail.as_str(), word);
+            assert_eq!(PathDetail::from_word(word), Some(detail), "{word}");
+        }
+        for unknown in ["", "Full", "all", "extension "] {
+            assert_eq!(PathDetail::from_word(unknown), None, "{unknown:?}");
+        }
+    }
+
+    #[test]
     fn extension_path_edge_cases() {
         let ext = extension_path;
         assert_eq!(ext(r"C:\dir\Movie.MKV"), r"C:\*.mkv");
