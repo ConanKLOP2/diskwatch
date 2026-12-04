@@ -384,9 +384,10 @@ mod tests {
     }
 
     /// Text never uses egui's faint `weak` colour: secondary text goes through
-    /// `theme::secondary` / `Palette::muted`.
+    /// `theme::secondary` / `Palette::muted`. Nor italics: egui slants the glyphs itself, which
+    /// makes small Vietnamese text unreadable.
     #[test]
-    fn no_text_uses_the_faint_weak_colour() {
+    fn no_text_is_faint_or_slanted() {
         for (name, src) in [
             ("app.rs", include_str!("app.rs")),
             ("alerts.rs", include_str!("alerts.rs")),
@@ -398,7 +399,7 @@ mod tests {
             ("row_ui.rs", include_str!("row_ui.rs")),
             ("settings_ui.rs", include_str!("settings_ui.rs")),
         ] {
-            for needle in [".weak()", "ui.weak(", "weak_text_color"] {
+            for needle in [".weak()", "ui.weak(", "weak_text_color", ".italics()"] {
                 let found = src
                     .lines()
                     .filter(|l| !l.trim_start().starts_with("//"))
