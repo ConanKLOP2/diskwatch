@@ -2547,19 +2547,16 @@ fn storage_table(
         // letter by letter and make the row hundreds of pixels tall, pushing the other disks
         // out of the pane. A table that is too wide scrolls sideways instead.
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        TableBuilder::new(ui)
+        let mut table = TableBuilder::new(ui)
             .striped(true)
             // the pane's own scroll area scrolls it; a nested vertical scroll hides rows
-            .vscroll(false)
-            .column(Column::initial(widths[0]).at_least(40.0))
-            .column(Column::initial(widths[1]).at_least(40.0))
-            .column(Column::initial(widths[2]).at_least(40.0))
-            .column(Column::initial(widths[3]).at_least(40.0))
-            .column(Column::initial(widths[4]).at_least(40.0))
-            .column(Column::initial(widths[5]).at_least(40.0))
-            .column(Column::initial(widths[6]).at_least(40.0))
-            .column(Column::initial(widths[7]).at_least(40.0))
-            .column(Column::initial(widths[8]).at_least(40.0))
+            .vscroll(false);
+        for width in widths {
+            // `auto`: as wide as the widest cell of any row, never under the starting width.
+            // A fixed width would let a long cell push only the rest of ITS row to the right.
+            table = table.column(Column::auto().at_least(width));
+        }
+        table
             .column(Column::remainder().at_least(STORAGE_ACTION_MIN))
             .header(HEADER_H, |mut h| {
                 for (i, text) in [
@@ -3872,6 +3869,82 @@ mod tests {
         let vi_notice = crate::volumes::not_attributable_notice(Lang::Vi, &counted).unwrap();
         assert!(vi.contains(&vi_notice), "{vi:?}");
         assert_ne!(vi_notice, notice);
+    }
+
+    /// The tag of a volume row is wider than the starting width of its column: the column must
+    /// grow for every row, or only the volume rows are pushed to the right of their headers.
+    #[test]
+    fn storage_volume_rows_stay_in_the_columns_of_the_disk_row() {
+        use egui::{RawInput, Rect, Shape};
+        fn right_edges(s: &Shape, out: &mut Vec<(String, f32)>) {
+            match s {
+                Shape::Text(t) => {
+                    out.push((t.galley.text().to_string(), t.pos.x + t.galley.rect.max.x));
+                }
+                Shape::Vec(v) => v.iter().for_each(|x| right_edges(x, out)),
+                _ => {}
+            }
+        }
+        use diskwatch_core::VolumeKind;
+        for lang in [Lang::En, Lang::Vi, Lang::Zh, Lang::Ja] {
+            let volume = |letter: &str| {
+                let mut v = vinfo(letter, VolumeKind::Local, 3);
+                v.space = Some((5 << 30, 7 << 30));
+                v.queue = Some(0.25);
+                v.latency_ms = Some(3.5);
+                v
+            };
+            let disks = vec![disk_with(0, vec![volume("C:"), volume("D:")])];
+            let ctx = egui::Context::default();
+            let mut drawn = Vec::new();
+            for i in 0..4 {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1300.0, 400.0),
+                    )),
+                    time: Some(0.1 * f64::from(i + 1)),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |c| {
+                    egui::CentralPanel::default().show(c, |ui| {
+                        scrolled(ui, "storage", |ui| {
+                            storage_table(
+                                ui,
+                                lang,
+                                &disks,
+                                &[],
+                                &diskwatch_core::KindTally::default(),
+                                &mut None,
+                            )
+                        })
+                    });
+                });
+                drawn.clear();
+                out.shapes
+                    .iter()
+                    .for_each(|c| right_edges(&c.shape, &mut drawn));
+            }
+            let edge = |text: &str| {
+                drawn
+                    .iter()
+                    .find(|(t, _)| t == text)
+                    .unwrap_or_else(|| panic!("{lang:?}: {text} not drawn: {drawn:?}"))
+                    .1
+            };
+            // queue and total space: the disk row against the first volume row
+            for (disk, volume) in [
+                ("0.10".to_string(), "0.25".to_string()),
+                ("1.0 ms".to_string(), "3.5 ms".to_string()),
+                (space_text(Some(1 << 31)), space_text(Some(7 << 30))),
+            ] {
+                let (a, b) = (edge(&disk), edge(&volume));
+                assert!(
+                    (a - b).abs() < 1.0,
+                    "{lang:?}: {disk} at {a}, {volume} at {b}"
+                );
+            }
+        }
     }
 
     #[test]
