@@ -847,6 +847,19 @@ pub fn disk_title(lang: Lang, disk: u32, label: &str) -> String {
         .to_string()
 }
 
+/// Why events have no file name (D78): shown under the findings basis and in copied reports.
+pub fn name_diag_line(lang: Lang, d: &diskwatch_etw::session::NameDiag) -> String {
+    let size = diskwatch_core::fmt::human_bytes(d.unnamed_bytes as f64);
+    let (after, clears, startup) = (d.unnamed_after_clear, d.table_clears, d.startup_names);
+    let code = d.rundown;
+    match lang {
+        Lang::En => format!("Names: {size} unnamed ({after} events after a table clear); table clears: {clears}; names in the first 5 s: {startup}; rundown result: {code} (0 = accepted)"),
+        Lang::Vi => format!("Tên file: {size} không có tên ({after} sự kiện sau khi bảng bị xóa); số lần xóa bảng: {clears}; tên nhận trong 5 giây đầu: {startup}; kết quả rundown: {code} (0 = được chấp nhận)"),
+        Lang::Zh => format!("文件名：{size} 无名称（清表后 {after} 个事件）；清表次数：{clears}；前 5 秒收到的名称：{startup}；rundown 结果：{code}（0 = 已接受）"),
+        Lang::Ja => format!("ファイル名：{size} が名前なし（表の消去後 {after} 件）；表の消去回数：{clears}；最初の 5 秒で受信した名前：{startup}；rundown の結果：{code}（0 = 受理）"),
+    }
+}
+
 /// The live status line: events lost by ETW (`None` = unknown), dropped by backpressure,
 /// and rows with no name or no volume.
 pub fn etw_stats(

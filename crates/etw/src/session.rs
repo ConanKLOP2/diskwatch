@@ -116,9 +116,33 @@ pub struct CollectorStats {
     pub etw_lost: Option<u64>,
     /// Kind and span of every volume the decoder knows (D70); empty if the lock is poisoned.
     pub volume_notes: VolumeNotes,
+    /// Win32 result of the rundown request (0 = accepted, `u32::MAX` = the session could not be
+    /// queried); `None` when these counters are not from a local trace (demo, helper).
+    pub rundown: Option<u32>,
+}
+
+/// Why events have no file name (D78): numbers only, no names or paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameDiag {
+    pub unnamed_bytes: u64,
+    pub unnamed_after_clear: u64,
+    pub table_clears: u64,
+    pub startup_names: u64,
+    pub rundown: u32,
 }
 
 impl CollectorStats {
+    /// `None` unless the counters come from a local trace.
+    pub fn name_diag(&self) -> Option<NameDiag> {
+        self.rundown.map(|rundown| NameDiag {
+            unnamed_bytes: self.decode.unnamed_bytes,
+            unnamed_after_clear: self.decode.unnamed_after_clear,
+            table_clears: self.name_evictions,
+            startup_names: self.decode.startup_names,
+            rundown,
+        })
+    }
+
     /// Events that never reached the consumer: dropped by the kernel (when ETW can tell) or by
     /// the full channel. This is what the views and the reports call lost; an export taken
     /// through a helper adds what the helper connection left out.
@@ -138,6 +162,8 @@ pub struct Collector {
     stop_fn: StopFn,
     /// The thread inside `ProcessTrace`; it ends only when the trace does. Never joined.
     processing: Option<JoinHandle<()>>,
+    /// Result of the rundown request (`CollectorStats::rundown`).
+    rundown: u32,
 }
 
 /// Lets another thread replace the collector's volume map while it runs.
@@ -222,8 +248,9 @@ impl Collector {
         });
         // Best effort (D10): ask the provider to replay names of files that are already open,
         // so I/O on them can be attributed. A failure only leaves those files unnamed.
-        request_rundown(&name, &query_session);
+        let rundown = request_rundown(&name, &query_session);
         Ok(Self {
+            rundown,
             trace: Some(trace),
             shared,
             name,
@@ -243,6 +270,7 @@ impl Collector {
             backpressure_drops: self.shared.backpressure.load(Ordering::Relaxed),
             etw_lost: query_events_lost(&self.name, &query_session),
             volume_notes,
+            rundown: Some(self.rundown),
         }
     }
 
@@ -565,15 +593,16 @@ fn query_events_lost(session: &str, query: &dyn Fn(&str) -> Option<(u64, u64)>) 
     query(session).map(|(_, lost)| lost)
 }
 
-/// Ask the provider for a rundown (state capture) of our session. Errors are ignored.
-fn request_rundown(session: &str, query: &dyn Fn(&str) -> Option<(u64, u64)>) {
+/// Ask the provider for a rundown (state capture) of our session. Best effort: a failure is
+/// only reported. Returns the Win32 result, `u32::MAX` when the session cannot be queried.
+fn request_rundown(session: &str, query: &dyn Fn(&str) -> Option<(u64, u64)>) -> u32 {
     let Some((handle, _)) = query(session) else {
-        return;
+        return u32::MAX;
     };
     let guid = windows::core::GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
     // SAFETY: `handle` is the live session handle just queried, `guid` outlives the call, and no
     // enable parameters are passed. CAPTURE_STATE only asks the provider to emit rundown events.
-    let _ = unsafe {
+    let status = unsafe {
         EnableTraceEx2(
             CONTROLTRACE_HANDLE { Value: handle },
             &guid,
@@ -585,6 +614,7 @@ fn request_rundown(session: &str, query: &dyn Fn(&str) -> Option<(u64, u64)>) {
             None,
         )
     };
+    status.0
 }
 
 #[cfg(test)]
@@ -619,7 +649,33 @@ mod tests {
             name: name.to_string(),
             stop_fn: Box::new(move |n| log.lock().unwrap().push(n.to_string())),
             processing: None,
+            rundown: 0,
         }
+    }
+
+    #[test]
+    fn name_diagnostics_exist_only_for_a_local_trace() {
+        let mut s = CollectorStats {
+            name_evictions: 3,
+            ..CollectorStats::default()
+        };
+        assert_eq!(s.name_diag(), None);
+        s.rundown = Some(5);
+        s.decode.unnamed_bytes = 7;
+        s.decode.unnamed_after_clear = 2;
+        s.decode.startup_names = 9;
+        assert_eq!(
+            s.name_diag(),
+            Some(NameDiag {
+                unnamed_bytes: 7,
+                unnamed_after_clear: 2,
+                table_clears: 3,
+                startup_names: 9,
+                rundown: 5,
+            })
+        );
+        let c = fake_collector("diskwatch-test-diag", Arc::default());
+        assert_eq!(c.stats().rundown, Some(0));
     }
 
     #[test]
@@ -744,7 +800,7 @@ mod tests {
             None
         };
         assert_eq!(query_events_lost("diskwatch-kernel-file-3-4", &q), None);
-        request_rundown("diskwatch-kernel-file-3-5", &q);
+        assert_eq!(request_rundown("diskwatch-kernel-file-3-5", &q), u32::MAX);
         assert_eq!(
             *seen.lock().unwrap(),
             vec!["diskwatch-kernel-file-3-4", "diskwatch-kernel-file-3-5"]

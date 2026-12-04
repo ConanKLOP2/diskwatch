@@ -953,14 +953,31 @@ fn stats_line(s: Option<&diskwatch_etw::session::CollectorStats>) -> String {
     match s {
         None => String::new(),
         Some(s) => format!(
-            "[lost by ETW: {}  dropped (slow consumer): {}  unnamed: {}  unmapped: {}]\n{}",
+            "[lost by ETW: {}  dropped (slow consumer): {}  unnamed: {}  unmapped: {}]\n{}{}",
             s.etw_lost.map_or("?".to_string(), |v| v.to_string()),
             s.backpressure_drops,
             s.decode.unnamed,
             s.decode.unmapped,
-            diskwatch::volume::not_attributable_line(&s.decode.not_attributable)
+            diskwatch::volume::not_attributable_line(&s.decode.not_attributable),
+            s.name_diag().map_or(String::new(), name_diag_line)
         ),
     }
+}
+
+/// Why events have no file name (D78).
+#[cfg(windows)]
+fn name_diag_line(d: diskwatch_etw::session::NameDiag) -> String {
+    let rundown = match d.rundown {
+        0 => "accepted".to_string(),
+        code => format!("failed ({code})"),
+    };
+    format!(
+        "[names: {} unnamed ({} events after a table clear)  table clears: {}  names in the first 5 s: {}  rundown request: {rundown}]\n",
+        diskwatch_core::fmt::human_bytes(d.unnamed_bytes as f64),
+        d.unnamed_after_clear,
+        d.table_clears,
+        d.startup_names,
+    )
 }
 
 /// What `export` was asked for, apart from the format and the output file.
@@ -1383,6 +1400,16 @@ mod tests {
             "[lost by ETW: 4  dropped (slow consumer): 3  unnamed: 2  unmapped: 1]\n\
              [not attributable: network 1 event (2.0 KB)]\n"
         );
+        s.rundown = Some(0);
+        s.name_evictions = 2;
+        s.decode.unnamed_bytes = 2048;
+        s.decode.unnamed_after_clear = 1;
+        s.decode.startup_names = 40;
+        assert!(stats_line(Some(&s)).ends_with(
+            "[names: 2.0 KB unnamed (1 events after a table clear)  table clears: 2  names in the first 5 s: 40  rundown request: accepted]\n"
+        ));
+        s.rundown = Some(87);
+        assert!(stats_line(Some(&s)).contains("rundown request: failed (87)]"));
     }
 
     // ---- export flags (D68): paths and history are chosen, never implied ----
