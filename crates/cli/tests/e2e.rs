@@ -627,7 +627,11 @@ fn expected_conditions_are_not_written_to_the_error_log() {
     let _ = run(&["top", "--iterations", "1"]);
     let _ = run(&["--no-error-log", "disks"]);
     let file = log_dir().join("errors.jsonl");
-    assert!(!file.exists(), "unexpected error log: {file:?}");
+    assert!(
+        !file.exists(),
+        "unexpected error log {file:?}:\n{}",
+        std::fs::read_to_string(&file).unwrap_or_default()
+    );
 }
 
 #[test]
