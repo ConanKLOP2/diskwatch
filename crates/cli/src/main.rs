@@ -975,15 +975,36 @@ fn stats_line(s: Option<&diskwatch_etw::session::CollectorStats>) -> String {
     match s {
         None => String::new(),
         Some(s) => format!(
-            "[lost by ETW: {}  dropped (slow consumer): {}  unnamed: {}  unmapped: {}]\n{}{}",
+            "[lost by ETW: {}  dropped (slow consumer): {}  unnamed: {}  unmapped: {}]\n{}{}{}",
             s.etw_lost.map_or("?".to_string(), |v| v.to_string()),
             s.backpressure_drops,
             s.decode.unnamed,
             s.decode.unmapped,
             diskwatch::volume::not_attributable_line(&s.decode.not_attributable),
-            s.name_diag().map_or(String::new(), name_diag_line)
+            s.name_diag().map_or(String::new(), name_diag_line),
+            unnamed_processes_line(&s.unnamed_processes)
         ),
     }
+}
+
+/// Which processes did the I/O without a file name (D89): process names and numbers only.
+#[cfg(windows)]
+fn unnamed_processes_line(rows: &[diskwatch_etw::decode::UnnamedProcess]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {} ({} events)",
+                r.process,
+                diskwatch_core::fmt::human_bytes(r.bytes as f64),
+                r.events
+            )
+        })
+        .collect();
+    format!("[unnamed by process: {}]\n", rows.join("; "))
 }
 
 /// Why events have no file name (D78).
@@ -994,7 +1015,7 @@ fn name_diag_line(d: diskwatch_etw::session::NameDiag) -> String {
         code => format!("failed ({code})"),
     };
     format!(
-        "[names: {} unnamed ({} events after a table clear)  table clears: {}  names in the first 5 s: {}  rundown request: {rundown}  system rundown: {}]\n",
+        "[names: {} unnamed ({} events after the name table first dropped names)  name table drops: {}  names in the first 5 s: {}  rundown request: {rundown}  system rundown: {}]\n",
         diskwatch_core::fmt::human_bytes(d.unnamed_bytes as f64),
         d.unnamed_after_clear,
         d.table_clears,
@@ -1604,10 +1625,19 @@ mod tests {
         s.decode.unnamed_after_clear = 1;
         s.decode.startup_names = 40;
         assert!(stats_line(Some(&s)).ends_with(
-            "[names: 2.0 KB unnamed (1 events after a table clear)  table clears: 2  names in the first 5 s: 40  rundown request: accepted  system rundown: off]\n"
+            "[names: 2.0 KB unnamed (1 events after the name table first dropped names)  name table drops: 2  names in the first 5 s: 40  rundown request: accepted  system rundown: off]\n"
         ));
         s.rundown = Some(87);
         assert!(stats_line(Some(&s)).contains("rundown request: failed (87)  system"));
+        assert!(!stats_line(Some(&s)).contains("by process"));
+        let row = |name: &str, events, bytes| diskwatch_etw::decode::UnnamedProcess {
+            process: name.into(),
+            events,
+            bytes,
+        };
+        s.unnamed_processes = vec![row("a.exe", 3, 2048), row("b.exe", 1, 10)];
+        assert!(stats_line(Some(&s))
+            .ends_with("[unnamed by process: a.exe 2.0 KB (3 events); b.exe 10 B (1 events)]\n"));
     }
 
     // ---- export flags (D68): paths and history are chosen, never implied ----

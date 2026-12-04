@@ -164,6 +164,7 @@ mod tests {
             unmapped_events: 9,
             not_attributable: diskwatch_core::KindTally::default(),
             name_diag: None,
+            unnamed_processes: Vec::new(),
             helper_late: 0,
             alerts: Vec::new(),
             new_alerts: Vec::new(),
@@ -388,7 +389,16 @@ mod tests {
             text.ends_with(&crate::i18n::name_diag_line(Lang::En, &diag)),
             "{text}"
         );
-        assert!(text.contains("table clears: 4"), "{text}");
+        assert!(text.contains("name table drops: 4"), "{text}");
+        assert!(!text.contains("by process"), "{text}");
+        s.unnamed_processes = vec![diskwatch_etw::decode::UnnamedProcess {
+            process: "a.exe".into(),
+            events: 3,
+            bytes: 2048,
+        }];
+        assert!(basis_for(Lang::En, 5, &s)
+            .text
+            .ends_with("\nUnnamed by process: a.exe 2.0 KB (3 events)"));
         s.unnamed_events = 0;
         assert!(!basis_for(Lang::En, 5, &s).text.contains("Names:"));
     }

@@ -92,6 +92,8 @@ pub struct Snapshot {
     pub not_attributable: KindTally,
     /// Why events have no file name (D78); `None` in demo, without ETW or through the helper.
     pub name_diag: Option<diskwatch_etw::session::NameDiag>,
+    /// The processes behind the unnamed events (D89); empty wherever `name_diag` is `None`.
+    pub unnamed_processes: Vec<diskwatch_etw::decode::UnnamedProcess>,
     /// Operations of the helper that arrived too late (`HelperState::late`); 0 without one.
     pub helper_late: u64,
     /// Active watchdog alerts (all of them; the UI decides whether to show them).
@@ -788,6 +790,7 @@ impl Source {
                     unmapped_events: 0,
                     not_attributable: KindTally::default(),
                     name_diag: None,
+                    unnamed_processes: Vec::new(),
                     helper_late: 0,
                     alerts,
                     new_alerts,
@@ -850,6 +853,10 @@ impl Source {
             .map(|s| s.decode.not_attributable.clone())
             .unwrap_or_default();
         let name_diag = cs.as_ref().and_then(|s| s.name_diag());
+        let unnamed_processes = cs
+            .as_ref()
+            .map(|s| s.unnamed_processes.clone())
+            .unwrap_or_default();
         let stats = cs.map(|s| {
             (
                 s.etw_lost,
@@ -868,6 +875,7 @@ impl Source {
             unmapped_events,
             not_attributable,
             name_diag,
+            unnamed_processes,
             helper_late,
             alerts,
             new_alerts,
@@ -1013,6 +1021,7 @@ fn empty(etw: EtwState) -> Snapshot {
         unmapped_events: 0,
         not_attributable: KindTally::default(),
         name_diag: None,
+        unnamed_processes: Vec::new(),
         helper_late: 0,
         alerts: Vec::new(),
         new_alerts: Vec::new(),

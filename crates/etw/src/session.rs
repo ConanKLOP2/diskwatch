@@ -5,8 +5,8 @@
 //! stopped before starting, and the session is stopped when `Collector` is dropped.
 
 use crate::decode::{
-    DecodeStats, Decoder, RawEvent, EVENT_CREATE, EVENT_NAME_CREATE, EVENT_OP_END, EVENT_READ,
-    EVENT_WRITE,
+    DecodeStats, Decoder, RawEvent, UnnamedProcess, EVENT_CREATE, EVENT_NAME_CREATE, EVENT_OP_END,
+    EVENT_READ, EVENT_WRITE,
 };
 use crate::diskio::{
     record_disk_io, EVENT_DISK_READ, EVENT_DISK_WRITE, KERNEL_DISK_GUID, KERNEL_DISK_KEYWORDS,
@@ -50,6 +50,8 @@ const PROCESS_CACHE_CAP: usize = 8192;
 const PROCESS_NAME_TTL_MS: u64 = 30_000;
 /// A fallback name (`pid N`, process not openable yet or gone) is retried after this.
 const PROCESS_FALLBACK_TTL_MS: u64 = 2_000;
+/// Processes listed in `CollectorStats::unnamed_processes`.
+const UNNAMED_PROCESSES_SHOWN: usize = 5;
 /// ETW buffer size in KB. ferrisetw's default (32 KB, system-chosen buffer counts) dropped
 /// tens of thousands of events per minute under a busy disk (a test run, a build).
 const BUFFER_KIB: u32 = 256;
@@ -113,6 +115,8 @@ pub struct CollectorOptions {
 #[derive(Debug, Clone, Default)]
 pub struct CollectorStats {
     pub decode: DecodeStats,
+    /// The processes with the most unnamed bytes (D89); empty unless from a local trace.
+    pub unnamed_processes: Vec<UnnamedProcess>,
     pub name_evictions: u64,
     pub backpressure_drops: u64,
     /// Events the kernel dropped because ETW buffers overflowed; `None` if unavailable.
@@ -294,12 +298,19 @@ impl Collector {
     }
 
     pub fn stats(&self) -> CollectorStats {
-        let (decode, name_evictions, volume_notes) = match self.shared.decoder.lock() {
-            Ok(d) => (d.stats().clone(), d.name_evictions(), d.volume_notes()),
-            Err(_) => (DecodeStats::default(), 0, VolumeNotes::new()),
-        };
+        let (decode, unnamed_processes, name_evictions, volume_notes) =
+            match self.shared.decoder.lock() {
+                Ok(d) => (
+                    d.stats().clone(),
+                    d.top_unnamed(UNNAMED_PROCESSES_SHOWN),
+                    d.name_evictions(),
+                    d.volume_notes(),
+                ),
+                Err(_) => (DecodeStats::default(), Vec::new(), 0, VolumeNotes::new()),
+            };
         CollectorStats {
             decode,
+            unnamed_processes,
             name_evictions,
             backpressure_drops: self.shared.backpressure.load(Ordering::Relaxed),
             etw_lost: query_events_lost(&self.name, &query_session),
@@ -390,8 +401,8 @@ struct Seeder {
 }
 
 /// Run `collect` on its own thread, so tracing starts at once, and seed what it brings. Run it
-/// again after the name table had to drop names: files that stayed open meanwhile get theirs
-/// back.
+/// again after the name table had to drop names (files that stayed open meanwhile get theirs
+/// back), and when every system logger was taken (D89).
 fn spawn_seeder(
     shared: Arc<Shared>,
     timing: Reseed,
@@ -402,14 +413,14 @@ fn spawn_seeder(
     let thread = std::thread::spawn(move || loop {
         // Read before collecting: names dropped while it runs ask for another one.
         let seen = name_evictions(&shared);
-        run_seed(&shared, collect());
+        let busy = run_seed(&shared, collect());
         let ran = Instant::now();
         loop {
             match stopped.recv_timeout(timing.poll) {
                 Err(RecvTimeoutError::Timeout) => {}
                 _ => return,
             }
-            if name_evictions(&shared) > seen && ran.elapsed() >= timing.gap {
+            if (busy || name_evictions(&shared) > seen) && ran.elapsed() >= timing.gap {
                 break;
             }
         }
@@ -421,7 +432,9 @@ fn name_evictions(shared: &Shared) -> u64 {
     shared.decoder.lock().map_or(0, |d| d.name_evictions())
 }
 
-fn run_seed(shared: &Shared, names: Result<Vec<(u64, String)>, Failure>) {
+/// True when it brought nothing only because every system logger was taken.
+fn run_seed(shared: &Shared, names: Result<Vec<(u64, String)>, Failure>) -> bool {
+    let busy = matches!(names, Err(Failure::NoFreeLogger));
     match names {
         Ok(names) => {
             let n = u64::try_from(names.len()).unwrap_or(u64::MAX);
@@ -435,6 +448,7 @@ fn run_seed(shared: &Shared, names: Result<Vec<(u64, String)>, Failure>) {
             set_system_rundown(shared, SystemRundown::Failed);
         }
     }
+    busy
 }
 
 fn set_system_rundown(shared: &Shared, state: SystemRundown) {
@@ -866,6 +880,87 @@ mod tests {
         }
         ran.recv_timeout(wait).expect("a rundown after the loss");
         c.join_seeder();
+    }
+
+    #[test]
+    fn a_rundown_without_a_free_logger_is_tried_again_after_the_gap() {
+        let mut c = fake_collector("diskwatch-test-busy", Arc::default());
+        let (ran_tx, ran) = std::sync::mpsc::channel();
+        let timing = Reseed {
+            poll: Duration::from_millis(5),
+            gap: Duration::ZERO,
+        };
+        let mut calls = 0u32;
+        c.seeder = Some(spawn_seeder(Arc::clone(&c.shared), timing, move || {
+            calls += 1;
+            let _ = ran_tx.send(());
+            if calls == 1 {
+                Err(Failure::NoFreeLogger)
+            } else {
+                Ok(vec![(7, r"\Device\Nowhere\f".to_string())])
+            }
+        }));
+        let wait = Duration::from_secs(10);
+        ran.recv_timeout(wait).expect("the first rundown");
+        ran.recv_timeout(wait).expect("another try");
+        assert!(
+            ran.recv_timeout(Duration::from_millis(100)).is_err(),
+            "it succeeded: no further try"
+        );
+        c.join_seeder();
+        assert_eq!(c.stats().system_rundown, SystemRundown::Done(1));
+    }
+
+    #[test]
+    fn a_rundown_is_not_retried_early_or_after_another_failure() {
+        let quick = Duration::from_millis(5);
+        let hour = Duration::from_secs(3600);
+        for (gap, busy) in [(hour, true), (Duration::ZERO, false)] {
+            let mut c = fake_collector("diskwatch-test-no-retry", Arc::default());
+            let (ran_tx, ran) = std::sync::mpsc::channel();
+            let timing = Reseed { poll: quick, gap };
+            c.seeder = Some(spawn_seeder(Arc::clone(&c.shared), timing, move || {
+                let _ = ran_tx.send(());
+                Err(if busy {
+                    Failure::NoFreeLogger
+                } else {
+                    Failure::Error(Error::NotElevated)
+                })
+            }));
+            ran.recv_timeout(Duration::from_secs(10))
+                .expect("the first rundown");
+            assert!(
+                ran.recv_timeout(Duration::from_millis(100)).is_err(),
+                "busy {busy}, gap {gap:?}"
+            );
+            c.join_seeder();
+        }
+    }
+
+    #[test]
+    fn stats_list_the_processes_behind_unnamed_events() {
+        let c = fake_collector("diskwatch-test-unnamed", Arc::default());
+        assert!(c.stats().unnamed_processes.is_empty());
+        let mut out = Vec::new();
+        for pid in 0..7u32 {
+            c.shared.decoder.lock().unwrap().feed(
+                0,
+                0,
+                RawEvent::Io {
+                    kind: IoKind::Read,
+                    pid,
+                    file_object: 1,
+                    file_key: 1,
+                    size: pid + 1,
+                    irp: 0,
+                },
+                |p| Arc::from(format!("p{p}")),
+                &mut out,
+            );
+        }
+        let got = c.stats().unnamed_processes;
+        assert_eq!(got.len(), UNNAMED_PROCESSES_SHOWN);
+        assert_eq!((&*got[0].process, got[0].bytes), ("p6", 7));
     }
 
     #[test]

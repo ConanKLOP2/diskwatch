@@ -112,6 +112,13 @@ pub fn basis_for(lang: Lang, window_secs: u64, snap: &Snapshot) -> Basis {
     if let Some(d) = snap.name_diag.as_ref().filter(|_| snap.unnamed_events > 0) {
         basis.text.push('\n');
         basis.text.push_str(&crate::i18n::name_diag_line(lang, d));
+        if !snap.unnamed_processes.is_empty() {
+            basis.text.push('\n');
+            basis.text.push_str(&crate::i18n::unnamed_processes_line(
+                lang,
+                &snap.unnamed_processes,
+            ));
+        }
     }
     basis
 }

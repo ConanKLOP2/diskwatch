@@ -861,10 +861,37 @@ pub fn name_diag_line(lang: Lang, d: &diskwatch_etw::session::NameDiag) -> Strin
     let (after, clears, startup) = (d.unnamed_after_clear, d.table_clears, d.startup_names);
     let (code, system) = (d.rundown, d.system);
     match lang {
-        Lang::En => format!("Names: {size} unnamed ({after} events after a table clear); table clears: {clears}; names in the first 5 s: {startup}; rundown result: {code} (0 = accepted); system rundown: {system}"),
-        Lang::Vi => format!("Tên file: {size} không có tên ({after} sự kiện sau khi bảng bị xóa); số lần xóa bảng: {clears}; tên nhận trong 5 giây đầu: {startup}; kết quả rundown: {code} (0 = được chấp nhận); rundown hệ thống: {system}"),
-        Lang::Zh => format!("文件名：{size} 无名称（清表后 {after} 个事件）；清表次数：{clears}；前 5 秒收到的名称：{startup}；rundown 结果：{code}（0 = 已接受）；系统 rundown：{system}"),
-        Lang::Ja => format!("ファイル名：{size} が名前なし（表の消去後 {after} 件）；表の消去回数：{clears}；最初の 5 秒で受信した名前：{startup}；rundown の結果：{code}（0 = 受理）；システム rundown：{system}"),
+        Lang::En => format!("Names: {size} unnamed ({after} events after the name table first dropped names); name table drops: {clears}; names in the first 5 s: {startup}; rundown result: {code} (0 = accepted); system rundown: {system}"),
+        Lang::Vi => format!("Tên file: {size} không có tên ({after} sự kiện sau lần đầu bảng tên bỏ tên); số lần bảng tên bỏ tên cũ: {clears}; tên nhận trong 5 giây đầu: {startup}; kết quả rundown: {code} (0 = được chấp nhận); rundown hệ thống: {system}"),
+        Lang::Zh => format!("文件名：{size} 无名称（名称表首次丢弃名称后 {after} 个事件）；名称表丢弃旧名称次数：{clears}；前 5 秒收到的名称：{startup}；rundown 结果：{code}（0 = 已接受）；系统 rundown：{system}"),
+        Lang::Ja => format!("ファイル名：{size} が名前なし（名前表が初めて名前を破棄した後 {after} 件）；名前表が古い名前を破棄した回数：{clears}；最初の 5 秒で受信した名前：{startup}；rundown の結果：{code}（0 = 受理）；システム rundown：{system}"),
+    }
+}
+
+/// Which processes did the I/O without a file name (D89): shown with `name_diag_line`.
+pub fn unnamed_processes_line(
+    lang: Lang,
+    rows: &[diskwatch_etw::decode::UnnamedProcess],
+) -> String {
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let size = diskwatch_core::fmt::human_bytes(r.bytes as f64);
+            let (name, n) = (&r.process, r.events);
+            match lang {
+                Lang::En => format!("{name} {size} ({n} events)"),
+                Lang::Vi => format!("{name} {size} ({n} sự kiện)"),
+                Lang::Zh => format!("{name} {size}（{n} 个事件）"),
+                Lang::Ja => format!("{name} {size}（{n} 件）"),
+            }
+        })
+        .collect();
+    let rows = rows.join("; ");
+    match lang {
+        Lang::En => format!("Unnamed by process: {rows}"),
+        Lang::Vi => format!("Không có tên, theo tiến trình: {rows}"),
+        Lang::Zh => format!("无名称事件（按进程）：{rows}"),
+        Lang::Ja => format!("名前なし（プロセス別）：{rows}"),
     }
 }
 

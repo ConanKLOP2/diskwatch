@@ -15,6 +15,7 @@ use super::*;
 use crate::alert_ux::UndoKind;
 use crate::graph_zoom::Span;
 use crate::source::AlertEngine;
+use diskwatch_core::cache::{CacheClass, CacheEvidence};
 use diskwatch_core::watch::{ProcessLabeler, Watchdog};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
@@ -291,6 +292,77 @@ impl AlertEngine for Grouped {
     }
 }
 
+/// A watchdog whose `repeated_read` alerts carry cache evidence (the demo measures none), so the
+/// badge can be pictured and checked.
+struct WithCache(Watchdog);
+
+impl WithCache {
+    fn mark(mut v: Vec<Alert>) -> Vec<Alert> {
+        for a in v.iter_mut().filter(|a| a.code == "repeated_read") {
+            a.cache_served = Some(CacheEvidence {
+                class: CacheClass::MostlyCache,
+                file_read_bytes: 1 << 30,
+                disk_read_bytes: 100 << 20,
+            });
+        }
+        v
+    }
+}
+
+impl AlertEngine for WithCache {
+    fn observe(
+        &mut self,
+        now_ms: u64,
+        agg: &diskwatch_core::Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_size: &dyn Fn(&str) -> Option<u64>,
+    ) {
+        AlertEngine::observe(&mut self.0, now_ms, agg, labeler, file_size);
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        Self::mark(self.0.alerts())
+    }
+    fn take_new(&mut self) -> Vec<Alert> {
+        Self::mark(self.0.take_new())
+    }
+    fn dismiss(&mut self, key: &str, now_ms: u64) {
+        AlertEngine::dismiss(&mut self.0, key, now_ms);
+    }
+    fn ignore_process(&mut self, image: &str) {
+        AlertEngine::ignore_process(&mut self.0, image);
+    }
+}
+
+/// The expanded Findings pane of the demo with cache evidence on its re-read alerts.
+fn cache_badge(lang: Lang, size: (f32, f32)) -> H {
+    fresh_clock();
+    let source = Arc::new(Source::demo(|c| Box::new(WithCache(Watchdog::new(c)))));
+    let app = App::with_source(
+        source,
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        lang,
+        ProfileChoice::Auto,
+    );
+    let mut h = harness_for(app, size);
+    h.run_steps(3);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    show_findings_expanded(&mut h, lang);
+    expand_cards(&mut h, lang);
+    h
+}
+
+#[test]
+fn an_alert_with_cache_evidence_shows_the_badge_in_every_language() {
+    for lang in Lang::ALL {
+        let h = cache_badge(lang, BIG);
+        let badge = t(lang, Text::CacheBadgeMostly);
+        assert!(count_contains(&h, badge) >= 1, "{badge}");
+        assert_eq!(count_contains(&h, t(lang, Text::CacheBadgeDisk)), 0);
+    }
+}
+
 fn disk_sample(disk: u32, volumes: &[&str], read: f64, write: f64) -> diskwatch_pdh::DiskSample {
     diskwatch_pdh::DiskSample {
         disk,
@@ -377,7 +449,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 42] = [
+const SCENES: [&str; 43] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -420,6 +492,7 @@ const SCENES: [&str; 42] = [
     "view-cumulative-panes",
     "helper-connecting",
     "helper-lost",
+    "cache-badge",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -439,6 +512,7 @@ fn save_scene(name: &str, lang: Lang, size: (f32, f32), path: &std::path::Path) 
 fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
     match name {
         "storage-banner" => alerted(lang, size, Preset::Tabs),
+        "cache-badge" => cache_badge(lang, size),
         "findings-cards" => {
             let mut h = alerted(lang, size, Preset::Tabs);
             show_findings_expanded(&mut h, lang);
