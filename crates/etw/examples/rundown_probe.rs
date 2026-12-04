@@ -15,7 +15,7 @@ fn main() {
     let mut report = String::new();
     let (tx_a, rx_a) = sync_channel(100_000);
     let (tx_b, rx_b) = sync_channel(100_000);
-    let run = || -> Result<String, diskwatch_etw::session::Error> {
+    let run = || -> Result<String, Box<dyn std::error::Error>> {
         let mut text = String::new();
         // The comparison needs a collector without the automatic seeding.
         diskwatch_etw::rundown::set_enabled(false);

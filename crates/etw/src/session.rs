@@ -12,7 +12,7 @@ use crate::diskio::{
     record_disk_io, EVENT_DISK_READ, EVENT_DISK_WRITE, KERNEL_DISK_GUID, KERNEL_DISK_KEYWORDS,
 };
 use crate::elevation::is_elevated;
-use crate::rundown::SystemRundown;
+use crate::rundown::{Failure, SystemRundown};
 use crate::sessions::{
     cleanup_stale_sessions, next_session_name, release_session_name, stop_owned_sessions,
 };
@@ -362,7 +362,7 @@ fn seed(shared: &Shared, names: Vec<(u64, String)>) {
 /// Run `collect` on its own thread, so tracing starts at once, and seed what it brings.
 fn spawn_seeder(
     shared: Arc<Shared>,
-    collect: impl FnOnce() -> Result<Vec<(u64, String)>, Error> + Send + 'static,
+    collect: impl FnOnce() -> Result<Vec<(u64, String)>, Failure> + Send + 'static,
 ) -> JoinHandle<()> {
     set_system_rundown(&shared, SystemRundown::Running);
     std::thread::spawn(move || match collect() {
@@ -371,6 +371,8 @@ fn spawn_seeder(
             seed(&shared, names);
             set_system_rundown(&shared, SystemRundown::Done(n));
         }
+        // Not an application error (D35): the diagnostics say it.
+        Err(Failure::NoFreeLogger) => set_system_rundown(&shared, SystemRundown::NoFreeLogger),
         Err(e) => {
             diskwatch_core::error_log::log_error("etw-rundown", &e.to_string());
             set_system_rundown(&shared, SystemRundown::Failed);
@@ -748,10 +750,15 @@ mod tests {
         let s = c.stats().decode;
         assert_eq!((s.unnamed, s.unmapped), (0, 1));
         c.seeder = Some(spawn_seeder(Arc::clone(&c.shared), || {
-            Err(Error::NotElevated)
+            Err(Failure::Error(Error::NotElevated))
         }));
         c.join_seeder();
         assert_eq!(c.stats().system_rundown, SystemRundown::Failed);
+        c.seeder = Some(spawn_seeder(Arc::clone(&c.shared), || {
+            Err(Failure::NoFreeLogger)
+        }));
+        c.join_seeder();
+        assert_eq!(c.stats().system_rundown, SystemRundown::NoFreeLogger);
     }
 
     #[test]
