@@ -23,10 +23,12 @@ Things known but not done. Remove a line when the change that settles it lands; 
   - A rundown at the end listed the keys of about 58% of the unnamed bytes; with keys named only
     later by NameCreate or NameDelete about 67%; about 33% no source named. Upper bounds: a key
     address can be reused.
-  - NameDelete (event 11) arrives under the same keyword and the product ignores it. 305 MB of
-    unnamed events had a key named later by NameCreate or NameDelete and by no product rundown.
+  - NameDelete (event 11) arrives under the same keyword; the measured build ignored it (D93
+    now takes the name away, without learning the name the event carries). 305 MB of unnamed
+    events had a key named later by NameCreate or NameDelete and by no product rundown.
+    D93 also lets a rundown that begins after a deletion name the key again.
   - Ideas, none tried: run the system rundown again now and then; learn from NameDelete; credit
-    unnamed bytes when the name arrives later. Attribution to `IssuingThreadId` was not measured.
+    unnamed bytes when the name arrives later. Attribution to `IssuingThreadId` was not measured (D93 counts it).
 - One session of 91 minutes with builds reached 5 million unnamed events. A full name table is the
   suspect, not confirmed. With D87 installed, read the counters after a long session with builds.
 

@@ -1000,7 +1000,7 @@ fn unnamed_processes_line(rows: &[diskwatch_etw::decode::UnnamedProcess]) -> Str
             let size = |b: u64| diskwatch_core::fmt::human_bytes(b as f64);
             let k = &r.kinds;
             format!(
-                "{} {} ({} events; writes {}, paging {}, no flags {}, no file key {}, key named before {}, key named after {})",
+                "{} {} ({} events; writes {}, paging {}, no flags {}, no file key {}, key named before {}, key named after {}, key deleted {}, thread of another process {}, thread unknown {})",
                 r.process,
                 size(r.bytes),
                 r.events,
@@ -1010,6 +1010,9 @@ fn unnamed_processes_line(rows: &[diskwatch_etw::decode::UnnamedProcess]) -> Str
                 size(k.no_key),
                 size(k.key_named_before),
                 size(k.key_named_after),
+                size(k.key_deleted),
+                size(k.other_thread),
+                size(k.unknown_thread),
             )
         })
         .collect();
@@ -1650,10 +1653,13 @@ mod tests {
                 no_key: 4,
                 key_named_before: 5,
                 key_named_after: 6,
+                key_deleted: 7,
+                other_thread: 8,
+                unknown_thread: 9,
             },
         };
         s.unnamed_processes = vec![row("a.exe", 3, 2048), row("b.exe", 1, 10)];
-        let parts = "writes 1 B, paging 2 B, no flags 3 B, no file key 4 B, key named before 5 B, key named after 6 B";
+        let parts = "writes 1 B, paging 2 B, no flags 3 B, no file key 4 B, key named before 5 B, key named after 6 B, key deleted 7 B, thread of another process 8 B, thread unknown 9 B";
         assert!(stats_line(Some(&s)).ends_with(&format!(
             "[unnamed by process: a.exe 2.0 KB (3 events; {parts}); b.exe 10 B (1 events; {parts})]\n"
         )));
