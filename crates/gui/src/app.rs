@@ -14,6 +14,7 @@ use crate::alerts::{
 use crate::bridge_panel::{bridge_ui, real_start, BridgeState, BridgeStatus};
 use crate::buildline::build_line;
 use crate::clock::now_ms;
+use crate::column_resize::{Col, Columns, Extra, Table, Widths};
 use crate::elevate::{feedback_text, relaunch_as_admin, Relaunch};
 use crate::findings::{basis_for, findings_ui, Basis};
 use crate::findings_keep::KeepLog;
@@ -420,6 +421,10 @@ pub struct App {
     appearance: Appearance,
     units: ByteUnits,
     applied_appearance: Option<Appearance>,
+    /// The dragged table columns (D86), as last drawn.
+    widths: Widths,
+    /// Widths read from the settings file, to be given to the tables.
+    load_widths: bool,
     /// "Remember settings" (D59): off at every start unless the settings file exists.
     remember: Remember,
     /// Section heights last dragged on any disk (what "Remember settings" keeps and new panels
@@ -606,6 +611,8 @@ impl App {
             appearance: Appearance::System,
             units: ByteUnits::default(),
             applied_appearance: None,
+            widths: Widths::default(),
+            load_widths: false,
             remember: Remember::new(None),
             size_pref: SectionHeights::default(),
             sizes_seen: HashMap::new(),
@@ -693,6 +700,13 @@ impl App {
         if let Some(u) = s.units {
             self.units = u;
         }
+        if let Some(e) = s.proc_columns {
+            self.widths.processes = e;
+        }
+        if let Some(e) = s.file_columns {
+            self.widths.files = e;
+        }
+        self.load_widths = true;
         if let Some(w) = s.window {
             self.window = w;
         }
@@ -767,6 +781,8 @@ impl App {
             lang: Some(self.lang),
             appearance: Some(self.appearance),
             units: Some(self.units),
+            proc_columns: Some(self.widths.processes).filter(|e| *e != Extra::default()),
+            file_columns: Some(self.widths.files).filter(|e| *e != Extra::default()),
             profile: Some(self.profile.choice),
             window: Some(self.window),
             alerts_on: Some(self.alerts_on),
@@ -1418,6 +1434,9 @@ impl eframe::App for App {
             self.layout_undo = None;
         }
         let snooze_secs = self.source.snooze_secs();
+        if std::mem::take(&mut self.load_widths) {
+            self.widths.write(ctx);
+        }
         if self.applied_appearance != Some(self.appearance) {
             ctx.set_theme(self.appearance.preference());
             self.applied_appearance = Some(self.appearance);
@@ -1781,6 +1800,7 @@ impl eframe::App for App {
                 self.about_copied_until = Some(now_ms().saturating_add(COPIED_MS));
             }
         }
+        self.widths = Widths::read(ctx);
         if self.remember.is_on() {
             let now = self.saved();
             self.remember.tick(&now, now_ms());
@@ -3462,25 +3482,30 @@ fn process_table(
     };
     let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
     ui.push_id("proc-table", |ui| {
+        let mut shown = Vec::new();
+        if show_pid {
+            shown.push((Col::Pid, if full { 46.0 } else { 42.0 }));
+        }
+        shown.push((Col::Read, if full { 80.0 } else { 76.0 }));
+        shown.push((Col::Write, if full { 80.0 } else { 76.0 }));
+        if full {
+            shown.extend([
+                (Col::Total, 80.0),
+                (Col::Response, RESP_W),
+                (Col::Ops, 46.0),
+            ]);
+        }
+        let cols = Columns::new(ui, Table::Processes, shown, name_w);
         let mut tb = TableBuilder::new(ui)
             .striped(true)
-            .resizable(true)
+            .resizable(false)
             .sense(egui::Sense::click());
         if let Some(i) = scroll_to {
             tb = tb.scroll_to_row(i, Some(egui::Align::Center));
         }
-        tb = fixed_body(tb, height, fixed).column(Column::exact(name_w).clip(true));
-        if show_pid {
-            tb = tb.column(Column::exact(if full { 46.0 } else { 42.0 }));
-        }
-        tb = tb
-            .column(Column::exact(if full { 80.0 } else { 76.0 }))
-            .column(Column::exact(if full { 80.0 } else { 76.0 }));
-        if full {
-            tb = tb
-                .column(Column::exact(80.0))
-                .column(Column::exact(RESP_W))
-                .column(Column::exact(46.0));
+        tb = fixed_body(tb, height, fixed).column(Column::exact(cols.name_w).clip(true));
+        for w in cols.widths() {
+            tb = tb.column(Column::exact(*w).clip(true));
         }
         tb.header(header_height(units), |mut h| {
             h.col(|ui| header_cell(ui, t(lang, Text::ColName), ProcCol::Image, sort, true));
@@ -3589,6 +3614,7 @@ fn process_table(
                 });
             });
         });
+        cols.borders(ui, ui.min_rect().bottom());
         if rows.is_empty() && !empty.is_empty() {
             ui.label(secondary(ui, empty));
         }
@@ -3635,28 +3661,33 @@ fn file_table(
     };
     let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
     ui.push_id("file-table", |ui| {
+        let mut shown = Vec::new();
+        if show_proc {
+            shown.push((Col::Process, proc_w));
+        }
+        if show_pid {
+            shown.push((Col::Pid, if full { 46.0 } else { 42.0 }));
+        }
+        shown.push((Col::Read, if full { 80.0 } else { 76.0 }));
+        shown.push((Col::Write, if full { 80.0 } else { 76.0 }));
+        if full {
+            shown.extend([
+                (Col::Total, 80.0),
+                (Col::Response, RESP_W),
+                (Col::Ops, 46.0),
+            ]);
+        }
+        let cols = Columns::new(ui, Table::Files, shown, path_w);
         let mut tb = TableBuilder::new(ui)
             .striped(true)
-            .resizable(true)
+            .resizable(false)
             .sense(egui::Sense::click());
         if let Some(i) = scroll_to {
             tb = tb.scroll_to_row(i, Some(egui::Align::Center));
         }
-        tb = fixed_body(tb, height, fixed).column(Column::exact(path_w).clip(true));
-        if show_proc {
-            tb = tb.column(Column::exact(proc_w).clip(true));
-        }
-        if show_pid {
-            tb = tb.column(Column::exact(if full { 46.0 } else { 42.0 }));
-        }
-        tb = tb
-            .column(Column::exact(if full { 80.0 } else { 76.0 }))
-            .column(Column::exact(if full { 80.0 } else { 76.0 }));
-        if full {
-            tb = tb
-                .column(Column::exact(80.0))
-                .column(Column::exact(RESP_W))
-                .column(Column::exact(46.0));
+        tb = fixed_body(tb, height, fixed).column(Column::exact(cols.name_w).clip(true));
+        for w in cols.widths() {
+            tb = tb.column(Column::exact(*w).clip(true));
         }
         tb.header(header_height(units), |mut h| {
             h.col(|ui| header_cell(ui, t(lang, Text::ColFile), FileCol::File, sort, true));
@@ -3780,6 +3811,7 @@ fn file_table(
                 });
             });
         });
+        cols.borders(ui, ui.min_rect().bottom());
         if rows.is_empty() && !empty.is_empty() {
             ui.label(secondary(ui, empty));
         }

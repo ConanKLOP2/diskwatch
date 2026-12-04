@@ -12,6 +12,7 @@ mod app;
 mod bridge_panel;
 mod buildline;
 mod clock;
+mod column_resize;
 mod cumulative;
 mod elevate;
 mod export_ui;
