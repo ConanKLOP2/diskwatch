@@ -1399,6 +1399,87 @@ fn drag_by(h: &mut H, from: egui::Pos2, dy: f32) {
     h.run_steps(3);
 }
 
+/// D86: the border left of a column follows the pointer, the columns before it move with it, and
+/// a double click restores the width.
+#[test]
+fn dragging_a_column_border_resizes_that_column_in_both_tables() {
+    for pane in [Pane::Processes(0), Pane::Files(0)] {
+        let mut h = demo(Lang::En, BIG, Preset::Tabs);
+        h.state_mut().dock = DockState::new(vec![pane]);
+        h.run_steps(3);
+        let pid = rect_named(&h, "PID");
+        // the gap after the PID column is the left border of the Read column
+        let border = egui::pos2(pid.right() + 4.0, pid.center().y);
+        let by = |h: &mut H, from: egui::Pos2, dx: f32| {
+            h.input_mut().events.push(egui::Event::PointerMoved(from));
+            h.step();
+            h.input_mut().events.push(button_event(from, true));
+            h.step();
+            for i in 1..=8 {
+                let to = from + egui::vec2(dx * i as f32 / 8.0, 0.0);
+                h.input_mut().events.push(egui::Event::PointerMoved(to));
+                h.step();
+            }
+            h.input_mut()
+                .events
+                .push(button_event(from + egui::vec2(dx, 0.0), false));
+            h.run_steps(3);
+        };
+        by(&mut h, border, -40.0);
+        let wider = rect_named(&h, "PID");
+        assert!(
+            (pid.right() - wider.right() - 40.0).abs() <= 2.0,
+            "{pane:?}: {pid:?} -> {wider:?}"
+        );
+        double_click_at(&mut h, border - egui::vec2(40.0, 0.0));
+        let back = rect_named(&h, "PID");
+        assert!(
+            (back.right() - pid.right()).abs() <= 0.5,
+            "{pane:?}: {back:?}"
+        );
+    }
+}
+
+/// D86: dragged widths are among the saved choices and come back at the next start.
+#[test]
+fn column_widths_are_saved_and_come_back() {
+    let mut plain = demo(Lang::En, BIG, Preset::Tabs);
+    plain.state_mut().dock = DockState::new(vec![Pane::Processes(0)]);
+    plain.run_steps(3);
+    assert_eq!(plain.state().saved().proc_columns, None, "nothing dragged");
+    let default = rect_named(&plain, "PID");
+
+    let dir = temp_dir("columns");
+    let store = Store::in_dir(dir.clone());
+    let mut widths = crate::column_resize::Extra::default();
+    widths[crate::column_resize::Col::Read as usize] = 40.0;
+    store
+        .save(&Saved {
+            proc_columns: Some(widths),
+            ..Saved::default()
+        })
+        .unwrap();
+    fresh_clock();
+    let app = App::new(
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        Lang::En,
+        ProfileChoice::Auto,
+    )
+    .with_settings(Some(store), crate::app::Given::default());
+    let mut h = harness_for(app, BIG);
+    h.state_mut().dock = DockState::new(vec![Pane::Processes(0)]);
+    h.run_steps(4);
+    let pid = rect_named(&h, "PID");
+    assert!(
+        (default.right() - pid.right() - 40.0).abs() <= 0.5,
+        "{default:?} -> {pid:?}"
+    );
+    assert_eq!(h.state().saved().proc_columns, Some(widths));
+    assert_eq!(h.state().saved().file_columns, None);
+}
+
 /// Double-click at `at` (both clicks in one frame, so they count as a double click).
 fn double_click_at(h: &mut H, at: egui::Pos2) {
     h.input_mut().events.push(egui::Event::PointerMoved(at));
