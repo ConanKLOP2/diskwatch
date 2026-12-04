@@ -1025,6 +1025,18 @@ mod pipe {
         }
     }
 
+    #[test]
+    fn a_report_says_which_file_name_ceiling_it_was_cut_to() {
+        let r = rig("ceilingword");
+        let mut c = client(&r);
+        assert_eq!(c.path_ceiling(), None);
+        c.report(5).expect("report");
+        assert_eq!(c.path_ceiling(), Some(PathDetail::None));
+        r.limits.lock().unwrap().paths = PathDetail::Full;
+        c.report(5).expect("report");
+        assert_eq!(c.path_ceiling(), Some(PathDetail::Full));
+    }
+
     /// A bare connection speaking lines, to send what a well-behaved client never would.
     struct Raw {
         pipe: OwnedHandle,
