@@ -7,8 +7,9 @@ Things known but not done. Remove a line when the change that settles it lands; 
 - D87 (name tables drop old names only, rundown again, counters in the bridge status) is merged:
   check it on a real elevated run.
 - With zero table drops there were still about 2,000 unnamed events a minute (about 884 MB in 26
-  minutes). Cause unknown (NTFS internal streams are a guess). They are now counted by process
-  (D89): next, read the top processes on a real elevated run.
+  minutes). Cause unknown (NTFS internal streams are a guess). A real run (D89 counters) put
+  96% of 807 MB on System and link.exe. Their bytes are now split by kind (D91): next, read the
+  split on a real elevated run during a build.
 - One session of 91 minutes with builds reached 5 million unnamed events. A full name table is the
   suspect, not confirmed. With D87 installed, read the counters after a long session with builds.
 

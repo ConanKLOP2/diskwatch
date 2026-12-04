@@ -395,10 +395,18 @@ mod tests {
             process: "a.exe".into(),
             events: 3,
             bytes: 2048,
+            kinds: diskwatch_etw::decode::UnnamedKinds {
+                paging: 1024,
+                ..Default::default()
+            },
         }];
-        assert!(basis_for(Lang::En, 5, &s)
-            .text
-            .ends_with("\nUnnamed by process: a.exe 2.0 KB (3 events)"));
+        let text = basis_for(Lang::En, 5, &s).text;
+        assert!(
+            text.contains(
+                "\nUnnamed by process:\na.exe 2.0 KB (3 events; writes 0 B, paging 1.0 KB,"
+            ),
+            "{text}"
+        );
         s.unnamed_events = 0;
         assert!(!basis_for(Lang::En, 5, &s).text.contains("Names:"));
     }

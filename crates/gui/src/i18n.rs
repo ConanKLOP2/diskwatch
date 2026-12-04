@@ -876,22 +876,28 @@ pub fn unnamed_processes_line(
     let rows: Vec<String> = rows
         .iter()
         .map(|r| {
-            let size = diskwatch_core::fmt::human_bytes(r.bytes as f64);
-            let (name, n) = (&r.process, r.events);
+            let size = |b: u64| diskwatch_core::fmt::human_bytes(b as f64);
+            let (name, n, total, k) = (&r.process, r.events, size(r.bytes), &r.kinds);
+            let (w, p, f) = (size(k.writes), size(k.paging), size(k.no_flags));
+            let (z, b, a) = (
+                size(k.no_key),
+                size(k.key_named_before),
+                size(k.key_named_after),
+            );
             match lang {
-                Lang::En => format!("{name} {size} ({n} events)"),
-                Lang::Vi => format!("{name} {size} ({n} sự kiện)"),
-                Lang::Zh => format!("{name} {size}（{n} 个事件）"),
-                Lang::Ja => format!("{name} {size}（{n} 件）"),
+                Lang::En => format!("{name} {total} ({n} events; writes {w}, paging {p}, no flags {f}, no file key {z}, key named before {b}, key named after {a})"),
+                Lang::Vi => format!("{name} {total} ({n} sự kiện; ghi {w}, phân trang {p}, không có cờ {f}, không có khóa file {z}, khóa đã có tên trước đó {b}, khóa có tên ngay sau đó {a})"),
+                Lang::Zh => format!("{name} {total}（{n} 个事件；写入 {w}，分页 {p}，无标志 {f}，无文件键 {z}，文件键此前已有名称 {b}，文件键随后获得名称 {a}）"),
+                Lang::Ja => format!("{name} {total}（{n} 件；書き込み {w}、ページング {p}、フラグなし {f}、ファイルキーなし {z}、キーに以前名前あり {b}、キーに直後に名前あり {a}）"),
             }
         })
         .collect();
-    let rows = rows.join("; ");
+    let rows = rows.join("\n");
     match lang {
-        Lang::En => format!("Unnamed by process: {rows}"),
-        Lang::Vi => format!("Không có tên, theo tiến trình: {rows}"),
-        Lang::Zh => format!("无名称事件（按进程）：{rows}"),
-        Lang::Ja => format!("名前なし（プロセス別）：{rows}"),
+        Lang::En => format!("Unnamed by process:\n{rows}"),
+        Lang::Vi => format!("Không có tên, theo tiến trình:\n{rows}"),
+        Lang::Zh => format!("无名称事件（按进程）：\n{rows}"),
+        Lang::Ja => format!("名前なし（プロセス別）：\n{rows}"),
     }
 }
 
