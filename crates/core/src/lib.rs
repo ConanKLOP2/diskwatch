@@ -10,6 +10,7 @@ pub mod clock;
 pub mod delta;
 pub mod error_log;
 pub mod filter;
+pub mod finding_log;
 pub mod fmt;
 pub mod model;
 pub mod profile;
