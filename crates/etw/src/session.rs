@@ -5,8 +5,8 @@
 //! stopped before starting, and the session is stopped when `Collector` is dropped.
 
 use crate::decode::{
-    DecodeStats, Decoder, RawEvent, UnnamedProcess, EVENT_CREATE, EVENT_NAME_CREATE, EVENT_OP_END,
-    EVENT_READ, EVENT_WRITE,
+    DecodeStats, Decoder, RawEvent, UnnamedProcess, EVENT_CREATE, EVENT_NAME_CREATE,
+    EVENT_NAME_DELETE, EVENT_OP_END, EVENT_READ, EVENT_WRITE,
 };
 use crate::diskio::{
     record_disk_io, EVENT_DISK_READ, EVENT_DISK_WRITE, KERNEL_DISK_GUID, KERNEL_DISK_KEYWORDS,
@@ -31,12 +31,16 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::Etw::{
     ControlTraceW, EnableTraceEx2, CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_CAPTURE_STATE,
     EVENT_HEADER_FLAG_32_BIT_HEADER, EVENT_RECORD, EVENT_TRACE_CONTROL_QUERY,
     EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
 };
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
+use windows::Win32::System::Threading::{
+    GetProcessIdOfThread, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+};
 
 const KERNEL_FILE_GUID: u128 = 0xedd08927_9cc4_4e65_b970_c2560fb5c289;
 /// Keywords: FILENAME 0x10 | OP_END 0x40 | CREATE 0x80 | READ 0x100 | WRITE 0x200.
@@ -226,7 +230,7 @@ impl Collector {
         let name = next_session_name();
 
         let shared = Arc::new(Shared {
-            decoder: Mutex::new(Decoder::new(volumes, NAME_TABLE_CAP, qpc_frequency())),
+            decoder: Mutex::new(live_decoder(volumes)),
             procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
             tx,
             backpressure: AtomicU64::new(0),
@@ -411,6 +415,9 @@ fn spawn_seeder(
     let thread = std::thread::spawn(move || loop {
         // Read before collecting: names dropped while it runs ask for another one.
         let seen = name_evictions(&shared);
+        if let Ok(mut d) = shared.decoder.lock() {
+            d.begin_rundown();
+        }
         let busy = run_seed(&shared, collect());
         let ran = Instant::now();
         loop {
@@ -479,7 +486,12 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
     let id = rec.event_id();
     if !matches!(
         id,
-        EVENT_NAME_CREATE | EVENT_CREATE | EVENT_READ | EVENT_WRITE | EVENT_OP_END
+        EVENT_NAME_CREATE
+            | EVENT_NAME_DELETE
+            | EVENT_CREATE
+            | EVENT_READ
+            | EVENT_WRITE
+            | EVENT_OP_END
     ) {
         return;
     }
@@ -492,6 +504,10 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
         EVENT_NAME_CREATE => match (ptr("FileKey"), p.try_parse::<String>("FileName")) {
             (Some(file_key), Ok(name)) => RawEvent::NameCreate { file_key, name },
             _ => return,
+        },
+        EVENT_NAME_DELETE => match ptr("FileKey") {
+            Some(file_key) => RawEvent::NameDelete { file_key },
+            None => return,
         },
         EVENT_CREATE => match (ptr("FileObject"), p.try_parse::<String>("FileName")) {
             (Some(file_object), Ok(name)) => RawEvent::Create { file_object, name },
@@ -524,6 +540,7 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
                 file_key,
                 size,
                 flags: p.try_parse::<u32>("IOFlags").ok(),
+                thread: p.try_parse::<u32>("IssuingThreadId").ok(),
                 irp: ptr("Irp").unwrap_or(0),
             }
         }
@@ -581,6 +598,25 @@ fn on_disk_event(history: &Mutex<PhysicalHistory>, rec: &EventRecord, ticks_per_
     }
     let (payload, ptr_size) = payload_of(rec);
     record_disk_io(history, id, ptr_size, payload, ticks_per_sec, now_ms());
+}
+
+/// The decoder of a real trace.
+fn live_decoder(volumes: VolumeMap) -> Decoder {
+    let mut decoder = Decoder::new(volumes, NAME_TABLE_CAP, qpc_frequency());
+    decoder.set_thread_owner(thread_owner);
+    decoder
+}
+
+/// The process that owns thread `tid`; `None` when the thread is gone or may not be opened.
+fn thread_owner(tid: u32) -> Option<u32> {
+    // SAFETY: only plain values are passed; a handle that is returned is closed below.
+    let thread = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) }.ok()?;
+    // SAFETY: `thread` is a live handle with the right to query it.
+    let pid = unsafe { GetProcessIdOfThread(thread) };
+    // SAFETY: `thread` was opened above and is closed exactly once. A failure leaks nothing we
+    // could still free.
+    let _ = unsafe { CloseHandle(thread) };
+    (pid != 0).then_some(pid)
 }
 
 fn process_name(shared: &Shared, pid: u32) -> Arc<str> {
@@ -796,6 +832,7 @@ mod tests {
                 file_key: 7,
                 size: 4,
                 flags: None,
+                thread: None,
                 irp: 0,
             },
             |_| Arc::from("p"),
@@ -930,6 +967,7 @@ mod tests {
                     file_key: 1,
                     size: pid + 1,
                     flags: None,
+                    thread: None,
                     irp: 0,
                 },
                 |p| Arc::from(format!("p{p}")),
@@ -1468,6 +1506,80 @@ mod tests {
         transfer(&shared, EVENT_WRITE, 0, 7, 0xBEEF, 20);
         let kinds = shared.decoder.lock().unwrap().top_unnamed(1)[0].kinds;
         assert_eq!((kinds.writes, kinds.paging, kinds.no_flags), (120, 100, 0));
+    }
+
+    #[test]
+    fn a_name_delete_event_takes_the_name_away() {
+        let (shared, rx) = file_shared(8);
+        name_create(&shared, 0xBEEF, &format!(r"{DEVICE}\data\a.bin"));
+        let mut d = pointers(&[0xBEEF]); // FileKey
+        wide(&mut d, &format!(r"{DEVICE}\data\a.bin"));
+        deliver(&shared, EVENT_NAME_DELETE, 0, &d);
+        transfer(&shared, EVENT_WRITE, 0, 7, 0xBEEF, 100);
+        assert!(rx.try_recv().is_err());
+        let kinds = shared.decoder.lock().unwrap().top_unnamed(1)[0].kinds;
+        assert_eq!(kinds.key_deleted, 100);
+    }
+
+    #[test]
+    fn a_rundown_names_a_key_that_was_deleted_before_it_began() {
+        let (shared, rx) = file_shared(8);
+        let shared = Arc::new(shared);
+        shared.decoder.lock().unwrap().feed(
+            0,
+            0,
+            RawEvent::NameDelete { file_key: 7 },
+            |_| Arc::from("p"),
+            &mut Vec::new(),
+        );
+        let mut seeder = Some(spawn_seeder(Arc::clone(&shared), Reseed::default(), || {
+            Ok(vec![(7, format!(r"{DEVICE}\data\open.bin"))])
+        }));
+        let seeder = seeder.take().unwrap();
+        drop(seeder.stop);
+        seeder.thread.join().unwrap();
+        transfer(&shared, EVENT_WRITE, 0, 1, 7, 10);
+        assert!(rx.try_recv().is_ok(), "named by the rundown");
+    }
+
+    #[test]
+    fn a_deletion_while_the_rundown_collects_is_not_undone_by_its_list() {
+        let (shared, rx) = file_shared(8);
+        let shared = Arc::new(shared);
+        name_create(&shared, 7, &format!(r"{DEVICE}\data\open.bin"));
+        let during = Arc::clone(&shared);
+        let seeder = spawn_seeder(Arc::clone(&shared), Reseed::default(), move || {
+            deliver(&during, EVENT_NAME_DELETE, 0, &pointers(&[7]));
+            Ok(vec![(7, format!(r"{DEVICE}\data\open.bin"))])
+        });
+        drop(seeder.stop);
+        seeder.thread.join().unwrap();
+        transfer(&shared, EVENT_WRITE, 0, 1, 7, 10);
+        assert!(rx.try_recv().is_err());
+        let kinds = shared.decoder.lock().unwrap().top_unnamed(1)[0].kinds;
+        assert_eq!(kinds.key_deleted, 10);
+    }
+
+    #[test]
+    fn the_issuing_thread_of_an_event_reaches_the_unnamed_counters() {
+        let (shared, _rx) = file_shared(8);
+        // `transfer` puts thread 1 in the payload of an event of process 4
+        shared
+            .decoder
+            .lock()
+            .unwrap()
+            .set_thread_owner(|t| (t == 1).then_some(99));
+        transfer(&shared, EVENT_WRITE, 0, 7, 0xBEEF, 100);
+        let kinds = shared.decoder.lock().unwrap().top_unnamed(1)[0].kinds;
+        assert_eq!((kinds.other_thread, kinds.unknown_thread), (100, 0));
+    }
+
+    #[test]
+    fn a_thread_is_traced_back_to_its_process() {
+        // SAFETY: no arguments, no preconditions.
+        let me = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        assert_eq!(thread_owner(me), Some(std::process::id()));
+        assert_eq!(thread_owner(0), None);
     }
 
     #[test]

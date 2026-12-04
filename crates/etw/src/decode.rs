@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 /// `Microsoft-Windows-Kernel-File` event ids (checked against the provider manifest).
 pub const EVENT_NAME_CREATE: u16 = 10;
+pub const EVENT_NAME_DELETE: u16 = 11;
 pub const EVENT_CREATE: u16 = 12;
 pub const EVENT_READ: u16 = 15;
 pub const EVENT_WRITE: u16 = 16;
@@ -43,6 +44,9 @@ pub enum RawEvent {
         file_key: u64,
         name: String,
     },
+    NameDelete {
+        file_key: u64,
+    },
     Create {
         file_object: u64,
         name: String,
@@ -55,6 +59,8 @@ pub enum RawEvent {
         size: u32,
         /// `IOFlags` of the request, when the event carries them.
         flags: Option<u32>,
+        /// `IssuingThreadId`, when the event carries it.
+        thread: Option<u32>,
         /// I/O request packet; 0 for fast I/O (no end event to wait for).
         irp: u64,
     },
@@ -124,7 +130,16 @@ pub struct UnnamedKinds {
     /// A name for the file key arrived within about two seconds. An upper bound: a key can be
     /// reused for another file.
     pub key_named_after: u64,
+    /// The name of the file key was deleted and no new one had arrived (D93).
+    pub key_deleted: u64,
+    /// The issuing thread belongs to another process than the one the event is counted for.
+    pub other_thread: u64,
+    /// The process of the issuing thread could not be told (no id, or the thread is gone).
+    pub unknown_thread: u64,
 }
+
+/// The process that owns a thread, `None` when it cannot be told.
+pub type ThreadOwner = fn(u32) -> Option<u32>;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct UnnamedTally {
@@ -167,6 +182,12 @@ impl LateNames {
         }
     }
 
+    /// The key no longer stands for the file that was waited for.
+    fn forget(&mut self, key: u64) {
+        self.current.remove(&key);
+        self.previous.remove(&key);
+    }
+
     /// Everything waiting for `key`, which is waited for no longer.
     fn named(&mut self, ts_ms: u64, key: u64) -> impl Iterator<Item = (Arc<str>, u64)> {
         self.turn(ts_ms);
@@ -193,6 +214,8 @@ pub struct Decoder {
     /// Events and bytes without a file name, by process name (D89).
     unnamed_by: HashMap<Arc<str>, UnnamedTally>,
     late: LateNames,
+    /// Asked for unnamed events only (D93); without it nothing is counted about threads.
+    thread_owner: Option<ThreadOwner>,
 }
 
 impl Decoder {
@@ -208,7 +231,12 @@ impl Decoder {
             first_ms: None,
             unnamed_by: HashMap::new(),
             late: LateNames::default(),
+            thread_owner: None,
         }
+    }
+
+    pub fn set_thread_owner(&mut self, owner: ThreadOwner) {
+        self.thread_owner = Some(owner);
     }
 
     pub fn stats(&self) -> &DecodeStats {
@@ -237,6 +265,7 @@ impl Decoder {
         all
     }
 
+    #[allow(clippy::too_many_arguments)] // the fields of one event
     fn count_unnamed(
         &mut self,
         ts_ms: u64,
@@ -245,11 +274,15 @@ impl Decoder {
         file_key: u64,
         bytes: u64,
         flags: Option<u32>,
+        (pid, thread): (u32, Option<u32>),
     ) {
         if self.unnamed_by.len() >= UNNAMED_PROCESS_CAP && !self.unnamed_by.contains_key(&process) {
             return;
         }
         let before = file_key != 0 && self.names.key_named_by_object(file_key);
+        let deleted = file_key != 0 && self.names.key_deleted(file_key);
+        // `Some(None)`: asked, but no answer
+        let owner = self.thread_owner.map(|owner| thread.and_then(owner));
         let t = self.unnamed_by.entry(Arc::clone(&process)).or_default();
         t.events = t.events.saturating_add(1);
         t.bytes = t.bytes.saturating_add(bytes);
@@ -260,6 +293,12 @@ impl Decoder {
             (&mut k.no_flags, flags.is_none()),
             (&mut k.no_key, file_key == 0),
             (&mut k.key_named_before, before),
+            (&mut k.key_deleted, deleted),
+            (
+                &mut k.other_thread,
+                matches!(owner, Some(Some(p)) if p != pid),
+            ),
+            (&mut k.unknown_thread, owner == Some(None)),
         ] {
             if applies {
                 *part = part.saturating_add(bytes);
@@ -292,6 +331,11 @@ impl Decoder {
 
     pub fn name_evictions(&self) -> u64 {
         self.names.evictions()
+    }
+
+    /// Call before collecting the names that `seed_names` will get.
+    pub fn begin_rundown(&mut self) {
+        self.names.begin_rundown();
     }
 
     /// Add names of already open files (D81); a name the trace itself reported wins.
@@ -328,6 +372,10 @@ impl Decoder {
                 self.names.set_key(file_key, Arc::from(name));
                 self.count_late_names(ts_ms, file_key);
             }
+            RawEvent::NameDelete { file_key } => {
+                self.names.delete_key(file_key);
+                self.late.forget(file_key);
+            }
             RawEvent::Create { file_object, name } => {
                 self.names.set_object(file_object, Arc::from(name));
             }
@@ -338,6 +386,7 @@ impl Decoder {
                 file_key,
                 size,
                 flags,
+                thread,
                 irp,
             } => {
                 if size == 0 {
@@ -353,7 +402,8 @@ impl Decoder {
                             self.stats.unnamed_after_clear.saturating_add(1);
                     }
                     let (process, bytes) = (process(pid), u64::from(size));
-                    self.count_unnamed(ts_ms, process, kind, file_key, bytes, flags);
+                    let issuer = (pid, thread);
+                    self.count_unnamed(ts_ms, process, kind, file_key, bytes, flags, issuer);
                     return;
                 };
                 let target = self.volumes.target(&path);
@@ -489,6 +539,7 @@ mod tests {
             file_key: key,
             size,
             flags: Some(0),
+            thread: None,
             irp,
         }
     }
@@ -775,6 +826,7 @@ mod tests {
             file_key: key,
             size,
             flags,
+            thread: None,
             irp: 0,
         }
     }
@@ -842,6 +894,68 @@ mod tests {
         assert_eq!(kinds_of(&d).key_named_after, 5);
         at(&mut d, 20_000, late(81));
         assert_eq!(kinds_of(&d).key_named_after, 5);
+    }
+
+    #[test]
+    fn a_name_delete_takes_the_name_away_and_is_counted() {
+        let mut d = dec();
+        name(&mut d, 7, "C:\\a");
+        assert_eq!(feed(&mut d, 0, io(IoKind::Write, 0, 7, 1, 0)).len(), 1);
+        feed(&mut d, 0, RawEvent::NameDelete { file_key: 7 });
+        assert!(feed(&mut d, 0, io(IoKind::Write, 0, 7, 2, 0)).is_empty());
+        assert!(feed(&mut d, 0, io(IoKind::Write, 0, 8, 4, 0)).is_empty());
+        assert_eq!(kinds_of(&d).key_deleted, 2);
+        name(&mut d, 7, "C:\\b");
+        let out = feed(&mut d, 0, io(IoKind::Write, 0, 7, 8, 0));
+        assert_eq!(out[0].file.as_deref(), Some("C:\\b"));
+    }
+
+    #[test]
+    fn a_name_that_follows_a_deletion_is_not_credited_to_what_came_before_it() {
+        let mut d = dec();
+        let at = |d: &mut Decoder, ms: u64, raw: RawEvent| {
+            d.feed(ms, 0, raw, who, &mut Vec::new());
+        };
+        // key 90 ends up waiting in the previous turn, key 91 in the current one
+        at(&mut d, 10_000, io(IoKind::Read, 0, 90, 1, 0));
+        at(&mut d, 11_100, io(IoKind::Read, 0, 91, 2, 0));
+        for key in [90, 91] {
+            at(&mut d, 11_200, RawEvent::NameDelete { file_key: key });
+            let next = RawEvent::NameCreate {
+                file_key: key,
+                name: "C:\next".into(),
+            };
+            at(&mut d, 11_300, next);
+        }
+        assert_eq!(kinds_of(&d).key_named_after, 0);
+    }
+
+    #[test]
+    fn the_issuing_thread_of_unnamed_events_is_compared_with_their_process() {
+        let by_thread = |thread: Option<u32>, size| RawEvent::Io {
+            kind: IoKind::Read,
+            pid: 42,
+            file_object: 0,
+            file_key: 90,
+            size,
+            flags: Some(0),
+            thread,
+            irp: 0,
+        };
+        let mut d = dec();
+        // nobody to ask: nothing is claimed about threads
+        feed(&mut d, 0, by_thread(Some(1), 64));
+        // thread 1 is of the same process, thread 2 of another, thread 3 is gone
+        d.set_thread_owner(|t| match t {
+            1 => Some(42),
+            2 => Some(4),
+            _ => None,
+        });
+        for (thread, size) in [(Some(1), 1), (Some(2), 2), (Some(3), 4), (None, 8)] {
+            feed(&mut d, 0, by_thread(thread, size));
+        }
+        let k = kinds_of(&d);
+        assert_eq!((k.other_thread, k.unknown_thread), (2, 12));
     }
 
     #[test]
