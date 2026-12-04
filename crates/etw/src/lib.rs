@@ -4,6 +4,8 @@
 pub mod decode;
 pub mod diskio;
 pub mod names;
+#[cfg(windows)]
+pub mod rundown;
 
 #[cfg(windows)]
 pub mod elevation;

@@ -259,6 +259,13 @@ impl Collector {
         })
     }
 
+    /// Add names of already open files (see `rundown`, D81).
+    pub fn seed_names(&self, names: Vec<(u64, String)>) {
+        if let Ok(mut d) = self.shared.decoder.lock() {
+            d.seed_names(names);
+        }
+    }
+
     pub fn stats(&self) -> CollectorStats {
         let (decode, name_evictions, volume_notes) = match self.shared.decoder.lock() {
             Ok(d) => (d.stats().clone(), d.name_evictions(), d.volume_notes()),
