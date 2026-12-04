@@ -8,6 +8,7 @@
 
 use crate::i18n::{t, Lang, Text};
 use crate::report_build::build_report;
+use crate::source::HISTORY_SECS;
 use crate::source::{EtwState, Snapshot, Source};
 use crate::theme::secondary;
 use diskwatch_core::report::{PathDetail, Report};
@@ -108,6 +109,9 @@ impl AppProvider {
 
 impl BridgeProvider for AppProvider {
     fn report(&self, window_secs: u64) -> Report {
+        // The app keeps this many seconds of rows: dividing them by a longer window would
+        // understate every rate. The report says the window it really covers.
+        let window_secs = window_secs.clamp(1, HISTORY_SECS as u64);
         if let Some(r) = self.fresh(window_secs) {
             return r;
         }
@@ -736,6 +740,18 @@ mod tests {
     }
 
     #[test]
+    fn a_window_longer_than_the_kept_history_is_cut_to_it() {
+        let src = FakeSource::new(EtwState::Running);
+        let (_ms, clock) = manual_clock();
+        let p = AppProvider::with_clock(Arc::clone(&src) as Arc<dyn BridgeSource>, clock);
+        assert_eq!(p.report(3600).window_secs, HISTORY_SECS as u64);
+        assert_eq!(
+            src.windows.lock().unwrap().as_slice(),
+            [HISTORY_SECS as u64]
+        );
+    }
+
+    #[test]
     fn status_texts_are_generic() {
         assert_eq!(
             status_text(&EtwState::Running),
@@ -818,14 +834,14 @@ mod tests {
         entered_rx.recv().unwrap(); // a window-5 build is in flight
         let (done_tx, done_rx) = mpsc::channel();
         let p3 = Arc::clone(&p);
-        let other = std::thread::spawn(move || done_tx.send(p3.report(300)).unwrap());
+        let other = std::thread::spawn(move || done_tx.send(p3.report(60)).unwrap());
         assert!(
             done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
             "must wait, not return the window-5 report"
         );
         release_tx.send(()).unwrap();
         let got = done_rx.recv().unwrap();
-        assert_eq!(got.window_secs, 300);
+        assert_eq!(got.window_secs, 60);
         worker.join().unwrap();
         other.join().unwrap();
     }
