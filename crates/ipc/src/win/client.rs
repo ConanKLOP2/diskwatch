@@ -35,8 +35,9 @@ pub(crate) fn image_name_allowed(path: &str) -> bool {
 /// process that got there first.)
 fn server_is_diskwatch(pipe: &OwnedHandle) -> bool {
     let mut pid: u32 = 0;
+    // A pid left at zero would be refused by `OpenProcess` below.
     // SAFETY: valid pipe handle and out slot.
-    if unsafe { GetNamedPipeServerProcessId(raw(pipe), &mut pid) }.is_err() || pid == 0 {
+    if unsafe { GetNamedPipeServerProcessId(raw(pipe), &mut pid) }.is_err() {
         return false;
     }
     // SAFETY: plain call; the result is a handle we own (closed by the guard below).

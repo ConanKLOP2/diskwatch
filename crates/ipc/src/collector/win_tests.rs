@@ -1010,7 +1010,18 @@ fn client_against(
     timing: ClientTiming,
 ) -> Option<Fault> {
     let stop = StopSignal::new().unwrap();
-    run_client(args, helper, policy, 300, timing, &stop, &mut |_| {})
+    let s = stop.clone();
+    let mut polls = 0;
+    // No server used here is meant to go on answering polls: a client that accepts what it
+    // should refuse is stopped, so that the test fails instead of polling forever.
+    run_client(args, helper, policy, 300, timing, &stop, &mut |event| {
+        if matches!(event, ClientEvent::Data(_)) {
+            polls += 1;
+            if polls == 20 {
+                s.set();
+            }
+        }
+    })
 }
 
 #[test]
