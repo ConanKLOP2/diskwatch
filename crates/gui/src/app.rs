@@ -78,6 +78,10 @@ fn font_files() -> &'static [(&'static str, Vec<u8>)] {
     })
 }
 
+/// Size of the small text (tags, badges, notes). egui's 9 pt is too small for Vietnamese: the
+/// stacked accents run together.
+const SMALL_TEXT: f32 = 11.5;
+
 /// Use Segoe UI when present: egui's built-in font lacks some Vietnamese letters.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -91,6 +95,11 @@ pub fn install_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+    ctx.all_styles_mut(|style| {
+        if let Some(small) = style.text_styles.get_mut(&egui::TextStyle::Small) {
+            small.size = SMALL_TEXT;
+        }
+    });
 }
 
 /// One dockable panel. Every kind can be opened any number of times per disk.
@@ -3336,7 +3345,6 @@ fn not_in_view(ui: &mut Ui, lang: Lang) {
     ui.label(
         RichText::new(t(lang, Text::RowNotInView))
             .small()
-            .italics()
             .color(guidance_color(ui)),
     );
 }
@@ -3944,6 +3952,16 @@ mod tests {
                     "{lang:?}: {disk} at {a}, {volume} at {b}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn small_text_stays_readable() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let size = ctx.style_of(theme).text_styles[&egui::TextStyle::Small].size;
+            assert!(size >= 11.0, "{theme:?}: {size}");
         }
     }
 
