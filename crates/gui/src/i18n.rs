@@ -202,6 +202,11 @@ pub enum Text {
     AlertStarted,
     AlertEnded,
     ClearHistory,
+    KeepLog,
+    KeepLogHint,
+    FindingsLog,
+    FindingsLogEmpty,
+    FindingsLogOngoing,
     IgnoredSection,
     Unignore,
     IgnoredHint,
@@ -440,7 +445,7 @@ pub enum Text {
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 386] = [
+    pub const ALL: [Text; 391] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -593,6 +598,11 @@ impl Text {
         Text::AlertStarted,
         Text::AlertEnded,
         Text::ClearHistory,
+        Text::KeepLog,
+        Text::KeepLogHint,
+        Text::FindingsLog,
+        Text::FindingsLogEmpty,
+        Text::FindingsLogOngoing,
         Text::IgnoredSection,
         Text::Unignore,
         Text::IgnoredHint,
@@ -837,6 +847,19 @@ pub fn disk_title(lang: Lang, disk: u32, label: &str) -> String {
         .to_string()
 }
 
+/// Why events have no file name (D78): shown under the findings basis and in copied reports.
+pub fn name_diag_line(lang: Lang, d: &diskwatch_etw::session::NameDiag) -> String {
+    let size = diskwatch_core::fmt::human_bytes(d.unnamed_bytes as f64);
+    let (after, clears, startup) = (d.unnamed_after_clear, d.table_clears, d.startup_names);
+    let (code, system) = (d.rundown, d.system);
+    match lang {
+        Lang::En => format!("Names: {size} unnamed ({after} events after a table clear); table clears: {clears}; names in the first 5 s: {startup}; rundown result: {code} (0 = accepted); system rundown: {system}"),
+        Lang::Vi => format!("Tên file: {size} không có tên ({after} sự kiện sau khi bảng bị xóa); số lần xóa bảng: {clears}; tên nhận trong 5 giây đầu: {startup}; kết quả rundown: {code} (0 = được chấp nhận); rundown hệ thống: {system}"),
+        Lang::Zh => format!("文件名：{size} 无名称（清表后 {after} 个事件）；清表次数：{clears}；前 5 秒收到的名称：{startup}；rundown 结果：{code}（0 = 已接受）；系统 rundown：{system}"),
+        Lang::Ja => format!("ファイル名：{size} が名前なし（表の消去後 {after} 件）；表の消去回数：{clears}；最初の 5 秒で受信した名前：{startup}；rundown の結果：{code}（0 = 受理）；システム rundown：{system}"),
+    }
+}
+
 /// The live status line: events lost by ETW (`None` = unknown), dropped by backpressure,
 /// and rows with no name or no volume.
 pub fn etw_stats(
@@ -1058,6 +1081,11 @@ fn en(k: Text) -> &'static str {
         AlertStarted => "Started",
         AlertEnded => "Ended",
         ClearHistory => "Clear list in memory",
+        KeepLog => "Keep log",
+        KeepLogHint => "Keeps every finding that appeared, and appends it to findings.jsonl (no file names).",
+        FindingsLog => "Findings log",
+        FindingsLogEmpty => "Nothing has appeared since Keep log was turned on.",
+        FindingsLogOngoing => "still going on",
         IgnoredSection => "Ignored processes",
         Unignore => "Watch again",
         IgnoredHint => "No alerts for these until you press Watch again or restart diskwatch.",
@@ -1450,6 +1478,11 @@ fn vi(k: Text) -> &'static str {
         AlertStarted => "Bắt đầu",
         AlertEnded => "Kết thúc",
         ClearHistory => "Xóa danh sách trong bộ nhớ",
+        KeepLog => "Lưu nhật ký",
+        KeepLogHint => "Giữ lại mọi phát hiện đã xuất hiện và ghi vào findings.jsonl (không có tên tệp).",
+        FindingsLog => "Nhật ký phát hiện",
+        FindingsLogEmpty => "Chưa có gì xuất hiện từ khi bật Lưu nhật ký.",
+        FindingsLogOngoing => "đang diễn ra",
         IgnoredSection => "Tiến trình đã bỏ qua",
         Unignore => "Theo dõi lại",
         IgnoredHint => "Không cảnh báo các tiến trình này cho đến khi bấm Theo dõi lại hoặc mở lại diskwatch.",
@@ -1842,6 +1875,11 @@ fn zh(k: Text) -> &'static str {
         AlertStarted => "开始",
         AlertEnded => "结束",
         ClearHistory => "清除内存中的列表",
+        KeepLog => "保留日志",
+        KeepLogHint => "保留出现过的每条发现，并追加到 findings.jsonl（不含文件名）。",
+        FindingsLog => "发现日志",
+        FindingsLogEmpty => "开启保留日志后尚未出现任何内容。",
+        FindingsLogOngoing => "仍在持续",
         IgnoredSection => "已忽略的进程",
         Unignore => "重新监视",
         IgnoredHint => "在按下重新监视或重启 diskwatch 之前，不会对这些进程发出警报。",
@@ -2236,6 +2274,11 @@ fn ja(k: Text) -> &'static str {
         AlertStarted => "開始",
         AlertEnded => "終了",
         ClearHistory => "メモリ内の一覧を消去",
+        KeepLog => "ログを保持",
+        KeepLogHint => "表示された検出結果をすべて保持し、findings.jsonl に追記します（ファイル名なし）。",
+        FindingsLog => "検出ログ",
+        FindingsLogEmpty => "ログの保持を有効にしてから、まだ何も出ていません。",
+        FindingsLogOngoing => "継続中",
         IgnoredSection => "無視中のプロセス",
         Unignore => "再び監視",
         IgnoredHint => "再び監視を押すか diskwatch を再起動するまで、これらのアラートは出ません。",

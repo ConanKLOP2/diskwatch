@@ -318,7 +318,7 @@ fn badge_ui(ui: &mut Ui, class: CacheClass, text: &str, full: &str) {
         CacheClass::MostlyCache => p.cache,
         CacheClass::DiskBacked => p.warn,
     };
-    ui.label(RichText::new(text).small().italics().color(color))
+    ui.label(RichText::new(text).small().color(color))
         .on_hover_text(full);
 }
 

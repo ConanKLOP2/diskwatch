@@ -90,6 +90,8 @@ pub struct Snapshot {
     /// Named I/O that cannot be put on a physical disk, by kind (D70); empty in demo or without
     /// ETW. Part of no disk's numbers.
     pub not_attributable: KindTally,
+    /// Why events have no file name (D78); `None` in demo, without ETW or through the helper.
+    pub name_diag: Option<diskwatch_etw::session::NameDiag>,
     /// Operations of the helper that arrived too late (`HelperState::late`); 0 without one.
     pub helper_late: u64,
     /// Active watchdog alerts (all of them; the UI decides whether to show them).
@@ -777,6 +779,7 @@ impl Source {
                     unnamed_events: 0,
                     unmapped_events: 0,
                     not_attributable: KindTally::default(),
+                    name_diag: None,
                     helper_late: 0,
                     alerts,
                     new_alerts,
@@ -838,6 +841,7 @@ impl Source {
             .as_ref()
             .map(|s| s.decode.not_attributable.clone())
             .unwrap_or_default();
+        let name_diag = cs.as_ref().and_then(|s| s.name_diag());
         let stats = cs.map(|s| {
             (
                 s.etw_lost,
@@ -855,6 +859,7 @@ impl Source {
             unnamed_events,
             unmapped_events,
             not_attributable,
+            name_diag,
             helper_late,
             alerts,
             new_alerts,
@@ -999,6 +1004,7 @@ fn empty(etw: EtwState) -> Snapshot {
         unnamed_events: 0,
         unmapped_events: 0,
         not_attributable: KindTally::default(),
+        name_diag: None,
         helper_late: 0,
         alerts: Vec::new(),
         new_alerts: Vec::new(),

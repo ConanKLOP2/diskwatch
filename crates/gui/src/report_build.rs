@@ -90,6 +90,8 @@ fn volume_report(v: &crate::volumes::VolumeInfo) -> VolumeReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::findings::basis_for;
+    use crate::i18n::Lang;
     use diskwatch_core::aggregate::{FileRow, ProcessRow};
     use diskwatch_core::Counters;
     use std::collections::HashMap;
@@ -161,6 +163,7 @@ mod tests {
             unnamed_events: 8,
             unmapped_events: 9,
             not_attributable: diskwatch_core::KindTally::default(),
+            name_diag: None,
             helper_late: 0,
             alerts: Vec::new(),
             new_alerts: Vec::new(),
@@ -365,5 +368,28 @@ mod tests {
         assert!(v
             .iter()
             .all(|x| x.top_files.is_empty() && x.top_processes.is_empty()));
+    }
+
+    #[test]
+    fn name_diagnostics_reach_the_copied_report_only_when_events_were_unnamed() {
+        let diag = diskwatch_etw::session::NameDiag {
+            unnamed_bytes: 2048,
+            unnamed_after_clear: 3,
+            table_clears: 4,
+            startup_names: 5,
+            rundown: 6,
+            system: diskwatch_etw::rundown::SystemRundown::Done(7),
+        };
+        let mut s = snap(EtwState::Running, HashMap::new());
+        assert!(!basis_for(Lang::En, 5, &s).text.contains("Names:"));
+        s.name_diag = Some(diag);
+        let text = basis_for(Lang::En, 5, &s).text;
+        assert!(
+            text.ends_with(&crate::i18n::name_diag_line(Lang::En, &diag)),
+            "{text}"
+        );
+        assert!(text.contains("table clears: 4"), "{text}");
+        s.unnamed_events = 0;
+        assert!(!basis_for(Lang::En, 5, &s).text.contains("Names:"));
     }
 }

@@ -17,6 +17,7 @@ mod elevate;
 mod export_ui;
 mod finding_text;
 mod findings;
+mod findings_keep;
 mod graph_zoom;
 mod i18n;
 mod layout;
@@ -36,7 +37,7 @@ mod volumes;
 
 const USAGE: &str = "usage: diskwatch-gui [--demo] [--tabs|--monitor] [--open-window N] \
 [--lang en|vi|zh|ja] [--profile auto|standard|nvme] [--disk-io] [--connect-collector] \
-[--no-error-log]";
+[--no-error-log] [--no-name-rundown]";
 
 /// The value of `--profile`: `None` when the flag is absent, `Err` when it is missing its value
 /// or the value is not `auto`, `standard` or `nvme`.
@@ -67,6 +68,13 @@ fn parse_connect_arg(args: &[String]) -> Result<bool, ()> {
     Ok(connect)
 }
 
+/// The window and taskbar icon (D78). The embedded file is checked by a test; should it ever fail
+/// to decode, the window opens with the default icon.
+fn window_icon() -> eframe::egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))
+        .unwrap_or_default()
+}
+
 fn main() -> eframe::Result {
     diskwatch_core::buildinfo::init(env!("DW_GIT"));
     let args: Vec<String> = std::env::args().collect();
@@ -76,6 +84,8 @@ fn main() -> eframe::Result {
     if !demo && !args.iter().any(|a| a == "--no-error-log") {
         diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "gui");
     }
+    // The names of already open files are asked for by default (D81).
+    diskwatch_etw::rundown::set_enabled(!args.iter().any(|a| a == "--no-name-rundown"));
     // Starting arrangement (the user can rearrange everything afterwards).
     let preset_flag = if args.iter().any(|a| a == "--monitor") {
         Some(app::Preset::Monitor)
@@ -124,6 +134,7 @@ fn main() -> eframe::Result {
     };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
+            .with_icon(window_icon())
             .with_title(format!(
                 "diskwatch {} {}",
                 env!("CARGO_PKG_VERSION"),
@@ -164,6 +175,13 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_embedded_window_icon_decodes() {
+        let icon = window_icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
     }
 
     #[test]

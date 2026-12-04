@@ -16,6 +16,7 @@ use crate::buildline::build_line;
 use crate::clock::now_ms;
 use crate::elevate::{feedback_text, relaunch_as_admin, Relaunch};
 use crate::findings::{basis_for, findings_ui, Basis};
+use crate::findings_keep::KeepLog;
 use crate::graph_zoom::{graph, visible_peak};
 use crate::i18n::{disk_title, etw_stats, t, Lang, Text};
 use crate::layout::{
@@ -77,6 +78,10 @@ fn font_files() -> &'static [(&'static str, Vec<u8>)] {
     })
 }
 
+/// Size of the small text (tags, badges, notes). egui's 9 pt is too small for Vietnamese: the
+/// stacked accents run together.
+const SMALL_TEXT: f32 = 11.5;
+
 /// Use Segoe UI when present: egui's built-in font lacks some Vietnamese letters.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -90,6 +95,11 @@ pub fn install_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+    ctx.all_styles_mut(|style| {
+        if let Some(small) = style.text_styles.get_mut(&egui::TextStyle::Small) {
+            small.size = SMALL_TEXT;
+        }
+    });
 }
 
 /// One dockable panel. Every kind can be opened any number of times per disk.
@@ -376,6 +386,8 @@ pub struct App {
     flash: bool,
     /// Append new alerts to the alert log (on by default; never in demo mode).
     log_on: bool,
+    /// "Keep log" of the Findings pane (D79).
+    keep: KeepLog,
     alert_log: Option<AlertLog>,
     /// Warning/Critical alerts that went away, kept in memory (bounded) so they stay visible.
     history: AlertHistory,
@@ -569,6 +581,7 @@ impl App {
             alerts_on: true,
             flash: true,
             log_on: !demo,
+            keep: KeepLog::new(diskwatch_core::finding_log::default_path().filter(|_| !demo)),
             // Demo data is fake: it must never leave a log on the machine.
             alert_log: if demo {
                 None
@@ -687,6 +700,9 @@ impl App {
             // never in demo mode (no log is attached there)
             self.log_on = b && self.alert_log.is_some();
         }
+        if let Some(b) = s.keep_log {
+            self.keep.set(b);
+        }
         if let Some(b) = s.same_scale {
             self.same_scale = b;
         }
@@ -749,6 +765,7 @@ impl App {
             alerts_on: Some(self.alerts_on),
             flash: Some(self.flash),
             log_on: Some(self.log_on),
+            keep_log: Some(self.keep.is_on()),
             same_scale: Some(self.same_scale),
             show_tips: Some(!self.hint_dismissed),
             sizes: self.size_pref,
@@ -973,6 +990,7 @@ struct Viewer<'a> {
     history: &'a [&'a HistoryEntry],
     /// "Clear history" was pressed.
     clear_history: &'a mut bool,
+    keep: &'a mut KeepLog,
     /// Process images the user ignored (sorted), each with "Watch again".
     ignored: &'a [String],
     /// How long Dismiss hides an alert (the watchdog's snooze), for the button wording.
@@ -1112,6 +1130,14 @@ impl TabViewer for Viewer<'_> {
                     if copied_visible(*self.copied_until, now_ms()) {
                         ui.colored_label(pal(ui).ok, t(lang, Text::Copied));
                     }
+                    let mut keep = self.keep.is_on();
+                    if ui
+                        .checkbox(&mut keep, t(lang, Text::KeepLog))
+                        .on_hover_text(t(lang, Text::KeepLogHint))
+                        .changed()
+                    {
+                        self.keep.set(keep);
+                    }
                     ui.label(secondary(ui, self.profile_line));
                     profile_ui::info_button(ui, lang, self.profile_help);
                 });
@@ -1152,6 +1178,7 @@ impl TabViewer for Viewer<'_> {
                             ui.add_space(4.0);
                         }
                         findings_ui(ui, lang, &findings, disks, self.basis);
+                        self.keep.ui(ui, lang, disks);
                     });
                 return;
             }
@@ -1343,6 +1370,16 @@ impl eframe::App for App {
         // From the fresh data, not the shown one: a frozen display must not end or hide an alert,
         // and "Show alerts" off only hides the lists, so the history keeps recording.
         self.history.update(&fresh.alerts, now_ms());
+        if self.keep.due(now_ms()) {
+            let thresholds = self.profile.thresholds();
+            let full = findings_for(&fresh, self.window, &thresholds);
+            let redacted = analyze_redacted_with(
+                &build_report(&fresh, self.window),
+                Redaction::default(),
+                &thresholds,
+            );
+            self.keep.sample(&full, &redacted, now_ms());
+        }
         if let Some(f) = &mut self.freeze {
             f.note_new(new_alerts.len());
         }
@@ -1554,6 +1591,7 @@ impl eframe::App for App {
                 alert_actions: &mut alert_actions,
                 history: &ended,
                 clear_history: &mut clear_history,
+                keep: &mut self.keep,
                 ignored: &ignored,
                 snooze_secs,
                 alerts_hidden: !self.alerts_on,
@@ -2032,6 +2070,7 @@ fn placeholder_snapshot() -> Snapshot {
         unnamed_events: 0,
         unmapped_events: 0,
         not_attributable: diskwatch_core::KindTally::default(),
+        name_diag: None,
         helper_late: 0,
         alerts: Vec::new(),
         new_alerts: Vec::new(),
@@ -2517,19 +2556,16 @@ fn storage_table(
         // letter by letter and make the row hundreds of pixels tall, pushing the other disks
         // out of the pane. A table that is too wide scrolls sideways instead.
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        TableBuilder::new(ui)
+        let mut table = TableBuilder::new(ui)
             .striped(true)
             // the pane's own scroll area scrolls it; a nested vertical scroll hides rows
-            .vscroll(false)
-            .column(Column::initial(widths[0]).at_least(40.0))
-            .column(Column::initial(widths[1]).at_least(40.0))
-            .column(Column::initial(widths[2]).at_least(40.0))
-            .column(Column::initial(widths[3]).at_least(40.0))
-            .column(Column::initial(widths[4]).at_least(40.0))
-            .column(Column::initial(widths[5]).at_least(40.0))
-            .column(Column::initial(widths[6]).at_least(40.0))
-            .column(Column::initial(widths[7]).at_least(40.0))
-            .column(Column::initial(widths[8]).at_least(40.0))
+            .vscroll(false);
+        for width in widths {
+            // `auto`: as wide as the widest cell of any row, never under the starting width.
+            // A fixed width would let a long cell push only the rest of ITS row to the right.
+            table = table.column(Column::auto().at_least(width));
+        }
+        table
             .column(Column::remainder().at_least(STORAGE_ACTION_MIN))
             .header(HEADER_H, |mut h| {
                 for (i, text) in [
@@ -3309,7 +3345,6 @@ fn not_in_view(ui: &mut Ui, lang: Lang) {
     ui.label(
         RichText::new(t(lang, Text::RowNotInView))
             .small()
-            .italics()
             .color(guidance_color(ui)),
     );
 }
@@ -3842,6 +3877,92 @@ mod tests {
         let vi_notice = crate::volumes::not_attributable_notice(Lang::Vi, &counted).unwrap();
         assert!(vi.contains(&vi_notice), "{vi:?}");
         assert_ne!(vi_notice, notice);
+    }
+
+    /// The tag of a volume row is wider than the starting width of its column: the column must
+    /// grow for every row, or only the volume rows are pushed to the right of their headers.
+    #[test]
+    fn storage_volume_rows_stay_in_the_columns_of_the_disk_row() {
+        use egui::{RawInput, Rect, Shape};
+        fn right_edges(s: &Shape, out: &mut Vec<(String, f32)>) {
+            match s {
+                Shape::Text(t) => {
+                    out.push((t.galley.text().to_string(), t.pos.x + t.galley.rect.max.x));
+                }
+                Shape::Vec(v) => v.iter().for_each(|x| right_edges(x, out)),
+                _ => {}
+            }
+        }
+        use diskwatch_core::VolumeKind;
+        for lang in [Lang::En, Lang::Vi, Lang::Zh, Lang::Ja] {
+            let volume = |letter: &str| {
+                let mut v = vinfo(letter, VolumeKind::Local, 3);
+                v.space = Some((5 << 30, 7 << 30));
+                v.queue = Some(0.25);
+                v.latency_ms = Some(3.5);
+                v
+            };
+            let disks = vec![disk_with(0, vec![volume("C:"), volume("D:")])];
+            let ctx = egui::Context::default();
+            let mut drawn = Vec::new();
+            for i in 0..4 {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1300.0, 400.0),
+                    )),
+                    time: Some(0.1 * f64::from(i + 1)),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |c| {
+                    egui::CentralPanel::default().show(c, |ui| {
+                        scrolled(ui, "storage", |ui| {
+                            storage_table(
+                                ui,
+                                lang,
+                                &disks,
+                                &[],
+                                &diskwatch_core::KindTally::default(),
+                                &mut None,
+                            )
+                        })
+                    });
+                });
+                drawn.clear();
+                out.shapes
+                    .iter()
+                    .for_each(|c| right_edges(&c.shape, &mut drawn));
+            }
+            let edge = |text: &str| {
+                drawn
+                    .iter()
+                    .find(|(t, _)| t == text)
+                    .unwrap_or_else(|| panic!("{lang:?}: {text} not drawn: {drawn:?}"))
+                    .1
+            };
+            // queue and total space: the disk row against the first volume row
+            for (disk, volume) in [
+                ("0.10".to_string(), "0.25".to_string()),
+                ("1.0 ms".to_string(), "3.5 ms".to_string()),
+                (space_text(Some(1 << 31)), space_text(Some(7 << 30))),
+            ] {
+                let (a, b) = (edge(&disk), edge(&volume));
+                assert!(
+                    (a - b).abs() < 1.0,
+                    "{lang:?}: {disk} at {a}, {volume} at {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_text_stays_readable() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let size = ctx.style_of(theme).text_styles[&egui::TextStyle::Small].size;
+            assert!(size >= 11.0, "{theme:?}: {size}");
+        }
     }
 
     #[test]
