@@ -64,7 +64,7 @@ pub fn status_text(state: &EtwState) -> &'static str {
 /// The name counters as one line of the status text: numbers only.
 fn name_status(d: &NameDiag) -> String {
     format!(
-        "name table losses: {}, unnamed events since the first: {}, unnamed bytes: {}, system rundown: {}",
+        "name table drops: {}, unnamed events since the first: {}, unnamed bytes: {}, system rundown: {}",
         d.table_clears, d.unnamed_after_clear, d.unnamed_bytes, d.system
     )
 }
@@ -488,6 +488,7 @@ mod tests {
             unmapped_events: 0,
             not_attributable: diskwatch_core::KindTally::default(),
             name_diag: None,
+            unnamed_processes: Vec::new(),
             helper_late: 0,
             alerts: vec![alert("a")],
             new_alerts: vec![alert("new")],
@@ -783,7 +784,7 @@ mod tests {
         });
         assert_eq!(
             line,
-            "name table losses: 33, unnamed events since the first: 22, unnamed bytes: 11, system rundown: 44 names"
+            "name table drops: 33, unnamed events since the first: 22, unnamed bytes: 11, system rundown: 44 names"
         );
     }
 

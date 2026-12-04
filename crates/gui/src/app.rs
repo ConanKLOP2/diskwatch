@@ -2107,6 +2107,7 @@ fn placeholder_snapshot() -> Snapshot {
         unmapped_events: 0,
         not_attributable: diskwatch_core::KindTally::default(),
         name_diag: None,
+        unnamed_processes: Vec::new(),
         helper_late: 0,
         alerts: Vec::new(),
         new_alerts: Vec::new(),

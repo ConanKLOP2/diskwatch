@@ -22,6 +22,8 @@ const PENDING_CAP: usize = 100_000;
 const PENDING_MAX_AGE_SECS: u64 = 5;
 /// Window after the first event in which `DecodeStats::startup_names` counts (D80).
 const STARTUP_MS: u64 = 5_000;
+/// Process names kept for the unnamed-traffic count (D89); the rest is counted together.
+const UNNAMED_PROCESS_CAP: usize = 256;
 /// Look for stale pending operations every this many events.
 const SWEEP_EVERY: u32 = 2048;
 
@@ -84,6 +86,15 @@ pub struct DecodeStats {
     pub not_attributable: KindTally,
 }
 
+/// Unnamed I/O of one process (D89): its image name and numbers, never a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnnamedProcess {
+    pub process: Arc<str>,
+    pub events: u64,
+    /// Requested bytes.
+    pub bytes: u64,
+}
+
 struct Pending {
     event: IoEvent,
     start_ticks: i64,
@@ -98,6 +109,8 @@ pub struct Decoder {
     since_sweep: u32,
     /// Timestamp of the first event fed.
     first_ms: Option<u64>,
+    /// Events and bytes without a file name, by process name (D89).
+    unnamed_by: HashMap<Arc<str>, (u64, u64)>,
 }
 
 impl Decoder {
@@ -111,11 +124,42 @@ impl Decoder {
             ticks_per_sec: ticks_per_sec.max(1),
             since_sweep: 0,
             first_ms: None,
+            unnamed_by: HashMap::new(),
         }
     }
 
     pub fn stats(&self) -> &DecodeStats {
         &self.stats
+    }
+
+    /// The `max` processes with the most unnamed bytes (then events, then name). Processes beyond
+    /// `UNNAMED_PROCESS_CAP` distinct names are only in the totals of `DecodeStats`.
+    pub fn top_unnamed(&self, max: usize) -> Vec<UnnamedProcess> {
+        let mut all: Vec<UnnamedProcess> = self
+            .unnamed_by
+            .iter()
+            .map(|(process, &(events, bytes))| UnnamedProcess {
+                process: Arc::clone(process),
+                events,
+                bytes,
+            })
+            .collect();
+        all.sort_by(|a, b| {
+            (b.bytes, b.events)
+                .cmp(&(a.bytes, a.events))
+                .then_with(|| a.process.cmp(&b.process))
+        });
+        all.truncate(max);
+        all
+    }
+
+    fn count_unnamed(&mut self, process: Arc<str>, bytes: u64) {
+        if self.unnamed_by.len() >= UNNAMED_PROCESS_CAP && !self.unnamed_by.contains_key(&process) {
+            return;
+        }
+        let (events, sum) = self.unnamed_by.entry(process).or_default();
+        *events = events.saturating_add(1);
+        *sum = sum.saturating_add(bytes);
     }
 
     /// Replace the volume map (a drive plugged in or re-lettered after start). Names, pending
@@ -142,7 +186,7 @@ impl Decoder {
 
     /// Feed one event; finished operations are appended to `out`.
     /// `ticks` is the event timestamp in session clock ticks. `process` is only called for
-    /// events that are kept.
+    /// events that are kept and for those counted as unnamed.
     pub fn feed(
         &mut self,
         ts_ms: u64,
@@ -189,6 +233,7 @@ impl Decoder {
                         self.stats.unnamed_after_clear =
                             self.stats.unnamed_after_clear.saturating_add(1);
                     }
+                    self.count_unnamed(process(pid), u64::from(size));
                     return;
                 };
                 let target = self.volumes.target(&path);
@@ -559,17 +604,75 @@ mod tests {
     }
 
     #[test]
-    fn process_lookup_only_for_returned_events() {
+    fn process_lookup_only_for_returned_and_unnamed_events() {
         let mut d = dec();
+        name(&mut d, 7, "\\\\server\\share\\f");
+        let mut out = Vec::new();
+        for raw in [io(IoKind::Read, 0, 7, 10, 0), io(IoKind::Read, 1, 1, 0, 0)] {
+            d.feed(
+                0,
+                0,
+                raw,
+                |_| panic!("process must not be resolved for unmapped or empty events"),
+                &mut out,
+            );
+        }
+        assert!(out.is_empty());
+        assert!(d.top_unnamed(5).is_empty());
+    }
+
+    fn unnamed(d: &mut Decoder, process: &str, size: u32) {
         let mut out = Vec::new();
         d.feed(
             0,
             0,
-            io(IoKind::Read, 1, 1, 10, 0),
-            |_| panic!("process must not be resolved for dropped events"),
+            io(IoKind::Write, 900, 900, size, 0),
+            |_| Arc::from(process),
             &mut out,
         );
         assert!(out.is_empty());
+    }
+
+    fn row(process: &str, events: u64, bytes: u64) -> UnnamedProcess {
+        UnnamedProcess {
+            process: Arc::from(process),
+            events,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn unnamed_traffic_is_counted_by_process_largest_first() {
+        let mut d = dec();
+        unnamed(&mut d, "small.exe", 1);
+        unnamed(&mut d, "big.exe", 100);
+        unnamed(&mut d, "many.exe", 5);
+        unnamed(&mut d, "many.exe", 5);
+        unnamed(&mut d, "one.exe", 10);
+        assert_eq!(
+            d.top_unnamed(3),
+            [
+                row("big.exe", 1, 100),
+                row("many.exe", 2, 10),
+                row("one.exe", 1, 10)
+            ]
+        );
+        assert_eq!(d.stats().unnamed, 5);
+    }
+
+    #[test]
+    fn the_unnamed_process_names_are_bounded() {
+        let mut d = dec();
+        for i in 0..UNNAMED_PROCESS_CAP {
+            unnamed(&mut d, &format!("p{i}.exe"), 1);
+        }
+        unnamed(&mut d, "late.exe", 1000);
+        unnamed(&mut d, "p0.exe", 50);
+        let all = d.top_unnamed(usize::MAX);
+        assert_eq!(all.len(), UNNAMED_PROCESS_CAP);
+        assert_eq!(all[0], row("p0.exe", 2, 51));
+        // the totals still hold what no name was kept for
+        assert_eq!(d.stats().unnamed_bytes, UNNAMED_PROCESS_CAP as u64 + 1050);
     }
 
     #[test]
