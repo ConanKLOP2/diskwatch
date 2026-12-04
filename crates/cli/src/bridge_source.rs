@@ -305,6 +305,17 @@ mod tests {
     }
 
     #[test]
+    fn without_a_bridge_alerts_and_status_are_those_of_the_local_source() {
+        let chain = ChainSource::new(false, Profile::Standard);
+        // put in place beforehand: the test starts no sampling and no tracing
+        assert!(chain.local.set(LiveSource::about_to_alert()).is_ok());
+        chain.local().tick();
+        assert_eq!(chain.alerts().len(), 1);
+        assert_eq!(chain.status(), chain.local().status());
+        assert!(chain.status().starts_with("ETW running"));
+    }
+
+    #[test]
     fn disabled_bridge_is_local() {
         let s = ChainSource::new(false, Profile::Standard);
         assert_eq!(s.with_bridge(|_| Ok(1u8)), Outcome::Local);

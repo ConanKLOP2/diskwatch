@@ -2,6 +2,7 @@
 //! plus, when elevated, the ETW collector (process and file tables).
 
 use crate::live::{Live, LiveOptions};
+use crate::reconcile::push_sample;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
@@ -228,6 +229,22 @@ impl LiveSource {
             wait_failed: AtomicBool::new(true),
         }
     }
+
+    /// `over` an offline view in which `a.exe` has been writing for the last minutes, with a
+    /// watchdog that is one catch-up away from saying so.
+    pub(crate) fn about_to_alert() -> Self {
+        let s = Self::over(Live::offline(tests::busy_minutes()));
+        tests::prime(&mut s.watchdog.lock().unwrap());
+        s
+    }
+
+    /// One tick of what the watch thread does.
+    pub(crate) fn tick(&self) {
+        if let Ok(l) = &self.live {
+            let mut wd = self.watchdog.lock().unwrap();
+            watch_tick(l, &mut wd, &tests::NoLabel, &SizeCache::new());
+        }
+    }
 }
 
 impl Drop for LiveSource {
@@ -415,6 +432,34 @@ fn store_volume_samples<E>(
     }
 }
 
+/// Keep one `PhysicalDisk` result: it becomes the latest and one more second of each history.
+fn store_disk_samples(st: &mut State, rows: Vec<DiskSample>) {
+    for r in &rows {
+        push_sample(
+            &mut st.history,
+            r.disk,
+            r.read_bytes_per_sec,
+            r.write_bytes_per_sec,
+            HISTORY_SECS,
+        );
+    }
+    st.latest = rows;
+}
+
+/// Sleep `total` in steps of `step`, giving up as soon as `stop` is set.
+fn pause_unless_stopped(
+    total: Duration,
+    step: Duration,
+    stop: &AtomicBool,
+    mut sleep: impl FnMut(Duration),
+) {
+    let mut waited = Duration::ZERO;
+    while waited < total && !stop.load(Ordering::Relaxed) {
+        sleep(step);
+        waited = waited.saturating_add(step);
+    }
+}
+
 fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<DiskReadHistory>>) {
     let Ok(mut sampler) = Sampler::new() else {
         return;
@@ -444,14 +489,7 @@ fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<Di
                     }
                 }
                 if let Ok(mut st) = state.lock() {
-                    for r in &rows {
-                        let h = st.history.entry(r.disk).or_default();
-                        h.push_back((r.read_bytes_per_sec, r.write_bytes_per_sec));
-                        while h.len() > HISTORY_SECS {
-                            h.pop_front();
-                        }
-                    }
-                    st.latest = rows;
+                    store_disk_samples(&mut st, rows);
                 }
             }
         }
@@ -496,17 +534,182 @@ fn space_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>) {
                 }
             }
         }
-        let mut waited = Duration::ZERO;
-        while waited < Duration::from_secs(5) && !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(200));
-            waited += Duration::from_millis(200);
-        }
+        pause_unless_stopped(
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+            &stop,
+            std::thread::sleep,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diskwatch_core::{Aggregator, IoEvent, IoKind};
+
+    pub(super) struct NoLabel;
+
+    impl ProcessLabeler for NoLabel {
+        fn label(&self, _: u32, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    /// 50 MB a second from `a.exe` on disk 3, from two minutes ago to a minute from now.
+    pub(super) fn busy_minutes() -> Vec<IoEvent> {
+        let now = crate::live::now_ms();
+        (0..180u64)
+            .map(|i| IoEvent {
+                ts_ms: now - 120_000 + i * 1000,
+                disk: 3,
+                pid: 7,
+                process: Arc::from("a.exe"),
+                file: None,
+                kind: IoKind::Write,
+                bytes: 50 * 1024 * 1024,
+                latency_us: None,
+                volume: None,
+            })
+            .collect()
+    }
+
+    /// Show the watchdog an empty past, so that its next look catches up on a whole minute.
+    pub(super) fn prime(wd: &mut Watchdog) {
+        let past = crate::live::now_ms() - 100_000;
+        let empty = Aggregator::new(Config::default());
+        wd.observe_with_disk_reads(past, &empty, &NoLabel, &|_| None, &|_, _| None);
+    }
+
+    fn primed() -> Watchdog {
+        let mut wd = Watchdog::new(Profile::default().watch_config());
+        prime(&mut wd);
+        wd
+    }
+
+    #[test]
+    fn a_tick_feeds_the_watchdog_from_the_live_view() {
+        let live = Live::offline(busy_minutes());
+        let mut wd = primed();
+        watch_tick(&live, &mut wd, &NoLabel, &SizeCache::new());
+        let alerts = wd.alerts();
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!((alerts[0].disk, &*alerts[0].process), (3, "a.exe"));
+    }
+
+    #[test]
+    fn the_watch_thread_feeds_the_watchdog_until_it_is_stopped() {
+        let live = Live::offline(busy_minutes());
+        let watchdog = Mutex::new(primed());
+        let stop = AtomicBool::new(false);
+        let reads = Mutex::new(DiskReadHistory::new());
+        let seen = std::thread::scope(|s| {
+            let worker = s.spawn(|| watch_loop(&live, &watchdog, &stop, &reads));
+            let begun = Instant::now();
+            let mut seen = false;
+            while !seen && !worker.is_finished() && begun.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(10));
+                seen = !watchdog.lock().unwrap().alerts().is_empty();
+            }
+            // a thread that ended by itself may have done so right after its only look
+            seen |= !watchdog.lock().unwrap().alerts().is_empty();
+            stop.store(true, Ordering::Relaxed);
+            seen
+        });
+        assert!(seen);
+    }
+
+    #[test]
+    fn the_source_hands_out_the_alerts_of_its_watchdog() {
+        let source = LiveSource::about_to_alert();
+        assert!(source.alerts().is_empty());
+        source.tick();
+        assert_eq!(source.alerts().len(), 1);
+    }
+
+    #[test]
+    fn the_status_says_whether_tracing_runs_or_why_not() {
+        let mut source = LiveSource::over(Live::offline(Vec::new()));
+        assert_eq!(
+            source.status(),
+            "ETW running: per-disk totals plus process and file data"
+        );
+        source.live = Err("no rights".to_string());
+        assert_eq!(source.status(), "no rights");
+    }
+
+    #[test]
+    fn a_report_gives_the_latency_in_milliseconds() {
+        let source = LiveSource::over(Live::offline(Vec::new()));
+        let mut sample = DiskSample::new(3, Vec::new());
+        sample.sec_per_transfer = 0.0025;
+        store_disk_samples(&mut source.state.lock().unwrap(), vec![sample]);
+        let report = source.report(5);
+        assert_eq!(report.disks.len(), 1);
+        assert!((report.disks[0].latency_ms - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_history_of_a_disk_keeps_the_last_five_minutes() {
+        let mut st = State::default();
+        for i in 0..HISTORY_SECS + 2 {
+            let mut sample = DiskSample::new(1, Vec::new());
+            sample.read_bytes_per_sec = i as f64;
+            store_disk_samples(&mut st, vec![sample]);
+            assert_eq!(st.history[&1].len(), (i + 1).min(HISTORY_SECS));
+        }
+        assert_eq!(st.history[&1][0].0, 2.0);
+        assert_eq!(st.latest[0].read_bytes_per_sec, (HISTORY_SECS + 1) as f64);
+    }
+
+    /// The steps slept in a pause of one second when the stop flag is set during step `stop_at`.
+    fn steps(stop_at: u32) -> u32 {
+        let stop = AtomicBool::new(stop_at == 0);
+        let mut n = 0;
+        pause_unless_stopped(
+            Duration::from_secs(1),
+            Duration::from_millis(200),
+            &stop,
+            |step| {
+                assert_eq!(step, Duration::from_millis(200));
+                n += 1;
+                assert!(n <= 100, "the pause never ends");
+                if n == stop_at {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        n
+    }
+
+    #[test]
+    fn a_pause_lasts_its_time_or_until_the_stop_flag() {
+        assert_eq!(steps(u32::MAX), 5);
+        assert_eq!(steps(2), 2);
+        assert_eq!(steps(0), 0);
+    }
+
+    #[test]
+    fn dropping_the_source_stops_and_joins_its_threads() {
+        let mut source = LiveSource::over(Live::offline(Vec::new()));
+        let ended = Arc::new(AtomicBool::new(false));
+        let spawn = |stop: Arc<AtomicBool>, ended: Arc<AtomicBool>| {
+            std::thread::spawn(move || {
+                let begun = Instant::now();
+                while !stop.load(Ordering::Relaxed) && begun.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // joining is what makes this visible right after the drop
+                std::thread::sleep(Duration::from_millis(100));
+                ended.store(true, Ordering::SeqCst);
+            })
+        };
+        source.watch_thread = Some(spawn(Arc::clone(&source.stop), Arc::clone(&ended)));
+        let stop = Arc::clone(&source.stop);
+        drop(source);
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(ended.load(Ordering::SeqCst), "not joined");
+    }
 
     #[test]
     fn the_live_source_keeps_an_hour_of_file_level_history() {
@@ -547,8 +750,10 @@ mod tests {
         let path = file.to_string_lossy().to_string();
         let c = SizeCache::new();
         assert_eq!(c.get(&path), Some(123));
-        // Remembered: the answer does not change when the file does.
+        // Remembered: the answer does not change when the file does, also after other lookups.
         std::fs::write(&file, [0u8; 5]).unwrap();
+        assert_eq!(c.get(&path), Some(123));
+        assert_eq!(c.get(&format!("{path}.other")), None);
         assert_eq!(c.get(&path), Some(123));
         // A directory is not a file; a missing file is remembered as unknown.
         assert_eq!(c.get(&dir.to_string_lossy()), None);
@@ -590,6 +795,22 @@ mod tests {
             &failed,
         );
         assert!(!failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_wait_without_time_looks_exactly_once() {
+        // Repeated because the clock may or may not tick between two readings.
+        for _ in 0..1000 {
+            let calls = std::cell::Cell::new(0u32);
+            let ready = || {
+                calls.set(calls.get() + 1);
+                false
+            };
+            let failed = AtomicBool::new(false);
+            wait_ready(ready, Duration::ZERO, Duration::ZERO, &failed);
+            assert_eq!(calls.get(), 1);
+            assert!(failed.load(Ordering::Relaxed));
+        }
     }
 
     #[test]
