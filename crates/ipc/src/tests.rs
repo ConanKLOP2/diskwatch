@@ -1690,15 +1690,33 @@ mod pipe {
         let _ = std::io::stdin().read_line(&mut String::new());
     }
 
+    /// Removes its folder when dropped, also while a failing test unwinds. The program copied
+    /// there may stay locked for a moment after its process has ended.
+    struct RemoveDir(std::path::PathBuf);
+
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            for _ in 0..100 {
+                if std::fs::remove_dir_all(&self.0).is_ok() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
     #[test]
     fn connect_accepts_a_server_that_runs_a_diskwatch_program() {
         assert_eq!(default_pipe_name(), PIPE_NAME);
         // The verification looks at the file name of the serving process, so the server is a
-        // copy of this test binary under the product's name.
-        let dir = std::env::temp_dir().join(format!("diskwatch-ipc-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("diskwatch.exe");
-        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        // copy of this test binary under the product's name. The copy stays inside the build
+        // folder: a run that is killed leaves nothing behind elsewhere on the machine.
+        let own = std::env::current_exe().unwrap();
+        let dir =
+            RemoveDir(own.with_file_name(format!("diskwatch-ipc-test-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let exe = dir.0.join("diskwatch.exe");
+        std::fs::copy(&own, &exe).unwrap();
         let n = name("verified");
         let mut child = test_child::command(&exe, SERVE_PROBE, "serve")
             .env(PIPE_VAR, &n)
@@ -1725,7 +1743,7 @@ mod pipe {
         // Drain what the child still prints, so that it never writes to a closed pipe.
         out.map_while(Result::ok).for_each(drop);
         let exit = child.wait();
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(dir);
         assert!(ready, "the copy did not start serving");
         assert_eq!(status, Some(Ok("ETW running".to_string())));
         assert!(exit.unwrap().success());
