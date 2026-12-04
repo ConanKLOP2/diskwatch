@@ -380,7 +380,12 @@ pub struct Watchdog {
     last_sec: Option<u64>,
     /// Seconds a completed second is left alone before it is read, see `set_settle_secs`.
     settle_secs: u64,
+    /// Seconds read so far. Seconds skipped by a stall are not among them.
     observed: u64,
+    /// Some read second had I/O: from then on a series may hold entries a stall ages.
+    seen_io: bool,
+    /// Seconds a stall skipped since the first I/O.
+    skipped: u64,
     now_ms: u64,
     procs: HashMap<SeriesKey, Series>,
     files: HashMap<SeriesKey, Series>,
@@ -400,6 +405,8 @@ impl Watchdog {
             last_sec: None,
             settle_secs: 0,
             observed: 0,
+            seen_io: false,
+            skipped: 0,
             now_ms: 0,
             procs: HashMap::new(),
             files: HashMap::new(),
@@ -472,10 +479,15 @@ impl Watchdog {
                 .saturating_add(1)
                 .max(target.saturating_sub(MAX_CATCHUP_SECS - 1)),
         };
+        if let Some(last) = self.last_sec.filter(|_| self.seen_io) {
+            let gap = start.saturating_sub(last).saturating_sub(1);
+            self.skipped = self.skipped.saturating_add(gap);
+        }
         for sec in start..=target {
             self.last_sec = Some(sec);
             self.observed = self.observed.saturating_add(1);
             self.ingest(sec, agg, labeler);
+            self.seen_io |= !self.procs.is_empty() || !self.files.is_empty();
             self.evict_and_cap(sec);
             self.evaluate(file_size, disk_reads);
         }
@@ -594,6 +606,14 @@ impl Watchdog {
         }
     }
 
+    /// The seconds the series are judged over: those read plus those a stall skipped after
+    /// the first I/O (entries age by the clock, so the divisor must too), at most the window.
+    fn span_secs(&self) -> u64 {
+        self.observed
+            .saturating_add(self.skipped)
+            .min(self.window())
+    }
+
     fn evaluate(
         &mut self,
         file_size: &dyn Fn(&str) -> Option<u64>,
@@ -603,9 +623,9 @@ impl Watchdog {
         if self.observed < warm {
             return;
         }
-        let denom = self.observed.min(self.window()) as f64;
+        let secs = self.span_secs();
+        let denom = secs as f64;
         let now = self.now_ms;
-        let secs = self.observed.min(self.window());
         let mut verdicts: Vec<(AlertId, Verdict)> = Vec::new();
         for (key, s) in &mut self.procs {
             let mut v = sustained_verdict(&self.cfg, s, denom, now);
@@ -1695,6 +1715,141 @@ mod tests {
         assert_eq!(r.wd.observed, 1 + 60);
         assert_eq!(r.wd.procs.values().next().unwrap().entries.len(), 60);
         assert_eq!(r.wd.alerts().len(), 1);
+    }
+
+    /// Time passes without a call: `idle` seconds without traffic, then seconds with `evs`.
+    /// The next call comes at the end of the last of them and catches up on at most
+    /// `MAX_CATCHUP_SECS`; here exactly the busy ones.
+    fn stall(r: &mut Rig, idle: u64, evs: &[IoEvent]) {
+        r.sec += idle;
+        for _ in 1..MAX_CATCHUP_SECS {
+            r.record(evs);
+            r.sec += 1;
+        }
+        r.tick(evs);
+    }
+
+    fn only(r: &Rig, code: &str) -> Alert {
+        r.wd.alerts().into_iter().find(|a| a.code == code).unwrap()
+    }
+
+    #[test]
+    fn a_stall_while_warming_up_raises_no_false_alert() {
+        // 50 busy seconds, 90 idle ones nobody looked at, 60 busy ones: busy for 110 of 200 s.
+        let mut r = Rig::new(WatchConfig::default());
+        let busy = [wr(10, "a.exe", 3 * MIB)];
+        r.run(50, &busy);
+        stall(&mut r, 90, &busy);
+        assert!(r.wd.alerts().is_empty(), "{:?}", r.wd.alerts());
+        assert!(r.wd.take_new().is_empty());
+    }
+
+    #[test]
+    fn sustained_numbers_after_a_stall_follow_the_elapsed_time() {
+        // 160 busy seconds in 190 s of time.
+        let mut r = Rig::new(WatchConfig::default());
+        let busy = [wr(10, "a.exe", 3 * MIB)];
+        r.run(100, &busy);
+        stall(&mut r, 30, &busy);
+        assert_eq!(
+            only(&r, "sustained_io").detail,
+            "2.5 MB/s on average over the last 3 minutes (0 B/s read, 2.5 MB/s write), active 84% of the time."
+        );
+    }
+
+    #[test]
+    fn disk_reads_are_asked_over_the_same_span_as_the_file_reads_after_a_stall() {
+        // Every file read went to the disk, and PDH kept sampling through the stall.
+        let mut r = Rig::new(small_read_cfg());
+        let busy = [rd(10, "a.exe", r"C:\x\f.dat", 3 * MIB)];
+        r.run(100, &busy);
+        r.sec += 100;
+        for _ in 0..MAX_CATCHUP_SECS {
+            r.record(&busy);
+            r.sec += 1;
+        }
+        let mut pdh = crate::cache::DiskReadHistory::new();
+        for sec in START_SEC..r.sec {
+            let idle = (START_SEC + 100..START_SEC + 200).contains(&sec);
+            let bps = if idle { 0.0 } else { (3 * MIB) as f64 };
+            pdh.record(0, (sec + 1) * 1000, bps);
+        }
+        let (now, size) = (r.now(), r.size);
+        r.wd.observe_with_disk_reads(now, &r.agg, &NoLabels, &move |_| size, &|d, secs| {
+            pdh.bytes_in(d, now, secs)
+        });
+        let a = only(&r, "repeated_read");
+        let c = a.cache_served.expect("flag");
+        assert_eq!(c.file_read_bytes, 160 * 3 * MIB);
+        assert_eq!(c.disk_read_bytes, 160 * 3 * MIB);
+        assert_eq!(c.class, CacheClass::DiskBacked);
+        assert!(a.detail.contains("in the last 4 minutes"), "{}", a.detail);
+    }
+
+    #[test]
+    fn a_stall_after_quiet_seconds_that_were_read_still_adds_to_the_divisor() {
+        // 30 quiet seconds read, then busy for 160 of the next 190.
+        let mut r = Rig::new(WatchConfig::default());
+        let busy = [wr(10, "a.exe", 3 * MIB)];
+        r.run(30, &[]);
+        r.run(100, &busy);
+        stall(&mut r, 30, &busy);
+        // 160 busy seconds of 220: under the active share an alert needs
+        assert!(r.wd.alerts().is_empty(), "{:?}", r.wd.alerts());
+    }
+
+    #[test]
+    fn the_warm_up_counts_the_seconds_read_not_the_time_that_passed() {
+        let mut r = Rig::new(WatchConfig {
+            window_secs: 600,
+            ..small_read_cfg()
+        });
+        let busy = [rd(10, "a.exe", r"C:\x\f.dat", 3 * MIB)];
+        r.run(10, &busy);
+        stall(&mut r, 60, &busy);
+        assert_eq!(r.wd.observed, 70);
+        assert!(r.wd.alerts().is_empty(), "{:?}", r.wd.alerts());
+    }
+
+    #[test]
+    fn the_sustained_cache_evidence_covers_the_skipped_time() {
+        let mut r = Rig::new(small_read_cfg());
+        let busy = [rd(10, "a.exe", r"C:\x\f.dat", 3 * MIB)];
+        r.run(100, &busy);
+        r.sec += 30;
+        for _ in 0..MAX_CATCHUP_SECS {
+            r.record(&busy);
+            r.sec += 1;
+        }
+        let mut pdh = crate::cache::DiskReadHistory::new();
+        for sec in START_SEC..r.sec {
+            pdh.record(0, (sec + 1) * 1000, (3 * MIB) as f64);
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        let (now, size) = (r.now(), r.size);
+        r.wd.observe_with_disk_reads(now, &r.agg, &NoLabels, &move |_| size, &|d, secs| {
+            asked.borrow_mut().push(secs);
+            pdh.bytes_in(d, now, secs)
+        });
+        assert!(only(&r, "sustained_io").cache_served.is_some());
+        // each caught-up second is judged over its own span, the 30 skipped ones included
+        let asked = asked.into_inner();
+        assert_eq!(
+            (asked.first(), asked.last()),
+            (Some(&131), Some(&190)),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn a_stall_longer_than_the_window_while_warming_up_leaves_a_full_window() {
+        let mut r = Rig::new(small_read_cfg());
+        let busy = [rd(10, "a.exe", r"C:\x\f.dat", 3 * MIB)];
+        r.run(100, &busy);
+        stall(&mut r, 1000, &busy);
+        // Only the caught-up minute is left, and it is a minute of the whole window.
+        let a = only(&r, "repeated_read");
+        assert!(a.detail.contains("in the last 5 minutes"), "{}", a.detail);
     }
 
     #[test]
