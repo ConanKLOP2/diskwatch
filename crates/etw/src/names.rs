@@ -126,13 +126,15 @@ impl NameTable {
 
     /// ETW deleted the name of `key`: the key no longer stands for that file (D93).
     pub fn delete_key(&mut self, key: u64) {
+        if self.by_key.contains(key) || self.keys_by_obj.contains(key) {
+            self.deleted.set(key, Arc::from(""), self.half);
+        }
         self.by_key.remove(key);
         self.keys_by_obj.remove(key);
-        self.deleted.set(key, Arc::from(""), self.half);
         self.deleted_in_rundown.set(key, Arc::from(""), self.half);
     }
 
-    /// Whether the name of `key` was deleted and none arrived since.
+    /// Whether `key` had a name that was deleted, and none arrived since.
     pub fn key_deleted(&self, key: u64) -> bool {
         self.deleted.contains(key)
     }
@@ -187,6 +189,16 @@ mod tests {
         t.set_key(1, Arc::from("b"));
         assert!(!t.key_deleted(1));
         assert_eq!(t.lookup(0, 1).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn deleting_a_key_that_held_no_name_takes_none_away() {
+        let mut t = NameTable::new(8);
+        t.delete_key(3);
+        assert!(!t.key_deleted(3));
+        // a rundown that was running may still hold an older name for it
+        t.seed_key(3, Arc::from("old"));
+        assert_eq!(t.lookup(0, 3), None);
     }
 
     #[test]

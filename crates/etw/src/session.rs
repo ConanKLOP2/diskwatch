@@ -1543,6 +1543,38 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_while_the_rundown_collects_is_not_undone_by_its_list() {
+        let (shared, rx) = file_shared(8);
+        let shared = Arc::new(shared);
+        name_create(&shared, 7, &format!(r"{DEVICE}\data\open.bin"));
+        let during = Arc::clone(&shared);
+        let seeder = spawn_seeder(Arc::clone(&shared), Reseed::default(), move || {
+            deliver(&during, EVENT_NAME_DELETE, 0, &pointers(&[7]));
+            Ok(vec![(7, format!(r"{DEVICE}\data\open.bin"))])
+        });
+        drop(seeder.stop);
+        seeder.thread.join().unwrap();
+        transfer(&shared, EVENT_WRITE, 0, 1, 7, 10);
+        assert!(rx.try_recv().is_err());
+        let kinds = shared.decoder.lock().unwrap().top_unnamed(1)[0].kinds;
+        assert_eq!(kinds.key_deleted, 10);
+    }
+
+    #[test]
+    fn the_issuing_thread_of_an_event_reaches_the_unnamed_counters() {
+        let (shared, _rx) = file_shared(8);
+        // `transfer` puts thread 1 in the payload of an event of process 4
+        shared
+            .decoder
+            .lock()
+            .unwrap()
+            .set_thread_owner(|t| (t == 1).then_some(99));
+        transfer(&shared, EVENT_WRITE, 0, 7, 0xBEEF, 100);
+        let kinds = shared.decoder.lock().unwrap().top_unnamed(1)[0].kinds;
+        assert_eq!((kinds.other_thread, kinds.unknown_thread), (100, 0));
+    }
+
+    #[test]
     fn a_thread_is_traced_back_to_its_process() {
         // SAFETY: no arguments, no preconditions.
         let me = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };

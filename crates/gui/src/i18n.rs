@@ -2635,6 +2635,92 @@ mod tests {
     }
 
     #[test]
+    fn every_unnamed_part_is_shown_after_its_own_label() {
+        let kinds = diskwatch_etw::decode::UnnamedKinds {
+            writes: 101,
+            paging: 102,
+            no_flags: 103,
+            no_key: 104,
+            key_named_before: 105,
+            key_named_after: 106,
+            key_deleted: 107,
+            other_thread: 108,
+            unknown_thread: 109,
+        };
+        let rows = [diskwatch_etw::decode::UnnamedProcess {
+            process: "a.exe".into(),
+            events: 3,
+            bytes: 100,
+            kinds,
+        }];
+        let labels = [
+            (
+                Lang::En,
+                [
+                    "writes",
+                    "paging",
+                    "no flags",
+                    "no file key",
+                    "key named before",
+                    "key named after",
+                    "key deleted",
+                    "thread of another process",
+                    "thread unknown",
+                ],
+            ),
+            (
+                Lang::Vi,
+                [
+                    "ghi",
+                    "phân trang",
+                    "không có cờ",
+                    "không có khóa file",
+                    "khóa đã có tên trước đó",
+                    "khóa có tên ngay sau đó",
+                    "khóa đã bị xoá tên",
+                    "luồng thuộc tiến trình khác",
+                    "không rõ luồng",
+                ],
+            ),
+            (
+                Lang::Zh,
+                [
+                    "写入",
+                    "分页",
+                    "无标志",
+                    "无文件键",
+                    "文件键此前已有名称",
+                    "文件键随后获得名称",
+                    "文件键名称已删除",
+                    "线程属于其他进程",
+                    "线程未知",
+                ],
+            ),
+            (
+                Lang::Ja,
+                [
+                    "書き込み",
+                    "ページング",
+                    "フラグなし",
+                    "ファイルキーなし",
+                    "キーに以前名前あり",
+                    "キーに直後に名前あり",
+                    "キーの名前は削除済み",
+                    "別プロセスのスレッド",
+                    "スレッド不明",
+                ],
+            ),
+        ];
+        for (lang, labels) in labels {
+            let line = unnamed_processes_line(lang, &rows);
+            for (label, value) in labels.iter().zip(101..) {
+                let part = format!("{label} {}", diskwatch_core::fmt::human_bytes(value as f64));
+                assert!(line.contains(&part), "{lang:?}: no '{part}' in {line}");
+            }
+        }
+    }
+
+    #[test]
     fn all_lists_are_complete() {
         assert_eq!(Lang::ALL.len(), 4);
         // Text::ALL must contain each variant once: no duplicates.

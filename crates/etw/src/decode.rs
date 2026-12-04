@@ -182,6 +182,12 @@ impl LateNames {
         }
     }
 
+    /// The key no longer stands for the file that was waited for.
+    fn forget(&mut self, key: u64) {
+        self.current.remove(&key);
+        self.previous.remove(&key);
+    }
+
     /// Everything waiting for `key`, which is waited for no longer.
     fn named(&mut self, ts_ms: u64, key: u64) -> impl Iterator<Item = (Arc<str>, u64)> {
         self.turn(ts_ms);
@@ -366,7 +372,10 @@ impl Decoder {
                 self.names.set_key(file_key, Arc::from(name));
                 self.count_late_names(ts_ms, file_key);
             }
-            RawEvent::NameDelete { file_key } => self.names.delete_key(file_key),
+            RawEvent::NameDelete { file_key } => {
+                self.names.delete_key(file_key);
+                self.late.forget(file_key);
+            }
             RawEvent::Create { file_object, name } => {
                 self.names.set_object(file_object, Arc::from(name));
             }
@@ -899,6 +908,26 @@ mod tests {
         name(&mut d, 7, "C:\\b");
         let out = feed(&mut d, 0, io(IoKind::Write, 0, 7, 8, 0));
         assert_eq!(out[0].file.as_deref(), Some("C:\\b"));
+    }
+
+    #[test]
+    fn a_name_that_follows_a_deletion_is_not_credited_to_what_came_before_it() {
+        let mut d = dec();
+        let at = |d: &mut Decoder, ms: u64, raw: RawEvent| {
+            d.feed(ms, 0, raw, who, &mut Vec::new());
+        };
+        // key 90 ends up waiting in the previous turn, key 91 in the current one
+        at(&mut d, 10_000, io(IoKind::Read, 0, 90, 1, 0));
+        at(&mut d, 11_100, io(IoKind::Read, 0, 91, 2, 0));
+        for key in [90, 91] {
+            at(&mut d, 11_200, RawEvent::NameDelete { file_key: key });
+            let next = RawEvent::NameCreate {
+                file_key: key,
+                name: "C:\next".into(),
+            };
+            at(&mut d, 11_300, next);
+        }
+        assert_eq!(kinds_of(&d).key_named_after, 0);
     }
 
     #[test]
