@@ -39,6 +39,7 @@ use crate::settings_ui::{self, SheetModel};
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot, Source};
 use crate::states::{self, table_empty_text, DataState};
 use crate::theme::{pal, secondary};
+use crate::units::{ByteColumn, ByteUnits};
 use crate::view_opts::{
     compact_count, empty_message, switches, totals_note, view_tables, ViewChoice,
 };
@@ -417,6 +418,7 @@ pub struct App {
     focus_gear: bool,
     /// Light / dark choice, and the one last handed to egui.
     appearance: Appearance,
+    units: ByteUnits,
     applied_appearance: Option<Appearance>,
     /// "Remember settings" (D59): off at every start unless the settings file exists.
     remember: Remember,
@@ -602,6 +604,7 @@ impl App {
             settings_open: false,
             focus_gear: false,
             appearance: Appearance::System,
+            units: ByteUnits::default(),
             applied_appearance: None,
             remember: Remember::new(None),
             size_pref: SectionHeights::default(),
@@ -687,6 +690,9 @@ impl App {
         if let Some(a) = s.appearance {
             self.appearance = a;
         }
+        if let Some(u) = s.units {
+            self.units = u;
+        }
         if let Some(w) = s.window {
             self.window = w;
         }
@@ -760,6 +766,7 @@ impl App {
         let mut s = Saved {
             lang: Some(self.lang),
             appearance: Some(self.appearance),
+            units: Some(self.units),
             profile: Some(self.profile.choice),
             window: Some(self.window),
             alerts_on: Some(self.alerts_on),
@@ -983,6 +990,7 @@ fn preset_text(kind: Preset) -> Text {
 /// What the dock needs to draw its tabs, plus what a tab may ask the app to do.
 struct Viewer<'a> {
     snap: &'a Snapshot,
+    units: ByteUnits,
     /// Alerts the user may see (empty when the switch is off), most severe first.
     alerts: &'a [Alert],
     alert_actions: &'a mut Vec<AlertAction>,
@@ -1227,6 +1235,7 @@ impl TabViewer for Viewer<'_> {
         let mut env = RowEnv {
             alert_actions: &mut *self.alert_actions,
             reveal: self.reveal,
+            units: self.units,
         };
         match *tab {
             Pane::Storage | Pane::Findings | Pane::Ai | Pane::Bridge => {}
@@ -1292,6 +1301,7 @@ impl TabViewer for Viewer<'_> {
                     &empty,
                     &mut st.proc_sort,
                     measure(st.view, w),
+                    env.units,
                     h,
                     false,
                     &mut st.rows,
@@ -1319,6 +1329,7 @@ impl TabViewer for Viewer<'_> {
                     &empty,
                     &mut st.file_sort,
                     measure(st.view, w),
+                    env.units,
                     h,
                     false,
                     &mut st.rows,
@@ -1587,6 +1598,7 @@ impl eframe::App for App {
                 .map(|l| l.path().to_string_lossy().into_owned());
             let mut viewer = Viewer {
                 snap: &self.snap,
+                units: self.units,
                 alerts: &alerts,
                 alert_actions: &mut alert_actions,
                 history: &ended,
@@ -1725,6 +1737,7 @@ impl eframe::App for App {
             let mut model = SheetModel {
                 lang: &mut self.lang,
                 appearance: &mut self.appearance,
+                units: &mut self.units,
                 same_scale: &mut self.same_scale,
                 show_tips: &mut tips,
                 alerts_on: &mut self.alerts_on,
@@ -1778,6 +1791,7 @@ impl eframe::App for App {
         let mut window_restart = false;
         let mut win_actions: Vec<AlertAction> = Vec::new();
         let reveal = self.reveal;
+        let units = self.units;
         for d in self.detached.clone() {
             let Some(disk) = self.snap.disks.iter().find(|x| x.disk == d).cloned() else {
                 continue;
@@ -1815,6 +1829,7 @@ impl eframe::App for App {
                             &mut RowEnv {
                                 alert_actions: &mut win_actions,
                                 reveal,
+                                units,
                             },
                         );
                     });
@@ -2787,6 +2802,42 @@ fn amount(bytes: u64, w: Option<f64>) -> String {
     }
 }
 
+/// The byte columns Read, Write and Total of a table.
+fn byte_columns<'a>(
+    units: ByteUnits,
+    w: Option<f64>,
+    rows: impl Iterator<Item = &'a diskwatch_core::Counters> + Clone,
+) -> [ByteColumn; 3] {
+    [
+        ByteColumn::new(units, w, rows.clone().map(|c| c.read_bytes)),
+        ByteColumn::new(units, w, rows.clone().map(|c| c.write_bytes)),
+        ByteColumn::new(units, w, rows.map(|c| c.bytes())),
+    ]
+}
+
+/// A header with a unit line is taller.
+fn header_height(units: ByteUnits) -> f32 {
+    match units {
+        ByteUnits::Cell => HEADER_H,
+        _ => HEADER_H * 1.7,
+    }
+}
+
+fn response_header(lang: Lang, units: ByteUnits) -> String {
+    let label = t(lang, Text::ColResponse);
+    match units {
+        ByteUnits::Cell => label.to_string(),
+        _ => format!("{label}\nms"),
+    }
+}
+
+fn response_cell(c: &diskwatch_core::Counters, units: ByteUnits) -> String {
+    match (units, c.avg_latency_ms()) {
+        (ByteUnits::Cell, _) | (_, None) => latency_text(c),
+        (_, Some(ms)) => format!("{ms:.1}"),
+    }
+}
+
 /// The I/O operation column: per second, or the count.
 fn operations(ops: u64, w: Option<f64>) -> String {
     match w {
@@ -2941,6 +2992,7 @@ fn disk_body(
                 table_msg,
                 &mut st.proc_sort,
                 w,
+                env.units,
                 nominal,
                 over.is_some(),
                 &mut st.rows,
@@ -2972,6 +3024,7 @@ fn disk_body(
                     table_msg,
                     &mut st.file_sort,
                     w,
+                    env.units,
                     nominal,
                     over.is_some(),
                     &mut st.rows,
@@ -3300,6 +3353,7 @@ fn num_colored(ui: &mut Ui, color: Color32, text: String) {
 
 /// What a row's tooltip says: the full name, the PID and, when the table is too narrow to show
 /// them, the numbers of the hidden columns.
+#[allow(clippy::too_many_arguments)]
 fn row_hover(
     lang: Lang,
     name: &str,
@@ -3308,13 +3362,24 @@ fn row_hover(
     c: &diskwatch_core::Counters,
     w: Option<f64>,
     density: Density,
+    units: ByteUnits,
 ) -> String {
     let mut s = name.to_string();
     if let Some(p) = process {
         s.push_str(&format!("\n{}: {p}", t(lang, Text::ColProcess)));
     }
     s.push_str(&format!("\nPID {pid}"));
-    if density != Density::Full {
+    // numbers without a unit in the cells are given in full here
+    if units != ByteUnits::Cell {
+        s.push_str(&format!(
+            "\n{} {}\n{} {}",
+            t(lang, Text::ColRead),
+            amount(c.read_bytes, w),
+            t(lang, Text::ColWrite),
+            amount(c.write_bytes, w)
+        ));
+    }
+    if density != Density::Full || units != ByteUnits::Cell {
         s.push_str(&format!(
             "\n{} {}\n{} {}\n{} {}",
             t(lang, Text::ColTotal),
@@ -3369,6 +3434,7 @@ fn process_table(
     empty: &str,
     sort: &mut Sort<ProcCol>,
     w: Option<f64>,
+    units: ByteUnits,
     height: f32,
     fixed: bool,
     rs: &mut RowState,
@@ -3378,6 +3444,7 @@ fn process_table(
     let full = density == Density::Full;
     let show_pid = density != Density::Minimal;
     columns_cue(ui, lang, density);
+    let [read, write, total] = byte_columns(units, w, rows.iter().map(|r| &r.counters));
     // The rows in view (what Up / Down step through) and where the selection stands (D60).
     rs.vis_procs = rows.iter().map(ProcId::of).collect();
     if matches!(&rs.sel, Some(Selection::Process(p)) if !rs.vis_procs.contains(p)) {
@@ -3415,19 +3482,43 @@ fn process_table(
                 .column(Column::exact(RESP_W))
                 .column(Column::exact(46.0));
         }
-        tb.header(HEADER_H, |mut h| {
+        tb.header(header_height(units), |mut h| {
             h.col(|ui| header_cell(ui, t(lang, Text::ColName), ProcCol::Image, sort, true));
             if show_pid {
                 h.col(|ui| header_cell(ui, "PID", ProcCol::Pid, sort, false));
             }
-            h.col(|ui| header_cell(ui, t(lang, Text::ColRead), ProcCol::Read, sort, false));
-            h.col(|ui| header_cell(ui, t(lang, Text::ColWrite), ProcCol::Write, sort, false));
+            h.col(|ui| {
+                header_cell(
+                    ui,
+                    &read.header(t(lang, Text::ColRead)),
+                    ProcCol::Read,
+                    sort,
+                    false,
+                )
+            });
+            h.col(|ui| {
+                header_cell(
+                    ui,
+                    &write.header(t(lang, Text::ColWrite)),
+                    ProcCol::Write,
+                    sort,
+                    false,
+                )
+            });
             if full {
-                h.col(|ui| header_cell(ui, t(lang, Text::ColTotal), ProcCol::Total, sort, false));
+                h.col(|ui| {
+                    header_cell(
+                        ui,
+                        &total.header(t(lang, Text::ColTotal)),
+                        ProcCol::Total,
+                        sort,
+                        false,
+                    )
+                });
                 h.col(|ui| {
                     header_cell_tip(
                         ui,
-                        t(lang, Text::ColResponse),
+                        &response_header(lang, units),
                         ProcCol::Response,
                         sort,
                         false,
@@ -3444,7 +3535,16 @@ fn process_table(
                 let link = process_link(rs.sel.as_ref(), r.pid, &r.process);
                 row.set_selected(link == Link::Direct);
                 row.col(|ui| {
-                    let hover = row_hover(lang, &r.process, None, r.pid, &r.counters, w, density);
+                    let hover = row_hover(
+                        lang,
+                        &r.process,
+                        None,
+                        r.pid,
+                        &r.counters,
+                        w,
+                        density,
+                        units,
+                    );
                     // ids follow the process, not the place in the sorted list
                     ui.push_id(("proc-row", r.pid, &*r.process), |ui| {
                         ellipsized(ui, &r.process, &hover, true);
@@ -3456,17 +3556,17 @@ fn process_table(
                     });
                 }
                 row.col(|ui| {
-                    num(ui, amount(r.counters.read_bytes, w));
+                    num(ui, read.cell(r.counters.read_bytes));
                 });
                 row.col(|ui| {
-                    num(ui, amount(r.counters.write_bytes, w));
+                    num(ui, write.cell(r.counters.write_bytes));
                 });
                 if full {
                     row.col(|ui| {
-                        num(ui, amount(r.counters.bytes(), w));
+                        num(ui, total.cell(r.counters.bytes()));
                     });
                     row.col(|ui| {
-                        num(ui, latency_text(&r.counters));
+                        num(ui, response_cell(&r.counters, units));
                     });
                     row.col(|ui| {
                         num(ui, operations(r.counters.ops(), w));
@@ -3503,6 +3603,7 @@ fn file_table(
     empty: &str,
     sort: &mut Sort<FileCol>,
     w: Option<f64>,
+    units: ByteUnits,
     height: f32,
     fixed: bool,
     rs: &mut RowState,
@@ -3517,6 +3618,7 @@ fn file_table(
     let show_proc = density != Density::Minimal;
     let proc_w = if full { 100.0_f32 } else { 84.0 };
     columns_cue(ui, lang, density);
+    let [read, write, total] = byte_columns(units, w, rows.iter().map(|r| &r.counters));
     rs.vis_files = rows.iter().map(FileId::of).collect();
     if matches!(&rs.sel, Some(Selection::File(f)) if !rs.vis_files.contains(f)) {
         not_in_view(ui, lang);
@@ -3556,7 +3658,7 @@ fn file_table(
                 .column(Column::exact(RESP_W))
                 .column(Column::exact(46.0));
         }
-        tb.header(HEADER_H, |mut h| {
+        tb.header(header_height(units), |mut h| {
             h.col(|ui| header_cell(ui, t(lang, Text::ColFile), FileCol::File, sort, true));
             if show_proc {
                 h.col(|ui| {
@@ -3566,14 +3668,38 @@ fn file_table(
             if show_pid {
                 h.col(|ui| header_cell(ui, "PID", FileCol::Pid, sort, false));
             }
-            h.col(|ui| header_cell(ui, t(lang, Text::ColRead), FileCol::Read, sort, false));
-            h.col(|ui| header_cell(ui, t(lang, Text::ColWrite), FileCol::Write, sort, false));
+            h.col(|ui| {
+                header_cell(
+                    ui,
+                    &read.header(t(lang, Text::ColRead)),
+                    FileCol::Read,
+                    sort,
+                    false,
+                )
+            });
+            h.col(|ui| {
+                header_cell(
+                    ui,
+                    &write.header(t(lang, Text::ColWrite)),
+                    FileCol::Write,
+                    sort,
+                    false,
+                )
+            });
             if full {
-                h.col(|ui| header_cell(ui, t(lang, Text::ColTotal), FileCol::Total, sort, false));
+                h.col(|ui| {
+                    header_cell(
+                        ui,
+                        &total.header(t(lang, Text::ColTotal)),
+                        FileCol::Total,
+                        sort,
+                        false,
+                    )
+                });
                 h.col(|ui| {
                     header_cell_tip(
                         ui,
-                        t(lang, Text::ColResponse),
+                        &response_header(lang, units),
                         FileCol::Response,
                         sort,
                         false,
@@ -3598,6 +3724,7 @@ fn file_table(
                         &r.counters,
                         w,
                         density,
+                        units,
                     );
                     // ids follow the file and its process, not the place in the sorted list
                     ui.push_id(("file-row", &*r.path, r.pid), |ui| {
@@ -3616,17 +3743,17 @@ fn file_table(
                     });
                 }
                 row.col(|ui| {
-                    num(ui, amount(r.counters.read_bytes, w));
+                    num(ui, read.cell(r.counters.read_bytes));
                 });
                 row.col(|ui| {
-                    num(ui, amount(r.counters.write_bytes, w));
+                    num(ui, write.cell(r.counters.write_bytes));
                 });
                 if full {
                     row.col(|ui| {
-                        num(ui, amount(r.counters.bytes(), w));
+                        num(ui, total.cell(r.counters.bytes()));
                     });
                     row.col(|ui| {
-                        num(ui, latency_text(&r.counters));
+                        num(ui, response_cell(&r.counters, units));
                     });
                     row.col(|ui| {
                         num(ui, operations(r.counters.ops(), w));
@@ -4731,10 +4858,47 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_in_the_header_leaves_numbers_in_the_cells_and_all_of_them_in_the_tooltip() {
+        let mut c = diskwatch_core::Counters::default();
+        c.add(diskwatch_core::IoKind::Read, 3 * 1024 * 1024);
+        let [read, ..] = byte_columns(ByteUnits::Mb, None, std::iter::once(&c));
+        assert_eq!(
+            read.header("Read"),
+            "Read
+MB"
+        );
+        assert_eq!(read.cell(c.read_bytes), "3.0");
+        assert_eq!(
+            response_header(Lang::En, ByteUnits::Mb),
+            "Response
+ms"
+        );
+        assert!(!response_cell(&c, ByteUnits::Mb).contains("ms"));
+        assert_eq!(response_cell(&c, ByteUnits::Cell), latency_text(&c));
+        let tip = row_hover(
+            Lang::En,
+            "p",
+            None,
+            7,
+            &c,
+            None,
+            Density::Full,
+            ByteUnits::Mb,
+        );
+        assert!(
+            tip.contains("Read 3.0 MB") && tip.contains("Write 0 B"),
+            "{tip}"
+        );
+    }
+
+    #[test]
     fn a_narrow_tables_tooltip_carries_the_hidden_numbers() {
         let mut c = diskwatch_core::Counters::default();
         c.add(diskwatch_core::IoKind::Read, 4096);
-        let hover = |w, density| row_hover(Lang::En, "a.bin", Some("p.exe"), 7, &c, w, density);
+        let hover = |w, density| {
+            let units = ByteUnits::Cell;
+            row_hover(Lang::En, "a.bin", Some("p.exe"), 7, &c, w, density, units)
+        };
         let full = hover(None, Density::Full);
         assert!(
             full.starts_with("a.bin\n") && full.ends_with("PID 7"),

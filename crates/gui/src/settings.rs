@@ -15,6 +15,7 @@ use crate::app::Preset;
 use crate::graph_zoom::Span;
 use crate::i18n::Lang;
 use crate::section_resize::SectionHeights;
+use crate::units::ByteUnits;
 use diskwatch_core::profile::ProfileChoice;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -83,6 +84,8 @@ fn preset_parse(s: &str) -> Option<Preset> {
 pub struct Saved {
     pub lang: Option<Lang>,
     pub appearance: Option<Appearance>,
+    /// Where the tables write byte units (D82).
+    pub units: Option<ByteUnits>,
     pub profile: Option<ProfileChoice>,
     pub window: Option<u64>,
     pub alerts_on: Option<bool>,
@@ -116,6 +119,7 @@ impl Saved {
         };
         put("lang", self.lang.map(|l| json!(l.code())));
         put("appearance", self.appearance.map(|a| json!(a.code())));
+        put("units", self.units.map(|u| json!(u.code())));
         put("profile", self.profile.map(|p| json!(p.name())));
         put("window", self.window.map(|w| json!(w)));
         put("alerts_on", self.alerts_on.map(|b| json!(b)));
@@ -148,6 +152,7 @@ impl Saved {
         Saved {
             lang: text("lang").and_then(Lang::parse),
             appearance: text("appearance").and_then(Appearance::parse),
+            units: text("units").and_then(ByteUnits::parse),
             profile: text("profile").and_then(ProfileChoice::parse),
             window: v
                 .get("window")
@@ -363,6 +368,7 @@ mod tests {
         Saved {
             lang: Some(Lang::Zh),
             appearance: Some(Appearance::Light),
+            units: Some(ByteUnits::Column),
             profile: Some(ProfileChoice::Fixed(Profile::Nvme)),
             window: Some(30),
             alerts_on: Some(false),
@@ -546,6 +552,7 @@ mod tests {
                 "profile",
                 "same_scale",
                 "show_tips",
+                "units",
                 "version",
                 "window"
             ]
