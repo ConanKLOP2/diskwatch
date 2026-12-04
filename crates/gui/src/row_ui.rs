@@ -22,6 +22,8 @@ use std::collections::HashMap;
 pub struct RowEnv<'a> {
     pub alert_actions: &'a mut Vec<AlertAction>,
     pub reveal: fn(&str) -> Result<(), String>,
+    /// Where the tables write byte units (D82).
+    pub units: crate::units::ByteUnits,
 }
 
 /// Show `path` selected in Explorer: `explorer.exe` from the system folder, the validated path

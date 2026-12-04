@@ -13,6 +13,7 @@ use crate::profile_ui::{self, ProfileState};
 use crate::settings::Appearance;
 use crate::states::fill;
 use crate::theme::Palette;
+use crate::units::ByteUnits;
 use diskwatch::export::ExportFormat;
 use diskwatch_core::profile::{Profile, ProfileChoice};
 use eframe::egui::{
@@ -634,6 +635,7 @@ pub fn gear_button(
 pub struct SheetModel<'a> {
     pub lang: &'a mut Lang,
     pub appearance: &'a mut Appearance,
+    pub units: &'a mut ByteUnits,
     pub same_scale: &'a mut bool,
     pub show_tips: &'a mut bool,
     pub alerts_on: &'a mut bool,
@@ -842,6 +844,18 @@ fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
             sel,
         ) {
             *m.appearance = Appearance::ALL[i];
+        }
+        separator(ui, p);
+        let names: Vec<String> = [Text::UnitsCell, Text::UnitsMb, Text::UnitsColumn]
+            .into_iter()
+            .map(|k| t(lang, k).to_string())
+            .collect();
+        let sel = ByteUnits::ALL
+            .iter()
+            .position(|u| u == m.units)
+            .unwrap_or(0);
+        if let Some(i) = segmented_row(ui, p, "units", t(lang, Text::UnitsLabel), &names, sel) {
+            *m.units = ByteUnits::ALL[i];
         }
         separator(ui, p);
         toggle_row(ui, p, t(lang, Text::SameScale), m.same_scale, true);

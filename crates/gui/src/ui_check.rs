@@ -362,6 +362,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
                 &mut RowEnv {
                     alert_actions: &mut actions,
                     reveal: row_ui::reveal_in_explorer,
+                    units: crate::units::ByteUnits::Cell,
                 },
             );
         });
@@ -1950,6 +1951,47 @@ fn the_appearance_control_switches_the_theme() {
 }
 
 #[test]
+fn the_table_units_control_moves_the_unit_to_the_header() {
+    use crate::units::ByteUnits;
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    h.state_mut().dock = DockState::new(vec![Pane::Processes(0)]);
+    h.run_steps(3);
+    assert_eq!(h.state().units, ByteUnits::Cell);
+    assert_eq!(
+        count_contains(
+            &h,
+            "Read
+MB/s"
+        ),
+        0
+    );
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "MB");
+    assert_eq!(h.state().units, ByteUnits::Mb);
+    h.run_steps(3);
+    assert!(
+        count_contains(
+            &h,
+            "Read
+MB/s"
+        ) >= 1,
+        "fixed MB header"
+    );
+    click_exact(&mut h, "Per column");
+    assert_eq!(h.state().units, ByteUnits::Column);
+    click_exact(&mut h, "In cells");
+    h.run_steps(3);
+    assert_eq!(
+        count_contains(
+            &h,
+            "Read
+MB/s"
+        ),
+        0
+    );
+}
+
+#[test]
 fn light_mode_draws_every_main_scene_without_panicking() {
     for name in ["light-banner", "light-findings"] {
         let h = scene(name, Lang::En, BIG);
@@ -2352,6 +2394,9 @@ fn sheet_control_labels(lang: Lang) -> Vec<String> {
         Text::AppearanceSystem,
         Text::AppearanceLight,
         Text::AppearanceDark,
+        Text::UnitsCell,
+        Text::UnitsMb,
+        Text::UnitsColumn,
         Text::SameScale,
         Text::ShowTips,
         Text::AlertsSwitch,

@@ -32,6 +32,7 @@ mod settings_ui;
 mod source;
 mod states;
 mod theme;
+mod units;
 mod view_opts;
 mod volumes;
 
