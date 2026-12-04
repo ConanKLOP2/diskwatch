@@ -84,23 +84,14 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
     zero_term.push(0);
     let kind = drive_kind(&zero_term);
     // Device name, e.g. `\Device\HarddiskVolume3`, via QueryDosDevice("Volume{...}").
-    let mut device_name: Option<String> = None;
-    let trimmed = guid.strip_prefix(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
-    if let Some(dev_key) = trimmed {
-        let mut key: Vec<u16> = dev_key.to_vec();
-        while key.last() == Some(&(b'\\' as u16)) {
-            key.pop();
-        }
-        key.push(0);
+    let device_name = dos_device_key(guid).and_then(|key| {
         let mut buf = [0u16; 1024];
         // SAFETY: `key` is NUL-terminated; `buf` is writable with its length passed.
         let n = unsafe { QueryDosDeviceW(PCWSTR(key.as_ptr()), Some(&mut buf)) };
-        if n > 0 {
-            let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
-            let dev = String::from_utf16_lossy(&buf[..end]);
-            map.insert_with_kind(&dev, disks.clone(), kind);
-            device_name = Some(dev);
-        }
+        queried_device(n, &buf)
+    });
+    if let Some(dev) = &device_name {
+        map.insert_with_kind(dev, disks.clone(), kind);
     }
     // Drive letters / mount points.
     let mut names = vec![0u16; 1024];
@@ -125,6 +116,29 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
             }
         }
     }
+}
+
+/// The `QueryDosDeviceW` name of a volume GUID path: `\\?\Volume{...}\` -> `Volume{...}` with a
+/// NUL. `None` for a path of another form.
+fn dos_device_key(guid: &[u16]) -> Option<Vec<u16>> {
+    const BACKSLASH: u16 = b'\\' as u16;
+    let mut key = guid
+        .strip_prefix(&[BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH])?
+        .to_vec();
+    while key.last() == Some(&BACKSLASH) {
+        key.pop();
+    }
+    key.push(0);
+    Some(key)
+}
+
+/// The first name in the answer of `QueryDosDeviceW`, which wrote `written` units (0: it failed).
+fn queried_device(written: u32, buf: &[u16]) -> Option<String> {
+    if written == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    Some(String::from_utf16_lossy(&buf[..end]))
 }
 
 /// True for a plain drive root (`C:\`), not a folder mount point.
@@ -179,12 +193,20 @@ fn query_extents(handle: HANDLE) -> Option<Vec<u32>> {
         )
     }
     .ok()?;
-    let n = u32::try_from(buf[0] & 0xFFFF_FFFF).ok()?; // NumberOfDiskExtents (first u32)
+    parse_extents(&buf, usize::try_from(returned).ok()?)
+}
+
+/// The distinct disk numbers of a `VOLUME_DISK_EXTENTS` answer of `returned` bytes in `buf`.
+/// `None` when the extents it announces do not fit in the buffer or in what was returned.
+fn parse_extents(buf: &[u64], returned: usize) -> Option<Vec<u32>> {
+    let size = buf.len().checked_mul(8)?;
+    // NumberOfDiskExtents is the first u32; the rest of the word is padding.
+    let n = u32::try_from(buf.first()? & 0xFFFF_FFFF).ok()?;
     let n = usize::try_from(n).ok()?;
     // Header is 8 bytes (u32 count + padding); each extent follows at 8-byte alignment.
     let ext_size = std::mem::size_of::<DISK_EXTENT>();
     let needed = 8usize.checked_add(n.checked_mul(ext_size)?)?;
-    if needed > usize::try_from(size).ok()? || usize::try_from(returned).ok()? < needed {
+    if needed > size || returned < needed {
         return None;
     }
     let base = buf.as_ptr().cast::<u8>();
@@ -283,5 +305,96 @@ mod tests {
             .chain(std::iter::once(0))
             .collect();
         assert_eq!(drive_kind(&nothing), VolumeKind::Unknown);
+    }
+
+    fn utf16(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn the_device_key_is_the_volume_name_without_prefix_and_trailing_backslashes() {
+        let key = |p: &str| dos_device_key(&utf16(p));
+        assert_eq!(key(r"\\?\Volume{ab-1}\"), Some(utf16("Volume{ab-1}\0")));
+        assert_eq!(key(r"\\?\Volume{ab-1}"), Some(utf16("Volume{ab-1}\0")));
+        assert_eq!(key(r"\\?\a\b\\"), Some(utf16("a\\b\0")));
+        assert_eq!(key(r"\\.\Volume{ab-1}\"), None);
+        assert_eq!(key("C:\\"), None);
+    }
+
+    #[test]
+    fn a_device_name_is_read_only_from_a_successful_query() {
+        let buf = utf16("\\Device\\HarddiskVolume9\0other\0\0");
+        for written in [1, 31] {
+            assert_eq!(
+                queried_device(written, &buf).as_deref(),
+                Some(r"\Device\HarddiskVolume9")
+            );
+        }
+        assert_eq!(queried_device(0, &buf), None);
+    }
+
+    /// A `VOLUME_DISK_EXTENTS` buffer of `words` words announcing `disks`, with junk in the
+    /// padding after the count.
+    fn extents(words: usize, disks: &[u32]) -> Vec<u64> {
+        let per = std::mem::size_of::<DISK_EXTENT>() / 8;
+        let mut buf = vec![0u64; words];
+        buf[0] = 0xDEAD_BEEF_0000_0000 | disks.len() as u64;
+        for (i, d) in disks.iter().enumerate() {
+            let at = 1 + i * per;
+            // DiskNumber is the first u32 of an extent; starting offset and length follow.
+            buf[at] = u64::from(*d);
+            buf[at + 1] = 1_000 + i as u64;
+            buf[at + 2] = 2_000 + i as u64;
+        }
+        buf
+    }
+
+    #[test]
+    fn extents_give_each_disk_once_in_order() {
+        assert_eq!(std::mem::size_of::<DISK_EXTENT>(), 24);
+        let buf = extents(32, &[7, 3, 7, 5]);
+        assert_eq!(parse_extents(&buf, 8 + 4 * 24), Some(vec![7, 3, 5]));
+        assert_eq!(parse_extents(&buf, 256), Some(vec![7, 3, 5]));
+        assert_eq!(parse_extents(&extents(1, &[]), 8), Some(vec![]));
+    }
+
+    #[test]
+    fn extents_must_fit_in_the_buffer_and_in_what_was_returned() {
+        // two extents need 8 + 2 * 24 = 56 bytes = 7 words
+        let exact = extents(7, &[1, 2]);
+        assert_eq!(parse_extents(&exact, 56), Some(vec![1, 2]));
+        assert_eq!(parse_extents(&exact, 55), None, "short answer");
+        // a count the buffer cannot hold, whatever the system claims to have returned
+        let mut lying = extents(7, &[1, 2]);
+        lying[0] = 3;
+        assert_eq!(parse_extents(&lying, 4096), None);
+        assert_eq!(parse_extents(&[], 4096), None);
+    }
+
+    #[test]
+    fn a_volume_or_handle_that_does_not_exist_has_no_extents() {
+        let nothing = utf16(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\");
+        assert_eq!(disk_extents(&nothing), None);
+        assert_eq!(query_extents(HANDLE::default()), None);
+    }
+
+    /// The map knows the device name behind the system drive too: ETW reports paths that way.
+    #[test]
+    fn the_device_path_of_the_system_drive_maps_like_its_letter() {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let mut letter = utf16(&drive);
+        letter.push(0);
+        let mut buf = [0u16; 1024];
+        // SAFETY: `letter` is NUL-terminated; `buf` is writable with its length passed.
+        let n = unsafe { QueryDosDeviceW(PCWSTR(letter.as_ptr()), Some(&mut buf)) };
+        let device = queried_device(n, &buf).expect("device of the system drive");
+        let map = build_volume_map();
+        let by_letter = map.disk_for_path(&format!("{drive}\\f"));
+        assert!(by_letter.is_some());
+        assert_eq!(map.disk_for_path(&format!("{device}\\f")), by_letter);
+        assert_eq!(
+            map.friendly_path(&format!("{device}\\f")),
+            format!("{}\\f", drive.to_ascii_uppercase())
+        );
     }
 }

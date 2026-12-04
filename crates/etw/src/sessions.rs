@@ -194,14 +194,13 @@ pub fn is_live_diskwatch_pid(pid: u32) -> bool {
     is_diskwatch_image(full.rsplit('\\').next().unwrap_or(&full))
 }
 
-/// True when a process other than this one runs a diskwatch image.
-fn other_diskwatch_running() -> bool {
+/// True when a process other than `me` runs an image whose file name `matches`.
+fn other_process_runs(me: u32, matches: impl Fn(&str) -> bool) -> bool {
     // SAFETY: a process snapshot has no preconditions; the handle is closed below.
     let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         // Cannot tell: behave as if one runs, so the legacy session is left alone.
         return true;
     };
-    let me = std::process::id();
     let mut entry = PROCESSENTRY32W {
         dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or(0),
         ..Default::default()
@@ -216,7 +215,7 @@ fn other_diskwatch_running() -> bool {
             .position(|&c| c == 0)
             .unwrap_or(entry.szExeFile.len());
         let file = String::from_utf16_lossy(&entry.szExeFile[..end]);
-        if entry.th32ProcessID != me && is_diskwatch_image(&file) {
+        if entry.th32ProcessID != me && matches(&file) {
             found = true;
             break;
         }
@@ -232,6 +231,18 @@ fn other_diskwatch_running() -> bool {
 
 /// Names of all running trace sessions of the system (at most 64, an API limit).
 pub fn list_session_names() -> Vec<String> {
+    session_names(|slots, count| {
+        // SAFETY: `session_names` passes pointers that each address a properly sized, initialised
+        // properties slot which outlives the call, and `count` is a valid out-pointer.
+        unsafe { QueryAllTracesW(slots, count) }.0
+    })
+}
+
+/// [`list_session_names`] with the system call injected: `query` fills the slots, sets the count
+/// and returns the Win32 status.
+fn session_names(
+    query: impl FnOnce(&mut [*mut EVENT_TRACE_PROPERTIES], &mut u32) -> u32,
+) -> Vec<String> {
     let header = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
     let Some(stride) = header
         .checked_add(NAME_BYTES)
@@ -268,17 +279,13 @@ pub fn list_session_names() -> Vec<String> {
         *p = slot;
     }
     let mut count = 0u32;
-    // SAFETY: every pointer addresses a properly sized slot in `buf`, which outlives the call.
-    let status = unsafe { QueryAllTracesW(&mut ptrs, &mut count) };
-    if status.0 != 0 {
+    if query(&mut ptrs, &mut count) != 0 {
         return Vec::new();
     }
     let count = usize::try_from(count).unwrap_or(0).min(MAX_SESSIONS);
     // SAFETY: `base` covers `total` initialised bytes of `buf`; no other reference is live.
     let bytes = unsafe { std::slice::from_raw_parts(base, total) };
-    let Some(field) = offset_of_logger_name() else {
-        return Vec::new();
-    };
+    let field = std::mem::offset_of!(EVENT_TRACE_PROPERTIES, LoggerNameOffset);
     (0..count)
         .filter_map(|i| {
             let start = i.checked_mul(stride)?;
@@ -301,15 +308,25 @@ pub fn list_session_names() -> Vec<String> {
         .collect()
 }
 
-/// Byte offset of `LoggerNameOffset` inside `EVENT_TRACE_PROPERTIES`.
-fn offset_of_logger_name() -> Option<usize> {
-    std::mem::offset_of!(EVENT_TRACE_PROPERTIES, LoggerNameOffset).into()
-}
-
 /// Stop every stale diskwatch session (see [`stale_session_names_with`]) through `stop`.
 /// Returns the names handed to `stop`.
 pub fn cleanup_stale_sessions(stop: &mut dyn FnMut(&str)) -> Vec<String> {
-    let names = list_session_names();
+    cleanup_sessions(
+        &list_session_names(),
+        is_live_diskwatch_pid,
+        || other_process_runs(std::process::id(), is_diskwatch_image),
+        stop,
+    )
+}
+
+/// [`cleanup_stale_sessions`] over the given session `names`, with the process checks injected.
+/// `other_diskwatch_running` is only asked when the legacy session is among the names.
+fn cleanup_sessions(
+    names: &[String],
+    is_live_diskwatch_pid: impl Fn(u32) -> bool,
+    other_diskwatch_running: impl FnOnce() -> bool,
+    stop: &mut dyn FnMut(&str),
+) -> Vec<String> {
     let running = names
         .iter()
         .any(|n| parse_session_owner(n) == SessionOwner::Legacy)
@@ -318,7 +335,7 @@ pub fn cleanup_stale_sessions(stop: &mut dyn FnMut(&str)) -> Vec<String> {
     // pid that we did not create is a leftover of a crashed process whose pid was reused.
     let me = std::process::id();
     let stale = stale_session_names_owned(
-        &names,
+        names,
         |p| p != me && is_live_diskwatch_pid(p),
         running,
         is_owned_session,
@@ -497,5 +514,205 @@ mod tests {
         for n in list_session_names() {
             assert!(!n.contains('\0'));
         }
+    }
+
+    // ---- the session list, with a fake `QueryAllTracesW` ----
+
+    const HEADER: u32 = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+
+    /// Writes `name` as the logger name of a slot, announced at byte offset `at` of the slot.
+    fn put_session(slot: *mut EVENT_TRACE_PROPERTIES, at: u32, name: &str) {
+        let units: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: the slot is `BufferSize` bytes long and callers keep `at` plus the name inside
+        // it; the bytes are copied one by one, so no alignment is needed.
+        unsafe {
+            (*slot).LoggerNameOffset = at;
+            let to = slot.cast::<u8>().add(at as usize);
+            for (i, b) in units.iter().flat_map(|u| u.to_le_bytes()).enumerate() {
+                to.add(i).write(b);
+            }
+        }
+    }
+
+    #[test]
+    fn the_query_gets_one_prepared_slot_per_possible_session() {
+        let got = session_names(|slots, count| {
+            assert_eq!(slots.len(), MAX_SESSIONS);
+            let first = slots[0] as usize;
+            // SAFETY: every slot was initialised by the code under test.
+            let size = unsafe { (*slots[0]).Wnode.BufferSize } as usize;
+            assert!(size >= HEADER as usize + 2 * NAME_BYTES && size % 8 == 0);
+            for (i, &s) in slots.iter().enumerate() {
+                assert_eq!(s as usize, first + i * size, "slot {i}");
+                // SAFETY: as above.
+                let p = unsafe { &*s };
+                assert_eq!(p.Wnode.BufferSize as usize, size);
+                assert_eq!(p.Wnode.Flags, WNODE_FLAG_TRACED_GUID);
+                assert_eq!(p.LoggerNameOffset, HEADER);
+                assert_eq!(p.LogFileNameOffset as usize, HEADER as usize + NAME_BYTES);
+            }
+            for (i, &s) in slots.iter().enumerate() {
+                put_session(s, HEADER, &format!("session {i}"));
+            }
+            *count = u32::MAX; // more than there are slots: cut to the slots
+            0
+        });
+        let want: Vec<String> = (0..MAX_SESSIONS).map(|i| format!("session {i}")).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn only_the_reported_sessions_are_listed_and_a_failed_query_lists_none() {
+        for (status, want) in [(0, vec!["one", "two"]), (5, vec![])] {
+            let got = session_names(|slots, count| {
+                for (i, name) in ["one", "two", "three"].iter().enumerate() {
+                    put_session(slots[i], HEADER, name);
+                }
+                *count = 2;
+                status
+            });
+            assert_eq!(got, want, "status {status}");
+        }
+    }
+
+    #[test]
+    fn a_name_offset_outside_the_name_area_or_odd_is_not_followed() {
+        let got = session_names(|slots, count| {
+            // SAFETY: slot 0 was initialised by the code under test.
+            let size = unsafe { (*slots[0]).Wnode.BufferSize };
+            // inside the fixed header, odd, at the end of the slot, past it
+            for (i, bad) in [HEADER - 20, HEADER + 1, size, size + 2].iter().enumerate() {
+                // SAFETY: only the offset field of an initialised slot is written.
+                unsafe { (*slots[i]).LoggerNameOffset = *bad };
+            }
+            put_session(slots[4], HEADER + 2, "shifted");
+            *count = 5;
+            0
+        });
+        assert_eq!(got, vec!["shifted".to_string()]);
+    }
+
+    #[test]
+    fn running_sessions_have_names() {
+        assert!(list_session_names().iter().all(|n| !n.is_empty()));
+    }
+
+    // ---- cleanup ----
+
+    fn cleaned(names: &[&str], live_pids: &[u32], other: Option<bool>) -> Vec<String> {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let mut stopped = Vec::new();
+        let got = cleanup_sessions(
+            &names,
+            |p| live_pids.contains(&p),
+            || other.expect("no legacy session: nobody asks for other processes"),
+            &mut |n| stopped.push(n.to_string()),
+        );
+        assert_eq!(got, stopped);
+        got
+    }
+
+    #[test]
+    fn cleanup_keeps_the_legacy_session_only_while_another_diskwatch_runs() {
+        let legacy = [SESSION_PREFIX];
+        assert!(cleaned(&legacy, &[], Some(true)).is_empty());
+        assert_eq!(cleaned(&legacy, &[], Some(false)), vec![SESSION_PREFIX]);
+    }
+
+    #[test]
+    fn cleanup_stops_dead_owners_and_leftovers_that_carry_our_pid() {
+        let me = std::process::id();
+        // neither can be our own pid
+        let alive = me.wrapping_add(1);
+        let dead = me.wrapping_add(2);
+        let leftover = session_name(me, u32::MAX);
+        let mine = next_session_name();
+        let names = [
+            session_name(alive, 1),
+            session_name(dead, 1),
+            leftover.clone(),
+            mine.clone(),
+            "NT Kernel Logger".to_string(),
+        ];
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        // the process check calls our own pid live; cleanup must not rely on that
+        let got = cleaned(&refs, &[alive, me], None);
+        release_session_name(&mine);
+        assert_eq!(got, vec![session_name(dead, 1), leftover]);
+    }
+
+    /// Safe on every machine: the stop function only records.
+    #[test]
+    fn cleanup_of_the_real_system_returns_exactly_what_it_stops() {
+        let mut stopped = Vec::new();
+        let got = cleanup_stale_sessions(&mut |n| stopped.push(n.to_string()));
+        assert_eq!(got, stopped);
+    }
+
+    // ---- processes: a copy of this test binary under a chosen name ----
+
+    const WAIT_VAR: &str = "DW_TEST_WAIT";
+
+    /// Only does something in the child of `Waiting`: lives until its input closes.
+    #[test]
+    fn child_waits_for_its_input_to_close() {
+        if std::env::var_os(WAIT_VAR).is_some() {
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+        }
+    }
+
+    struct Waiting {
+        child: std::process::Child,
+        dir: std::path::PathBuf,
+    }
+
+    impl Waiting {
+        fn start(tag: &str, file: &str) -> Self {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let dir = std::env::temp_dir().join(format!("dw-etw-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join(file);
+            std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            let child = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "sessions::tests::child_waits_for_its_input_to_close",
+                ])
+                .env(WAIT_VAR, "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .expect("start the copy");
+            Self { child, dir }
+        }
+    }
+
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn only_a_running_diskwatch_image_counts_as_a_live_owner() {
+        let other = Waiting::start("other", "dw-not-it.exe");
+        assert!(!is_live_diskwatch_pid(other.child.id()));
+        let ours = Waiting::start("ours", "diskwatch.exe");
+        assert!(is_live_diskwatch_pid(ours.child.id()));
+    }
+
+    #[test]
+    fn another_process_is_found_by_its_image_name_but_never_the_excluded_one() {
+        let file = format!("dw-probe-{}.exe", std::process::id());
+        let probe = Waiting::start("probe", &file);
+        let me = std::process::id();
+        assert!(other_process_runs(me, |f| f == file));
+        assert!(!other_process_runs(probe.child.id(), |f| f == file));
+        assert!(!other_process_runs(me, |_| false));
     }
 }

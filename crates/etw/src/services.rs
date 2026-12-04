@@ -270,15 +270,22 @@ fn enumerate_limited(
         }
         resume = outcome.resume;
         let have = buf.len().checked_mul(8)?;
-        if outcome.bytes_needed > have {
-            let want = outcome.bytes_needed.checked_add(7)? / 8 * 8;
-            if want > max_buffer_bytes {
-                return None;
-            }
+        let want = next_buffer_bytes(have, outcome.bytes_needed, max_buffer_bytes)?;
+        if want != have {
             buf = vec![0; want / 8];
         }
     }
     None
+}
+
+/// Size of the buffer for the next call: the present one when `needed` fits in it, else `needed`
+/// rounded up to whole words; `None` when that would pass `max`.
+fn next_buffer_bytes(have: usize, needed: usize, max: usize) -> Option<usize> {
+    if needed <= have {
+        return Some(have);
+    }
+    let want = needed.checked_add(7)? / 8 * 8;
+    (want <= max).then_some(want)
 }
 
 #[cfg(test)]
@@ -469,10 +476,8 @@ mod tests {
 
     #[test]
     fn live_enumeration_finds_shared_hosts() {
-        let Some(entries) = enumerate_services() else {
-            eprintln!("SKIP: service control manager enumeration failed on this machine");
-            return;
-        };
+        // Listing the active services needs no special rights on any Windows.
+        let entries = enumerate_services().expect("service enumeration");
         let map = build_map(entries.clone());
         assert!(!map.is_empty(), "no active services found");
         let shared = map
@@ -494,12 +499,9 @@ mod tests {
         // Services can start or stop between the two enumerations; retry a few times.
         let mut last = None;
         for _ in 0..3 {
-            let Some((normal, normal_calls)) =
+            let (normal, normal_calls) =
                 enumerate_limited(INITIAL_BUFFER_BYTES, MAX_BUFFER_BYTES, MAX_CALLS)
-            else {
-                eprintln!("SKIP: service control manager enumeration failed on this machine");
-                return;
-            };
+                    .expect("service enumeration");
             assert!(!normal.is_empty());
             assert!(normal_calls >= 1);
             // 64 bytes returns no entry on the first call; 512 and 2048 return a partial page
@@ -526,10 +528,7 @@ mod tests {
 
     #[test]
     fn live_enumeration_limits_are_enforced() {
-        if enumerate_services().is_none() {
-            eprintln!("SKIP: service control manager enumeration failed on this machine");
-            return;
-        }
+        assert!(enumerate_services().is_some());
         // Needs more than 64 bytes but the cap is 64: refuse instead of growing.
         assert!(enumerate_limited(64, 64, MAX_CALLS).is_none());
         // Needs a second call but only one is allowed.
@@ -539,7 +538,99 @@ mod tests {
     #[test]
     fn limits_are_sane() {
         const { assert!(INITIAL_BUFFER_BYTES <= MAX_BUFFER_BYTES) };
+        assert_eq!(INITIAL_BUFFER_BYTES, 65_536);
         assert_eq!(MAX_CALLS, 64);
         assert_eq!(MAX_BUFFER_BYTES, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn the_buffer_grows_only_when_needed_and_never_past_the_cap() {
+        assert_eq!(next_buffer_bytes(128, 0, 64), Some(128));
+        assert_eq!(
+            next_buffer_bytes(128, 128, 64),
+            Some(128),
+            "it fits already"
+        );
+        assert_eq!(next_buffer_bytes(128, 129, 4096), Some(136));
+        assert_eq!(
+            next_buffer_bytes(128, 136, 136),
+            Some(136),
+            "the cap itself"
+        );
+        assert_eq!(next_buffer_bytes(128, 137, 136), None);
+        assert_eq!(next_buffer_bytes(128, usize::MAX, usize::MAX), None);
+    }
+
+    #[test]
+    fn parse_entries_accepts_entries_that_fill_the_buffer_exactly() {
+        assert_eq!(ESIZE % 8, 0);
+        let buf = vec![0u64; ESIZE / 8];
+        // the zeroed name pointer is outside the buffer, so the entry itself is skipped
+        assert_eq!(parse_entries(&buf, 1), Some(Vec::new()));
+    }
+
+    #[test]
+    fn parse_entries_accepts_a_name_at_the_very_start() {
+        let mut buf = vec![0u64; 16];
+        put_entry(&mut buf, 0, 0, 7);
+        let got = parse_entries(&buf, 1).unwrap();
+        assert_eq!(got.iter().map(|e| e.1).collect::<Vec<_>>(), vec![7]);
+    }
+
+    #[test]
+    fn a_failing_enumeration_call_is_not_taken_for_more_data() {
+        let scm = ScmGuard(SC_HANDLE::default());
+        let mut buf = vec![0u64; 64];
+        assert!(enum_call(&scm, &mut buf, 0).is_none());
+    }
+
+    #[test]
+    fn the_labeler_clock_counts_milliseconds_since_it_was_made() {
+        let mut l = ServiceLabeler::new();
+        l.start = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(5))
+            .expect("the machine has been up for five seconds");
+        let ms = l.now_ms();
+        assert!((5_000..600_000).contains(&ms), "{ms}");
+    }
+
+    #[test]
+    fn the_process_labeler_names_the_services_of_a_svchost() {
+        let l = ServiceLabeler::new();
+        // A cache filled just now: the trait method reads it without asking the system.
+        l.services_of_at(77, l.now_ms(), || Some(vec![("camsvc".into(), 77)]));
+        assert_eq!(
+            ProcessLabeler::label(&l, 77, "svchost.exe").as_deref(),
+            Some("camsvc")
+        );
+        assert_eq!(ProcessLabeler::label(&l, 77, "other.exe"), None);
+    }
+
+    const CHILD_VAR: &str = "DW_TEST_SCM_CHILD";
+
+    /// The handle check runs alone in a process of its own: another test opening the service
+    /// control manager could otherwise be given the same handle value again.
+    #[test]
+    fn dropping_the_guard_closes_the_handle() {
+        if std::env::var_os(CHILD_VAR).is_some() {
+            let scm = open_scm().expect("service control manager");
+            let handle = scm.0;
+            drop(scm);
+            // SAFETY: closing an already closed service handle only fails with an error.
+            let again = unsafe { CloseServiceHandle(handle) };
+            assert!(again.is_err(), "the handle was still open");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "services::tests::dropping_the_guard_closes_the_handle",
+                "--test-threads=1",
+            ])
+            .env(CHILD_VAR, "1")
+            .output()
+            .expect("run the test binary");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 }

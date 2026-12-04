@@ -423,10 +423,31 @@ mod tests {
         assert_eq!(feed(&mut d, HZ as i64, end(1)).len(), 1);
     }
 
+    /// Checked before the tests that fill the pending table: a sweep on every event would make
+    /// them take hours instead of failing.
+    fn swept_periodically(d: &Decoder) {
+        assert_eq!(d.since_sweep, 1, "one event fed, no sweep yet");
+    }
+
+    #[test]
+    fn overdue_operations_are_looked_for_only_every_few_thousand_events() {
+        let mut d = dec();
+        name(&mut d, 7, "C:\\a");
+        feed(&mut d, 0, io(IoKind::Read, 0, 7, 8, 1));
+        let late = (PENDING_MAX_AGE_SECS as i64 + 1) * HZ as i64;
+        // two events fed so far; all up to the SWEEP_EVERY-th leave the overdue one alone
+        for n in 3..SWEEP_EVERY {
+            let out = feed(&mut d, late, io(IoKind::Read, 0, 7, 0, 0));
+            assert!(out.is_empty(), "event {n}");
+        }
+        assert_eq!(feed(&mut d, late, io(IoKind::Read, 0, 7, 0, 0)).len(), 1);
+    }
+
     #[test]
     fn pending_table_is_bounded() {
         let mut d = dec();
         name(&mut d, 7, "C:\\a");
+        swept_periodically(&d);
         let mut flushed = 0;
         for irp in 1..=(PENDING_CAP as u64 + 10) {
             flushed += feed(&mut d, 0, io(IoKind::Read, 0, 7, 1, irp)).len();
@@ -618,6 +639,7 @@ mod tests {
     fn cap_overflow_flushes_with_stats_and_no_latency() {
         let mut d = dec();
         name(&mut d, 7, "C:\\a");
+        swept_periodically(&d);
         let mut out = Vec::new();
         for irp in 1..=(PENDING_CAP as u64 + 1) {
             d.feed(5, 0, io(IoKind::Read, 0, 7, 1, irp), who, &mut out);
