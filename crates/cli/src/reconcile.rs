@@ -32,9 +32,8 @@ pub const RATE_HISTORY_SECS: usize = 3600;
 pub fn push_sample(h: &mut RateHistory, disk: u32, read_bps: f64, write_bps: f64, cap: usize) {
     let q = h.entry(disk).or_default();
     q.push_back((read_bps, write_bps));
-    while q.len() > cap {
-        q.pop_front();
-    }
+    let excess = q.len().saturating_sub(cap);
+    q.drain(..excess);
 }
 
 /// How far apart the PDH samples are.

@@ -376,7 +376,13 @@ fn main() {
         // Panics and collector failures go to errors.jsonl (see D35); `--no-error-log` skips it.
         diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "cli");
     }
+    #[cfg(windows)]
     let code = run(cli.command);
+    #[cfg(not(windows))]
+    let code = {
+        eprintln!("diskwatch only runs on Windows");
+        2
+    };
     std::process::exit(code);
 }
 
@@ -394,12 +400,6 @@ fn report_live_error(e: &diskwatch_etw::session::Error) {
     if !matches!(e, diskwatch_etw::session::Error::NotElevated) {
         diskwatch_core::error_log::log_error("cli", &e.to_string());
     }
-}
-
-#[cfg(not(windows))]
-fn run(_: Cmd) -> i32 {
-    eprintln!("diskwatch only runs on Windows");
-    2
 }
 
 #[cfg(windows)]
@@ -551,17 +551,20 @@ fn run(cmd: Cmd) -> i32 {
 /// to monitor (the PDH instances), a fixed choice skips detection.
 #[cfg(windows)]
 fn resolve_profile_live(choice: ProfileChoice) -> diskwatch_core::profile::Profile {
-    diskwatch::watch_config::resolve_profile(choice, &monitored_disks(choice), |disks| {
-        diskwatch_pdh::detect_nvme(disks)
-    })
+    let disks = monitored_disks(choice, diskwatch::live::disk_labels);
+    diskwatch::watch_config::resolve_profile(choice, &disks, diskwatch_pdh::detect_nvme)
 }
 
+/// The disks `auto` has to look at, in order; a fixed profile does not even list them.
 #[cfg(windows)]
-fn monitored_disks(choice: ProfileChoice) -> Vec<u32> {
+fn monitored_disks(
+    choice: ProfileChoice,
+    labels: impl FnOnce() -> std::collections::HashMap<u32, String>,
+) -> Vec<u32> {
     if matches!(choice, ProfileChoice::Fixed(_)) {
         return Vec::new();
     }
-    let mut disks: Vec<u32> = diskwatch::live::disk_labels().into_keys().collect();
+    let mut disks: Vec<u32> = labels().into_keys().collect();
     disks.sort_unstable();
     disks
 }
@@ -688,6 +691,28 @@ fn sleep_unless_stopped(total: Duration, stop: &std::sync::atomic::AtomicBool) -
     }
 }
 
+/// The refreshes of `top`: wait, then show, until `stop` is set, `wait` says it was interrupted
+/// or `iterations` blocks were shown (0: no limit).
+#[cfg(windows)]
+fn refresh_loop(
+    iterations: u64,
+    stop: &std::sync::atomic::AtomicBool,
+    mut wait: impl FnMut() -> bool,
+    mut show: impl FnMut(),
+) {
+    let mut n = 0u64;
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        if !wait() {
+            break;
+        }
+        show();
+        n = n.saturating_add(1);
+        if iterations != 0 && n >= iterations {
+            break;
+        }
+    }
+}
+
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn top(
@@ -706,7 +731,6 @@ fn top(
 ) -> i32 {
     use diskwatch::live::LiveOptions;
     use diskwatch::live::{disk_labels, Live};
-    use std::sync::atomic::Ordering;
     let stop = install_ctrlc();
     // Totals since the start are only collected when asked for.
     let (totals, observer) = totals_observer(cumulative);
@@ -728,11 +752,8 @@ fn top(
         .reconcile
         .then(diskwatch::reconcile::PdhRecorder::start);
     let labels = disk_labels();
-    let mut n = 0u64;
-    while !stop.load(Ordering::SeqCst) {
-        if !sleep_unless_stopped(interval, &stop) {
-            break;
-        }
+    let wait = || sleep_unless_stopped(interval, &stop);
+    refresh_loop(iterations, &stop, wait, || {
         let text = live
             .with(|agg, now| {
                 // `gap_in`, not `gap`: the aggregator is already locked here.
@@ -763,11 +784,7 @@ fn top(
             .unwrap_or_default();
         let stats = live.stats();
         println!("{text}{}", stats_line(stats.as_ref()));
-        n += 1;
-        if iterations != 0 && n >= iterations {
-            break;
-        }
-    }
+    });
     0
 }
 
@@ -993,26 +1010,29 @@ impl ExportArgs {
     }
 }
 
+/// The aggregator of `export` keeps everything it collects.
+#[cfg(windows)]
+fn export_config(seconds: u64) -> Config {
+    Config {
+        history_secs: seconds.max(1),
+        ..Config::default()
+    }
+}
+
 #[cfg(windows)]
 fn export(format: Format, args: ExportArgs, output: Option<std::path::PathBuf>) -> i32 {
     let seconds = args.seconds;
     use diskwatch::live::Live;
-    use std::sync::atomic::Ordering;
     let stop = install_ctrlc();
-    let live = match Live::start(Config {
-        history_secs: seconds.max(1),
-        ..Config::default()
-    }) {
+    let live = match Live::start(export_config(seconds)) {
         Ok(l) => l,
         Err(e) => {
             report_live_error(&e);
             return 1;
         }
     };
-    let end = std::time::Instant::now() + Duration::from_secs(seconds);
-    while std::time::Instant::now() < end && !stop.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    // Ctrl+C ends the collection early; what was collected is still exported.
+    let _ = sleep_unless_stopped(Duration::from_secs(seconds), &stop);
     let format = match format {
         Format::Csv => ExportFormat::Csv,
         Format::Json => ExportFormat::Json,
@@ -1058,6 +1078,36 @@ fn alert_log(
     }
     let path = path.or_else(diskwatch_core::alert_log::default_path)?;
     Some(diskwatch_core::alert_log::AlertLog::new(path, log_paths))
+}
+
+/// The error to tell the user about: the first failure only, later ones stay quiet.
+#[cfg(windows)]
+fn first_failure<E>(result: Result<(), E>, failed: &mut bool) -> Option<E> {
+    let e = result.err()?;
+    (!std::mem::replace(failed, true)).then_some(e)
+}
+
+/// True once `--duration` (0: no limit) has passed.
+#[cfg(windows)]
+fn duration_over(duration: u64, elapsed: Duration) -> bool {
+    duration != 0 && elapsed >= Duration::from_secs(duration)
+}
+
+/// The ticks of `watch`: run `tick`, which returns the time watched so far, then pause, until
+/// `stop` is set or `duration` is over.
+#[cfg(windows)]
+fn every_tick(
+    duration: u64,
+    pause: Duration,
+    stop: &std::sync::atomic::AtomicBool,
+    mut tick: impl FnMut() -> Duration,
+) {
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        if duration_over(duration, tick()) {
+            break;
+        }
+        let _ = sleep_unless_stopped(pause, stop);
+    }
 }
 
 /// The performance counters behind the alert presets.
@@ -1134,7 +1184,6 @@ fn watch(
     use diskwatch_core::watch::Watchdog;
     use diskwatch_etw::services::ServiceLabeler;
     use std::io::Write;
-    use std::sync::atomic::Ordering;
     use std::time::Instant;
     let stop = install_ctrlc();
     let live = match Live::start(Config::default()) {
@@ -1165,7 +1214,8 @@ fn watch(
         None => eprintln!("watching... (Ctrl+C to stop)"),
     }
     let mut log_failed = false;
-    while !stop.load(Ordering::SeqCst) {
+    // One tick per second.
+    every_tick(duration, Duration::from_secs(1), &stop, || {
         watch_tick(&live, &mut watchdog, &labeler, &sizes);
         let mut new = watchdog.take_new();
         if let Some(p) = &mut presets {
@@ -1173,15 +1223,12 @@ fn watch(
         }
         if let Some(l) = &log {
             // The log keeps every new alert, whatever `--min-severity` shows on screen.
-            if let Err(e) = l.record(&new) {
-                if !log_failed {
-                    eprintln!("cannot write the alert log {}: {e}", l.path().display());
-                    diskwatch_core::error_log::log_error(
-                        "cli",
-                        &format!("cannot write the alert log: {e}"),
-                    );
-                    log_failed = true;
-                }
+            if let Some(e) = first_failure(l.record(&new), &mut log_failed) {
+                eprintln!("cannot write the alert log {}: {e}", l.path().display());
+                diskwatch_core::error_log::log_error(
+                    "cli",
+                    &format!("cannot write the alert log: {e}"),
+                );
             }
         }
         for a in new {
@@ -1200,17 +1247,8 @@ fn watch(
             );
             next_status = next_status.saturating_add(Duration::from_secs(WATCH_STATUS_SECS));
         }
-        if duration != 0 && elapsed >= Duration::from_secs(duration) {
-            break;
-        }
-        // One tick per second, in short steps so Ctrl+C is noticed quickly.
-        for _ in 0..10 {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
+        elapsed
+    });
     drop(live);
     0
 }
@@ -1344,6 +1382,160 @@ fn mcp(
 mod tests {
     use super::*;
     use diskwatch_core::profile::Profile;
+    #[cfg(windows)]
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Set in the child process of `a_reported_error_is_kept_in_the_error_log` only.
+    #[cfg(windows)]
+    const CHILD_LOG: &str = "DW_CLI_TEST_ERROR_LOG";
+
+    #[cfg(windows)]
+    #[test]
+    fn child_reports_an_error() {
+        let Some(path) = std::env::var_os(CHILD_LOG) else {
+            return;
+        };
+        // process-wide state: this is why it runs in a process of its own
+        diskwatch_core::error_log::init(Some(path.into()), "cli");
+        report_error(&"the counters are gone");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reported_error_is_kept_in_the_error_log() {
+        let dir = std::env::temp_dir().join(format!("dw-cli-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("errors.jsonl");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::child_reports_an_error", "--nocapture"])
+            .env(CHILD_LOG, &file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let shown = String::from_utf8_lossy(&out.stderr);
+        assert!(shown.contains("the counters are gone"), "{shown}");
+        let kept = std::fs::read_to_string(&file).expect("an error log");
+        assert!(kept.contains("the counters are gone"), "{kept}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_auto_looks_at_the_disks_and_in_order() {
+        let labels = || [5, 0, 9, 2].map(|d| (d, String::new())).into();
+        assert_eq!(monitored_disks(ProfileChoice::Auto, labels), [0, 2, 5, 9]);
+        let fixed = ProfileChoice::Fixed(Profile::Nvme);
+        let none = monitored_disks(fixed, || panic!("a fixed profile lists no disk"));
+        assert!(none.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_fixed_profile_is_taken_as_asked() {
+        for p in Profile::ALL {
+            assert_eq!(resolve_profile_live(ProfileChoice::Fixed(p)), p);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_sleep_ends_with_the_time_or_with_the_stop_flag() {
+        let stop = AtomicBool::new(false);
+        let begun = std::time::Instant::now();
+        assert!(sleep_unless_stopped(Duration::from_millis(30), &stop));
+        assert!(begun.elapsed() >= Duration::from_millis(30));
+        stop.store(true, Ordering::SeqCst);
+        assert!(!sleep_unless_stopped(Duration::from_secs(60), &stop));
+    }
+
+    /// The blocks `refresh_loop` showed; the wait gives up after ten, so a loop that does not
+    /// end on its own still ends.
+    #[cfg(windows)]
+    fn shown(iterations: u64, stop: &AtomicBool) -> u32 {
+        let (mut waits, mut shows) = (0, 0);
+        let wait = || {
+            waits += 1;
+            waits <= 10
+        };
+        refresh_loop(iterations, stop, wait, || shows += 1);
+        shows
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn top_refreshes_as_often_as_asked() {
+        let run = AtomicBool::new(false);
+        assert_eq!(shown(1, &run), 1);
+        assert_eq!(shown(3, &run), 3);
+        assert_eq!(
+            shown(0, &run),
+            10,
+            "no limit: only the interruption ends it"
+        );
+        assert_eq!(shown(0, &AtomicBool::new(true)), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_watch_duration_is_over_at_its_last_second_and_zero_never_is() {
+        let s = Duration::from_secs;
+        assert!(!duration_over(0, s(0)));
+        assert!(!duration_over(0, s(1_000_000)));
+        assert!(!duration_over(5, s(5) - Duration::from_nanos(1)));
+        assert!(duration_over(5, s(5)));
+        assert!(duration_over(5, s(6)));
+    }
+
+    /// The ticks of a watch whose clock moves one second a tick; it is stopped at the tenth.
+    #[cfg(windows)]
+    fn ticks(duration: u64, stopped: bool) -> u64 {
+        let stop = AtomicBool::new(stopped);
+        let mut n = 0;
+        every_tick(duration, Duration::ZERO, &stop, || {
+            n += 1;
+            if n == 10 {
+                stop.store(true, Ordering::SeqCst);
+            }
+            Duration::from_secs(n)
+        });
+        n
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watch_ticks_until_its_duration_or_a_stop() {
+        assert_eq!(ticks(3, false), 3);
+        assert_eq!(ticks(0, false), 10);
+        assert_eq!(ticks(0, true), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_first_failure_is_told() {
+        let mut failed = false;
+        assert_eq!(first_failure::<&str>(Ok(()), &mut failed), None);
+        assert!(!failed);
+        assert_eq!(first_failure(Err("full"), &mut failed), Some("full"));
+        assert_eq!(first_failure(Err("full"), &mut failed), None);
+        assert_eq!(first_failure::<&str>(Ok(()), &mut failed), None);
+        assert_eq!(first_failure(Err("gone"), &mut failed), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_alert_log_goes_where_asked_unless_it_is_off() {
+        let path = std::env::temp_dir().join("dw-cli-never-written.jsonl");
+        let log = alert_log(Some(path.clone()), false, false).expect("a log");
+        assert_eq!(log.path(), path);
+        assert!(alert_log(Some(path), true, false).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn export_keeps_as_much_history_as_it_collects() {
+        assert_eq!(export_config(900).history_secs, 900);
+        assert_eq!(export_config(0).history_secs, 1);
+    }
 
     #[test]
     fn only_the_helper_and_a_refusal_leave_no_error_log() {
