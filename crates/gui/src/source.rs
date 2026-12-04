@@ -11,10 +11,13 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::delta::SETTLE_SECS;
 use diskwatch_core::profile::Profile;
-use diskwatch_core::watch::{changed_ms, Alert, FileFacts, ProcessLabeler, WatchConfig, Watchdog};
+use diskwatch_core::watch::{
+    Alert, ChangeMemo, FileFacts, FileStat, FileTimes, ProcessLabeler, WatchConfig, Watchdog,
+};
 use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, KindTally, SortBy, VolumeNotes};
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
+use diskwatch_etw::volumes::is_fixed_drive;
 use diskwatch_pdh::Sampler;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -269,8 +272,7 @@ struct CachedFile {
     size: Option<u64>,
     /// When the change time was last asked for (or queued).
     changed_at: u64,
-    /// The newest answer that knew it: a change once seen is kept.
-    changed_ms: Option<u64>,
+    change: ChangeMemo,
 }
 
 /// Bounded, expiring cache of file sizes for the watchdog. `None` (unknown) is cached too, so a
@@ -296,7 +298,7 @@ impl FileSizeCache {
 
     /// The last known change time of `path`, however old the entry is.
     fn changed(&self, path: &str) -> Option<u64> {
-        self.map.get(path)?.changed_ms
+        self.map.get(path)?.change.changed_ms()
     }
 
     /// True when the change time of a cached `path` should be asked again.
@@ -314,10 +316,10 @@ impl FileSizeCache {
     }
 
     /// Store the answer about the change time of a cached `path`; the size is untouched.
-    fn set_changed(&mut self, path: &str, now_ms: u64, changed_ms: Option<u64>) {
+    fn set_changed(&mut self, path: &str, now_ms: u64, look: Option<FileTimes>) {
         if let Some(f) = self.map.get_mut(path) {
             f.changed_at = now_ms;
-            f.changed_ms = changed_ms.or(f.changed_ms);
+            f.change.note(look);
         }
     }
 
@@ -338,14 +340,14 @@ impl FileSizeCache {
                 }
             }
         }
-        let changed_ms = self.changed(path);
+        let change = self.map.get(path).map(|f| f.change).unwrap_or_default();
         self.map.insert(
             path.to_string(),
             CachedFile {
                 at: now_ms,
                 size,
                 changed_at: now_ms,
-                changed_ms,
+                change,
             },
         );
     }
@@ -414,7 +416,7 @@ pub fn resolve_pending(
     book: &Mutex<SizeBook>,
     now_ms: u64,
     fixed: &dyn Fn(&str) -> bool,
-    stat: &dyn Fn(&str) -> FileFacts,
+    stat: &dyn Fn(&str) -> FileStat,
 ) {
     let (paths, due) = match book.lock() {
         Ok(mut b) => (b.take_pending(), b.take_pending_changed()),
@@ -424,63 +426,45 @@ pub fn resolve_pending(
         if fixed(p) {
             stat(p)
         } else {
-            FileFacts::default()
+            FileStat::default()
         }
     };
     for p in paths {
-        let facts = ask(&p);
+        let look = ask(&p);
         if let Ok(mut b) = book.lock() {
-            b.cache.insert(&p, now_ms, facts.len);
-            b.cache.set_changed(&p, now_ms, facts.changed_ms);
+            b.cache.insert(&p, now_ms, look.len);
+            b.cache.set_changed(&p, now_ms, look.times);
         }
     }
     for p in due {
-        let facts = ask(&p);
+        let look = ask(&p);
         if let Ok(mut b) = book.lock() {
-            b.cache.set_changed(&p, now_ms, facts.changed_ms);
+            b.cache.set_changed(&p, now_ms, look.times);
         }
     }
-}
-
-/// True when the drive letter of `path` is a fixed local disk (`DRIVE_FIXED`).
-fn is_fixed_drive(path: &str) -> bool {
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
-    const DRIVE_FIXED: u32 = 3;
-    let Some(letter) = path.chars().next().filter(char::is_ascii_alphabetic) else {
-        return false;
-    };
-    let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
-    // SAFETY: `root` is a NUL-terminated UTF-16 string that outlives the call.
-    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
 }
 
 /// Worker: resolve queued sizes every 200 ms, off the UI thread and outside every lock.
 fn size_loop(book: Arc<Mutex<SizeBook>>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
-        resolve_pending(&book, now_ms(), &is_fixed_drive, &fs_facts);
+        resolve_pending(&book, now_ms(), &is_fixed_drive, &fs_stat);
         std::thread::sleep(Duration::from_millis(200));
     }
 }
 
-fn fs_facts(path: &str) -> FileFacts {
+/// The size of what is at `path`, and for a file when it changed.
+fn fs_stat(path: &str) -> FileStat {
     let Ok(m) = std::fs::metadata(path) else {
-        return FileFacts::default();
+        return FileStat::default();
     };
-    let changed_ms = m
-        .is_file()
-        .then(|| {
-            changed_ms(
-                m.modified().ok(),
-                m.created().ok(),
-                SystemTime::now(),
-                now_ms(),
-            )
-        })
-        .flatten();
-    FileFacts {
+    FileStat {
         len: Some(m.len()),
-        changed_ms,
+        times: m.is_file().then(|| FileTimes {
+            modified: m.modified().ok(),
+            created: m.created().ok(),
+            sys_now: SystemTime::now(),
+            now_ms: now_ms(),
+        }),
     }
 }
 
@@ -2015,10 +1999,22 @@ mod tests {
         assert_eq!(book.lock().unwrap().lookup(r"C:\a", 1), Some(1));
     }
 
-    fn sized(len: Option<u64>) -> FileFacts {
-        FileFacts {
+    fn sized(len: Option<u64>) -> FileStat {
+        FileStat { len, times: None }
+    }
+
+    /// A look whose change time lands at `changed_ms` on the watchdog's clock.
+    fn looked(len: Option<u64>, changed_ms: Option<u64>) -> FileStat {
+        use std::time::UNIX_EPOCH;
+        let now_ms = 100_000_000;
+        FileStat {
             len,
-            changed_ms: None,
+            times: changed_ms.map(|at| FileTimes {
+                modified: Some(UNIX_EPOCH + Duration::from_millis(at)),
+                created: None,
+                sys_now: UNIX_EPOCH + Duration::from_millis(now_ms),
+                now_ms,
+            }),
         }
     }
 
@@ -2031,7 +2027,7 @@ mod tests {
             let stats = std::cell::Cell::new(0);
             resolve_pending(&book, now, &|_| true, &|_| {
                 stats.set(stats.get() + 1);
-                FileFacts { len, changed_ms }
+                looked(len, changed_ms)
             });
             stats.get()
         };
@@ -2066,6 +2062,47 @@ mod tests {
     }
 
     #[test]
+    fn the_size_worker_reads_real_files() {
+        let dir = std::env::temp_dir().join(format!("dw-gui-stat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.bin");
+        std::fs::write(&file, [0u8; 7]).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let folder = dir.to_string_lossy().into_owned();
+        let before = now_ms();
+        let book = Arc::new(Mutex::new(SizeBook::default()));
+        book.lock().unwrap().facts(&path, before);
+        book.lock().unwrap().facts(&folder, before);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (book, stop) = (Arc::clone(&book), Arc::clone(&stop));
+            std::thread::spawn(move || size_loop(book, stop))
+        };
+        let known = |p: &str| book.lock().unwrap().cache.peek(p, now_ms()).is_some();
+        let begun = std::time::Instant::now();
+        while !(known(&path) && known(&folder)) && begun.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        let after = now_ms();
+        let got = book.lock().unwrap().facts(&path, after);
+        let of_folder = book.lock().unwrap().facts(&folder, after);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.len, Some(7));
+        assert!(
+            got.changed_ms
+                .is_some_and(|at| at <= after && at + 60_000 > before),
+            "{got:?}"
+        );
+        assert_eq!(
+            of_folder.changed_ms, None,
+            "a folder has no change to report"
+        );
+        assert_eq!(fs_stat(&format!("{path}.gone")), FileStat::default());
+    }
+
+    #[test]
     fn a_drive_that_is_not_fixed_is_not_asked_when_the_change_time_is_due() {
         let book = Mutex::new(SizeBook::default());
         book.lock().unwrap().facts(r"Z:\f", 0);
@@ -2078,10 +2115,7 @@ mod tests {
     fn the_tick_hands_the_change_time_to_the_watchdog() {
         let (src, seen) = rec_source(r"C:\f");
         src.snapshot_at(5, 1_000);
-        resolve_pending(&src.sizes, 1_000, &|_| true, &|_| FileFacts {
-            len: Some(3),
-            changed_ms: Some(77),
-        });
+        resolve_pending(&src.sizes, 1_000, &|_| true, &|_| looked(Some(3), Some(77)));
         src.snapshot_at(5, 2_000);
         assert_eq!(
             seen.lock().unwrap().local_facts,

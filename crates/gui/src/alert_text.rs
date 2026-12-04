@@ -141,7 +141,11 @@ pub fn detail(lang: Lang, a: &Alert) -> String {
             };
             if let Some(n) = process_count.filter(|n| *n > 1) {
                 s.push(' ');
-                s.push_str(&fill_n(t(lang, Text::AlDetProcesses), &[&n.to_string()]));
+                let text = match a.label {
+                    Some(_) => Text::AlDetProcessesNamed,
+                    None => Text::AlDetProcesses,
+                };
+                s.push_str(&fill_n(t(lang, text), &[&n.to_string()]));
             }
             if *modified_between_reads {
                 s.push(' ');
@@ -501,6 +505,26 @@ pub(crate) mod tests {
             .ends_with(&d[d.find("At least").unwrap()..]));
         let vi = detail(Lang::Vi, &noted(true, None));
         assert!(vi.ends_with("Tệp đã bị sửa sau lần đọc đầu tiên trong số này, nên có thể không phải mọi lượt đều đọc cùng một nội dung."), "{vi}");
+    }
+
+    #[test]
+    fn with_a_service_name_the_name_is_said_to_be_of_only_one_process() {
+        for lang in Lang::ALL {
+            let mut a = noted(false, Some(3));
+            let unnamed = detail(lang, &a);
+            a.label = Some("camsvc".into());
+            let named = detail(lang, &a);
+            assert_ne!(named, unnamed, "{lang:?}");
+            let want = fill_n(t(lang, Text::AlDetProcessesNamed), &["3"]);
+            assert!(named.ends_with(&want), "{lang:?}: {named}");
+            // One process: the name is its own.
+            let mut one = noted(false, Some(1));
+            one.label = Some("camsvc".into());
+            assert_eq!(detail(lang, &one), detail(lang, &noted(false, Some(1))));
+        }
+        let p = noted(false, Some(3)).params.expect("params");
+        let core = p.english_detail("svchost.exe", Some("camsvc"), 7, Some(PATH));
+        assert!(core.ends_with(&fill_n(t(Lang::En, Text::AlDetProcessesNamed), &["3"])));
     }
 
     #[test]

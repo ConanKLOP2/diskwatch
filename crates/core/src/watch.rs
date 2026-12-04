@@ -285,9 +285,14 @@ impl AlertParams {
                 }
                 detail.push('.');
                 if let Some(n) = process_count.filter(|n| *n > 1) {
+                    // The series is per image name: a service name belongs to one process too.
+                    let shown = match label {
+                        Some(_) => "the PID and service name shown are those of only one of them",
+                        None => "the PID shown is only one of them",
+                    };
                     detail.push_str(&format!(
                         " At least {n} processes with this name read it in this time; the amount \
-                         is for all of them together, and the PID shown is only one of them."
+                         is for all of them together, and {shown}."
                     ));
                 }
                 if *modified_between_reads {
@@ -318,10 +323,10 @@ impl SuggestionKind {
                  services read program files, for example after an install or update or while \
                  programs are being built or started. If you do not recognise {image}, check \
                  where it comes from. If the reads go on for more than an hour with none of that \
-                 happening, close {base} or pause what starts it for a minute: if the reads stop, \
-                 running {base} is what triggers them, which alone does not mean it is damaged. \
-                 Check for updates of both programs; reinstalling {base} is worth trying only if \
-                 it also misbehaves."
+                 happening, close the program {base} belongs to, or pause what starts it, for a \
+                 minute: if the reads stop, using that program is what triggers them, which alone \
+                 does not mean it is damaged. Check for updates of both programs; reinstalling is \
+                 worth trying only if that program also misbehaves."
             ),
             Self::RestartService { name } => {
                 format!("Restart the service from an elevated PowerShell: Restart-Service {name}")
@@ -432,24 +437,77 @@ pub struct FileFacts {
     /// Size in bytes.
     pub len: Option<u64>,
     /// When the file was last modified or created, in ms on the watchdog's clock (see
-    /// [`changed_ms`]).
+    /// [`ChangeMemo`]).
     pub changed_ms: Option<u64>,
 }
 
-/// The newer of a file's `modified` and `created` times, moved to the watchdog's clock by the
-/// file's age: `now_ms - (sys_now - time)`.
+/// One look at a file, as a front end takes it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileStat {
+    /// Size in bytes.
+    pub len: Option<u64>,
+    /// `None` when the file could not be asked.
+    pub times: Option<FileTimes>,
+}
+
+/// What the file system says about when a file changed, with both clocks as they were when it
+/// was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileTimes {
+    pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    /// The system clock.
+    pub sys_now: SystemTime,
+    /// The watchdog's clock, in ms.
+    pub now_ms: u64,
+}
+
+impl FileTimes {
+    fn newest(&self) -> Option<SystemTime> {
+        self.modified.into_iter().chain(self.created).max()
+    }
+
+    /// The newer of the two times, moved to the watchdog's clock by the file's age:
+    /// `now_ms - (sys_now - time)`. `None` when neither time is known, when the newer one lies
+    /// in the future (set on purpose, or the system clock moved) or when the age is larger than
+    /// `now_ms`.
+    fn changed_ms(&self) -> Option<u64> {
+        let age = self.sys_now.duration_since(self.newest()?).ok()?;
+        self.now_ms
+            .checked_sub(u64::try_from(age.as_millis()).ok()?)
+    }
+}
+
+/// When a file changed, on the watchdog's clock, as a front end remembers it from one look to
+/// the next (D97).
 ///
-/// `None` when neither time is known, when the newer one lies in the future (set on purpose, or
-/// the system clock moved) or when the age is larger than `now_ms`.
-pub fn changed_ms(
-    modified: Option<SystemTime>,
-    created: Option<SystemTime>,
-    sys_now: SystemTime,
-    now_ms: u64,
-) -> Option<u64> {
-    let newest = modified.into_iter().chain(created).max()?;
-    let age = sys_now.duration_since(newest).ok()?;
-    now_ms.checked_sub(u64::try_from(age.as_millis()).ok()?)
+/// A file time is moved to the watchdog's clock once, when it is first seen: asking again about
+/// an unchanged file cannot move it, even after the system clock was set. A change once seen is
+/// never taken back: not by a look that fails, and not by an older file put in its place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChangeMemo {
+    file_time: Option<SystemTime>,
+    changed_ms: Option<u64>,
+}
+
+impl ChangeMemo {
+    /// Take in one look at the file; `None` when it could not be asked.
+    pub fn note(&mut self, look: Option<FileTimes>) {
+        let Some(look) = look else { return };
+        let newest = look.newest();
+        if newest.is_none() || newest == self.file_time {
+            return;
+        }
+        // Remembered also when it says nothing (a time in the future), so that the clock
+        // catching up with it later does not turn it into a change.
+        self.file_time = newest;
+        self.changed_ms = self.changed_ms.max(look.changed_ms());
+    }
+
+    /// For [`FileFacts::changed_ms`].
+    pub fn changed_ms(&self) -> Option<u64> {
+        self.changed_ms
+    }
 }
 
 /// Watches the aggregator over time. Call `observe` about once per second.
@@ -3292,31 +3350,89 @@ mod tests {
         });
         r.wd.set_settle_secs(3);
         let at = Some((START_SEC + 30) * 1000);
-        for _ in 0..70 {
+        // Rows are there when their second is read, three seconds after it ended.
+        let second = |r: &mut Rig| {
             r.record(&[rd(10, "a.exe", r"C:\x\f.dat", 3000)]);
             r.sec += 1;
-            observe_changed(&mut r, at);
+            observe_changed(r, at);
+        };
+        // As without settling, the boundary is the first read second still counted, not the
+        // time of the tick: it goes when second S = START+89 is read, at the tick of S+4.
+        while r.sec < START_SEC + 92 {
+            second(&mut r);
         }
+        assert_eq!(r.wd.last_sec, Some(START_SEC + 88));
         assert!(flags(&only(&r, "repeated_read")).0);
+        second(&mut r);
+        assert!(!flags(&only(&r, "repeated_read")).0);
+    }
+
+    fn times(modified: Option<u64>, created: Option<u64>, sys: u64, now_ms: u64) -> FileTimes {
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
+        FileTimes {
+            modified: modified.map(at),
+            created: created.map(at),
+            sys_now: at(sys),
+            now_ms,
+        }
+    }
+
+    fn noted(looks: &[Option<FileTimes>]) -> Option<u64> {
+        let mut memo = ChangeMemo::default();
+        for look in looks {
+            memo.note(*look);
+        }
+        memo.changed_ms()
     }
 
     #[test]
-    fn changed_ms_takes_the_newer_time_and_moves_it_by_the_age() {
-        use std::time::{Duration, UNIX_EPOCH};
-        let sys = UNIX_EPOCH + Duration::from_secs(10_000);
-        let ago = |s: u64| Some(sys - Duration::from_secs(s));
+    fn a_file_time_takes_the_newer_one_and_moves_it_by_the_age() {
         // The watchdog's clock is not the system clock: only the age is carried over.
-        assert_eq!(changed_ms(ago(30), ago(90), sys, 500_000), Some(470_000));
-        assert_eq!(changed_ms(ago(90), ago(30), sys, 500_000), Some(470_000));
-        assert_eq!(changed_ms(None, ago(30), sys, 500_000), Some(470_000));
-        assert_eq!(changed_ms(ago(30), None, sys, 500_000), Some(470_000));
-        assert_eq!(changed_ms(ago(0), None, sys, 500_000), Some(500_000));
-        assert_eq!(changed_ms(None, None, sys, 500_000), None);
+        let one = |m, c| noted(&[Some(times(m, c, 10_000, 500_000))]);
+        assert_eq!(one(Some(9_970), Some(9_910)), Some(470_000));
+        assert_eq!(one(Some(9_910), Some(9_970)), Some(470_000));
+        assert_eq!(one(None, Some(9_970)), Some(470_000));
+        assert_eq!(one(Some(9_970), None), Some(470_000));
+        assert_eq!(one(Some(10_000), None), Some(500_000));
+        assert_eq!(one(None, None), None);
         // A time in the future (set on purpose, or the clock moved) says nothing.
-        let future = Some(sys + Duration::from_millis(1));
-        assert_eq!(changed_ms(future, ago(30), sys, 500_000), None);
+        assert_eq!(one(Some(10_001), Some(9_970)), None);
         // Older than the watchdog's clock can express.
-        assert_eq!(changed_ms(ago(501), None, sys, 500_000), None);
+        assert_eq!(one(Some(9_499), None), None);
+    }
+
+    #[test]
+    fn setting_the_system_clock_does_not_move_a_file_time_already_seen() {
+        let first = Some(times(Some(9_000), None, 10_000, 5_000_000));
+        // 30 s later, the system clock set back ten minutes, or forward.
+        let back = Some(times(Some(9_000), None, 9_430, 5_030_000));
+        let forward = Some(times(Some(9_000), None, 20_000, 5_030_000));
+        assert_eq!(noted(&[first]), Some(4_000_000));
+        assert_eq!(noted(&[first, back]), Some(4_000_000));
+        assert_eq!(noted(&[first, forward]), Some(4_000_000));
+        // A real write afterwards is taken.
+        let written = Some(times(Some(9_420), None, 9_430, 5_030_000));
+        assert_eq!(noted(&[first, back, written]), Some(5_020_000));
+    }
+
+    #[test]
+    fn a_time_in_the_future_stays_silent_when_the_clock_catches_up() {
+        let ahead = Some(times(Some(10_060), None, 10_000, 500_000));
+        let caught_up = Some(times(Some(10_060), None, 10_090, 590_000));
+        assert_eq!(noted(&[ahead, caught_up]), None);
+    }
+
+    #[test]
+    fn a_change_once_seen_is_not_taken_back() {
+        let written = Some(times(Some(9_970), None, 10_000, 500_000));
+        // Not by a failed look, one without times, or an older file renamed into its place.
+        let nothing = Some(times(None, None, 10_030, 530_000));
+        let older = Some(times(Some(9_700), None, 10_030, 530_000));
+        let future = Some(times(Some(11_000), None, 10_030, 530_000));
+        assert_eq!(noted(&[written, None, nothing]), Some(470_000));
+        assert_eq!(noted(&[written, older]), Some(470_000));
+        assert_eq!(noted(&[written, future]), Some(470_000));
     }
 
     /// 60 seconds in which every pid of `pids(second)` reads the font once.
@@ -3355,6 +3471,33 @@ mod tests {
             (&many.key, many.severity, &many.title, &many.suggestion),
             (&one.key, one.severity, &one.title, &one.suggestion)
         );
+    }
+
+    #[test]
+    fn many_processes_with_a_service_name_say_that_the_name_is_of_only_one() {
+        let mut r = Rig::new(WatchConfig {
+            window_secs: 60,
+            ..small_read_cfg()
+        });
+        r.labels = Labels(vec![(10, "camsvc"), (11, "InventorySvc")]);
+        let f = r"C:\x\f.dat";
+        r.run(
+            60,
+            &[
+                rd(10, "svchost.exe", f, 3000),
+                rd(11, "svchost.exe", f, 2000),
+            ],
+        );
+        let a = only(&r, "repeated_read");
+        assert_eq!(a.label.as_deref(), Some("camsvc"));
+        assert!(
+            a.detail.ends_with(
+                " At least 2 processes with this name read it in this time; the amount is for all of them together, and the PID and service name shown are those of only one of them."
+            ),
+            "{}",
+            a.detail
+        );
+        assert_texts_come_from_params(&a);
     }
 
     #[test]
@@ -3399,7 +3542,13 @@ mod tests {
         );
         assert!(!s.contains("update or reinstall it"), "{s}");
         assert!(s.contains("If you do not recognise svchost.exe"), "{s}");
-        assert!(s.contains("only if it also misbehaves"), "{s}");
+        assert!(s.contains("only if that program also misbehaves"), "{s}");
+        // A .dll or .sys cannot be closed or run by itself.
+        let dll = suggestion("repeated_read", "svchost.exe", None, Some(r"C:\p\x.sys"));
+        for bad in ["close x.sys", "running x.sys", "reinstalling x.sys"] {
+            assert!(!dll.contains(bad), "{dll}");
+        }
+        assert!(dll.contains("close the program x.sys belongs to"), "{dll}");
         assert!(!s.contains("  ") && !s.contains("Restart-Service"), "{s}");
     }
 

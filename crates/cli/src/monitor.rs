@@ -7,10 +7,13 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::report::{DiskReport, Report};
-use diskwatch_core::watch::{changed_ms, Alert, FileFacts, ProcessLabeler, Watchdog};
+use diskwatch_core::watch::{
+    Alert, ChangeMemo, FileFacts, FileStat, FileTimes, ProcessLabeler, Watchdog,
+};
 use diskwatch_core::{Config, Filter, SortBy};
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
+use diskwatch_etw::volumes::is_fixed_drive;
 use diskwatch_mcp::ReportSource;
 use diskwatch_pdh::{DiskSample, Sampler, VolumeSample, VolumeSampler};
 use std::cell::RefCell;
@@ -36,23 +39,38 @@ const CHANGED_TTL_MS: u64 = 30_000;
 /// What `SizeCache` remembers of one path.
 #[derive(Clone, Copy)]
 struct Cached {
-    facts: FileFacts,
-    /// When the file was last looked at.
+    len: Option<u64>,
+    change: ChangeMemo,
+    /// When the change time was last asked for (or queued).
     asked_ms: u64,
+}
+
+impl Cached {
+    fn facts(&self) -> FileFacts {
+        FileFacts {
+            len: self.len,
+            changed_ms: self.change.changed_ms(),
+        }
+    }
 }
 
 /// File sizes for the watchdog, read with `std::fs::metadata` and remembered (also when the file
 /// is missing), so the size of a file that is read over and over is taken once. The time the file
-/// changed is asked again every `CHANGED_TTL_MS` (D97). Only paths on a local drive letter
-/// (`C:\...`) are looked at: never a UNC path, a device path or a relative path.
+/// changed is asked again every `CHANGED_TTL_MS` (D97): `facts` only queues that question, and
+/// `refresh_changed` asks it, so that nothing slow is added to what runs under a lock. Only paths
+/// on a local drive letter (`C:\...`) are looked at: never a UNC path, a device path or a
+/// relative path.
 pub struct SizeCache {
     sizes: RefCell<HashMap<String, Cached>>,
+    /// Paths whose change time is due.
+    due: RefCell<Vec<String>>,
 }
 
 impl SizeCache {
     pub fn new() -> Self {
         Self {
             sizes: RefCell::new(HashMap::new()),
+            due: RefCell::new(Vec::new()),
         }
     }
 
@@ -61,54 +79,71 @@ impl SizeCache {
         self.facts(path, diskwatch_core::clock::now_ms()).len
     }
 
-    /// The size and change time of `path` at `now_ms` (the watchdog's clock).
+    /// The size and change time of `path` at `now_ms` (the watchdog's clock). Only a path seen
+    /// for the first time is looked at here.
     pub fn facts(&self, path: &str, now_ms: u64) -> FileFacts {
-        self.facts_with(path, now_ms, &|p| stat_file(p, now_ms))
+        self.facts_with(path, now_ms, &stat_file)
     }
 
-    fn facts_with(&self, path: &str, now_ms: u64, stat: &dyn Fn(&str) -> FileFacts) -> FileFacts {
+    fn facts_with(&self, path: &str, now_ms: u64, stat: &dyn Fn(&str) -> FileStat) -> FileFacts {
         if !is_drive_path(path) {
             return FileFacts::default();
         }
         let mut map = self.sizes.borrow_mut();
         if let Some(c) = map.get_mut(path) {
             if now_ms.saturating_sub(c.asked_ms) >= CHANGED_TTL_MS {
-                // Only the change time moves: the size decides whether there is an alert at
-                // all, so it stays as first seen. A change once seen is kept when the file
-                // cannot be asked any more.
-                c.facts.changed_ms = stat(path).changed_ms.or(c.facts.changed_ms);
+                self.due.borrow_mut().push(path.to_string());
                 c.asked_ms = now_ms;
             }
-            return c.facts;
+            return c.facts();
         }
-        let facts = stat(path);
+        let first = stat(path);
+        let mut change = ChangeMemo::default();
+        change.note(first.times);
+        let c = Cached {
+            len: first.len,
+            change,
+            asked_ms: now_ms,
+        };
         if map.len() >= SIZE_CACHE_MAX {
             map.clear();
         }
-        map.insert(
-            path.to_string(),
-            Cached {
-                facts,
-                asked_ms: now_ms,
-            },
-        );
-        facts
+        map.insert(path.to_string(), c);
+        c.facts()
+    }
+
+    /// Ask the queued change times, only of files on fixed local disks. Call it with no lock
+    /// held: a sleeping or failing drive can take seconds to answer.
+    pub fn refresh_changed(&self) {
+        self.refresh_changed_with(&is_fixed_drive, &stat_file);
+    }
+
+    fn refresh_changed_with(&self, fixed: &dyn Fn(&str) -> bool, stat: &dyn Fn(&str) -> FileStat) {
+        let due = std::mem::take(&mut *self.due.borrow_mut());
+        for path in due.into_iter().filter(|p| fixed(p)) {
+            let look = stat(&path);
+            // Only the change time moves: the size decides whether there is an alert at all,
+            // so it stays as first seen.
+            if let Some(c) = self.sizes.borrow_mut().get_mut(&path) {
+                c.change.note(look.times);
+            }
+        }
     }
 }
 
 /// The metadata of a file; nothing for a directory or what cannot be read.
-fn stat_file(path: &str, now_ms: u64) -> FileFacts {
+fn stat_file(path: &str) -> FileStat {
     match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => FileFacts {
+        Ok(m) if m.is_file() => FileStat {
             len: Some(m.len()),
-            changed_ms: changed_ms(
-                m.modified().ok(),
-                m.created().ok(),
-                SystemTime::now(),
-                now_ms,
-            ),
+            times: Some(FileTimes {
+                modified: m.modified().ok(),
+                created: m.created().ok(),
+                sys_now: SystemTime::now(),
+                now_ms: diskwatch_core::clock::now_ms(),
+            }),
         },
-        _ => FileFacts::default(),
+        _ => FileStat::default(),
     }
 }
 
@@ -133,6 +168,32 @@ pub fn watch_tick(live: &Live, wd: &mut Watchdog, labeler: &dyn ProcessLabeler, 
 /// feeds the alerts' cache flag. `disk_reads` runs while the aggregator is locked: it must take
 /// no lock that is ever held while waiting for the aggregator.
 pub fn watch_tick_with_reads(
+    live: &Live,
+    wd: &mut Watchdog,
+    labeler: &dyn ProcessLabeler,
+    sizes: &SizeCache,
+    disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+) {
+    observe_tick(live, wd, labeler, sizes, disk_reads);
+    sizes.refresh_changed();
+}
+
+/// `watch_tick_with_reads` for a shared watchdog: the queued files are asked after it is let go.
+fn watch_tick_shared(
+    live: &Live,
+    watchdog: &Mutex<Watchdog>,
+    labeler: &dyn ProcessLabeler,
+    sizes: &SizeCache,
+    disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+) {
+    if let Ok(mut wd) = watchdog.lock() {
+        observe_tick(live, &mut wd, labeler, sizes, disk_reads);
+    }
+    sizes.refresh_changed();
+}
+
+/// The part of a tick that runs while the aggregator is locked.
+fn observe_tick(
     live: &Live,
     wd: &mut Watchdog,
     labeler: &dyn ProcessLabeler,
@@ -444,15 +505,13 @@ fn watch_loop(
     let labeler = ServiceLabeler::new();
     let sizes = SizeCache::new();
     while !stop.load(Ordering::Relaxed) {
-        if let Ok(mut wd) = watchdog.lock() {
-            let disk_reads = |disk: u32, secs: u64| {
-                reads
-                    .lock()
-                    .ok()
-                    .and_then(|r| r.bytes_in(disk, crate::live::now_ms(), secs))
-            };
-            watch_tick_with_reads(live, &mut wd, &labeler, &sizes, &disk_reads);
-        }
+        let disk_reads = |disk: u32, secs: u64| {
+            reads
+                .lock()
+                .ok()
+                .and_then(|r| r.bytes_in(disk, crate::live::now_ms(), secs))
+        };
+        watch_tick_shared(live, watchdog, &labeler, &sizes, &disk_reads);
         pause_unless_stopped(
             Duration::from_secs(1),
             Duration::from_millis(100),
@@ -814,55 +873,156 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A look at a file of `len` bytes whose change time lands at `at` on the watchdog's clock.
+    fn looked(len: u64, at: u64) -> FileStat {
+        use std::time::UNIX_EPOCH;
+        let now_ms = 100_000_000;
+        FileStat {
+            len: Some(len),
+            times: Some(FileTimes {
+                modified: Some(UNIX_EPOCH + Duration::from_millis(at)),
+                created: None,
+                sys_now: UNIX_EPOCH + Duration::from_millis(now_ms),
+                now_ms,
+            }),
+        }
+    }
+
     #[test]
-    fn the_change_time_is_asked_again_and_the_size_stays_remembered() {
+    fn the_change_time_is_asked_again_apart_and_the_size_stays_remembered() {
         use std::cell::Cell;
         let c = SizeCache::new();
         let calls = Cell::new(0u32);
-        let disk = Cell::new(FileFacts {
-            len: Some(100),
-            changed_ms: Some(1),
-        });
-        let ask = |now| {
-            c.facts_with(r"C:\x\f.log", now, &|_| {
-                calls.set(calls.get() + 1);
-                disk.get()
-            })
+        let disk = Cell::new(looked(100, 1));
+        let stat = |_: &str| {
+            calls.set(calls.get() + 1);
+            disk.get()
         };
-        assert_eq!(ask(1_000), disk.get());
+        let ask = |now| {
+            let f = c.facts_with(r"C:\x\f.log", now, &stat);
+            (f.len, f.changed_ms)
+        };
+        let refresh = || c.refresh_changed_with(&|_| true, &stat);
+        assert_eq!(ask(1_000), (Some(100), Some(1)));
         // The file grows and is written again.
-        disk.set(FileFacts {
-            len: Some(900),
-            changed_ms: Some(2_000),
-        });
-        assert_eq!(ask(1_000 + CHANGED_TTL_MS - 1).changed_ms, Some(1));
+        disk.set(looked(900, 2_000));
+        assert_eq!(ask(1_000 + CHANGED_TTL_MS - 1), (Some(100), Some(1)));
+        refresh();
         assert_eq!(calls.get(), 1);
-        let new = ask(1_000 + CHANGED_TTL_MS);
+        // Due: the lookup, which runs under the aggregator's lock, only queues the question.
+        for t in 0..3 {
+            assert_eq!(ask(1_000 + CHANGED_TTL_MS + t), (Some(100), Some(1)));
+        }
+        assert_eq!(calls.get(), 1);
+        refresh();
+        assert_eq!(calls.get(), 2, "asked once");
         // The size decides whether there is an alert at all: it is not refreshed.
-        assert_eq!((new.len, new.changed_ms), (Some(100), Some(2_000)));
-        assert_eq!(calls.get(), 2);
+        let new = (Some(100), Some(2_000));
+        assert_eq!(ask(1_000 + CHANGED_TTL_MS + 3), new);
         // A file that vanished keeps what was seen of it.
-        disk.set(FileFacts::default());
-        let gone = ask(1_000 + 3 * CHANGED_TTL_MS);
-        assert_eq!(gone, new);
+        disk.set(FileStat::default());
+        ask(1_000 + 3 * CHANGED_TTL_MS);
+        refresh();
         assert_eq!(calls.get(), 3);
+        assert_eq!(ask(1_000 + 3 * CHANGED_TTL_MS + 1), new);
+    }
+
+    #[test]
+    fn a_drive_that_is_not_fixed_is_not_asked_again() {
+        let c = SizeCache::new();
+        c.facts_with(r"Z:\f", 0, &|_| FileStat::default());
+        c.facts_with(r"Z:\f", CHANGED_TTL_MS, &|_| panic!("asked under the lock"));
+        c.refresh_changed_with(&|_| false, &|_| panic!("asked"));
+    }
+
+    /// A new empty folder of this test run.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dw-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
     fn a_real_file_reports_when_it_changed_and_a_directory_does_not() {
-        let dir = std::env::temp_dir().join(format!("dw-changed-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("changed");
         let file = dir.join("a.bin");
         std::fs::write(&file, [0u8; 7]).unwrap();
-        let now = u64::MAX / 2;
+        let now = diskwatch_core::clock::now_ms();
         let f = SizeCache::new().facts(&file.to_string_lossy(), now);
+        let after = diskwatch_core::clock::now_ms();
         let d = SizeCache::new().facts(&dir.to_string_lossy(), now);
         let unc = SizeCache::new().facts(r"\\server\share\x.exe", now);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(f.len, Some(7));
-        assert!(f.changed_ms.is_some_and(|at| at <= now), "{f:?}");
+        assert!(
+            f.changed_ms
+                .is_some_and(|at| at <= after && at + 60_000 > now),
+            "{f:?}"
+        );
         assert_eq!(d, FileFacts::default());
         assert_eq!(unc, FileFacts::default());
+    }
+
+    #[test]
+    fn a_tick_says_that_a_re_read_file_was_written_since() {
+        use diskwatch_core::watch::AlertParams;
+        let dir = scratch("reread");
+        let file = dir.join("a.bin");
+        std::fs::write(&file, vec![0u8; 1 << 20]).unwrap();
+        let path: Arc<str> = Arc::from(&*file.to_string_lossy());
+        // Reads that began two minutes before the file was written.
+        let events: Vec<IoEvent> = busy_minutes()
+            .into_iter()
+            .map(|e| IoEvent {
+                file: Some(Arc::clone(&path)),
+                kind: IoKind::Read,
+                bytes: 20 << 20,
+                ..e
+            })
+            .collect();
+        let live = Live::offline(events);
+        let mut wd = primed();
+        watch_tick(&live, &mut wd, &NoLabel, &SizeCache::new());
+        let alerts = wd.alerts();
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = alerts
+            .iter()
+            .find(|a| a.code == "repeated_read")
+            .unwrap_or_else(|| panic!("{alerts:?}"));
+        assert!(
+            matches!(
+                a.params(),
+                Some(AlertParams::RepeatedRead {
+                    modified_between_reads: true,
+                    ..
+                })
+            ),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn both_kinds_of_tick_ask_the_queued_files() {
+        let dir = scratch("queued");
+        let live = Live::offline(Vec::new());
+        for (name, shared) in [("a.bin", false), ("b.bin", true)] {
+            let path = dir.join(name).to_string_lossy().into_owned();
+            let sizes = SizeCache::new();
+            let now = diskwatch_core::clock::now_ms();
+            // Missing at first, written, then due.
+            assert_eq!(sizes.facts(&path, 0), FileFacts::default());
+            std::fs::write(&path, [0u8; 3]).unwrap();
+            assert_eq!(sizes.facts(&path, now), FileFacts::default());
+            if shared {
+                let wd = Mutex::new(primed());
+                watch_tick_shared(&live, &wd, &NoLabel, &sizes, &|_, _| None);
+            } else {
+                watch_tick(&live, &mut primed(), &NoLabel, &sizes);
+            }
+            let f = sizes.facts(&path, now);
+            assert!(f.changed_ms.is_some(), "shared {shared}: {f:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

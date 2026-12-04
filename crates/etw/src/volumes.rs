@@ -39,6 +39,16 @@ pub fn build_volume_map() -> VolumeMap {
     map
 }
 
+/// True when the drive letter `path` starts with is a fixed local disk (`DRIVE_FIXED`). Only
+/// the letter is looked at: the file itself is not touched.
+pub fn is_fixed_drive(path: &str) -> bool {
+    let Some(letter) = path.chars().next().filter(char::is_ascii_alphabetic) else {
+        return false;
+    };
+    let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
+    drive_kind(&root) == VolumeKind::Local
+}
+
 /// `GetDriveTypeW` of a NUL-terminated root (`C:\` or `\\?\Volume{...}\`) as a kind.
 fn drive_kind(root: &[u16]) -> VolumeKind {
     debug_assert_eq!(root.last(), Some(&0));
