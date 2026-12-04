@@ -449,7 +449,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 43] = [
+const SCENES: [&str; 47] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -493,6 +493,10 @@ const SCENES: [&str; 43] = [
     "helper-connecting",
     "helper-lost",
     "cache-badge",
+    "window-crowded",
+    "window-narrow",
+    "crowded-tabs",
+    "crowded-side-by-side",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -517,6 +521,10 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             scroll_findings(&mut h, size, 360.0);
             h
         }
+        "window-crowded" => crowded(lang, size, Crowded::Window),
+        "window-narrow" => crowded(lang, (230.0, 600.0), Crowded::Window),
+        "crowded-tabs" => crowded(lang, size, Crowded::Tabs),
+        "crowded-side-by-side" => crowded(lang, size, Crowded::SideBySide),
         "findings-cards" => {
             let mut h = alerted(lang, size, Preset::Tabs);
             show_findings_expanded(&mut h, lang);
@@ -5950,4 +5958,169 @@ mod helper {
         let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
         assert_eq!(kept["lost_events"], 9, "lost by ETW plus the full channel");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// D95: nothing under a scroll bar, every column reachable
+// ---------------------------------------------------------------------------------------------
+
+/// The size of the disk window of the report this check came from.
+const REPORTED: (f32, f32) = (950.0, 670.0);
+/// What a scroll bar takes at its widest.
+const BAR: f32 = 10.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Crowded {
+    /// Disk 0 in a window of its own.
+    Window,
+    Tabs,
+    SideBySide,
+}
+
+/// The demo with 48 processes and 500 files with long paths on every disk, frozen so that the
+/// rows stay.
+fn crowded(lang: Lang, size: (f32, f32), place: Crowded) -> H {
+    use diskwatch_core::aggregate::{FileRow, ProcessRow};
+    let preset = match place {
+        Crowded::SideBySide => Preset::SideBySide,
+        _ => Preset::Tabs,
+    };
+    let mut h = demo(lang, size, preset);
+    let app = h.state_mut();
+    app.paused = true;
+    let counters = |i: u64| diskwatch_core::Counters {
+        read_bytes: (600 - i) * 150_000,
+        write_bytes: (600 - i) * 90_000,
+        read_ops: 8_000 - i,
+        write_ops: 500,
+        latency_us_sum: 1_900,
+        latency_ops: 1,
+    };
+    for tb in app.snap.tables.values_mut() {
+        tb.procs = (0..48u64)
+            .map(|i| ProcessRow {
+                pid: 41_000 + i as u32,
+                process: format!("build-worker-{i:02}.exe").into(),
+                counters: counters(i),
+            })
+            .collect();
+        tb.files = (0..500u64)
+            .map(|i| FileRow {
+                path: format!(
+                    r"C:\Work\sample-project\target\debug\incremental\a-long-folder-name\object-{i:03}.bin"
+                )
+                .into(),
+                pid: 41_000 + (i % 48) as u32,
+                process: format!("build-worker-{:02}.exe", i % 48).into(),
+                counters: counters(i),
+            })
+            .collect();
+    }
+    if place == Crowded::Window {
+        app.detached = vec![0];
+        app.window_only = true;
+    }
+    h.run_steps(8);
+    h
+}
+
+/// The right edges of every widget whose label starts with `label` (a sorted column has an
+/// arrow after its name).
+fn rights(h: &H, label: &str) -> Vec<f32> {
+    h.query_all_by_label_contains(label)
+        .filter(|n| n.accesskit_node().role() != egui::accesskit::Role::Label)
+        .filter_map(|n| rect_of(&n))
+        .map(|r| r.right())
+        .collect()
+}
+
+#[test]
+fn a_crowded_disk_window_draws_nothing_under_its_scroll_bars() {
+    for width in [REPORTED.0, 760.0, 520.0] {
+        for lang in Lang::ALL {
+            let h = crowded(lang, (width, REPORTED.1), Crowded::Window);
+            // the window's margin, then the bar of the panel
+            let panel = width - 8.0 - BAR;
+            let range = crate::graph_zoom::range_button_name(lang, Span::S300);
+            let buttons = rights(&h, &range);
+            assert!(!buttons.is_empty(), "{lang:?} {width}: no {range}");
+            for r in buttons {
+                assert!(r <= panel, "{lang:?} {width}: range button ends at {r}");
+            }
+            // the last column of both tables also stays clear of the table's own bar
+            let last = if width >= REPORTED.0 {
+                "IOPS"
+            } else {
+                t(lang, Text::ColWrite)
+            };
+            let found = rights(&h, last);
+            assert!(found.len() >= 2, "{lang:?} {width}: {last} {found:?}");
+            for r in found {
+                assert!(
+                    r <= panel - BAR + 0.5,
+                    "{lang:?} {width}: {last} ends at {r}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_crowded_disk_panel_in_the_main_window_draws_nothing_under_its_scroll_bars() {
+    for place in [Crowded::Tabs, Crowded::SideBySide] {
+        let h = crowded(Lang::En, REPORTED, place);
+        // the dock's own edge is at least 2 px inside the window
+        let panel = REPORTED.0 - 2.0 - BAR;
+        let iops = rights(&h, "IOPS");
+        let last = if iops.is_empty() {
+            rights(&h, t(Lang::En, Text::ColWrite))
+        } else {
+            iops
+        };
+        assert!(!last.is_empty());
+        for r in last {
+            assert!(r <= panel - BAR + 0.5, "a column ends at {r}");
+        }
+        let mut buttons = 0;
+        for span in Span::ALL {
+            let name = crate::graph_zoom::range_button_name(Lang::En, span);
+            for r in rights(&h, &name) {
+                buttons += 1;
+                assert!(r <= panel + 0.5, "{name} ends at {r}");
+            }
+        }
+        // a narrow graph shows only the chosen range, but never none
+        assert!(buttons > 0, "no range button");
+    }
+}
+
+/// A window narrower than the smallest table scrolls sideways to the last column.
+#[test]
+fn a_window_narrower_than_its_tables_scrolls_sideways_to_the_last_column() {
+    let size = (200.0, 600.0);
+    let mut h = crowded(Lang::En, size, Crowded::Window);
+    let write = t(Lang::En, Text::ColWrite);
+    let before = rights(&h, write);
+    let edge = size.0 - 8.0;
+    assert!(
+        before.iter().any(|r| *r > edge),
+        "this width should be too narrow: {before:?}"
+    );
+    for _ in 0..3 {
+        let input = h.input_mut();
+        input
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(100.0, 400.0)));
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-600.0, 0.0),
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(20);
+    }
+    let after = rights(&h, write);
+    assert!(
+        after.len() >= 2 && after.iter().all(|r| *r <= edge - BAR + 0.5),
+        "{before:?} -> {after:?}"
+    );
 }

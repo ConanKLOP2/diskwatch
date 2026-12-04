@@ -99,6 +99,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(|style| {
         style.visuals.text_alpha_from_coverage = TEXT_COVERAGE;
+        style.spacing.scroll = crate::theme::scroll_style();
         if let Some(small) = style.text_styles.get_mut(&egui::TextStyle::Small) {
             small.size = SMALL_TEXT;
         }
@@ -382,6 +383,9 @@ pub struct App {
     panels: HashMap<u32, PanelState>,
     /// Disks shown in an operating-system window of their own.
     detached: Vec<u32>,
+    /// Draw only the windows of the detached disks (headless checks).
+    #[cfg(test)]
+    window_only: bool,
     lang: Lang,
     /// Which build runs (read once: the executable's file time does not change while it runs).
     build: diskwatch_core::buildinfo::BuildInfo,
@@ -588,6 +592,8 @@ impl App {
             window,
             panels: HashMap::new(),
             detached,
+            #[cfg(test)]
+            window_only: false,
             lang,
             build: diskwatch_core::buildinfo::current(),
             ai: AiState::default(),
@@ -1469,6 +1475,14 @@ impl eframe::App for App {
                 egui::UserAttentionType::Informational,
             ));
         }
+        // The checks draw a disk window alone: without a windowing backend egui would lay it
+        // over the main window.
+        #[cfg(test)]
+        if self.window_only {
+            let age_ms = now_ms().saturating_sub(self.snap_ms);
+            self.disk_windows(ctx, age_ms, &alerts, snooze_secs);
+            return;
+        }
         let mut alert_actions = Vec::new();
 
         // Fill the dock with the starting preset as soon as the disks are known.
@@ -1813,7 +1827,23 @@ impl eframe::App for App {
             self.remember.tick(&now, now_ms());
         }
 
-        // Operating-system windows: one per detached disk.
+        self.disk_windows(ctx, age_ms, &alerts, snooze_secs);
+        if take_helper_request(ctx) {
+            self.start_helper(ctx);
+        }
+        self.sync_views(ctx);
+    }
+}
+
+impl App {
+    /// Operating-system windows: one per detached disk.
+    fn disk_windows(
+        &mut self,
+        ctx: &egui::Context,
+        age_ms: u64,
+        alerts: &[Alert],
+        snooze_secs: u64,
+    ) {
         let mut closed = Vec::new();
         let mut window_restart = false;
         let mut win_actions: Vec<AlertAction> = Vec::new();
@@ -1869,7 +1899,7 @@ impl eframe::App for App {
         self.detached.retain(|d| !closed.contains(d));
         if !win_actions.is_empty() {
             // the same effects as the ones from a docked panel (the undo strip included)
-            if let Some(u) = undo_for(&win_actions, &alerts, snooze_secs, now_ms()) {
+            if let Some(u) = undo_for(&win_actions, alerts, snooze_secs, now_ms()) {
                 self.undo = Some(u);
             }
             apply_alert_actions(
@@ -1883,14 +1913,8 @@ impl eframe::App for App {
         if window_restart {
             self.relaunch(ctx);
         }
-        if take_helper_request(ctx) {
-            self.start_helper(ctx);
-        }
-        self.sync_views(ctx);
     }
-}
 
-impl App {
     /// The toolbar: groups (label + control stay together) laid out in rows. Each group's width is
     /// measured and kept for the next frame, so the plan of rows (`toolbar_rows`) never splits a
     /// group, whatever the language or the window width.
@@ -2922,7 +2946,8 @@ fn disk_panel(
         reconcile_line(ui, lang, disk);
         // The visible height: the sections may add up to more than this (the body then scrolls).
         let viewport = resize::sane_viewport(ui.available_height());
-        egui::ScrollArea::vertical()
+        // Sideways too: a panel narrower than its tables can still reach every column (D95).
+        egui::ScrollArea::both()
             .id_salt("disk-body")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -3452,6 +3477,12 @@ fn fixed_body(tb: TableBuilder<'_>, height: f32, fixed: bool) -> TableBuilder<'_
     }
 }
 
+/// The width the columns of a table may use: its own vertical scroll bar stands beside them.
+/// The room is kept with few rows too, so the columns do not move when the bar appears.
+fn table_width(ui: &Ui) -> f32 {
+    ui.available_width() - ui.spacing().scroll.allocated_width()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_table(
     ui: &mut Ui,
@@ -3466,7 +3497,7 @@ fn process_table(
     rs: &mut RowState,
 ) {
     // Name + Read + Write always; PID, then Total + response + IOPS when there is room.
-    let TableLayout { density, name_w } = table_layout(ui.available_width(), PROC_FIXED);
+    let TableLayout { density, name_w } = table_layout(table_width(ui), PROC_FIXED);
     let full = density == Density::Full;
     let show_pid = density != Density::Minimal;
     columns_cue(ui, lang, density);
@@ -3644,7 +3675,7 @@ fn file_table(
     let TableLayout {
         density,
         name_w: path_w,
-    } = table_layout(ui.available_width(), FILE_FIXED);
+    } = table_layout(table_width(ui), FILE_FIXED);
     let full = density == Density::Full;
     let show_pid = density != Density::Minimal;
     let show_proc = density != Density::Minimal;
