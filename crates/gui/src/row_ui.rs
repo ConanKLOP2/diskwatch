@@ -401,18 +401,35 @@ pub fn menu(
                 ui.set_min_width(240.0);
                 ui.set_max_width(420.0);
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                    // the selected entry gets a frame; without padding it does not move
+                    ui.spacing_mut().button_padding = egui::Vec2::ZERO;
                     for (i, e) in list.iter().enumerate() {
                         if e.rule_before {
                             ui.separator();
                         }
                         let mut b = egui::Button::new(e.label.as_str())
-                            .frame(false)
+                            // since egui 0.32 an unframed button shows no selection (D90)
+                            .frame(cursor == Some(i))
                             .selected(cursor == Some(i))
                             .min_size(egui::vec2(0.0, 26.0));
+                        if cursor == Some(i) {
+                            b = b.stroke(ui.visuals().selection.stroke);
+                        }
                         if let Some(k) = e.shortcut {
                             b = b.shortcut_text(k);
                         }
                         let mut r = ui.add_enabled(e.enabled, b);
+                        // the accessible name is the entry alone, without the shortcut (D90)
+                        if e.shortcut.is_some() {
+                            r.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::Button,
+                                    e.enabled,
+                                    cursor == Some(i),
+                                    e.label.as_str(),
+                                )
+                            });
+                        }
                         if let Some(tip) = &e.tip {
                             r = r.on_hover_text(tip).on_disabled_hover_text(tip);
                         }
