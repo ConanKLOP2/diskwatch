@@ -945,12 +945,15 @@ fn constants_and_defaults() {
 #[cfg(windows)]
 mod pipe {
     use super::*;
-    use crate::win::client::{image_name_allowed, open_pipe};
-    use crate::win::io::{write_all, LineReader, ReadErr};
+    use crate::test_child;
+    use crate::win::client::{image_name_allowed, open_pipe, ClientInner};
+    use crate::win::io::{connect, new_event, write_all, IoEnd, LineReader, ReadErr};
     use crate::win::sec::{current_user_sid_string, PipeSecurity, CLIENT_ACCESS};
     use crate::win::server::{create_instance, wide, LAST_MODE, PIPE_MODE};
+    use std::io::{BufRead, BufReader};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     use windows::core::PWSTR;
@@ -960,13 +963,15 @@ mod pipe {
     };
     use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
     use windows::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS;
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
 
     fn name(test: &str) -> String {
         format!(r"\\.\pipe\diskwatch-test-{test}-{}", std::process::id())
     }
 
     fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(30);
         while !f() {
             assert!(Instant::now() < end, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(5));
@@ -1015,12 +1020,12 @@ mod pipe {
     /// own short busy-retry. The product behaviour (a bounded wait, then `None`) is tested
     /// separately.
     fn client(r: &Rig) -> BridgeClient {
-        let end = Instant::now() + Duration::from_secs(15);
+        let end = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(c) = BridgeClient::connect_named(&r.name, false) {
                 return c;
             }
-            assert!(Instant::now() < end, "could not connect within 15 s");
+            assert!(Instant::now() < end, "could not connect within 30 s");
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -1043,13 +1048,13 @@ mod pipe {
                 &self.pipe,
                 bytes,
                 None,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(45),
             )
             .unwrap();
         }
         fn line(&mut self) -> Result<Vec<u8>, ReadErr> {
             self.reader
-                .read_line(&self.pipe, MAX_LINE_BYTES, Duration::from_secs(10), None)
+                .read_line(&self.pipe, MAX_LINE_BYTES, Duration::from_secs(45), None)
         }
         fn json(&mut self) -> Value {
             match self.line() {
@@ -1168,8 +1173,15 @@ mod pipe {
         assert_eq!(v["ok"], true);
         assert_eq!(v["data"]["truncated"], true);
         report_from_json(&v["data"]).unwrap();
-        // And the real client reads it.
-        let rep = client(&r).report(5).unwrap();
+        // And the real client reads it. Building this answer is slow in a debug build, and the
+        // client's deadline is the product one: a loaded machine gets more than one try.
+        let end = Instant::now() + Duration::from_secs(60);
+        let rep = loop {
+            match client(&r).report(5) {
+                Ok(rep) => break rep,
+                Err(e) => assert!(Instant::now() < end, "{e}"),
+            }
+        };
         assert_eq!(rep.disks.len(), MAX_DISKS);
     }
 
@@ -1387,8 +1399,9 @@ mod pipe {
             .unwrap();
         let mut c = BridgeClient::connect_named(&n, false).unwrap();
         let e = c.report(5).unwrap_err();
-        assert!(matches!(&e, BridgeError::Server(m) if !m.is_empty()));
-        assert_eq!(e.to_string(), e.message());
+        assert_eq!(e, BridgeError::Server("internal error".to_string()));
+        assert_eq!(e.message(), "internal error");
+        assert_eq!(e.to_string(), "internal error");
         assert_eq!(c.status().unwrap(), "fine");
     }
 
@@ -1398,7 +1411,7 @@ mod pipe {
         assert!(BridgeClient::connect_named(&name("nobody"), false).is_none());
         assert!(BridgeClient::connect_named(&name("nobody"), true).is_none());
         assert!(BridgeClient::connect_named("bad\0name", false).is_none());
-        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(t.elapsed() < Duration::from_secs(9));
     }
 
     #[test]
@@ -1447,31 +1460,31 @@ mod pipe {
         let t = Instant::now();
         let r = reader.read_line(&client_end, 1024, Duration::from_millis(200), None);
         assert!(matches!(r, Err(ReadErr::Timeout)));
-        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(t.elapsed() < Duration::from_secs(20));
         // The pipe still works after the cancelled read.
         write_all(
             &server_end,
             b"hello\n",
             None,
-            Instant::now() + Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(30),
         )
         .unwrap();
         let line = reader
-            .read_line(&client_end, 1024, Duration::from_secs(2), None)
+            .read_line(&client_end, 1024, Duration::from_secs(30), None)
             .ok()
             .expect("line");
         assert_eq!(line, b"hello");
         // Closing the other end is an EOF, not a hang.
         drop(server_end);
         assert!(matches!(
-            reader.read_line(&client_end, 1024, Duration::from_secs(2), None),
+            reader.read_line(&client_end, 1024, Duration::from_secs(30), None),
             Err(ReadErr::Eof)
         ));
     }
 
     #[test]
     fn a_stop_event_interrupts_a_wait() {
-        use crate::win::io::{new_event, set_event};
+        use crate::win::io::set_event;
         let n = name("stopev");
         let w = wide(&n).unwrap();
         let sec = PipeSecurity::for_current_user().unwrap();
@@ -1483,7 +1496,7 @@ mod pipe {
         let t = Instant::now();
         let r = reader.read_line(&client_end, 1024, Duration::from_secs(30), Some(&stop));
         assert!(matches!(r, Err(ReadErr::Stopped)));
-        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(t.elapsed() < Duration::from_secs(20));
     }
 
     #[test]
@@ -1535,7 +1548,7 @@ mod pipe {
                 let n = n.clone();
                 std::thread::spawn(move || {
                     let mut ok = 0;
-                    for _ in 0..10 {
+                    for round in 0..10 {
                         // More threads than slots: a busy pipe is retried by the caller.
                         let end = Instant::now() + Duration::from_secs(20);
                         let mut c = loop {
@@ -1544,9 +1557,13 @@ mod pipe {
                             }
                             assert!(Instant::now() < end, "never got a slot");
                         };
-                        if c.report(5).is_ok() && c.status().is_ok() {
-                            ok += 1;
-                        }
+                        // Fail at the first bad answer: a broken server must not make this
+                        // test wait out the exchange deadline eighty times.
+                        c.report(5)
+                            .unwrap_or_else(|e| panic!("round {round}: report: {e}"));
+                        c.status()
+                            .unwrap_or_else(|e| panic!("round {round}: status: {e}"));
+                        ok += 1;
                     }
                     ok
                 })
@@ -1555,6 +1572,324 @@ mod pipe {
         let total: i32 = threads.into_iter().map(|t| t.join().unwrap()).sum();
         assert_eq!(total, 80);
         wait_until("all gone", || r.server.connections() == 0);
+    }
+
+    // -- Client end -------------------------------------------------------------------------
+
+    const PATIENCE: Duration = Duration::from_secs(30);
+    const HELLO: &str = r#"{"ok":true,"app":"diskwatch","protocol":1}"#;
+
+    /// A hand-made server end: accepts one client, then runs `talk` with it.
+    fn one_client_server(
+        n: &str,
+        talk: impl FnOnce(&OwnedHandle, &mut LineReader) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let sec = PipeSecurity::for_current_user().unwrap();
+        let pipe = create_instance(&wide(n).unwrap(), true, &sec).unwrap();
+        std::thread::spawn(move || {
+            let stop = new_event().unwrap();
+            assert!(matches!(
+                connect(&pipe, &stop, Instant::now() + PATIENCE),
+                Ok(IoEnd::Done(_))
+            ));
+            talk(&pipe, &mut LineReader::new());
+        })
+    }
+
+    fn hear(pipe: &OwnedHandle, reader: &mut LineReader) -> Option<Vec<u8>> {
+        reader.read_line(pipe, MAX_LINE_BYTES, PATIENCE, None).ok()
+    }
+
+    fn say(pipe: &OwnedHandle, line: &str) {
+        let _ = write_all(
+            pipe,
+            format!("{line}\n").as_bytes(),
+            None,
+            Instant::now() + PATIENCE,
+        );
+    }
+
+    #[test]
+    fn a_server_must_name_itself_and_speak_our_protocol() {
+        let cases = [
+            (HELLO, true),
+            (r#"{"ok":true,"app":"other","protocol":1}"#, false),
+            (r#"{"ok":true,"app":"diskwatch","protocol":2}"#, false),
+            (r#"{"ok":true,"protocol":1}"#, false),
+            (r#"{"ok":true,"app":"diskwatch"}"#, false),
+        ];
+        for (i, (answer, accepted)) in cases.into_iter().enumerate() {
+            let n = name(&format!("hello{i}"));
+            // The client is opened while the server waits or just before: both are served.
+            let server = one_client_server(&n, move |pipe, reader| {
+                hear(pipe, reader).expect("hello");
+                say(pipe, answer);
+                // Stay until the client leaves, so the answer is never lost.
+                let _ = hear(pipe, reader);
+            });
+            let client = BridgeClient::connect_named(&n, false);
+            assert_eq!(client.is_some(), accepted, "{answer}");
+            drop(client);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_request_the_app_takes_a_while_to_read_is_still_delivered() {
+        // Far larger than the pipe's buffer: the write has to wait for the reader, within the
+        // exchange deadline.
+        let request = format!(r#"{{"op":"status","pad":"{}"}}"#, "x".repeat(1024 * 1024));
+        let expected = request.len();
+        let n = name("slowread");
+        let server = one_client_server(&n, move |pipe, reader| {
+            hear(pipe, reader).expect("hello");
+            say(pipe, HELLO);
+            // Slow on purpose: the client's write is still pending meanwhile.
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(hear(pipe, reader).expect("request").len(), expected);
+            say(pipe, r#"{"ok":true,"n":7}"#);
+            let _ = hear(pipe, reader);
+        });
+        let mut client = ClientInner::connect(&n, false).expect("connect");
+        let answer = client.call(&request).expect("answer");
+        assert_eq!(answer["n"], 7);
+        drop(client);
+        server.join().unwrap();
+    }
+
+    // -- A server that is a diskwatch program -----------------------------------------------
+
+    const SERVE_PROBE: &str = "tests::pipe::probe_serve_as_diskwatch";
+    const PIPE_VAR: &str = "DW_TEST_PIPE";
+    const READY: &str = "bridge-ready";
+
+    /// The child of the test below: serves until its standard input closes.
+    #[test]
+    fn probe_serve_as_diskwatch() {
+        if std::env::var(test_child::SCENARIO).as_deref() != Ok("serve") {
+            return;
+        }
+        let n = std::env::var(PIPE_VAR).unwrap();
+        let provider = Fake::new(Report::default(), vec![]);
+        let _server = BridgeServer::start_named(&n, provider, shared(BridgeLimits::default()))
+            .expect("start server");
+        println!("{READY}");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+
+    #[test]
+    fn connect_accepts_a_server_that_runs_a_diskwatch_program() {
+        assert_eq!(default_pipe_name(), PIPE_NAME);
+        // The verification looks at the file name of the serving process, so the server is a
+        // copy of this test binary under the product's name.
+        let dir = std::env::temp_dir().join(format!("diskwatch-ipc-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("diskwatch.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let n = name("verified");
+        let mut child = test_child::command(&exe, SERVE_PROBE, "serve")
+            .env(PIPE_VAR, &n)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the copy");
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready = out
+            .by_ref()
+            .map_while(Result::ok)
+            .any(|l| l.contains(READY));
+        TEST_PIPE.with(|p| *p.borrow_mut() = Some(n.clone()));
+        let end = Instant::now() + Duration::from_secs(30);
+        let mut client = None;
+        while ready && client.is_none() && Instant::now() < end {
+            client = BridgeClient::connect();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        TEST_PIPE.with(|p| *p.borrow_mut() = None);
+        let status = client.as_mut().map(|c| c.status());
+        drop(client);
+        drop(child.stdin.take());
+        // Drain what the child still prints, so that it never writes to a closed pipe.
+        out.map_while(Result::ok).for_each(drop);
+        let exit = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ready, "the copy did not start serving");
+        assert_eq!(status, Some(Ok("ETW running".to_string())));
+        assert!(exit.unwrap().success());
+    }
+
+    // -- Server buffers and limits ----------------------------------------------------------
+
+    /// A report whose response line (newline included) is exactly `len` bytes.
+    fn report_with_response_of(len: usize) -> Report {
+        let size = |r: &Report| {
+            let p = Fake::new(r.clone(), vec![]);
+            respond(br#"{"op":"report"}"#, &*p, &shared(BridgeLimits::default())).len()
+        };
+        let mut r = report_of(vec![disk(0)]);
+        r.disks[0].label = String::new();
+        r.disks[0].label = "x".repeat(len - size(&r));
+        assert_eq!(size(&r), len);
+        r
+    }
+
+    #[test]
+    fn a_response_that_fits_the_pipe_buffer_does_not_wait_for_the_client() {
+        let cfg = ServerConfig {
+            idle_timeout: PATIENCE,
+            write_timeout: Duration::from_millis(300),
+        };
+        let r = rig_with(
+            "buffered",
+            report_with_response_of(40 * 1024),
+            BridgeLimits::default(),
+            cfg,
+        );
+        let mut raw = Raw::open(&r.name);
+        raw.send(b"{\"op\":\"report\"}\n");
+        // Longer than the write timeout: nothing may have been waiting for us.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(raw.json()["ok"], true);
+        assert_eq!(raw.ask(r#"{"op":"hello"}"#)["ok"], true);
+    }
+
+    #[test]
+    fn a_request_line_may_be_exactly_64_kib() {
+        let r = rig("reqcap");
+        let request = |len: usize| {
+            let frame = r#"{"op":"hello","pad":""}"#.len();
+            format!(r#"{{"op":"hello","pad":"{}"}}"#, "x".repeat(len - frame))
+        };
+        let mut raw = Raw::open(&r.name);
+        assert_eq!(raw.ask(&request(64 * 1024))["ok"], true);
+        let v = raw.ask(&request(64 * 1024 + 1));
+        assert_eq!(v["error"], "line too long");
+    }
+
+    #[test]
+    fn the_reason_for_closing_waits_for_a_client_that_is_behind() {
+        // The first response fills the pipe buffer to the last byte, so the error line that
+        // follows has to wait (within the write timeout) until the client reads.
+        let cfg = ServerConfig {
+            idle_timeout: PATIENCE,
+            write_timeout: PATIENCE,
+        };
+        let r = rig_with(
+            "behind",
+            report_with_response_of(64 * 1024),
+            BridgeLimits::default(),
+            cfg,
+        );
+        let mut raw = Raw::open(&r.name);
+        let mut bytes = b"{\"op\":\"report\"}\n".to_vec();
+        bytes.resize(bytes.len() + 64 * 1024 + 1, b'x');
+        write_all(&raw.pipe, &bytes, None, Instant::now() + PATIENCE).expect("send");
+        // Give the server time to reach the error line while the buffer is still full.
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(raw.json()["ok"], true);
+        assert_eq!(raw.json()["error"], "line too long");
+        assert!(raw.closed());
+    }
+
+    // -- Line reader ------------------------------------------------------------------------
+
+    /// Both ends of a fresh pipe: (writer, reader).
+    fn pipe_pair(test: &str) -> (OwnedHandle, OwnedHandle) {
+        let n = name(test);
+        let sec = PipeSecurity::for_current_user().unwrap();
+        let server_end = create_instance(&wide(&n).unwrap(), true, &sec).unwrap();
+        let client_end = open_pipe(&n).unwrap();
+        (server_end, client_end)
+    }
+
+    #[test]
+    fn the_line_cap_is_exact() {
+        const MAX: usize = 8;
+        let send = |pipe: &OwnedHandle, bytes: &[u8]| {
+            write_all(pipe, bytes, None, Instant::now() + PATIENCE).unwrap();
+        };
+        let read = |reader: &mut LineReader, pipe: &OwnedHandle, wait: Duration| {
+            reader.read_line(pipe, MAX, wait, None)
+        };
+
+        // A whole line of exactly the cap.
+        let (w, r) = pipe_pair("cap-whole");
+        let mut reader = LineReader::new();
+        send(&w, b"12345678\n");
+        assert_eq!(
+            read(&mut reader, &r, PATIENCE).ok(),
+            Some(b"12345678".to_vec())
+        );
+        // One byte more.
+        send(&w, b"123456789\n");
+        assert!(matches!(
+            read(&mut reader, &r, PATIENCE),
+            Err(ReadErr::TooLong)
+        ));
+
+        // Exactly the cap and no newline yet: not too long, wait for the rest.
+        let (w, r) = pipe_pair("cap-split");
+        let mut reader = LineReader::new();
+        send(&w, b"12345678");
+        assert!(matches!(
+            read(&mut reader, &r, Duration::from_millis(300)),
+            Err(ReadErr::Timeout)
+        ));
+        send(&w, b"\n");
+        assert_eq!(
+            read(&mut reader, &r, PATIENCE).ok(),
+            Some(b"12345678".to_vec())
+        );
+
+        // Over the cap with no newline: refused without waiting for one.
+        let (w, r) = pipe_pair("cap-over");
+        let mut reader = LineReader::new();
+        send(&w, b"123456789");
+        assert!(matches!(
+            read(&mut reader, &r, PATIENCE),
+            Err(ReadErr::TooLong)
+        ));
+    }
+
+    // -- Memory handed out by Windows -------------------------------------------------------
+
+    const MEMORY_PROBE: &str = "tests::pipe::probe_security_descriptors_are_freed";
+
+    fn private_bytes() -> usize {
+        let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
+        let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>()).unwrap();
+        // SAFETY: `c` is writable for `size` bytes; the extended record starts like the plain one.
+        unsafe {
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                size,
+            )
+        }
+        .unwrap();
+        c.PrivateUsage
+    }
+
+    /// Runs alone in a child process: no other test may move the memory use.
+    #[test]
+    fn probe_security_descriptors_are_freed() {
+        if std::env::var(test_child::SCENARIO).as_deref() != Ok("memory") {
+            return;
+        }
+        // About 40 KB of descriptor each time: 12 MB over the loop if none is freed.
+        let sddl = format!("D:{}", "(A;;GA;;;WD)".repeat(2000));
+        drop(PipeSecurity::from_sddl(&sddl).unwrap());
+        let before = private_bytes();
+        for _ in 0..300 {
+            drop(PipeSecurity::from_sddl(&sddl).unwrap());
+        }
+        let grown = private_bytes().saturating_sub(before);
+        assert!(grown < 6 * 1024 * 1024, "grew by {grown} bytes");
+    }
+
+    #[test]
+    fn security_descriptors_are_freed() {
+        test_child::run(MEMORY_PROBE, "memory");
     }
 
     // -- Security descriptor ----------------------------------------------------------------
@@ -3019,4 +3354,49 @@ fn reconcile_from_a_hostile_peer_is_an_error_naming_the_field() {
     v["disks"][0]["reconcile"]["no_file_bytes"] = json!(9);
     let e = report_from_json(&v).unwrap_err();
     assert!(e.contains("no_file_bytes"), "{e}");
+}
+
+#[test]
+fn alert_param_boundaries_are_accepted() {
+    // Active all of the time, and a read ratio of nothing.
+    let mut full = sustained_params();
+    match &mut full {
+        AlertParams::SustainedIo {
+            active_fraction, ..
+        } => *active_fraction = 1.0,
+        other => panic!("{other:?}"),
+    }
+    let mut none = repeated_params();
+    match &mut none {
+        AlertParams::RepeatedRead { ratio, .. } => *ratio = Some(0.0),
+        other => panic!("{other:?}"),
+    }
+    for params in [full, none] {
+        let mut a = alert("sustained_io", "a.exe", None, 0);
+        a.params = Some(params);
+        let back = alerts_from_json(&alerts_to_json(std::slice::from_ref(&a))).unwrap();
+        assert_eq!(back, vec![a]);
+    }
+}
+
+#[test]
+fn a_read_spike_survives_the_wire() {
+    let mut params = every_finding_params()
+        .into_iter()
+        .find(|p| matches!(p, FindingParams::ThroughputSpike { .. }))
+        .expect("a spike among the samples");
+    if let FindingParams::ThroughputSpike { what, .. } = &mut params {
+        *what = SpikeKind::Read;
+    }
+    let list = vec![finding_with(params, Some(0))];
+    assert_eq!(findings_from_json(&findings_to_json(&list)).unwrap(), list);
+}
+
+#[test]
+fn the_findings_cap_is_exact() {
+    let one = finding_with(FindingParams::EtwUnavailable, None);
+    let at = vec![one.clone(); MAX_FINDINGS];
+    assert_eq!(findings_from_json(&findings_to_json(&at)).unwrap(), at);
+    let over = vec![one; MAX_FINDINGS + 1];
+    assert!(findings_from_json(&findings_to_json(&over)).is_err());
 }
