@@ -132,6 +132,13 @@ impl Decoder {
         self.names.evictions()
     }
 
+    /// Add names of already open files (D81); a name the trace itself reported wins.
+    pub fn seed_names(&mut self, names: Vec<(u64, String)>) {
+        for (key, name) in names {
+            self.names.seed_key(key, Arc::from(name));
+        }
+    }
+
     /// Feed one event; finished operations are appended to `out`.
     /// `ticks` is the event timestamp in session clock ticks. `process` is only called for
     /// events that are kept.

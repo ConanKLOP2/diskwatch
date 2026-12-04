@@ -39,6 +39,13 @@ impl NameTable {
         self.by_obj.insert(obj, name);
     }
 
+    /// `set_key` unless the key already has a name, and never past the cap (D81).
+    pub fn seed_key(&mut self, key: u64, name: Arc<str>) {
+        if self.by_key.len() < self.cap {
+            self.by_key.entry(key).or_insert(name);
+        }
+    }
+
     /// File object first (exact open), then file key.
     pub fn lookup(&self, obj: u64, key: u64) -> Option<Arc<str>> {
         self.by_obj
@@ -64,6 +71,19 @@ mod tests {
         t.set_object(9, Arc::from("o"));
         assert_eq!(t.lookup(9, 1).as_deref(), Some("o"));
         assert_eq!(t.lookup(8, 2), None);
+    }
+
+    #[test]
+    fn seeded_names_never_replace_traced_ones_or_clear_the_table() {
+        let mut t = NameTable::new(2);
+        t.set_key(1, Arc::from("traced"));
+        t.seed_key(1, Arc::from("old"));
+        t.seed_key(2, Arc::from("seeded"));
+        t.seed_key(3, Arc::from("over the cap"));
+        assert_eq!(t.lookup(0, 1).as_deref(), Some("traced"));
+        assert_eq!(t.lookup(0, 2).as_deref(), Some("seeded"));
+        assert_eq!(t.lookup(0, 3), None);
+        assert_eq!(t.evictions(), 0);
     }
 
     #[test]

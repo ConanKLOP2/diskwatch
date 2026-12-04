@@ -23,6 +23,10 @@ struct Cli {
     /// (%LOCALAPPDATA%\diskwatch\errors.jsonl; on by default)
     #[arg(long, global = true)]
     no_error_log: bool,
+    /// Do not ask Windows for the names of files that were already open when tracing starts
+    /// (a short second trace session; on by default)
+    #[arg(long, global = true)]
+    no_name_rundown: bool,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -376,6 +380,8 @@ fn main() {
         // Panics and collector failures go to errors.jsonl (see D35); `--no-error-log` skips it.
         diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "cli");
     }
+    #[cfg(windows)]
+    diskwatch_etw::rundown::set_enabled(!cli.no_name_rundown);
     let code = run(cli.command);
     std::process::exit(code);
 }
@@ -972,11 +978,12 @@ fn name_diag_line(d: diskwatch_etw::session::NameDiag) -> String {
         code => format!("failed ({code})"),
     };
     format!(
-        "[names: {} unnamed ({} events after a table clear)  table clears: {}  names in the first 5 s: {}  rundown request: {rundown}]\n",
+        "[names: {} unnamed ({} events after a table clear)  table clears: {}  names in the first 5 s: {}  rundown request: {rundown}  system rundown: {}]\n",
         diskwatch_core::fmt::human_bytes(d.unnamed_bytes as f64),
         d.unnamed_after_clear,
         d.table_clears,
         d.startup_names,
+        d.system,
     )
 }
 
@@ -1406,10 +1413,10 @@ mod tests {
         s.decode.unnamed_after_clear = 1;
         s.decode.startup_names = 40;
         assert!(stats_line(Some(&s)).ends_with(
-            "[names: 2.0 KB unnamed (1 events after a table clear)  table clears: 2  names in the first 5 s: 40  rundown request: accepted]\n"
+            "[names: 2.0 KB unnamed (1 events after a table clear)  table clears: 2  names in the first 5 s: 40  rundown request: accepted  system rundown: off]\n"
         ));
         s.rundown = Some(87);
-        assert!(stats_line(Some(&s)).contains("rundown request: failed (87)]"));
+        assert!(stats_line(Some(&s)).contains("rundown request: failed (87)  system"));
     }
 
     // ---- export flags (D68): paths and history are chosen, never implied ----

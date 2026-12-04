@@ -28,6 +28,10 @@ fn run(args: &[&str]) -> std::process::Output {
         .expect("run diskwatch")
 }
 
+fn no_bridge_pipe() -> String {
+    format!(r"\\.\pipe\diskwatch-e2e-none-{}", std::process::id())
+}
+
 /// A running `diskwatch mcp` with line-based, time-limited reads.
 struct Mcp {
     child: Child,
@@ -44,6 +48,9 @@ impl Mcp {
         let mut child = Command::new(EXE)
             .arg("mcp")
             .args(extra)
+            // Never the bridge of a diskwatch the developer has open: a pipe nobody serves.
+            // A test that wants a bridge overrides it through `env`.
+            .env("DISKWATCH_BRIDGE_PIPE", no_bridge_pipe())
             .env("DISKWATCH_LOG_DIR", log_dir())
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
@@ -620,7 +627,11 @@ fn expected_conditions_are_not_written_to_the_error_log() {
     let _ = run(&["top", "--iterations", "1"]);
     let _ = run(&["--no-error-log", "disks"]);
     let file = log_dir().join("errors.jsonl");
-    assert!(!file.exists(), "unexpected error log: {file:?}");
+    assert!(
+        !file.exists(),
+        "unexpected error log {file:?}:\n{}",
+        std::fs::read_to_string(&file).unwrap_or_default()
+    );
 }
 
 #[test]
