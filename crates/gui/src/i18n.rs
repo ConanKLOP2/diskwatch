@@ -965,6 +965,19 @@ pub fn reconcile_summary(lang: Lang, g: &diskwatch_core::reconcile::DiskGap) -> 
 /// The same numbers as `reconcile_summary` as one short line for the disk panel header: short
 /// labels, the source by its name only. The full line and its explanation are the tooltip.
 pub fn reconcile_compact(lang: Lang, g: &diskwatch_core::reconcile::DiskGap) -> String {
+    reconcile_parts(lang, g, false).join(RECON_SEP)
+}
+
+/// Between two values of the compact reconciliation line.
+pub const RECON_SEP: &str = " \u{b7} ";
+
+/// The values of `reconcile_compact`, one "label value" each. `sample` swaps the live numbers for
+/// long ones, so that the room the line is given does not change while the numbers do.
+pub fn reconcile_parts(
+    lang: Lang,
+    g: &diskwatch_core::reconcile::DiskGap,
+    sample: bool,
+) -> Vec<String> {
     use diskwatch_core::fmt::{human_bytes, signed_bytes};
     use diskwatch_core::reconcile::PhysicalSource;
     let total = g.total();
@@ -976,7 +989,14 @@ pub fn reconcile_compact(lang: Lang, g: &diskwatch_core::reconcile::DiskGap) -> 
         .gap_percent
         .map(|p| format!(" ({p:+.0}%)"))
         .unwrap_or_default();
-    let part = |label: Text, value: String| format!("{} {value}", t(lang, label));
+    let part = |label: Text, value: String| {
+        let value = match label {
+            _ if !sample => value,
+            Text::ReconGap => "+1000.0 MB (+9999%)".to_string(),
+            _ => "1000.0 MB".to_string(),
+        };
+        format!("{} {value}", t(lang, label))
+    };
     let mut parts = vec![
         part(Text::ReconFiles, human_bytes(total.file_bytes as f64)),
         part(Text::ReconDisk, human_bytes(total.physical_bytes as f64)),
@@ -993,7 +1013,7 @@ pub fn reconcile_compact(lang: Lang, g: &diskwatch_core::reconcile::DiskGap) -> 
         parts.push(part(Text::ReconNoFileShort, human_bytes(n as f64)));
     }
     parts.push(format!("{source} {} s", g.window_secs));
-    parts.join(" \u{b7} ")
+    parts
 }
 
 pub fn t(lang: Lang, key: Text) -> &'static str {

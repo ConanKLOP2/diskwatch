@@ -487,6 +487,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
                 ui,
                 lang,
                 &disk,
+                &disk.label,
                 None,
                 &mut st,
                 5,
@@ -6382,6 +6383,13 @@ fn a_working_collector_is_a_dot_with_the_text_in_its_name_and_trouble_is_in_word
             painted_texts(&h).iter().any(|x| x == text),
             "{lang:?}: the tooltip says it"
         );
+        let mut h = without_collector(lang, BIG, EtwState::Running);
+        h.query_all_by_label(text).next().expect("the dot").focus();
+        h.run_steps(5);
+        assert!(
+            painted_texts(&h).iter().any(|x| x == text),
+            "{lang:?}: the keyboard focus shows it too"
+        );
         let h = without_collector(lang, BIG, EtwState::Failed("boom (os error 2)".into()));
         let error = t(lang, Text::EtwError);
         assert!(
@@ -6485,6 +6493,18 @@ fn the_banner_menu_and_the_help_work_from_the_keyboard() {
     press_key(&mut h, egui::Key::Enter);
     h.run_steps(3);
     assert_eq!(count_label(&h, &ignore), 1, "Enter opens the menu");
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(3);
+    assert_eq!(count_label(&h, &ignore), 0, "Esc closes it");
+    h.get_by_label("More actions").focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    h.get_by_label(&ignore).focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().source.ignored_processes(), ["svchost.exe"]);
 
     let mut h = disk0(Lang::En);
     let name = row_ui::help_text(Lang::En);
@@ -6498,6 +6518,70 @@ fn the_banner_menu_and_the_help_work_from_the_keyboard() {
         painted_texts(&h).iter().any(|x| x.contains(hint)),
         "Enter shows the hint"
     );
+}
+
+#[test]
+fn esc_that_closes_a_popup_keeps_the_selected_row() {
+    let mut h = crowded(Lang::En, BIG, Crowded::Tabs);
+    click_proc(&mut h, "build-worker-01.exe");
+    assert!(sel(&h, 0).is_some(), "a row is selected");
+    let name = row_ui::help_text(Lang::En);
+    h.get_by_label(&name).focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    assert!(egui::Popup::is_any_open(&h.ctx), "the help is open");
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(3);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(sel(&h, 0).is_some(), "Esc belonged to the popup");
+    // with nothing open, Esc clears the selection as before
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(3);
+    assert!(sel(&h, 0).is_none());
+}
+
+#[test]
+fn a_sliver_shows_its_drive_letters_and_the_window_button_without_scrolling_sideways() {
+    for lang in Lang::ALL {
+        let h = crowded(lang, SMALL, Crowded::SideBySide);
+        let mut slivers = 0;
+        for disk in [1u32, 2] {
+            let graph = graph_rect(&h, lang, disk);
+            if graph.width() >= SLIVER {
+                continue;
+            }
+            slivers += 1;
+            let column = column_of(&h, lang, disk);
+            let info = h.state().snap.disks.iter().find(|d| d.disk == disk);
+            let title = disk_title(lang, disk, &info.expect("disk").label);
+            let inside = |name: &str| {
+                let r = label_rects(&h, name)
+                    .into_iter()
+                    .find(|r| column.x_range().contains(r.left()) && r.bottom() <= graph.top())
+                    .unwrap_or_else(|| panic!("{lang:?} {disk}: no {name:?}"));
+                assert!(
+                    r.right() <= graph.right() + BAR + 0.5 && r.bottom() <= SMALL.1,
+                    "{lang:?} {disk}: {name:?} {r:?} leaves {graph:?}"
+                );
+                r
+            };
+            let top = inside(&title);
+            let open = inside(t(lang, Text::OpenWindow));
+            assert!(open.top() >= top.bottom() - 1.0, "{open:?} {top:?}");
+            assert!(
+                graph.bottom() <= SMALL.1,
+                "{lang:?} {disk}: graph {graph:?}"
+            );
+            let line = contains_rects(&h, t(lang, Text::ReconTip))
+                .into_iter()
+                .find(|r| column.x_range().contains(r.left()))
+                .expect("the reconcile line");
+            assert!(line.top() >= graph.bottom() - 1.0, "{line:?} {graph:?}");
+            assert!(line.right() <= graph.right() + BAR + 0.5, "{line:?}");
+        }
+        assert!(slivers > 0, "{lang:?}: no sliver at {SMALL:?}");
+    }
 }
 
 #[test]
@@ -6535,10 +6619,13 @@ fn the_filter_sits_on_the_process_heading_and_filters_both_tables() {
 
 /// Process rows wholly visible in the table of disk 0: between the handle of the graph and the
 /// handle of the process table, inside the panel.
-fn visible_process_rows(h: &H) -> usize {
-    let handles = handle_rects(h, Lang::En);
-    let column = column_of(h, Lang::En, 0);
-    let bottom = rect_named(h, t(Lang::En, Text::HintDismiss)).top() - 4.0;
+fn visible_process_rows(h: &H, lang: Lang) -> usize {
+    let column = column_of(h, lang, 0);
+    let handles: Vec<egui::Rect> = handle_rects(h, lang)
+        .into_iter()
+        .filter(|r| column.x_range().contains(r.center().x))
+        .collect();
+    let bottom = rect_named(h, t(lang, Text::HintDismiss)).top() - 4.0;
     let area = egui::Rect::from_x_y_ranges(
         column.x_range(),
         handles[0].bottom()..=handles[1].top().min(bottom),
@@ -6551,19 +6638,53 @@ fn visible_process_rows(h: &H) -> usize {
 
 #[test]
 fn the_process_table_shows_five_rows_or_more_by_default_with_crowded_data() {
-    let h = crowded(Lang::En, BIG, Crowded::Tabs);
-    let plain = visible_process_rows(&h);
-    assert!(plain >= 5, "{plain} rows");
-    let mut h = alerted(Lang::En, BIG, Preset::Tabs);
-    crowd(&mut h, Crowded::Tabs);
-    let with_banner = visible_process_rows(&h);
-    assert!(with_banner >= 5, "{with_banner} rows with the banner");
-    // the room the compact header gives back: the same at 950x670, where there were three
-    let mut h = alerted(Lang::En, MID, Preset::Tabs);
-    crowd(&mut h, Crowded::Tabs);
-    let mid = visible_process_rows(&h);
-    assert!(mid >= 5, "{mid} rows at {MID:?}");
-    println!("process rows: 1296x839 {plain}, with the banner {with_banner}; 950x670 {mid}");
+    for lang in Lang::ALL {
+        let h = crowded(lang, BIG, Crowded::Tabs);
+        let plain = visible_process_rows(&h, lang);
+        assert!(plain >= 5, "{lang:?}: {plain} rows");
+        let h = crowded(lang, BIG, Crowded::SideBySide);
+        let columns = visible_process_rows(&h, lang);
+        assert!(columns >= 5, "{lang:?}: {columns} rows side by side");
+        let mut h = alerted(lang, BIG, Preset::Tabs);
+        crowd(&mut h, Crowded::Tabs);
+        let with_banner = visible_process_rows(&h, lang);
+        assert!(
+            with_banner >= 5,
+            "{lang:?}: {with_banner} rows with the banner"
+        );
+        // the room the compact header gives back: the same at 950x670, where there were three
+        let mut h = alerted(lang, MID, Preset::Tabs);
+        crowd(&mut h, Crowded::Tabs);
+        let mid = visible_process_rows(&h, lang);
+        assert!(mid >= 5, "{lang:?}: {mid} rows at {MID:?}");
+        println!(
+            "{lang:?} process rows: 1296x839 {plain}, side by side {columns},              with the banner {with_banner}; 950x670 {mid}"
+        );
+    }
+}
+
+#[test]
+fn the_filter_row_stays_put_while_the_process_count_changes() {
+    for lang in Lang::ALL {
+        for width in (640..=1040).step_by(25) {
+            let mut h = crowded(lang, (width as f32, MID.1), Crowded::Tabs);
+            let at = |h: &H| {
+                [t(lang, Text::Filter), t(lang, Text::ActiveOnly)]
+                    .map(|label| label_rects(h, label)[0])
+            };
+            let many = at(&h);
+            h.state_mut().panels.get_mut(&0).expect("panel").filter = "worker-07".into();
+            h.run_steps(4);
+            let one = format!("{} (1)", t(lang, Text::ProcessesHeader));
+            assert_eq!(count_label(&h, &one), 1, "{lang:?} {width}");
+            for (a, b) in many.iter().zip(at(&h)) {
+                assert!(
+                    (a.min - b.min).length() < 0.5 && (a.size() - b.size()).length() < 0.5,
+                    "{lang:?} {width}: {a:?} moved to {b:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Columns narrower than this show next to nothing.
@@ -6646,7 +6767,7 @@ fn panel_is_inside(h: &H, lang: Lang, disk: u32, window_only: bool, what: &str) 
     add(
         format!("{} ({count})", t(lang, Text::ProcessesHeader)),
         heading_area,
-        false,
+        true,
     );
     add(row_ui::help_text(lang), heading_area, true);
     add(t(lang, Text::Filter).to_string(), heading_area, true);
@@ -6709,6 +6830,26 @@ fn the_compact_panel_stays_inside_in_every_mode_width_and_language() {
                         graph_rect(&h, lang, 1).width() >= SLIVER
                     },
                     "{what}: a sliver in a wide window"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_help_of_a_single_table_pane_stays_on_the_filter_row() {
+    for size in [BIG, MID, SMALL] {
+        for lang in Lang::ALL {
+            let h = crowded(lang, size, Crowded::Monitor);
+            let help = label_rects(&h, &row_ui::help_text(lang));
+            let boxes = label_rects(&h, t(lang, Text::Filter));
+            assert!(!help.is_empty());
+            for r in help {
+                assert!(
+                    boxes
+                        .iter()
+                        .any(|b| (b.center().y - r.center().y).abs() < 6.0),
+                    "{lang:?} {size:?}: (?) {r:?} on a row of its own: {boxes:?}"
                 );
             }
         }

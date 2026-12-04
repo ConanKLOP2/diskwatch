@@ -555,6 +555,8 @@ fn process_of(f: &FileId, tables: Option<&DiskTables>) -> Option<String> {
         })
 }
 
+/// The caller does not run this while an egui popup (the "(?)", the menu of the banner) is or was
+/// open in the frame: its keys, Esc first, are its own.
 /// Up / Down, Ctrl+C, Ctrl+G, Shift+F10 and Esc for the panel last used. They stay out of the way of the
 /// filter box (a text field that has the focus keeps every key; the Esc that clears the filter
 /// does not also clear the selection), of an open menu (Esc closes it first) and of the

@@ -613,7 +613,10 @@ pub fn banner_ui(ui: &mut Ui, lang: Lang, b: &Banner, snooze_secs: u64) -> Vec<A
                     out.push(AlertAction::Dismiss(b.key.clone()));
                 }
                 let menu = overflow_button(ui, t(lang, Text::MoreActions));
-                egui::Popup::menu(&menu).show(|ui| {
+                // the menu belongs to the alert it was opened on: when another one takes the
+                // banner it closes, so its entry never changes under the pointer
+                let id = egui::Id::new(("banner-menu", &b.key));
+                egui::Popup::menu(&menu).id(id).show(|ui| {
                     let widest = (ui.ctx().screen_rect().width() - 32.0).min(480.0);
                     ui.set_max_width(widest);
                     if ignore_button(ui, lang, &b.process) {
@@ -1730,6 +1733,37 @@ mod tests {
     }
 
     #[test]
+    fn the_banner_menu_closes_when_another_alert_takes_the_banner() {
+        use egui_kittest::kittest::Queryable;
+        let first = banner_model(&two_alerts()).unwrap();
+        let shown = std::rc::Rc::new(std::cell::RefCell::new(first.clone()));
+        let seen = shown.clone();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(900.0, 300.0))
+            .build_ui(move |ui| {
+                banner_ui(ui, Lang::En, &seen.borrow(), 3600);
+            });
+        h.run_steps(3);
+        h.get_by_label("More actions").click_accesskit();
+        h.run_steps(3);
+        let ignore = ignore_label(Lang::En, &first.process);
+        assert!(h.query_by_label(&ignore).is_some(), "the menu is open");
+        let other = Banner {
+            key: "another".to_string(),
+            process: "other.exe".to_string(),
+            ..first
+        };
+        *shown.borrow_mut() = other;
+        h.run_steps(3);
+        let swapped = ignore_label(Lang::En, "other.exe");
+        assert!(
+            h.query_by_label(&swapped).is_none(),
+            "no entry under the pointer"
+        );
+        assert!(h.query_by_label(&ignore).is_none());
+    }
+
+    #[test]
     fn the_banner_ignores_the_top_alert_only_through_its_overflow_menu() {
         use egui_kittest::kittest::Queryable;
         let b = banner_model(&two_alerts()).unwrap();
@@ -2221,6 +2255,53 @@ mod tests {
             class,
             file_read_bytes: 1024 * MIB,
             disk_read_bytes: 100 * MIB,
+        }
+    }
+
+    #[test]
+    fn a_banner_with_cache_evidence_keeps_badge_and_buttons_inside() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut a = alert("c", Severity::Critical, 0, 10);
+        a.process = "svchost.exe".to_string();
+        a.cache_served = Some(evidence(CacheClass::MostlyCache));
+        let mut b = banner_model(&[a]).unwrap();
+        b.more = 12;
+        for lang in Lang::ALL {
+            for width in [1296.0, 950.0, 760.0, 520.0, 360.0] {
+                let drawn = b.clone();
+                let mut h = egui_kittest::Harness::builder()
+                    .with_size(Vec2::new(width, 300.0))
+                    .build_ui(move |ui| {
+                        banner_ui(ui, lang, &drawn, 3600);
+                    });
+                h.run_steps(3);
+                let screen = h.ctx.screen_rect();
+                let names = [
+                    t(lang, Text::CacheBadgeMostly).to_string(),
+                    t(lang, Text::AlertDetails).to_string(),
+                    dismiss_label(lang, 3600),
+                    t(lang, Text::MoreActions).to_string(),
+                ];
+                let rects = names.map(|name| {
+                    let node = h.query_all_by_label(&name).next().expect("drawn");
+                    let r = node.accesskit_node().bounding_box().expect("placed");
+                    Rect::from_min_max(
+                        Pos2::new(r.x0 as f32, r.y0 as f32),
+                        Pos2::new(r.x1 as f32, r.y1 as f32),
+                    )
+                });
+                for (i, r) in rects.iter().enumerate() {
+                    assert!(screen.contains_rect(*r), "{lang:?} {width}: {r:?}");
+                    for other in &rects[i + 1..] {
+                        // rows may touch: only a real overlap counts
+                        let inner = r.shrink(0.5);
+                        assert!(
+                            !inner.intersects(*other),
+                            "{lang:?} {width}: {r:?} {other:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 
