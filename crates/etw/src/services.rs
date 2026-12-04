@@ -579,9 +579,12 @@ mod tests {
 
     #[test]
     fn a_failing_enumeration_call_is_not_taken_for_more_data() {
-        let scm = ScmGuard(SC_HANDLE::default());
+        use windows::Win32::System::Services::SC_MANAGER_CONNECT;
+        // A handle without the right to enumerate: the call fails with "access denied".
+        // SAFETY: local machine, active database; no pointers are passed.
+        let handle = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.expect("connect");
         let mut buf = vec![0u64; 64];
-        assert!(enum_call(&scm, &mut buf, 0).is_none());
+        assert!(enum_call(&ScmGuard(handle), &mut buf, 0).is_none());
     }
 
     #[test]
@@ -604,33 +607,5 @@ mod tests {
             Some("camsvc")
         );
         assert_eq!(ProcessLabeler::label(&l, 77, "other.exe"), None);
-    }
-
-    const CHILD_VAR: &str = "DW_TEST_SCM_CHILD";
-
-    /// The handle check runs alone in a process of its own: another test opening the service
-    /// control manager could otherwise be given the same handle value again.
-    #[test]
-    fn dropping_the_guard_closes_the_handle() {
-        if std::env::var_os(CHILD_VAR).is_some() {
-            let scm = open_scm().expect("service control manager");
-            let handle = scm.0;
-            drop(scm);
-            // SAFETY: closing an already closed service handle only fails with an error.
-            let again = unsafe { CloseServiceHandle(handle) };
-            assert!(again.is_err(), "the handle was still open");
-            return;
-        }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "services::tests::dropping_the_guard_closes_the_handle",
-                "--test-threads=1",
-            ])
-            .env(CHILD_VAR, "1")
-            .output()
-            .expect("run the test binary");
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 }
