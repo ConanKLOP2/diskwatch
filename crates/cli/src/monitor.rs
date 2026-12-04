@@ -798,6 +798,22 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_without_time_looks_exactly_once() {
+        // Repeated because the clock may or may not tick between two readings.
+        for _ in 0..1000 {
+            let calls = std::cell::Cell::new(0u32);
+            let ready = || {
+                calls.set(calls.get() + 1);
+                false
+            };
+            let failed = AtomicBool::new(false);
+            wait_ready(ready, Duration::ZERO, Duration::ZERO, &failed);
+            assert_eq!(calls.get(), 1);
+            assert!(failed.load(Ordering::Relaxed));
+        }
+    }
+
+    #[test]
     fn cache_stays_bounded() {
         let c = SizeCache::new();
         for i in 0..(SIZE_CACHE_MAX * 2 + 5) {
