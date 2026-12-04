@@ -16,6 +16,7 @@ use crate::buildline::build_line;
 use crate::clock::now_ms;
 use crate::elevate::{feedback_text, relaunch_as_admin, Relaunch};
 use crate::findings::{basis_for, findings_ui, Basis};
+use crate::findings_keep::KeepLog;
 use crate::graph_zoom::{graph, visible_peak};
 use crate::i18n::{disk_title, etw_stats, t, Lang, Text};
 use crate::layout::{
@@ -376,6 +377,8 @@ pub struct App {
     flash: bool,
     /// Append new alerts to the alert log (on by default; never in demo mode).
     log_on: bool,
+    /// "Keep log" of the Findings pane (D79).
+    keep: KeepLog,
     alert_log: Option<AlertLog>,
     /// Warning/Critical alerts that went away, kept in memory (bounded) so they stay visible.
     history: AlertHistory,
@@ -569,6 +572,7 @@ impl App {
             alerts_on: true,
             flash: true,
             log_on: !demo,
+            keep: KeepLog::new(diskwatch_core::finding_log::default_path().filter(|_| !demo)),
             // Demo data is fake: it must never leave a log on the machine.
             alert_log: if demo {
                 None
@@ -687,6 +691,9 @@ impl App {
             // never in demo mode (no log is attached there)
             self.log_on = b && self.alert_log.is_some();
         }
+        if let Some(b) = s.keep_log {
+            self.keep.set(b);
+        }
         if let Some(b) = s.same_scale {
             self.same_scale = b;
         }
@@ -749,6 +756,7 @@ impl App {
             alerts_on: Some(self.alerts_on),
             flash: Some(self.flash),
             log_on: Some(self.log_on),
+            keep_log: Some(self.keep.is_on()),
             same_scale: Some(self.same_scale),
             show_tips: Some(!self.hint_dismissed),
             sizes: self.size_pref,
@@ -973,6 +981,7 @@ struct Viewer<'a> {
     history: &'a [&'a HistoryEntry],
     /// "Clear history" was pressed.
     clear_history: &'a mut bool,
+    keep: &'a mut KeepLog,
     /// Process images the user ignored (sorted), each with "Watch again".
     ignored: &'a [String],
     /// How long Dismiss hides an alert (the watchdog's snooze), for the button wording.
@@ -1112,6 +1121,14 @@ impl TabViewer for Viewer<'_> {
                     if copied_visible(*self.copied_until, now_ms()) {
                         ui.colored_label(pal(ui).ok, t(lang, Text::Copied));
                     }
+                    let mut keep = self.keep.is_on();
+                    if ui
+                        .checkbox(&mut keep, t(lang, Text::KeepLog))
+                        .on_hover_text(t(lang, Text::KeepLogHint))
+                        .changed()
+                    {
+                        self.keep.set(keep);
+                    }
                     ui.label(secondary(ui, self.profile_line));
                     profile_ui::info_button(ui, lang, self.profile_help);
                 });
@@ -1152,6 +1169,7 @@ impl TabViewer for Viewer<'_> {
                             ui.add_space(4.0);
                         }
                         findings_ui(ui, lang, &findings, disks, self.basis);
+                        self.keep.ui(ui, lang, disks);
                     });
                 return;
             }
@@ -1343,6 +1361,16 @@ impl eframe::App for App {
         // From the fresh data, not the shown one: a frozen display must not end or hide an alert,
         // and "Show alerts" off only hides the lists, so the history keeps recording.
         self.history.update(&fresh.alerts, now_ms());
+        if self.keep.due(now_ms()) {
+            let thresholds = self.profile.thresholds();
+            let full = findings_for(&fresh, self.window, &thresholds);
+            let redacted = analyze_redacted_with(
+                &build_report(&fresh, self.window),
+                Redaction::default(),
+                &thresholds,
+            );
+            self.keep.sample(&full, &redacted, now_ms());
+        }
         if let Some(f) = &mut self.freeze {
             f.note_new(new_alerts.len());
         }
@@ -1554,6 +1582,7 @@ impl eframe::App for App {
                 alert_actions: &mut alert_actions,
                 history: &ended,
                 clear_history: &mut clear_history,
+                keep: &mut self.keep,
                 ignored: &ignored,
                 snooze_secs,
                 alerts_hidden: !self.alerts_on,

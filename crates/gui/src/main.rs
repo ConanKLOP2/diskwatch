@@ -17,6 +17,7 @@ mod elevate;
 mod export_ui;
 mod finding_text;
 mod findings;
+mod findings_keep;
 mod graph_zoom;
 mod i18n;
 mod layout;
