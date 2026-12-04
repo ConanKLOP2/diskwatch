@@ -17,11 +17,13 @@ fn main() {
     let (tx_b, rx_b) = sync_channel(100_000);
     let run = || -> Result<String, diskwatch_etw::session::Error> {
         let mut text = String::new();
+        // The comparison needs a collector without the automatic seeding.
+        diskwatch_etw::rundown::set_enabled(false);
         let volumes = diskwatch_etw::volumes::build_volume_map;
         let plain = Collector::start(volumes(), tx_a)?;
         let seeded = Collector::start(volumes(), tx_b)?;
         let t = Instant::now();
-        let names = diskwatch_etw::rundown::collect_file_names(Duration::from_millis(500))?;
+        let names = diskwatch_etw::rundown::collect_file_names(diskwatch_etw::rundown::RUN)?;
         let _ = writeln!(
             text,
             "rundown: {} names in {} ms",

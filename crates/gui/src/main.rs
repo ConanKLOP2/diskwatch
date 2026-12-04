@@ -36,7 +36,7 @@ mod volumes;
 
 const USAGE: &str = "usage: diskwatch-gui [--demo] [--tabs|--monitor] [--open-window N] \
 [--lang en|vi|zh|ja] [--profile auto|standard|nvme] [--disk-io] [--connect-collector] \
-[--no-error-log]";
+[--no-error-log] [--no-name-rundown]";
 
 /// The value of `--profile`: `None` when the flag is absent, `Err` when it is missing its value
 /// or the value is not `auto`, `standard` or `nvme`.
@@ -83,6 +83,8 @@ fn main() -> eframe::Result {
     if !demo && !args.iter().any(|a| a == "--no-error-log") {
         diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "gui");
     }
+    // The names of already open files are asked for by default (D81).
+    diskwatch_etw::rundown::set_enabled(!args.iter().any(|a| a == "--no-name-rundown"));
     // Starting arrangement (the user can rearrange everything afterwards).
     let preset_flag = if args.iter().any(|a| a == "--monitor") {
         Some(app::Preset::Monitor)

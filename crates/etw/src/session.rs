@@ -12,6 +12,7 @@ use crate::diskio::{
     record_disk_io, EVENT_DISK_READ, EVENT_DISK_WRITE, KERNEL_DISK_GUID, KERNEL_DISK_KEYWORDS,
 };
 use crate::elevation::is_elevated;
+use crate::rundown::SystemRundown;
 use crate::sessions::{
     cleanup_stale_sessions, next_session_name, release_session_name, stop_owned_sessions,
 };
@@ -93,6 +94,7 @@ struct Shared {
     tx: SyncSender<IoEvent>,
     /// Events dropped because the consumer was too slow (channel full).
     backpressure: AtomicU64,
+    system_rundown: Mutex<SystemRundown>,
     /// Bytes per disk from the Kernel-Disk provider; `Some` only when the user opted in (D67).
     physical: Option<Arc<Mutex<PhysicalHistory>>>,
 }
@@ -119,6 +121,8 @@ pub struct CollectorStats {
     /// Win32 result of the rundown request (0 = accepted, `u32::MAX` = the session could not be
     /// queried); `None` when these counters are not from a local trace (demo, helper).
     pub rundown: Option<u32>,
+    /// The system logger rundown that names already open files (D81).
+    pub system_rundown: SystemRundown,
 }
 
 /// Why events have no file name (D78): numbers only, no names or paths.
@@ -129,6 +133,7 @@ pub struct NameDiag {
     pub table_clears: u64,
     pub startup_names: u64,
     pub rundown: u32,
+    pub system: SystemRundown,
 }
 
 impl CollectorStats {
@@ -140,6 +145,7 @@ impl CollectorStats {
             table_clears: self.name_evictions,
             startup_names: self.decode.startup_names,
             rundown,
+            system: self.system_rundown,
         })
     }
 
@@ -164,6 +170,9 @@ pub struct Collector {
     processing: Option<JoinHandle<()>>,
     /// Result of the rundown request (`CollectorStats::rundown`).
     rundown: u32,
+    /// Collects and seeds the names of open files (D81); joined on stop, so its session never
+    /// outlives the collector.
+    seeder: Option<JoinHandle<()>>,
 }
 
 /// Lets another thread replace the collector's volume map while it runs.
@@ -214,6 +223,7 @@ impl Collector {
             procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
             tx,
             backpressure: AtomicU64::new(0),
+            system_rundown: Mutex::default(),
             physical: options
                 .disk_io
                 .then(|| Arc::new(Mutex::new(PhysicalHistory::new(now_ms())))),
@@ -249,8 +259,14 @@ impl Collector {
         // Best effort (D10): ask the provider to replay names of files that are already open,
         // so I/O on them can be attributed. A failure only leaves those files unnamed.
         let rundown = request_rundown(&name, &query_session);
+        let seeder = crate::rundown::enabled().then(|| {
+            spawn_seeder(Arc::clone(&shared), || {
+                crate::rundown::collect_file_names(crate::rundown::RUN)
+            })
+        });
         Ok(Self {
             rundown,
+            seeder,
             trace: Some(trace),
             shared,
             name,
@@ -261,8 +277,12 @@ impl Collector {
 
     /// Add names of already open files (see `rundown`, D81).
     pub fn seed_names(&self, names: Vec<(u64, String)>) {
-        if let Ok(mut d) = self.shared.decoder.lock() {
-            d.seed_names(names);
+        seed(&self.shared, names);
+    }
+
+    fn join_seeder(&mut self) {
+        if let Some(t) = self.seeder.take() {
+            let _ = t.join();
         }
     }
 
@@ -278,6 +298,11 @@ impl Collector {
             etw_lost: query_events_lost(&self.name, &query_session),
             volume_notes,
             rundown: Some(self.rundown),
+            system_rundown: self
+                .shared
+                .system_rundown
+                .lock()
+                .map_or(SystemRundown::Failed, |s| *s),
         }
     }
 
@@ -303,6 +328,7 @@ impl Collector {
 
     /// Stop the session now (also done on drop). Returns an error if ETW refuses.
     pub fn stop(mut self) -> Result<(), Error> {
+        self.join_seeder();
         let res = match self.trace.take() {
             Some(t) => t.stop().map_err(|e| Error::Trace(format!("{e:?}"))),
             None => Ok(()),
@@ -316,6 +342,7 @@ impl Collector {
 
 impl Drop for Collector {
     fn drop(&mut self) {
+        self.join_seeder();
         if let Some(t) = self.trace.take() {
             // `UserTrace` also stops on drop; this makes it explicit and survives a double stop.
             let _ = t.stop();
@@ -323,6 +350,37 @@ impl Drop for Collector {
         // Belt and braces: make sure our own session stays dead (never another instance's).
         (self.stop_fn)(&self.name);
         release_session_name(&self.name);
+    }
+}
+
+fn seed(shared: &Shared, names: Vec<(u64, String)>) {
+    if let Ok(mut d) = shared.decoder.lock() {
+        d.seed_names(names);
+    }
+}
+
+/// Run `collect` on its own thread, so tracing starts at once, and seed what it brings.
+fn spawn_seeder(
+    shared: Arc<Shared>,
+    collect: impl FnOnce() -> Result<Vec<(u64, String)>, Error> + Send + 'static,
+) -> JoinHandle<()> {
+    set_system_rundown(&shared, SystemRundown::Running);
+    std::thread::spawn(move || match collect() {
+        Ok(names) => {
+            let n = u64::try_from(names.len()).unwrap_or(u64::MAX);
+            seed(&shared, names);
+            set_system_rundown(&shared, SystemRundown::Done(n));
+        }
+        Err(e) => {
+            diskwatch_core::error_log::log_error("etw-rundown", &e.to_string());
+            set_system_rundown(&shared, SystemRundown::Failed);
+        }
+    })
+}
+
+fn set_system_rundown(shared: &Shared, state: SystemRundown) {
+    if let Ok(mut s) = shared.system_rundown.lock() {
+        *s = state;
     }
 }
 
@@ -651,13 +709,49 @@ mod tests {
                 procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
                 tx,
                 backpressure: AtomicU64::new(0),
+                system_rundown: Mutex::default(),
                 physical: None,
             }),
             name: name.to_string(),
             stop_fn: Box::new(move |n| log.lock().unwrap().push(n.to_string())),
             processing: None,
             rundown: 0,
+            seeder: None,
         }
+    }
+
+    #[test]
+    fn the_seeder_names_io_on_open_files_and_reports_how_it_went() {
+        let mut c = fake_collector("diskwatch-test-seed", Arc::default());
+        assert_eq!(c.stats().system_rundown, SystemRundown::Off);
+        c.seeder = Some(spawn_seeder(Arc::clone(&c.shared), || {
+            Ok(vec![(7, r"\Device\Nowhere\f".to_string())])
+        }));
+        c.join_seeder();
+        assert_eq!(c.stats().system_rundown, SystemRundown::Done(1));
+        let mut out = Vec::new();
+        c.shared.decoder.lock().unwrap().feed(
+            0,
+            0,
+            RawEvent::Io {
+                kind: IoKind::Read,
+                pid: 1,
+                file_object: 99,
+                file_key: 7,
+                size: 4,
+                irp: 0,
+            },
+            |_| Arc::from("p"),
+            &mut out,
+        );
+        // Named now: it fails later, on the unknown volume.
+        let s = c.stats().decode;
+        assert_eq!((s.unnamed, s.unmapped), (0, 1));
+        c.seeder = Some(spawn_seeder(Arc::clone(&c.shared), || {
+            Err(Error::NotElevated)
+        }));
+        c.join_seeder();
+        assert_eq!(c.stats().system_rundown, SystemRundown::Failed);
     }
 
     #[test]
@@ -671,6 +765,7 @@ mod tests {
         s.decode.unnamed_bytes = 7;
         s.decode.unnamed_after_clear = 2;
         s.decode.startup_names = 9;
+        s.system_rundown = SystemRundown::Done(11);
         assert_eq!(
             s.name_diag(),
             Some(NameDiag {
@@ -679,6 +774,7 @@ mod tests {
                 table_clears: 3,
                 startup_names: 9,
                 rundown: 5,
+                system: SystemRundown::Done(11),
             })
         );
         let c = fake_collector("diskwatch-test-diag", Arc::default());
@@ -928,6 +1024,7 @@ mod tests {
             procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
             tx: sync_channel(1).0,
             backpressure: AtomicU64::new(0),
+            system_rundown: Mutex::default(),
             physical: Some(Arc::clone(&h)),
         });
         assert!(Arc::ptr_eq(&c.physical().expect("handle"), &h));

@@ -12,6 +12,7 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::{stop_trace_by_name, KernelTrace, TraceTrait};
 use ferrisetw::{EventRecord, GUID};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,6 +25,44 @@ const OPCODES: [u8; 3] = [0, 32, 36];
 const MAX_NAMES: usize = 200_000;
 /// Longest wait for the stopped session to deliver its buffers.
 const DRAIN: Duration = Duration::from_secs(20);
+
+/// How long the session runs before it is stopped (and replays the names).
+pub const RUN: Duration = Duration::from_millis(500);
+
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Process-wide switch (`--no-name-rundown`): on by default (D81). Read when a collector starts.
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::SeqCst);
+}
+
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::SeqCst)
+}
+
+/// Where the system rundown of one collector stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SystemRundown {
+    /// Switched off, or these counters are not from a local trace.
+    #[default]
+    Off,
+    Running,
+    /// Names delivered.
+    Done(u64),
+    /// The system logger session could not be started or stopped (see the error log).
+    Failed,
+}
+
+impl std::fmt::Display for SystemRundown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SystemRundown::Off => f.write_str("off"),
+            SystemRundown::Running => f.write_str("running"),
+            SystemRundown::Done(n) => write!(f, "{n} names"),
+            SystemRundown::Failed => f.write_str("failed"),
+        }
+    }
+}
 
 /// Start a system logger session, stop it after `run`, and return `(file key, NT path)` of
 /// every name event it delivered. The session is stopped on every path.
