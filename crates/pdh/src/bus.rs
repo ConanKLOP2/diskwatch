@@ -24,7 +24,7 @@ const ANSWER_BYTES: usize = 1024;
 
 /// `Some(true)` for an NVMe drive, `Some(false)` for any other bus (SATA, USB, virtual, ...),
 /// `None` when the drive cannot be asked (no such disk, access denied).
-pub fn disk_is_nvme(disk: u32) -> Option<bool> {
+fn disk_is_nvme(disk: u32) -> Option<bool> {
     nvme_from_descriptor(&query_descriptor(disk)?)
 }
 

@@ -26,6 +26,4 @@ pub mod watch_presets;
 pub use aggregate::{Aggregator, Config, Filter, SortBy};
 pub use model::{Counters, DeltaRow, IoEvent, IoKind, Totals};
 pub use target::{KindTally, Tally, VolumeKind, VolumeNote, VolumeNotes};
-pub use volume::{
-    canonical_volume, is_canonical_volume, parse_volume_arg, split_volume, Target, VolumeMap,
-};
+pub use volume::{canonical_volume, parse_volume_arg, split_volume, Target, VolumeMap};

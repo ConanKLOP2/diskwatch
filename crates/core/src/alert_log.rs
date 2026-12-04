@@ -168,7 +168,7 @@ pub fn format_line(a: &Alert, include_files: bool) -> String {
     s.push_str("{\"ts_ms\":");
     s.push_str(&a.first_seen_ms.to_string());
     s.push_str(",\"severity\":");
-    push_json_str(&mut s, &format!("{:?}", a.severity).to_lowercase());
+    push_json_str(&mut s, a.severity.as_str());
     s.push_str(",\"code\":");
     push_json_str(&mut s, a.code);
     s.push_str(",\"disk\":");

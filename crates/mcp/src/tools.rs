@@ -5,8 +5,8 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
 use diskwatch_core::reconcile::{DiskGap, Gap};
 use diskwatch_core::report::{
-    analyze_with, limit_finding_params, redact, DiskReport, FindingParams, PathDetail, Redaction,
-    Report, Severity, SlowKind, VolumeReport,
+    analyze_with, extension_path, limit_finding_params, redact, DiskReport, FindingParams,
+    PathDetail, Redaction, Report, SlowKind, VolumeReport,
 };
 use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
 use diskwatch_core::Filter;
@@ -587,14 +587,6 @@ fn file_json(f: &FileRow, window: u64, paths: PathDetail) -> Value {
     Value::Object(m)
 }
 
-fn severity_name(s: Severity) -> &'static str {
-    match s {
-        Severity::Info => "info",
-        Severity::Warning => "warning",
-        Severity::Critical => "critical",
-    }
-}
-
 // ---------------------------------------------------------------- dispatch
 
 /// Run one tool. `Err` is a protocol error (-32602); tool failures are `Ok` with `isError`.
@@ -698,12 +690,8 @@ pub(crate) fn call(
                 &["bytes", "iops", "latency"],
                 "bytes",
             )?);
-            let paths = match enum_arg(args, "paths", &["none", "extension", "full"], "extension")?
-            {
-                "none" => PathDetail::None,
-                "full" => PathDetail::Full,
-                _ => PathDetail::Extension,
-            };
+            let word = enum_arg(args, "paths", &["none", "extension", "full"], "extension")?;
+            let paths = PathDetail::from_word(word).unwrap_or(PathDetail::Extension);
             Ok(top_files(
                 src,
                 options,
@@ -961,14 +949,7 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
         m.insert("volume".into(), json!(v.volume));
     }
     m.insert("window_secs".into(), json!(win));
-    m.insert(
-        "paths".into(),
-        json!(match paths {
-            PathDetail::None => "none",
-            PathDetail::Extension => "extension",
-            PathDetail::Full => "full",
-        }),
-    );
+    m.insert("paths".into(), json!(paths.as_str()));
     if paths == PathDetail::None {
         m.insert(
             "note".into(),
@@ -1088,7 +1069,7 @@ fn find_anomalies(
         .iter()
         .map(|f| {
             let mut m = Map::new();
-            m.insert("severity".into(), json!(severity_name(f.severity)));
+            m.insert("severity".into(), json!(f.severity.as_str()));
             m.insert("disk".into(), json!(f.disk));
             m.insert("code".into(), json!(f.code));
             m.insert("title".into(), json!(f.title));
@@ -1111,29 +1092,6 @@ fn find_anomalies(
 }
 
 // ---------------------------------------------------------------- alerts
-
-/// `C:\dir\Movie.MKV` -> `C:\*.mkv`; anything without a drive letter -> `*`. The result is
-/// passed through `guard_extension_path` before it leaves the server.
-pub(crate) fn extension_of(path: &str) -> String {
-    let b = path.as_bytes();
-    if !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
-        return "*".to_string();
-    }
-    let drive = b[0].to_ascii_uppercase() as char;
-    let name = path.rsplit(['\\', '/']).next().unwrap_or("");
-    let ext = match name.rfind('.') {
-        Some(i) if i > 0 => name.get(i.saturating_add(1)..).unwrap_or(""),
-        _ => "",
-    };
-    if !ext.is_empty()
-        && ext.len() <= MAX_EXTENSION_LEN
-        && ext.bytes().all(|c| c.is_ascii_alphanumeric())
-    {
-        format!("{drive}:\\*.{}", ext.to_ascii_lowercase())
-    } else {
-        format!("{drive}:\\*")
-    }
-}
 
 /// Numbers strings `process-1`, `process-2`... by first appearance; the same text always gets
 /// the same number.
@@ -1210,7 +1168,7 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
         if options.allow_full_paths {
             f.to_string()
         } else {
-            guard_extension_path(&extension_of(f))
+            guard_extension_path(&extension_path(f))
         }
     });
     // The original title/detail/suggestion embed names and paths. They are used as they are only
@@ -1254,7 +1212,7 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
         )
     };
     let mut v = json!({
-        "severity": severity_name(a.severity),
+        "severity": a.severity.as_str(),
         "code": a.code,
         "disk": a.disk,
         "title": title,

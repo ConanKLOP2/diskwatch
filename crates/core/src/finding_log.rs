@@ -167,7 +167,7 @@ pub fn format_line(c: &Change) -> String {
     s.push_str(",\"event\":");
     push_json_str(&mut s, event);
     s.push_str(",\"severity\":");
-    push_json_str(&mut s, &format!("{:?}", e.peak).to_lowercase());
+    push_json_str(&mut s, e.peak.as_str());
     s.push_str(",\"code\":");
     push_json_str(&mut s, e.finding.code);
     if let Some(d) = e.finding.disk {

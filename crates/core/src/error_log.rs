@@ -12,7 +12,7 @@
 use crate::alert_log::{append_rotating, log_dir, push_json_str};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 /// Size cap of the live file in bytes (one rotated generation is kept: about 1 MB in total).
 pub const MAX_BYTES: u64 = 512 * 1024;
@@ -65,7 +65,8 @@ impl ErrorLog {
     }
 
     /// Override the size cap (at least 1 KB).
-    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+    #[cfg(test)]
+    fn with_max_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = max_bytes.max(1024);
         self
     }
@@ -97,16 +98,9 @@ impl ErrorLog {
 
     /// Write one record stamped with the current time.
     pub fn record(&self, level: &str, component: &str, message: &str) -> bool {
-        self.record_at(now_ms(), level, component, message)
+        let now_ms = crate::buildinfo::unix_ms(SystemTime::now()).unwrap_or(0);
+        self.record_at(now_ms, level, component, message)
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 static GLOBAL: OnceLock<ErrorLog> = OnceLock::new();

@@ -90,6 +90,17 @@ pub enum Severity {
     Critical,
 }
 
+impl Severity {
+    /// The lower-case word used in logs, on the wire and by the tools.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+        }
+    }
+}
+
 /// One thing the local detector noticed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Finding {
@@ -371,6 +382,24 @@ pub enum PathDetail {
     Extension,
     /// Full paths.
     Full,
+}
+
+impl PathDetail {
+    /// The lower-case word used on the wire and by the tools.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Extension => "extension",
+            Self::Full => "full",
+        }
+    }
+
+    /// The inverse of `as_str`; `None` for any other text.
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::None, Self::Extension, Self::Full]
+            .into_iter()
+            .find(|p| p.as_str() == word)
+    }
 }
 
 /// What `redact` keeps.
@@ -797,8 +826,9 @@ pub fn limit_finding_params(findings: &mut [Finding], r: Redaction) {
 /// Longest extension (in bytes) that is kept; anything longer or odd is dropped.
 const MAX_EXT_LEN: usize = 16;
 
-/// `C:\dir\Movie.MKV` -> `C:\*.mkv`; no extension -> `C:\*`; no drive letter -> `*`.
-fn extension_path(path: &str) -> String {
+/// `C:\dir\Movie.MKV` -> `C:\*.mkv`; no extension -> `C:\*`; no drive letter -> `*`. This is
+/// the only form of a path that `PathDetail::Extension` lets out.
+pub fn extension_path(path: &str) -> String {
     let b = path.as_bytes();
     if !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
         return "*".to_string();
@@ -1920,6 +1950,50 @@ mod tests {
             extension_path("C:\\a.abcdefghijklmnop"),
             "C:\\*.abcdefghijklmnop"
         );
+    }
+
+    #[test]
+    fn extension_path_edge_cases() {
+        let ext = extension_path;
+        assert_eq!(ext(r"C:\dir\Movie.MKV"), r"C:\*.mkv");
+        assert_eq!(ext(r"c:\a.txt"), r"C:\*.txt");
+        assert_eq!(ext("C:/dir/a.b"), r"C:\*.b");
+        // Not a drive path.
+        for no_drive in [
+            "",
+            "C",
+            "1:",
+            r"1:\a.txt",
+            r"Cx\a.txt",
+            r"\\host\a.txt",
+            "a.txt",
+        ] {
+            assert_eq!(ext(no_drive), "*", "{no_drive}");
+        }
+        assert_eq!(ext("C:"), r"C:\*");
+        // Leading dot only: a hidden file has no extension.
+        assert_eq!(ext(r"C:\dir\.bashrc"), r"C:\*");
+        assert_eq!(ext(r"C:\.git"), r"C:\*");
+        // No dot, trailing dot, dot in a directory only.
+        assert_eq!(ext(r"C:\dir\README"), r"C:\*");
+        assert_eq!(ext(r"C:\dir\a."), r"C:\*");
+        assert_eq!(ext(r"C:\dir.d\README"), r"C:\*");
+        assert_eq!(ext("C:/dir.d/README"), r"C:\*");
+        // The last dot wins.
+        assert_eq!(ext(r"C:\a.tar.gz"), r"C:\*.gz");
+        assert_eq!(ext(r"C:\.hidden.txt"), r"C:\*.txt");
+        // Only ASCII letters and digits are kept.
+        assert_eq!(ext(r"C:\a.t-x"), r"C:\*");
+        assert_eq!(ext(r"C:\a.t_x"), r"C:\*");
+        assert_eq!(ext("C:\\a.\u{f1}"), r"C:\*");
+        assert_eq!(ext("C:\\\u{e9}.\u{e9}x"), r"C:\*");
+        assert_eq!(ext(r"C:\a.7z"), r"C:\*.7z");
+        // Length limit: 16 kept, 17 dropped.
+        assert_eq!(
+            ext(&format!(r"C:\a.{}", "B".repeat(16))),
+            format!(r"C:\*.{}", "b".repeat(16))
+        );
+        assert_eq!(ext(&format!(r"C:\a.{}", "b".repeat(17))), r"C:\*");
     }
 
     #[test]

@@ -236,7 +236,7 @@ impl BridgeClient {
             self.paths = data
                 .get("paths")
                 .and_then(serde_json::Value::as_str)
-                .and_then(proto::paths_from_word);
+                .and_then(PathDetail::from_word);
             report_from_json(data).map_err(BridgeError::Io)
         }
         #[cfg(not(windows))]
