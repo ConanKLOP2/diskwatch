@@ -12,9 +12,10 @@ use super::win::peer::{owner_sid, random_bytes, same_path, session_of, Process};
 use super::win::server::{
     check_client, create_pipe, serve, ClientFacts, ServerPolicy, ServerStatus, ServerTiming,
 };
-use super::win::{current_user_sid, wait_millis, StopSignal};
+use super::win::{current_user_sid, StopSignal};
 use super::wire::{self, parse_hello, parse_poll};
 use crate::win::client::open_pipe;
+use crate::win::io::wait_millis;
 use crate::win::io::{connect, raw, write_all, IoEnd, LineReader, ReadErr};
 use crate::win::sec::{collector_sddl, is_elevated, PipeSecurity};
 use crate::win::server::wide;

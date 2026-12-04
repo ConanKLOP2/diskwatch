@@ -211,7 +211,7 @@ pub fn parse_volume_arg(s: &str) -> Option<String> {
 }
 
 /// True when `canonical_volume(v) == v`, checked without allocating (hot path of the aggregator).
-pub fn is_canonical_volume(v: &str) -> bool {
+pub(crate) fn is_canonical_volume(v: &str) -> bool {
     let b = v.as_bytes();
     if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         b[0].is_ascii_uppercase()

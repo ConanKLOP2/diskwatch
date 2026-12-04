@@ -164,12 +164,19 @@ pub fn is_live_diskwatch_pid(pid: u32) -> bool {
     if pid == std::process::id() {
         return true;
     }
-    // SAFETY: plain query-limited open of a process by id; the handle is closed below.
-    let h = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(h) => h,
+    match process_image(pid) {
         // "invalid parameter" is what Windows answers for a pid that does not exist.
-        Err(e) => return e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
-    };
+        Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+        Ok(None) => true,
+        Ok(Some(file)) => is_diskwatch_image(&file),
+    }
+}
+
+/// The image file name of process `pid`: `Err` when the process cannot be opened, `Ok(None)`
+/// when it is open but its image name cannot be queried.
+pub(crate) fn process_image(pid: u32) -> windows::core::Result<Option<String>> {
+    // SAFETY: plain query-limited open of a process by id; the handle is closed below.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }?;
     let mut buf = [0u16; 1024];
     let mut len = u32::try_from(buf.len()).unwrap_or(0);
     // SAFETY: `buf` is writable for `len` u16s; `len` is updated to the written length.
@@ -187,11 +194,11 @@ pub fn is_live_diskwatch_pid(pid: u32) -> bool {
         let _ = CloseHandle(h);
     }
     if !ok {
-        return true;
+        return Ok(None);
     }
     let n = usize::try_from(len).unwrap_or(0).min(buf.len());
     let full = String::from_utf16_lossy(&buf[..n]);
-    is_diskwatch_image(full.rsplit('\\').next().unwrap_or(&full))
+    Ok(Some(full.rsplit('\\').next().unwrap_or(&full).to_string()))
 }
 
 /// True when a process other than `me` runs an image whose file name `matches`.

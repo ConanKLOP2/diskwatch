@@ -90,7 +90,7 @@ pub struct Snapshot {
     /// Named I/O that cannot be put on a physical disk, by kind (D70); empty in demo or without
     /// ETW. Part of no disk's numbers.
     pub not_attributable: KindTally,
-    /// Why events have no file name (D78); `None` in demo, without ETW or through the helper.
+    /// Why events have no file name (D80); `None` in demo, without ETW or through the helper.
     pub name_diag: Option<diskwatch_etw::session::NameDiag>,
     /// Operations of the helper that arrived too late (`HelperState::late`); 0 without one.
     pub helper_late: u64,

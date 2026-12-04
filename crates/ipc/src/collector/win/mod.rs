@@ -5,20 +5,16 @@ pub(crate) mod launch;
 pub(crate) mod peer;
 pub(crate) mod server;
 
-use crate::win::io::{new_event, raw, set_event};
+use crate::win::io::{new_event, set_event, wait_event};
 use std::io;
 use std::os::windows::io::OwnedHandle;
 use std::sync::Arc;
 use std::time::Duration;
-use windows::Win32::Foundation::WAIT_OBJECT_0;
-use windows::Win32::System::Threading::WaitForSingleObject;
 
 /// The SID of the user this process runs as, in string form.
 pub fn current_user_sid() -> io::Result<String> {
     crate::win::sec::current_user_sid_string()
 }
-
-pub(crate) use crate::win::io::wait_millis;
 
 /// A "stop now" flag that pipe waits can watch (a manual-reset event).
 #[derive(Clone)]
@@ -39,8 +35,7 @@ impl StopSignal {
 
     /// Sleep up to `d`; true when the signal is set.
     pub fn wait(&self, d: Duration) -> bool {
-        // SAFETY: the event handle is valid while `self` holds it.
-        unsafe { WaitForSingleObject(raw(&self.0), wait_millis(d)) == WAIT_OBJECT_0 }
+        wait_event(&self.0, d)
     }
 
     pub(crate) fn handle(&self) -> &OwnedHandle {

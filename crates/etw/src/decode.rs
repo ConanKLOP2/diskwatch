@@ -20,7 +20,7 @@ pub const EVENT_OP_END: u16 = 24;
 const PENDING_CAP: usize = 100_000;
 /// An operation without an end event is flushed after this many seconds.
 const PENDING_MAX_AGE_SECS: u64 = 5;
-/// Window after the first event in which `DecodeStats::startup_names` counts (D78).
+/// Window after the first event in which `DecodeStats::startup_names` counts (D80).
 const STARTUP_MS: u64 = 5_000;
 /// Look for stale pending operations every this many events.
 const SWEEP_EVERY: u32 = 2048;
@@ -61,10 +61,11 @@ pub struct DecodeStats {
     pub unnamed: u64,
     /// Requested bytes of the `unnamed` events: how much traffic is missing from every view.
     pub unnamed_bytes: u64,
-    /// The `unnamed` events seen after a name table was first cleared for being full (D78).
+    /// The `unnamed` events seen after a name table first dropped old names for being full
+    /// (D80, D87).
     pub unnamed_after_clear: u64,
     /// File-key names received in the first `STARTUP_MS` of the trace: close to zero means the
-    /// requested rundown of already open files delivered nothing (D78).
+    /// Kernel-File rundown (D15) of already open files delivered nothing (D80).
     pub startup_names: u64,
     /// I/O whose path does not belong to a known volume (network, unmounted, relative).
     /// Always equals `not_attributable.total().events`.

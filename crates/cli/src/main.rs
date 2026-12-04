@@ -382,6 +382,7 @@ fn main() {
     }
     #[cfg(windows)]
     diskwatch_etw::rundown::set_enabled(!cli.no_name_rundown);
+    #[cfg(windows)]
     let code = run(cli.command);
     #[cfg(not(windows))]
     let code = {
@@ -986,7 +987,7 @@ fn stats_line(s: Option<&diskwatch_etw::session::CollectorStats>) -> String {
     }
 }
 
-/// Why events have no file name (D78).
+/// Why events have no file name (D80; the system rundown is D81).
 #[cfg(windows)]
 fn name_diag_line(d: diskwatch_etw::session::NameDiag) -> String {
     let rundown = match d.rundown {

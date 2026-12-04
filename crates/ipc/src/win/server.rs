@@ -3,7 +3,9 @@
 //! listening, and a client that lands on it while all slots are taken gets a "too many
 //! connections" error line.
 
-use super::io::{connect, new_event, raw, set_event, write_all, IoEnd, LineReader, ReadErr};
+use super::io::{
+    connect, new_event, raw, set_event, wait_event, write_all, IoEnd, LineReader, ReadErr,
+};
 use super::sec::PipeSecurity;
 use crate::proto::{error_line, respond};
 use crate::{BridgeLimits, BridgeProvider, ServerConfig};
@@ -178,25 +180,10 @@ impl Drop for ServerInner {
     }
 }
 
-fn stopped(sh: &Shared) -> bool {
-    use windows::Win32::Foundation::WAIT_OBJECT_0;
-    use windows::Win32::System::Threading::WaitForSingleObject;
-    // SAFETY: `stop` is a valid event handle owned by `sh`.
-    unsafe { WaitForSingleObject(raw(&sh.stop), 0) == WAIT_OBJECT_0 }
-}
-
-/// Sleep, waking early when the server is stopped.
-fn nap(sh: &Shared, d: Duration) {
-    use windows::Win32::System::Threading::WaitForSingleObject;
-    let ms = u32::try_from(d.as_millis()).unwrap_or(100);
-    // SAFETY: `stop` is a valid event handle owned by `sh`.
-    let _ = unsafe { WaitForSingleObject(raw(&sh.stop), ms) };
-}
-
 fn accept_loop(sh: &Arc<Shared>, first: OwnedHandle) {
     let mut listener = Some(first);
     let mut handlers: Vec<JoinHandle<()>> = Vec::new();
-    while !stopped(sh) {
+    while !wait_event(&sh.stop, Duration::ZERO) {
         let (done, running): (Vec<_>, Vec<_>) = handlers.drain(..).partition(|h| h.is_finished());
         handlers = running;
         for h in done {
@@ -208,7 +195,7 @@ fn accept_loop(sh: &Arc<Shared>, first: OwnedHandle) {
                 Some(p) => p,
                 None => {
                     // Everything is in use (or creating failed): look again shortly.
-                    nap(sh, Duration::from_millis(50));
+                    wait_event(&sh.stop, Duration::from_millis(50));
                     continue;
                 }
             },
@@ -249,7 +236,7 @@ fn accept_loop(sh: &Arc<Shared>, first: OwnedHandle) {
                 if reset {
                     listener = Some(pipe);
                 }
-                nap(sh, Duration::from_millis(20));
+                wait_event(&sh.stop, Duration::from_millis(20));
             }
         }
     }
@@ -271,20 +258,18 @@ fn refuse(sh: &Shared, pipe: OwnedHandle) {
     drop(pipe);
 }
 
-/// The next instance to listen on: a recycled one, else a new one when there is room.
+/// The next instance to listen on: a recycled one, else a new one (`None` when it cannot be
+/// created, e.g. all `MAX_INSTANCES` exist).
 fn take_spare(sh: &Shared) -> Option<OwnedHandle> {
     if let Some(p) = sh.spare.lock().ok().and_then(|mut v| v.pop()) {
         return Some(p);
-    }
-    if sh.conns.load(Ordering::SeqCst) > MAX_CONNS {
-        return None;
     }
     create_instance(&sh.name, false, &sh.sec).ok()
 }
 
 /// A connection ended: reset its instance and keep it for the next client.
 fn reuse(sh: &Shared, pipe: OwnedHandle) {
-    if stopped(sh) {
+    if wait_event(&sh.stop, Duration::ZERO) {
         return;
     }
     // SAFETY: valid pipe handle owned here, no I/O in flight.
@@ -371,20 +356,20 @@ mod tests {
     #[test]
     fn the_stop_event_is_seen_and_cuts_a_nap_short() {
         let (_, server) = server("napping");
-        let sh = &server.shared;
-        assert!(!stopped(sh));
+        let stop = &server.shared.stop;
+        assert!(!wait_event(stop, Duration::ZERO));
         let t = Instant::now();
-        nap(sh, Duration::from_millis(300));
+        assert!(!wait_event(stop, Duration::from_millis(300)));
         // Windows may wake a timer tick early.
         assert!(
             t.elapsed() >= Duration::from_millis(200),
             "{:?}",
             t.elapsed()
         );
-        set_event(&sh.stop);
-        assert!(stopped(sh));
+        set_event(stop);
+        assert!(wait_event(stop, Duration::ZERO));
         let t = Instant::now();
-        nap(sh, Duration::from_secs(60));
+        assert!(wait_event(stop, Duration::from_secs(60)));
         assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
     }
 

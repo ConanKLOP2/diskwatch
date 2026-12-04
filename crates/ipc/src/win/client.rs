@@ -9,13 +9,11 @@ use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_PIPE_BUSY;
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, SECURITY_IDENTIFICATION};
 use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 /// How long the whole connect may wait for a busy pipe.
 const CONNECT_WAIT: Duration = Duration::from_secs(1);
@@ -46,23 +44,7 @@ fn server_is_diskwatch(pipe: &OwnedHandle) -> bool {
     };
     // SAFETY: `ph` was just returned by OpenProcess and nothing else owns it.
     let ph = unsafe { OwnedHandle::from_raw_handle(ph.0) };
-    let mut buf = vec![0u16; 32 * 1024];
-    let mut len = u32::try_from(buf.len()).unwrap_or(0);
-    // SAFETY: `buf` holds `len` u16s and outlives the call; `len` is a valid in/out slot.
-    let r = unsafe {
-        QueryFullProcessImageNameW(
-            raw(&ph),
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    };
-    if r.is_err() {
-        return false;
-    }
-    let n = usize::try_from(len).unwrap_or(0).min(buf.len());
-    let path = String::from_utf16_lossy(buf.get(..n).unwrap_or(&[]));
-    image_name_allowed(&path)
+    super::image_path(&ph).is_some_and(|path| image_name_allowed(&String::from_utf16_lossy(&path)))
 }
 
 pub(crate) fn open_pipe(name: &str) -> Option<OwnedHandle> {

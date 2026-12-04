@@ -5,7 +5,7 @@
 
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
-use diskwatch_core::report::{DiskReport, Finding, Report, Severity};
+use diskwatch_core::report::{DiskReport, Finding, Report};
 use std::fmt::Write as _;
 
 /// Upper bound of the user message in bytes.
@@ -146,14 +146,6 @@ pub fn downsample(history: &[(f64, f64)]) -> Vec<(f64, f64)> {
         .collect()
 }
 
-fn severity_name(s: Severity) -> &'static str {
-    match s {
-        Severity::Info => "info",
-        Severity::Warning => "warning",
-        Severity::Critical => "critical",
-    }
-}
-
 fn opt_bytes(v: Option<u64>) -> String {
     v.map_or_else(|| "unknown".to_string(), |b| b.to_string())
 }
@@ -257,7 +249,7 @@ fn render(report: &Report, findings: &[Finding], lim: &Limits) -> String {
         let _ = writeln!(
             out,
             "- [{}] disk={disk} {}: {} - {}",
-            severity_name(f.severity),
+            f.severity.as_str(),
             f.code,
             clean(&f.title),
             clean(&f.detail)

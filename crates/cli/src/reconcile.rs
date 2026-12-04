@@ -106,14 +106,6 @@ impl PdhRecorder {
         }
     }
 
-    /// The disks seen so far.
-    pub fn disks(&self) -> Vec<u32> {
-        self.hist
-            .lock()
-            .map(|g| g.keys().copied().collect())
-            .unwrap_or_default()
-    }
-
     /// The rate history of `disk`, oldest first.
     pub fn history(&self, disk: u32) -> Vec<(f64, f64)> {
         self.hist

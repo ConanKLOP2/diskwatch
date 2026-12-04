@@ -3,7 +3,7 @@
 
 use crate::cumulative::{Cumulative, Scope, FOLDED_NOTE};
 use crate::render::{
-    file_table, file_totals_table, human_bytes, process_table, process_totals_table,
+    file_table, file_totals_table, human_bytes, per_sec, process_table, process_totals_table,
 };
 use diskwatch_core::activity::{
     active_files, active_processes, disk_is_active, volume_is_active, ActiveKeys, ACTIVE_SECS,
@@ -24,15 +24,6 @@ pub fn parse_volume(s: &str) -> Result<String, String> {
         .ok_or_else(|| format!("invalid volume `{s}`: use a drive letter such as C or C:"))
 }
 
-fn rate(bytes: u64, secs: u64) -> f64 {
-    if secs == 0 {
-        0.0
-    } else {
-        // Precision loss above 2^53 is irrelevant for a display rate.
-        bytes as f64 / secs as f64
-    }
-}
-
 /// `   C:  read 1.0 KB/s write 2.0 KB/s 3 IOPS` for every volume of `disk`, one per line, leaving
 /// out the volumes that are not active (D72) when `active_only`. Empty when the disk has no
 /// volume with a known drive letter.
@@ -51,8 +42,8 @@ fn volume_lines_with(
         }
         out.push_str(&format!(
             "   {v}  read {}/s write {}/s {:.0} IOPS\n",
-            human_bytes(rate(t.counters.read_bytes, window)),
-            human_bytes(rate(t.counters.write_bytes, window)),
+            human_bytes(per_sec(t.counters.read_bytes, window)),
+            human_bytes(per_sec(t.counters.write_bytes, window)),
             t.iops()
         ));
     }
@@ -76,8 +67,8 @@ pub fn volume_header(
     Some(format!(
         "== Volume {} (disk {disk}) read {}/s write {}/s {:.0} IOPS (last {window}s)\n",
         canonical_volume(volume),
-        human_bytes(rate(t.counters.read_bytes, window)),
-        human_bytes(rate(t.counters.write_bytes, window)),
+        human_bytes(per_sec(t.counters.read_bytes, window)),
+        human_bytes(per_sec(t.counters.write_bytes, window)),
         t.iops()
     ))
 }
@@ -148,8 +139,8 @@ pub fn top_text(
         out.push_str(&format!(
             "== Disk {d} ({}) read {}/s write {}/s {:.0} IOPS (last {w}s)\n",
             labels.get(&d).map(String::as_str).unwrap_or("?"),
-            human_bytes(rate(t.counters.read_bytes, w)),
-            human_bytes(rate(t.counters.write_bytes, w)),
+            human_bytes(per_sec(t.counters.read_bytes, w)),
+            human_bytes(per_sec(t.counters.write_bytes, w)),
             t.iops()
         ));
         if let Some(g) = v.gap.and_then(|f| f(d)) {

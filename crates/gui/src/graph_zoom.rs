@@ -397,7 +397,6 @@ fn range_button(
 /// Resource Monitor style graph: read and write lines, newest on the right. `span` is the time
 /// range the user chose for this disk. The ceiling follows what is visible; `peers` is the
 /// highest visible value of the other disks, used when one scale is shared by every disk.
-#[allow(clippy::too_many_arguments)]
 pub fn graph(
     ui: &mut Ui,
     lang: Lang,

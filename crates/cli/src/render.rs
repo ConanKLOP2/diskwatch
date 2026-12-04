@@ -19,10 +19,11 @@ pub fn shorten_path(path: &str, max: usize) -> String {
     format!("…{tail}")
 }
 
-fn per_sec(v: u64, secs: u64) -> f64 {
+pub(crate) fn per_sec(v: u64, secs: u64) -> f64 {
     if secs == 0 {
         0.0
     } else {
+        // Precision loss above 2^53 is irrelevant for a display rate.
         v as f64 / secs as f64
     }
 }

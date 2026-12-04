@@ -4,8 +4,8 @@ Things known but not done. Remove a line when the change that settles it lands; 
 `DECISIONS.md`.
 
 ## Events without a file name
-- PR #63 (D87: name tables drop old names only, rundown again, counters in the bridge status) is
-  open: merge it, then check on a real elevated run.
+- D87 (name tables drop old names only, rundown again, counters in the bridge status) is merged:
+  check it on a real elevated run.
 - With zero table drops there were still about 2,000 unnamed events a minute (about 884 MB in 26
   minutes). Cause unknown (NTFS internal streams are a guess). Next step: count unnamed events and
   bytes by process, numbers only.

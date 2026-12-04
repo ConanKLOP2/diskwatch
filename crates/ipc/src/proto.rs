@@ -79,8 +79,9 @@ pub(crate) fn clamp_caps(r: &mut Report) -> bool {
     cut
 }
 
-/// Drop about half of the largest remaining category (files, then processes, then history,
-/// then disks). False when there is nothing left to drop.
+/// Drop about half of the first category that still has rows, in this order: volume files,
+/// volume processes, disk files, disk processes, history, disks. False when there is nothing
+/// left to drop.
 pub(crate) fn shrink(r: &mut Report) -> bool {
     // The volume tables repeat rows of their disk, so they go first.
     if r.disks
@@ -128,21 +129,6 @@ pub(crate) fn shrink(r: &mut Report) -> bool {
     false
 }
 
-pub(crate) fn paths_word(p: PathDetail) -> &'static str {
-    match p {
-        PathDetail::None => "none",
-        PathDetail::Extension => "extension",
-        PathDetail::Full => "full",
-    }
-}
-
-/// `None` for a word this version does not know (or an older app, which sends none).
-pub(crate) fn paths_from_word(w: &str) -> Option<PathDetail> {
-    [PathDetail::None, PathDetail::Extension, PathDetail::Full]
-        .into_iter()
-        .find(|p| paths_word(*p) == w)
-}
-
 /// The response for a (already redacted) report: caps applied, rows dropped until it fits, and
 /// `"truncated": true` inside `data` when anything was dropped.
 fn report_response(report: &Report, paths: PathDetail) -> Vec<u8> {
@@ -153,7 +139,7 @@ fn report_response(report: &Report, paths: PathDetail) -> Vec<u8> {
         if let Some(o) = data.as_object_mut() {
             // The ceiling this answer was cut to: without it an empty file table cannot be
             // told apart from a quiet disk.
-            o.insert("paths".into(), json!(paths_word(paths)));
+            o.insert("paths".into(), json!(paths.as_str()));
             if truncated {
                 o.insert("truncated".into(), Value::Bool(true));
             }

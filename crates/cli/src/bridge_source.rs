@@ -98,8 +98,8 @@ impl ChainSource {
     /// Run `f` on the bridge client when there is one (connecting when due). `Local` means "use
     /// the local source": there is no bridge, or its connection broke (the client is dropped so
     /// the next call tries again later). A `Server` answer means the app is there and refused
-    /// this request (busy, over its ceiling): the connection is kept and NO local ETW session is
-    /// started, since that would compete with the app's own.
+    /// this request (too many connections, an internal error, ...): the connection is kept and NO
+    /// local ETW session is started, since that would compete with the app's own.
     fn with_bridge<R>(
         &self,
         f: impl FnOnce(&mut BridgeClient) -> Result<R, BridgeError>,
