@@ -38,6 +38,11 @@ impl Aged {
         (Some(name), lost)
     }
 
+    fn remove(&mut self, id: u64) {
+        self.young.remove(&id);
+        self.old.remove(&id);
+    }
+
     fn contains(&self, id: u64) -> bool {
         self.young.contains_key(&id) || self.old.contains_key(&id)
     }
@@ -65,6 +70,11 @@ pub struct NameTable {
     /// Keys of operations that were named through their file object (D91). Only asked about,
     /// never used to name anything; dropping from it is not counted in `evictions`.
     keys_by_obj: Aged,
+    /// Keys whose name ETW deleted and that no new name arrived for (D93). Bounded like the
+    /// others; dropping from it is not counted in `evictions`.
+    deleted: Aged,
+    /// The part of `deleted` since the running rundown began: its list may still hold them.
+    deleted_in_rundown: Aged,
     half: usize,
     evictions: u64,
 }
@@ -75,6 +85,8 @@ impl NameTable {
             by_key: Aged::default(),
             by_obj: Aged::default(),
             keys_by_obj: Aged::default(),
+            deleted: Aged::default(),
+            deleted_in_rundown: Aged::default(),
             half: (cap / 2).max(1),
             evictions: 0,
         }
@@ -87,6 +99,8 @@ impl NameTable {
     }
 
     pub fn set_key(&mut self, key: u64, name: Arc<str>) {
+        self.deleted.remove(key);
+        self.deleted_in_rundown.remove(key);
         let lost = self.by_key.set(key, name, self.half);
         self.count(lost);
     }
@@ -96,9 +110,31 @@ impl NameTable {
         self.count(lost);
     }
 
-    /// `set_key` unless the key already has a name, and never dropping anything (D81).
+    /// A rundown is about to list the open files: it will know about every earlier deletion.
+    pub fn begin_rundown(&mut self) {
+        self.deleted_in_rundown = Aged::default();
+    }
+
+    /// `set_key` unless the key already has a name or its name was deleted while the rundown
+    /// ran (its list may be older than that), and never dropping anything (D81).
     pub fn seed_key(&mut self, key: u64, name: Arc<str>) {
-        self.by_key.seed(key, name, self.half);
+        if !self.deleted_in_rundown.contains(key) {
+            self.deleted.remove(key);
+            self.by_key.seed(key, name, self.half);
+        }
+    }
+
+    /// ETW deleted the name of `key`: the key no longer stands for that file (D93).
+    pub fn delete_key(&mut self, key: u64) {
+        self.by_key.remove(key);
+        self.keys_by_obj.remove(key);
+        self.deleted.set(key, Arc::from(""), self.half);
+        self.deleted_in_rundown.set(key, Arc::from(""), self.half);
+    }
+
+    /// Whether the name of `key` was deleted and none arrived since.
+    pub fn key_deleted(&self, key: u64) -> bool {
+        self.deleted.contains(key)
     }
 
     /// File object first (exact open), then file key.
@@ -127,6 +163,31 @@ impl NameTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deleted_key_loses_its_name_until_a_new_one_arrives() {
+        let mut t = NameTable::new(8);
+        t.set_key(1, Arc::from("a"));
+        t.set_object(9, Arc::from("open"));
+        assert!(t.lookup(9, 2).is_some());
+        t.delete_key(1);
+        t.delete_key(2);
+        assert_eq!(t.lookup(0, 1), None);
+        assert!(t.key_deleted(1) && !t.key_named_by_object(2));
+        // the list of a rundown that was running must not bring the name back
+        t.seed_key(1, Arc::from("old"));
+        assert_eq!(t.lookup(0, 1), None);
+        // a later rundown lists what is open now: the key stands for a file again
+        t.begin_rundown();
+        t.seed_key(2, Arc::from("open now"));
+        assert!(!t.key_deleted(2));
+        assert_eq!(t.lookup(0, 2).as_deref(), Some("open now"));
+        // the file object keeps its own name
+        assert_eq!(t.lookup(9, 1).as_deref(), Some("open"));
+        t.set_key(1, Arc::from("b"));
+        assert!(!t.key_deleted(1));
+        assert_eq!(t.lookup(0, 1).as_deref(), Some("b"));
+    }
 
     #[test]
     fn object_wins_over_key_and_falls_back() {

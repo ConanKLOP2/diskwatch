@@ -884,11 +884,16 @@ pub fn unnamed_processes_line(
                 size(k.key_named_before),
                 size(k.key_named_after),
             );
+            let (d, o, u) = (
+                size(k.key_deleted),
+                size(k.other_thread),
+                size(k.unknown_thread),
+            );
             match lang {
-                Lang::En => format!("{name} {total} ({n} events; writes {w}, paging {p}, no flags {f}, no file key {z}, key named before {b}, key named after {a})"),
-                Lang::Vi => format!("{name} {total} ({n} sự kiện; ghi {w}, phân trang {p}, không có cờ {f}, không có khóa file {z}, khóa đã có tên trước đó {b}, khóa có tên ngay sau đó {a})"),
-                Lang::Zh => format!("{name} {total}（{n} 个事件；写入 {w}，分页 {p}，无标志 {f}，无文件键 {z}，文件键此前已有名称 {b}，文件键随后获得名称 {a}）"),
-                Lang::Ja => format!("{name} {total}（{n} 件；書き込み {w}、ページング {p}、フラグなし {f}、ファイルキーなし {z}、キーに以前名前あり {b}、キーに直後に名前あり {a}）"),
+                Lang::En => format!("{name} {total} ({n} events; writes {w}, paging {p}, no flags {f}, no file key {z}, key named before {b}, key named after {a}, key deleted {d}, thread of another process {o}, thread unknown {u})"),
+                Lang::Vi => format!("{name} {total} ({n} sự kiện; ghi {w}, phân trang {p}, không có cờ {f}, không có khóa file {z}, khóa đã có tên trước đó {b}, khóa có tên ngay sau đó {a}, khóa đã bị xoá tên {d}, luồng thuộc tiến trình khác {o}, không rõ luồng {u})"),
+                Lang::Zh => format!("{name} {total}（{n} 个事件；写入 {w}，分页 {p}，无标志 {f}，无文件键 {z}，文件键此前已有名称 {b}，文件键随后获得名称 {a}，文件键名称已删除 {d}，线程属于其他进程 {o}，线程未知 {u}）"),
+                Lang::Ja => format!("{name} {total}（{n} 件；書き込み {w}、ページング {p}、フラグなし {f}、ファイルキーなし {z}、キーに以前名前あり {b}、キーに直後に名前あり {a}、キーの名前は削除済み {d}、別プロセスのスレッド {o}、スレッド不明 {u}）"),
             }
         })
         .collect();
