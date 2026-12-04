@@ -50,7 +50,7 @@ The user follows the GUI on a real screen; a label that exists in the widget tre
 6. A review report names the scenes, sizes, modes and languages that were not checked.
 
 Not met yet (remove a line when it is fixed):
-- `shots` renders only 1296x839 and 760x700, none near 950x670. The crowded checks of D94 and some single checks use other widths.
+- `shots` renders only 1296x839 and 760x700, none near 950x670. The crowded checks of D95 and some single checks use other widths.
 - Many checks only count labels (for example `tables_keep_name_read_and_write_at_every_width`); a few check geometry or pixels.
-- The demo data has 9 fixed event sources and short paths (about 60 characters at most); only the crowded scenes of D94 add hundreds of rows with longer paths.
+- The demo data has 9 fixed event sources and short paths (about 60 characters at most); only the crowded scenes of D95 add hundreds of rows with longer paths.
 - `every_scene_builds_and_draws_something` runs in English at 1296x839 (except `idle-disk`), plus `findings-cards` in all languages at 760x700. `shots` is `#[ignore]`, so CI makes no pictures.
