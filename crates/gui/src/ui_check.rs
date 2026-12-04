@@ -3295,6 +3295,27 @@ fn menu_entries(h: &H, lang: Lang, image: &str) -> Vec<String> {
 }
 
 #[test]
+fn the_menu_entry_chosen_with_the_keyboard_is_filled() {
+    let mut h = disk0(Lang::En);
+    click_proc(&mut h, "chrome.exe");
+    press_with(&mut h, egui::Key::F10, shift());
+    press_key(&mut h, egui::Key::ArrowDown);
+    h.run_steps(2);
+    let entry = |h: &H, label: &str| rect_named(h, label);
+    let chosen = entry(&h, &crate::row_ui::hide_label(Lang::En, "chrome.exe"));
+    let other = entry(&h, t(Lang::En, Text::RowCopyName));
+    let fill = selection_fill(&h);
+    let img = h.render().expect("render");
+    // near the right end of an entry, where there is no text
+    let at = |r: egui::Rect| {
+        img.get_pixel((r.right() - 6.0) as u32, r.center().y as u32)
+            .0
+    };
+    assert!(near(at(chosen), fill), "chosen: {:?}", at(chosen));
+    assert!(!near(at(other), fill), "other: {:?}", at(other));
+}
+
+#[test]
 fn the_process_menu_has_the_process_entries_only() {
     for lang in Lang::ALL {
         let mut h = disk0(lang);
