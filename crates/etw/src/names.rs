@@ -38,9 +38,13 @@ impl Aged {
         (Some(name), lost)
     }
 
+    fn contains(&self, id: u64) -> bool {
+        self.young.contains_key(&id) || self.old.contains_key(&id)
+    }
+
     /// Add `name` only where there is room and no name yet.
     fn seed(&mut self, id: u64, name: Arc<str>, half: usize) {
-        if self.young.contains_key(&id) || self.old.contains_key(&id) {
+        if self.contains(id) {
             return;
         }
         if self.young.len() < half {
@@ -58,6 +62,9 @@ impl Aged {
 pub struct NameTable {
     by_key: Aged,
     by_obj: Aged,
+    /// Keys of operations that were named through their file object (D91). Only asked about,
+    /// never used to name anything; dropping from it is not counted in `evictions`.
+    keys_by_obj: Aged,
     half: usize,
     evictions: u64,
 }
@@ -67,6 +74,7 @@ impl NameTable {
         Self {
             by_key: Aged::default(),
             by_obj: Aged::default(),
+            keys_by_obj: Aged::default(),
             half: (cap / 2).max(1),
             evictions: 0,
         }
@@ -96,11 +104,19 @@ impl NameTable {
     /// File object first (exact open), then file key.
     pub fn lookup(&mut self, obj: u64, key: u64) -> Option<Arc<str>> {
         let (mut name, mut lost) = self.by_obj.get(obj, self.half);
+        if let Some(name) = name.as_ref().filter(|_| key != 0) {
+            self.keys_by_obj.set(key, Arc::clone(name), self.half);
+        }
         if name.is_none() {
             (name, lost) = self.by_key.get(key, self.half);
         }
         self.count(lost);
         name
+    }
+
+    /// Whether an earlier operation with this file key was named through its file object.
+    pub fn key_named_by_object(&self, key: u64) -> bool {
+        self.keys_by_obj.contains(key)
     }
 
     pub fn evictions(&self) -> u64 {
