@@ -102,13 +102,18 @@ pub fn basis_for(lang: Lang, window_secs: u64, snap: &Snapshot) -> Basis {
         .lost_events
         .saturating_add(snap.unnamed_events)
         .saturating_add(snap.unmapped_events);
-    basis_text(
+    let mut basis = basis_text(
         lang,
         window_secs,
         snap.disks.len(),
         etw_available(&snap.etw),
         bad,
-    )
+    );
+    if let Some(d) = snap.name_diag.as_ref().filter(|_| snap.unnamed_events > 0) {
+        basis.text.push('\n');
+        basis.text.push_str(&crate::i18n::name_diag_line(lang, d));
+    }
+    basis
 }
 
 /// The list, in the order given (`analyze` already sorts: critical first). With no findings it
