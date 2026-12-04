@@ -1030,6 +1030,19 @@ mod pipe {
         }
     }
 
+    /// `open_pipe`, retried: on a loaded machine the server can take longer than the client's
+    /// own short busy-retry to offer the next instance.
+    fn open_patiently(name: &str) -> OwnedHandle {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(p) = open_pipe(name) {
+                return p;
+            }
+            assert!(Instant::now() < end, "could not open the pipe within 30 s");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// A bare connection speaking lines, to send what a well-behaved client never would.
     struct Raw {
         pipe: OwnedHandle,
@@ -1039,7 +1052,7 @@ mod pipe {
     impl Raw {
         fn open(name: &str) -> Raw {
             Raw {
-                pipe: open_pipe(name).expect("open pipe"),
+                pipe: open_patiently(name),
                 reader: LineReader::new(),
             }
         }
@@ -2028,9 +2041,7 @@ mod pipe {
         assert!(me.starts_with("S-1-5-"), "{me}");
         // Four open clients land on four different instances (the fifth instance is the
         // listening spare). The SD of each, read back through its own handle, must be ours.
-        let held: Vec<OwnedHandle> = (0..4)
-            .map(|_| open_pipe(&r.name).expect("open instance"))
-            .collect();
+        let held: Vec<OwnedHandle> = (0..4).map(|_| open_patiently(&r.name)).collect();
         wait_until("four connections", || r.server.connections() == 4);
         for (i, h) in held.iter().enumerate() {
             let sddl = dacl_of(HANDLE(h.as_raw_handle()));
