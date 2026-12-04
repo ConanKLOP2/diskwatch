@@ -39,3 +39,19 @@ The GUI is checked headless by `crates/gui/src/ui_check.rs` (D53): the real `App
 - E2E checks (about a minute in a debug build, part of the normal run): `cargo test -p diskwatch-gui ui_check`
 - Screenshots (PNG of every scene in en/vi/zh/ja at 1296x839 and 760x700): `DW_SHOTS_DIR=<folder> cargo test -p diskwatch-gui ui_check::shots -- --ignored` (PowerShell: `$env:DW_SHOTS_DIR='C:\MyProjects\dw-uiux-shots\headless'` first). The test is `#[ignore]` unless asked; `DW_SHOTS_FILTER=<text>` keeps only the files whose name contains the text. Output goes OUTSIDE the repo (for example `<repo>\..\<repo>-shots\headless`); never commit the PNGs.
 - To look at a picture, open the PNG with the Read tool. To add a scene or a check, extend `SCENES` / `scene()` and the tests in `ui_check.rs`; use `crate::clock::advance` for time, never `sleep`.
+
+## UI review rules
+The user follows the GUI on a real screen; a label that exists in the widget tree is not proof that it can be seen. For every change to the GUI:
+1. Every display mode (tabs, side by side, monitor, a disk in its own window) has a scene or check in `ui_check.rs`.
+2. Check several widths, including a middle one (about 950x670) and a narrow one, not only 1296x839 and 760x700.
+3. Check geometry: buttons, text and columns lie inside the visible area and not under a scroll bar. Finding a label by name is not enough.
+4. Test data includes bad cases: long paths, hundreds of rows, very large numbers, all four languages.
+5. Render PNGs of the changed scenes and open them before reporting the work as done; `scripts/compare-shots.ps1 <before> <after>` lists the files that changed.
+6. A review report names the scenes, sizes, modes and languages that were not checked.
+
+Not met yet (as of 0d64831; remove a line when it is fixed):
+- A disk in its own window has no scene and no check (`app.rs` draws it with `show_viewport_immediate`, 760x640 by default).
+- `shots` renders only 1296x839 and 760x700; no scene uses a size near 950x670. Some single checks use other widths.
+- Many checks only count labels (for example `tables_keep_name_read_and_write_at_every_width`); a few check geometry or pixels.
+- The demo data has 9 fixed event sources and short paths (about 60 characters at most).
+- `every_scene_builds_and_draws_something` runs in English at 1296x839 (except `idle-disk`), plus `findings-cards` in all languages at 760x700. `shots` is `#[ignore]`, so CI makes no pictures.

@@ -24,6 +24,15 @@ const PENDING_MAX_AGE_SECS: u64 = 5;
 const STARTUP_MS: u64 = 5_000;
 /// Process names kept for the unnamed-traffic count (D89); the rest is counted together.
 const UNNAMED_PROCESS_CAP: usize = 256;
+/// `IOFlags` bits of paging I/O: `IRP_PAGING_IO` and `IRP_SYNCHRONOUS_PAGING_IO`.
+const PAGING_FLAGS: u32 = 0x02 | 0x40;
+/// One turn of the wait for a late name (D91): an unnamed operation is remembered for one to two
+/// turns of processing time.
+const LATE_TURN_MS: u64 = 1_000;
+/// File keys waited for in one turn.
+const WAIT_KEY_CAP: usize = 4096;
+/// Processes remembered for one waited-for key.
+const WAIT_PROCESS_CAP: usize = 4;
 /// Look for stale pending operations every this many events.
 const SWEEP_EVERY: u32 = 2048;
 
@@ -44,6 +53,8 @@ pub enum RawEvent {
         file_object: u64,
         file_key: u64,
         size: u32,
+        /// `IOFlags` of the request, when the event carries them.
+        flags: Option<u32>,
         /// I/O request packet; 0 for fast I/O (no end event to wait for).
         irp: u64,
     },
@@ -93,6 +104,76 @@ pub struct UnnamedProcess {
     pub events: u64,
     /// Requested bytes.
     pub bytes: u64,
+    pub kinds: UnnamedKinds,
+}
+
+/// What the unnamed I/O of a process looks like (D91), to find out why it has no name. Each field
+/// is a part of its requested bytes; the parts overlap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnnamedKinds {
+    /// Writes (the rest are reads).
+    pub writes: u64,
+    /// Paging I/O: the cache manager, mapped files and the page file.
+    pub paging: u64,
+    /// Events without `IOFlags`: it is unknown whether they are paging I/O.
+    pub no_flags: u64,
+    /// Events without a file key.
+    pub no_key: u64,
+    /// An earlier operation with the same file key was named through its file object.
+    pub key_named_before: u64,
+    /// A name for the file key arrived within about two seconds. An upper bound: a key can be
+    /// reused for another file.
+    pub key_named_after: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct UnnamedTally {
+    events: u64,
+    bytes: u64,
+    kinds: UnnamedKinds,
+}
+
+/// Unnamed operations whose file key may still get a name: key -> (process, bytes).
+#[derive(Default)]
+struct LateNames {
+    current: HashMap<u64, Vec<(Arc<str>, u64)>>,
+    previous: HashMap<u64, Vec<(Arc<str>, u64)>>,
+    turned_ms: u64,
+}
+
+impl LateNames {
+    fn turn(&mut self, ts_ms: u64) {
+        let age = ts_ms.saturating_sub(self.turned_ms);
+        if age < LATE_TURN_MS {
+            return;
+        }
+        self.previous = std::mem::take(&mut self.current);
+        if age >= LATE_TURN_MS.saturating_mul(2) {
+            self.previous.clear();
+        }
+        self.turned_ms = ts_ms;
+    }
+
+    fn wait(&mut self, ts_ms: u64, key: u64, process: Arc<str>, bytes: u64) {
+        self.turn(ts_ms);
+        if self.current.len() >= WAIT_KEY_CAP && !self.current.contains_key(&key) {
+            return;
+        }
+        let waiting = self.current.entry(key).or_default();
+        if let Some((_, sum)) = waiting.iter_mut().find(|(p, _)| *p == process) {
+            *sum = sum.saturating_add(bytes);
+        } else if waiting.len() < WAIT_PROCESS_CAP {
+            waiting.push((process, bytes));
+        }
+    }
+
+    /// Everything waiting for `key`, which is waited for no longer.
+    fn named(&mut self, ts_ms: u64, key: u64) -> impl Iterator<Item = (Arc<str>, u64)> {
+        self.turn(ts_ms);
+        let current = self.current.remove(&key).unwrap_or_default();
+        let previous = self.previous.remove(&key).unwrap_or_default();
+        current.into_iter().chain(previous)
+    }
 }
 
 struct Pending {
@@ -110,7 +191,8 @@ pub struct Decoder {
     /// Timestamp of the first event fed.
     first_ms: Option<u64>,
     /// Events and bytes without a file name, by process name (D89).
-    unnamed_by: HashMap<Arc<str>, (u64, u64)>,
+    unnamed_by: HashMap<Arc<str>, UnnamedTally>,
+    late: LateNames,
 }
 
 impl Decoder {
@@ -125,6 +207,7 @@ impl Decoder {
             since_sweep: 0,
             first_ms: None,
             unnamed_by: HashMap::new(),
+            late: LateNames::default(),
         }
     }
 
@@ -138,10 +221,11 @@ impl Decoder {
         let mut all: Vec<UnnamedProcess> = self
             .unnamed_by
             .iter()
-            .map(|(process, &(events, bytes))| UnnamedProcess {
+            .map(|(process, t)| UnnamedProcess {
                 process: Arc::clone(process),
-                events,
-                bytes,
+                events: t.events,
+                bytes: t.bytes,
+                kinds: t.kinds,
             })
             .collect();
         all.sort_by(|a, b| {
@@ -153,13 +237,46 @@ impl Decoder {
         all
     }
 
-    fn count_unnamed(&mut self, process: Arc<str>, bytes: u64) {
+    fn count_unnamed(
+        &mut self,
+        ts_ms: u64,
+        process: Arc<str>,
+        kind: IoKind,
+        file_key: u64,
+        bytes: u64,
+        flags: Option<u32>,
+    ) {
         if self.unnamed_by.len() >= UNNAMED_PROCESS_CAP && !self.unnamed_by.contains_key(&process) {
             return;
         }
-        let (events, sum) = self.unnamed_by.entry(process).or_default();
-        *events = events.saturating_add(1);
-        *sum = sum.saturating_add(bytes);
+        let before = file_key != 0 && self.names.key_named_by_object(file_key);
+        let t = self.unnamed_by.entry(Arc::clone(&process)).or_default();
+        t.events = t.events.saturating_add(1);
+        t.bytes = t.bytes.saturating_add(bytes);
+        let k = &mut t.kinds;
+        for (part, applies) in [
+            (&mut k.writes, matches!(kind, IoKind::Write)),
+            (&mut k.paging, flags.is_some_and(|f| f & PAGING_FLAGS != 0)),
+            (&mut k.no_flags, flags.is_none()),
+            (&mut k.no_key, file_key == 0),
+            (&mut k.key_named_before, before),
+        ] {
+            if applies {
+                *part = part.saturating_add(bytes);
+            }
+        }
+        if file_key != 0 {
+            self.late.wait(ts_ms, file_key, process, bytes);
+        }
+    }
+
+    /// A name for `file_key` arrived: credit the unnamed operations that were just before it.
+    fn count_late_names(&mut self, ts_ms: u64, file_key: u64) {
+        for (process, bytes) in self.late.named(ts_ms, file_key) {
+            if let Some(t) = self.unnamed_by.get_mut(&process) {
+                t.kinds.key_named_after = t.kinds.key_named_after.saturating_add(bytes);
+            }
+        }
     }
 
     /// Replace the volume map (a drive plugged in or re-lettered after start). Names, pending
@@ -209,6 +326,7 @@ impl Decoder {
                     self.stats.startup_names = self.stats.startup_names.saturating_add(1);
                 }
                 self.names.set_key(file_key, Arc::from(name));
+                self.count_late_names(ts_ms, file_key);
             }
             RawEvent::Create { file_object, name } => {
                 self.names.set_object(file_object, Arc::from(name));
@@ -219,6 +337,7 @@ impl Decoder {
                 file_object,
                 file_key,
                 size,
+                flags,
                 irp,
             } => {
                 if size == 0 {
@@ -233,7 +352,8 @@ impl Decoder {
                         self.stats.unnamed_after_clear =
                             self.stats.unnamed_after_clear.saturating_add(1);
                     }
-                    self.count_unnamed(process(pid), u64::from(size));
+                    let (process, bytes) = (process(pid), u64::from(size));
+                    self.count_unnamed(ts_ms, process, kind, file_key, bytes, flags);
                     return;
                 };
                 let target = self.volumes.target(&path);
@@ -368,6 +488,7 @@ mod tests {
             file_object: obj,
             file_key: key,
             size,
+            flags: Some(0),
             irp,
         }
     }
@@ -633,12 +754,107 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    /// `unnamed` writes with an unnamed key and ordinary flags.
     fn row(process: &str, events: u64, bytes: u64) -> UnnamedProcess {
         UnnamedProcess {
             process: Arc::from(process),
             events,
             bytes,
+            kinds: UnnamedKinds {
+                writes: bytes,
+                ..UnnamedKinds::default()
+            },
         }
+    }
+
+    fn io_flags(kind: IoKind, obj: u64, key: u64, size: u32, flags: Option<u32>) -> RawEvent {
+        RawEvent::Io {
+            kind,
+            pid: 42,
+            file_object: obj,
+            file_key: key,
+            size,
+            flags,
+            irp: 0,
+        }
+    }
+
+    fn kinds_of(d: &Decoder) -> UnnamedKinds {
+        d.top_unnamed(1)[0].kinds
+    }
+
+    #[test]
+    fn unnamed_bytes_are_split_by_direction_paging_and_file_key() {
+        let mut d = dec();
+        // sizes are powers of two, so every sum tells which events are in it
+        feed(&mut d, 0, io_flags(IoKind::Read, 0, 50, 1, Some(0x02)));
+        feed(&mut d, 0, io_flags(IoKind::Write, 0, 50, 2, Some(0x43)));
+        feed(&mut d, 0, io_flags(IoKind::Write, 0, 50, 4, Some(0x40)));
+        feed(&mut d, 0, io_flags(IoKind::Read, 0, 0, 8, Some(0x01)));
+        feed(&mut d, 0, io_flags(IoKind::Read, 0, 50, 16, None));
+        assert_eq!(
+            kinds_of(&d),
+            UnnamedKinds {
+                writes: 6,
+                paging: 7,
+                no_flags: 16,
+                no_key: 8,
+                ..UnnamedKinds::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_key_that_was_named_through_its_file_object_is_told_apart() {
+        let mut d = dec();
+        feed(
+            &mut d,
+            0,
+            RawEvent::Create {
+                file_object: 1,
+                name: "C:\\a".into(),
+            },
+        );
+        assert_eq!(feed(&mut d, 0, io(IoKind::Write, 1, 70, 1, 0)).len(), 1);
+        // another file object, same key: still unnamed, only counted
+        assert!(feed(&mut d, 0, io(IoKind::Write, 2, 70, 2, 0)).is_empty());
+        assert!(feed(&mut d, 0, io(IoKind::Write, 2, 71, 4, 0)).is_empty());
+        assert_eq!(kinds_of(&d).key_named_before, 2);
+    }
+
+    #[test]
+    fn a_name_that_arrives_just_after_is_credited_once_and_a_much_later_one_is_not() {
+        let mut d = dec();
+        let at = |d: &mut Decoder, ms: u64, raw: RawEvent| {
+            let mut out = Vec::new();
+            d.feed(ms, 0, raw, who, &mut out);
+        };
+        let late = |key| RawEvent::NameCreate {
+            file_key: key,
+            name: "C:\\late".into(),
+        };
+        at(&mut d, 10_000, io(IoKind::Read, 0, 80, 1, 0));
+        at(&mut d, 10_000, io(IoKind::Read, 0, 81, 2, 0));
+        at(&mut d, 11_500, io(IoKind::Read, 0, 80, 4, 0));
+        at(&mut d, 11_600, late(80));
+        assert_eq!(kinds_of(&d).key_named_after, 5);
+        at(&mut d, 11_700, late(80));
+        assert_eq!(kinds_of(&d).key_named_after, 5);
+        at(&mut d, 20_000, late(81));
+        assert_eq!(kinds_of(&d).key_named_after, 5);
+    }
+
+    #[test]
+    fn the_keys_waited_for_are_bounded() {
+        let mut late = LateNames::default();
+        for key in 0..=WAIT_KEY_CAP as u64 {
+            late.wait(0, key, Arc::from("a"), 1);
+        }
+        assert_eq!(late.current.len(), WAIT_KEY_CAP);
+        for p in 0..=WAIT_PROCESS_CAP {
+            late.wait(0, 0, Arc::from(format!("p{p}")), 1);
+        }
+        assert_eq!(late.named(0, 0).count(), WAIT_PROCESS_CAP);
     }
 
     #[test]

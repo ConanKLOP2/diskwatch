@@ -5961,7 +5961,7 @@ mod helper {
 }
 
 // ---------------------------------------------------------------------------------------------
-// D92: nothing under a scroll bar, every column reachable
+// D93: nothing under a scroll bar, every column reachable
 // ---------------------------------------------------------------------------------------------
 
 /// The size of the disk window of the report this check came from.

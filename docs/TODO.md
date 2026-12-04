@@ -7,8 +7,26 @@ Things known but not done. Remove a line when the change that settles it lands; 
 - D87 (name tables drop old names only, rundown again, counters in the bridge status) is merged:
   check it on a real elevated run.
 - With zero table drops there were still about 2,000 unnamed events a minute (about 884 MB in 26
-  minutes). Cause unknown (NTFS internal streams are a guess). They are now counted by process
-  (D89): next, read the top processes on a real elevated run.
+  minutes). Cause unknown (NTFS internal streams are a guess). A real run (D89 counters) put
+  96% of 807 MB on System and link.exe. Their bytes are now split by kind (D91): next, read the
+  split on a real elevated run during a build.
+- Measured on 2026-12-05 with a probe that uses the product decoder (one elevated run of 612 s on
+  one machine, load mostly mutation testing and a browser, no ETW events lost; the probe is not
+  merged): 2.89 GB unnamed against about 33 GB named; `link.exe` 1.49 GB, `System` 578 MB,
+  `msedge.exe` 558 MB, `rustc.exe` 129 MB.
+  - 90% of the unnamed bytes were paging I/O (`link.exe`: all synchronous paging). Paging alone
+    does not lose the name: over 11 GB of paging I/O was named, and new files written through a
+    mapping were named. Of the probe's own cases only a file made before the trace and written
+    through a mapping came out unnamed (under `System`).
+  - Three file keys held about 96% of the `link.exe` part: no NameCreate, NameDelete or product
+    rundown named them during the trace, a rundown at the end listed them.
+  - A rundown at the end listed the keys of about 58% of the unnamed bytes; with keys named only
+    later by NameCreate or NameDelete about 67%; about 33% no source named. Upper bounds: a key
+    address can be reused.
+  - NameDelete (event 11) arrives under the same keyword and the product ignores it. 305 MB of
+    unnamed events had a key named later by NameCreate or NameDelete and by no product rundown.
+  - Ideas, none tried: run the system rundown again now and then; learn from NameDelete; credit
+    unnamed bytes when the name arrives later. Attribution to `IssuingThreadId` was not measured.
 - One session of 91 minutes with builds reached 5 million unnamed events. A full name table is the
   suspect, not confirmed. With D87 installed, read the counters after a long session with builds.
 

@@ -523,6 +523,7 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
                 file_object,
                 file_key,
                 size,
+                flags: p.try_parse::<u32>("IOFlags").ok(),
                 irp: ptr("Irp").unwrap_or(0),
             }
         }
@@ -794,6 +795,7 @@ mod tests {
                 file_object: 99,
                 file_key: 7,
                 size: 4,
+                flags: None,
                 irp: 0,
             },
             |_| Arc::from("p"),
@@ -927,6 +929,7 @@ mod tests {
                     file_object: 1,
                     file_key: 1,
                     size: pid + 1,
+                    flags: None,
                     irp: 0,
                 },
                 |p| Arc::from(format!("p{p}")),
@@ -1414,8 +1417,20 @@ mod tests {
     }
 
     fn transfer(shared: &Shared, id: u16, irp: u64, object: u64, key: u64, size: u32) {
+        transfer_flagged(shared, id, irp, object, key, size, 0);
+    }
+
+    fn transfer_flagged(
+        shared: &Shared,
+        id: u16,
+        irp: u64,
+        object: u64,
+        key: u64,
+        size: u32,
+        flags: u32,
+    ) {
         let mut d = pointers(&[0, irp, object, key]); // ByteOffset, Irp, FileObject, FileKey
-        words(&mut d, &[1, size, 0, 0]); // thread, IOSize, IOFlags, ExtraFlags
+        words(&mut d, &[1, size, flags, 0]); // thread, IOSize, IOFlags, ExtraFlags
         deliver(shared, id, 1, &d);
     }
 
@@ -1444,6 +1459,15 @@ mod tests {
         }
         assert!(rx.try_recv().is_err());
         assert_eq!(shared.backpressure.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_io_flags_of_an_event_reach_the_unnamed_counters() {
+        let (shared, _rx) = file_shared(8);
+        transfer_flagged(&shared, EVENT_WRITE, 0, 7, 0xBEEF, 100, 0x43);
+        transfer(&shared, EVENT_WRITE, 0, 7, 0xBEEF, 20);
+        let kinds = shared.decoder.lock().unwrap().top_unnamed(1)[0].kinds;
+        assert_eq!((kinds.writes, kinds.paging, kinds.no_flags), (120, 100, 0));
     }
 
     #[test]
