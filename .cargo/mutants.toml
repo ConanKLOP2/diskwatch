@@ -158,4 +158,32 @@ exclude_re = [
   # Drop for Live only does something for the local ETW session (Collector::drop would stop it
   # anyway); the order it keeps is tested in `shutdown`.
   'live\.rs:\d+:\d+: replace <impl Drop for Live>::drop with \(\)',
+
+  # --- D85 mutation run of the whole workspace ---
+  # is_elevated(): in a test process without administrator rights `false` is the right answer.
+  'etw/src/elevation\.rs:\d+:\d+: replace is_elevated -> bool with false',
+  'ipc/src/win/sec\.rs:\d+:\d+: replace is_elevated -> bool with false',
+  # The ETW keyword bits are disjoint, so `|` and `^` give the same constant.
+  'etw/src/session\.rs:\d+:\d+: replace \| with \^$',
+  # Stopping, querying and listing real ETW sessions needs administrator rights; the decisions
+  # taken on their answers are unit tested with fake queries.
+  'etw/src/session\.rs:\d+:\d+: replace real_stop with \(\)',
+  'etw/src/session\.rs:\d+:\d+: replace query_session -> Option<\(u64, u64\)> with None',
+  'etw/src/sessions\.rs:\d+:\d+: replace list_session_names -> Vec<String> with (vec!\[\]|vec!\["xyzzy"\.into\(\)\])',
+  'etw/src/sessions\.rs:\d+:\d+: replace cleanup_stale_sessions -> Vec<String> with vec!\[\]',
+  # Not closing the service manager handle leaks it; seeing that means using a closed SC handle,
+  # which crashes the process.
+  'etw/src/services\.rs:\d+:\d+: replace <impl Drop for ScmGuard>::drop with \(\)',
+  # Only the size of the volume name buffer (a volume GUID path is about 49 characters).
+  'etw/src/volumes\.rs:\d+:\d+: replace \+ with (-|\*) in build_volume_map',
+  # Drives are opened with access 0, for which Windows checks no share mode.
+  'etw/src/volumes\.rs:\d+:\d+: replace \| with & in disk_extents',
+  'pdh/src/bus\.rs:\d+:\d+: replace \| with & in query_descriptor',
+  # The read and write chunk size is tuning: both loops run until done. (Only `*` in the file.)
+  'ipc/src/win/io\.rs:\d+:\d+: replace \* with \+$',
+  # The pipe open flags share no bit: `|` and `^` give the same value.
+  'ipc/src/win/server\.rs:\d+:\d+: replace \| with \^ in create_instance',
+  # The refusal line goes into the empty buffer of a new instance: the write never waits, so its
+  # deadline is never looked at.
+  'ipc/src/win/server\.rs:\d+:\d+: replace \+ with - in refuse',
 ]

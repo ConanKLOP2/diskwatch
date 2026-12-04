@@ -2667,4 +2667,69 @@ mod reconcile_tests {
         );
         assert_eq!(out.disks[0].reconcile, None);
     }
+
+    fn slow(kind: SlowKind, name: Option<&str>) -> FindingParams {
+        FindingParams::SlowResponse {
+            kind,
+            name: name.map(String::from),
+            pid: 5,
+            avg_ms: 250.0,
+            ops: 9,
+            threshold_ms: 100.0,
+        }
+    }
+
+    #[test]
+    fn slow_response_text_says_what_was_slow() {
+        assert!(slow(SlowKind::Process, Some("a.exe"))
+            .detail()
+            .starts_with("The process a.exe (pid 5) averaged 250.0 ms"));
+        assert!(slow(SlowKind::File, None)
+            .detail()
+            .starts_with("A file (pid 5) averaged"));
+    }
+
+    #[test]
+    fn limited_hides_only_what_the_redaction_hides() {
+        let dom = FindingParams::DominantProcess {
+            process: Some("a.exe".into()),
+            pid: 5,
+            share_percent: 90,
+            disk_bps: 1.0,
+            window_secs: 10,
+        };
+        let names_on = |paths| Redaction {
+            paths,
+            process_names: true,
+        };
+        for paths in [PathDetail::None, PathDetail::Extension, PathDetail::Full] {
+            assert_eq!(dom.limited(names_on(paths)), dom, "{paths:?}");
+            let process = slow(SlowKind::Process, Some("a.exe"));
+            assert_eq!(process.limited(names_on(paths)), process, "{paths:?}");
+        }
+        let file = slow(SlowKind::File, Some(r"C:\*.mkv"));
+        for paths in [PathDetail::Extension, PathDetail::Full] {
+            assert_eq!(file.limited(names_on(paths)), file, "{paths:?}");
+        }
+        assert_eq!(
+            file.limited(names_on(PathDetail::None)),
+            slow(SlowKind::File, None)
+        );
+    }
+
+    #[test]
+    fn a_zero_threshold_falls_back_to_the_default() {
+        let zero = Thresholds {
+            active_warn_percent: 0.0,
+            active_crit_percent: 0.0,
+            queue_warn: 0.0,
+            queue_crit: 0.0,
+            latency_warn_ms: 0.0,
+            latency_crit_ms: 0.0,
+            spike_min_bps: 0.0,
+            slow_response_ms: 0.0,
+            ..Thresholds::default()
+        };
+        assert_eq!(zero.sanitized(), Thresholds::default());
+    }
 }

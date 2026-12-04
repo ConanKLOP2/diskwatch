@@ -1,4 +1,4 @@
-//! Dragging the column borders of the process and file tables (D84). The first column (name or
+//! Dragging the column borders of the process and file tables (D86). The first column (name or
 //! path) takes what the others leave, so every other column is sized by the border on its LEFT:
 //! the border follows the pointer and only the first column gives or takes the room. The widths
 //! are kept in memory for the run; a double click on a border restores that column.

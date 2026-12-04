@@ -127,6 +127,9 @@ mod tests {
         );
         assert_eq!(nvme_from_descriptor(&[]), None);
         assert_eq!(nvme_from_descriptor(&[0u8; 7]), None);
+        // a descriptor whose Size ends exactly with the bus type covers it
+        assert_eq!(nvme_from_descriptor(&descriptor(32, 17, 64)), Some(true));
+        assert_eq!(nvme_from_descriptor(&descriptor(31, 17, 64)), None);
         // the Size field says the descriptor ends before the bus type: do not trust it
         assert_eq!(nvme_from_descriptor(&descriptor(24, 17, 64)), None);
     }
@@ -135,6 +138,12 @@ mod tests {
     fn an_absurd_disk_number_is_unknown_not_a_panic() {
         assert_eq!(disk_is_nvme(9999), None);
         assert_eq!(detect_nvme(&[]), Vec::<Option<bool>>::new());
+    }
+
+    #[test]
+    fn several_disks_are_answered_one_each_in_order() {
+        assert_eq!(detect_nvme(&[9999, 9998]), vec![None, None]);
+        assert_eq!(detect_nvme(&[9999, 0]), vec![None, disk_is_nvme(0)]);
     }
 
     #[test]

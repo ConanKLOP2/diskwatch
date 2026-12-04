@@ -250,4 +250,75 @@ mod tests {
         let line = c.cli_line(c.built_text(|_| Some(0)).as_deref());
         assert!(!line.contains('\\') && !line.contains('/'), "{line}");
     }
+
+    #[test]
+    fn leap_day_of_a_four_hundred_year_cycle() {
+        // 2000-02-29 is the last day of a 146_097-day era, the one case its last term handles.
+        assert_eq!(format_minute(951_825_600_000, 0), "2000-02-29 12:00");
+        assert_eq!(format_minute(951_912_000_000, 0), "2000-03-01 12:00");
+    }
+
+    #[test]
+    fn every_day_over_five_centuries_follows_the_calendar() {
+        let leap = |y: i64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+        let (mut y, mut m, mut d) = (1970i64, 1u32, 1u32);
+        for day in 0..500u64 * 366 {
+            let ms = day * 86_400_000;
+            assert_eq!(civil(ms, 0), (y, m, d, 0, 0), "day {day}");
+            let len = match m {
+                2 => 28 + u32::from(leap(y)),
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            d += 1;
+            if d > len {
+                (d, m) = (1, m + 1);
+            }
+            if m > 12 {
+                (m, y) = (1, y + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn civil_to_secs_counts_the_seconds() {
+        assert_eq!(civil_to_secs(1970, 1, 1, 0, 1, 30), 90);
+        assert_eq!(civil_to_secs(2026, 12, 1, 7, 49, 59), 1_796_111_399);
+    }
+
+    #[test]
+    fn started_is_a_fixed_time_in_the_past() {
+        let first = started_ms().unwrap();
+        assert!(first > 1_600_000_000_000, "{first}");
+        assert!(first <= unix_ms(SystemTime::now()).unwrap());
+        assert_eq!(started_ms(), Some(first));
+    }
+
+    /// Runs only in the child of `init_fixes_the_commit_and_the_start`: `init` is process-wide.
+    #[test]
+    fn child_init() {
+        if std::env::var_os(crate::test_child::SCENARIO).is_none() {
+            return;
+        }
+        let now = || unix_ms(SystemTime::now()).unwrap();
+        assert_eq!(current().git, UNKNOWN_GIT);
+        let before = now();
+        init("abc1234");
+        let after = now();
+        init("ignored");
+        assert_eq!(current().git, "abc1234");
+        // The start was taken by `init`, not by this first question about it.
+        let waiting = Instant::now();
+        while now() <= after {
+            assert!(waiting.elapsed().as_secs() < 5, "the clock does not move");
+            std::thread::yield_now();
+        }
+        let started = started_ms().unwrap();
+        assert!(before <= started && started <= after, "{started}");
+    }
+
+    #[test]
+    fn init_fixes_the_commit_and_the_start() {
+        crate::test_child::run("buildinfo::tests::child_init", "init", &[]);
+    }
 }

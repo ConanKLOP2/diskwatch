@@ -109,8 +109,8 @@ impl DiskReadHistory {
             Some(_) => return,
             None => 1000,
         };
-        let rate = if read_bps.is_finite() && read_bps > 0.0 {
-            read_bps
+        let rate = if read_bps.is_finite() {
+            read_bps.max(0.0)
         } else {
             0.0
         };
@@ -236,5 +236,58 @@ mod tests {
             h.record(d, 1, 1.0);
         }
         assert!(h.disks.len() <= MAX_DISKS);
+    }
+
+    #[test]
+    fn class_names_round_trip() {
+        for (class, name) in [
+            (CacheClass::MostlyCache, "mostly_cache"),
+            (CacheClass::DiskBacked, "disk_backed"),
+        ] {
+            assert_eq!(class.as_str(), name);
+            assert_eq!(CacheClass::parse(name), Some(class));
+        }
+        assert_eq!(CacheClass::parse("Mostly_Cache"), None);
+        assert_eq!(CacheClass::parse(""), None);
+    }
+
+    #[test]
+    fn a_second_sample_of_the_same_instant_takes_no_room() {
+        let mut h = DiskReadHistory::new();
+        h.record(0, 1000, 100.0);
+        h.record(0, 1000, 900.0);
+        h.record(0, 999, 900.0);
+        assert_eq!(h.disks[&0].len(), 1);
+        assert_eq!(h.bytes_in(0, 1000, 1), Some(100));
+    }
+
+    #[test]
+    fn an_infinite_rate_counts_as_nothing() {
+        let mut h = DiskReadHistory::new();
+        h.record(0, 1000, f64::INFINITY);
+        assert_eq!(h.bytes_in(0, 1000, 1), Some(0));
+    }
+
+    #[test]
+    fn exactly_the_most_samples_are_kept() {
+        let mut h = DiskReadHistory::new();
+        for s in 1..=MAX_SAMPLES as u64 {
+            h.record(0, s * 1000, 1.0);
+        }
+        assert_eq!(h.disks[&0].len(), MAX_SAMPLES);
+        h.record(0, (MAX_SAMPLES as u64 + 1) * 1000, 1.0);
+        assert_eq!(h.disks[&0].len(), MAX_SAMPLES);
+        assert_eq!(h.disks[&0][0].0, 2000, "the oldest went");
+    }
+
+    #[test]
+    fn a_sample_exactly_at_the_staleness_limit_still_answers() {
+        // The 60 s window ends 5 s after the newest sample, so 55 s of it are covered.
+        let mut full = DiskReadHistory::new();
+        for s in 1..=100u64 {
+            full.record(0, s * 1000, 1.0);
+        }
+        assert_eq!(full.bytes_in(0, 100_000 + STALE_MS, 60), Some(55));
+        assert_eq!(full.bytes_in(0, 100_000 + STALE_MS + 1, 60), None);
     }
 }

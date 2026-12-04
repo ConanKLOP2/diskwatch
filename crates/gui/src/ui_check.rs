@@ -1399,7 +1399,7 @@ fn drag_by(h: &mut H, from: egui::Pos2, dy: f32) {
     h.run_steps(3);
 }
 
-/// D84: the border left of a column follows the pointer, the columns before it move with it, and
+/// D86: the border left of a column follows the pointer, the columns before it move with it, and
 /// a double click restores the width.
 #[test]
 fn dragging_a_column_border_resizes_that_column_in_both_tables() {

@@ -31,3 +31,24 @@ pub fn is_elevated() -> bool {
     }
     ok && elevation.TokenIsElevated != 0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Windows' own tool is the second opinion: an elevated token runs at high (or system)
+    /// integrity.
+    #[test]
+    fn agrees_with_the_integrity_level_of_the_process() {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let out =
+            std::process::Command::new(std::path::Path::new(&root).join(r"System32\whoami.exe"))
+                .args(["/groups", "/fo", "csv", "/nh"])
+                .output()
+                .expect("run whoami");
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        let high = text.contains("S-1-16-12288") || text.contains("S-1-16-16384");
+        assert_eq!(is_elevated(), high);
+    }
+}

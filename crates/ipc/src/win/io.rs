@@ -85,12 +85,9 @@ fn start_result(r: windows::core::Result<()>) -> io::Result<Started> {
     }
 }
 
-fn ms_until(deadline: Instant) -> u32 {
-    let ms = deadline
-        .saturating_duration_since(Instant::now())
-        .as_millis();
-    // Never INFINITE (u32::MAX).
-    u32::try_from(ms).unwrap_or(u32::MAX - 1).min(u32::MAX - 1)
+/// A wait in the milliseconds Windows takes, never `INFINITE` (`u32::MAX`).
+pub(crate) fn wait_millis(d: Duration) -> u32 {
+    u32::try_from(d.as_millis()).map_or(u32::MAX - 1, |ms| ms.min(u32::MAX - 1))
 }
 
 fn finish(h: HANDLE, ov: &OVERLAPPED, wait: bool) -> io::Result<IoEnd> {
@@ -134,7 +131,13 @@ fn run(
         .get(..if stop.is_some() { 2 } else { 1 })
         .unwrap_or(&[]);
     // SAFETY: both handles are valid events that outlive the call.
-    let w = unsafe { WaitForMultipleObjects(list, false, ms_until(deadline)) };
+    let w = unsafe {
+        WaitForMultipleObjects(
+            list,
+            false,
+            wait_millis(deadline.saturating_duration_since(Instant::now())),
+        )
+    };
     if w == WAIT_OBJECT_0 {
         return finish(h, &ov, false);
     }
@@ -292,5 +295,49 @@ impl LineReader {
                 Err(e) => return Err(ReadErr::Io(e)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, STATUS_ACCESS_DENIED, WIN32_ERROR,
+    };
+
+    fn start(code: WIN32_ERROR) -> io::Result<Started> {
+        start_result(Err(windows::core::Error::from_hresult(code.to_hresult())))
+    }
+
+    #[test]
+    fn only_the_known_codes_of_a_starting_operation_are_not_errors() {
+        assert!(matches!(start_result(Ok(())), Ok(Started::Immediate)));
+        assert!(matches!(start(ERROR_IO_PENDING), Ok(Started::Pending)));
+        assert!(matches!(
+            start(ERROR_PIPE_CONNECTED),
+            Ok(Started::ImmediateNoResult)
+        ));
+        for gone in [ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, ERROR_NO_DATA] {
+            assert!(matches!(start(gone), Ok(Started::Closed)), "{gone:?}");
+        }
+        for other in [ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE] {
+            let e = start(other).err().expect("an error");
+            assert_eq!(e.raw_os_error(), i32::try_from(other.0).ok());
+        }
+    }
+
+    #[test]
+    fn an_operation_that_failed_for_its_own_reason_is_not_reported_as_a_timeout() {
+        // Nothing is really started: the operation claims to be pending and leaves a failure
+        // status behind, as one that fails just when its deadline passes does. Its event is
+        // never signalled, so the wait runs out.
+        let handle = new_event().unwrap();
+        let r = run(raw(&handle), None, Instant::now(), |ov| {
+            // SAFETY: `run` passes a pointer to its live OVERLAPPED.
+            unsafe { (*ov).Internal = STATUS_ACCESS_DENIED.0 as usize };
+            Ok(Started::Pending)
+        });
+        let e = r.err().expect("an error, not a timeout");
+        assert_eq!(e.raw_os_error(), i32::try_from(ERROR_ACCESS_DENIED.0).ok());
     }
 }

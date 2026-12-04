@@ -511,8 +511,70 @@ pub fn disk_labels() -> HashMap<u32, String> {
 }
 
 #[cfg(test)]
+impl Live {
+    /// A view that holds `events` and collects nothing: no trace, no thread.
+    pub(crate) fn offline(events: Vec<IoEvent>) -> Self {
+        let mut agg = Aggregator::new(Config::default());
+        for ev in &events {
+            agg.record(ev);
+        }
+        Self {
+            agg: Arc::new(Mutex::new(agg)),
+            started_ms: now_ms(),
+            history_secs: Config::default().history_secs,
+            backend: Backend::Local {
+                collector: None,
+                stop: Arc::default(),
+                worker: None,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refresh_that_is_not_due_is_never_started() {
+        let (ev_tx, ev_rx) = channel::<u32>();
+        for i in 0..3 {
+            ev_tx.send(i).unwrap();
+        }
+        drop(ev_tx);
+        let (built_tx, built) = channel();
+        let build: Arc<dyn Fn() -> u32 + Send + Sync> = Arc::new(move || {
+            built_tx.send(()).unwrap();
+            0
+        });
+        let refresh = Refresh {
+            build,
+            every_ms: u64::MAX,
+            pending: None,
+        };
+        let mut seen = Vec::new();
+        let stop = AtomicBool::new(false);
+        drain_loop(&ev_rx, &stop, refresh, || 0, |_| {}, |e| seen.push(e));
+        assert_eq!(seen, [0, 1, 2]);
+        // ends only when every thread that holds the builder is gone, so nothing is missed
+        assert_eq!(built.iter().count(), 0);
+    }
+
+    #[test]
+    fn disk_labels_name_the_drive_letters_of_every_disk() {
+        // read-only performance counters, as `diskwatch disks` reads them
+        let mut sampler = Sampler::new().unwrap();
+        let _ = sampler.sample();
+        std::thread::sleep(Duration::from_millis(300));
+        let want: HashMap<u32, String> = sampler
+            .sample()
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.disk, r.volumes.join(" ")))
+            .collect();
+        assert!(!want.is_empty());
+        assert_eq!(disk_labels(), want);
+    }
 
     #[test]
     fn refresh_due_fires_only_after_the_interval() {

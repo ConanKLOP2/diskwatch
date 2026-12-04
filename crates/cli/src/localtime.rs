@@ -5,38 +5,40 @@
 pub type Parts = (u16, u16, u16, u16, u16, u16);
 
 /// Local time fields of a Unix ms timestamp; `None` when the OS conversion fails.
-#[cfg(windows)]
 pub fn local_parts(unix_ms: u64) -> Option<Parts> {
-    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    // 100 ns ticks since 1601-01-01.
-    let ticks = unix_ms
-        .checked_mul(10_000)?
-        .checked_add(116_444_736_000_000_000)?;
-    let ft = FILETIME {
-        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    };
-    let mut utc = SYSTEMTIME::default();
-    let mut local = SYSTEMTIME::default();
-    // SAFETY: both pointers refer to live, properly sized locals.
-    unsafe {
-        FileTimeToSystemTime(&ft, &mut utc).ok()?;
-        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        // 100 ns ticks since 1601-01-01.
+        let ticks = unix_ms
+            .checked_mul(10_000)?
+            .checked_add(116_444_736_000_000_000)?;
+        let ft = FILETIME {
+            dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        // SAFETY: both pointers refer to live, properly sized locals.
+        unsafe {
+            FileTimeToSystemTime(&ft, &mut utc).ok()?;
+            SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+        }
+        Some((
+            local.wYear,
+            local.wMonth,
+            local.wDay,
+            local.wHour,
+            local.wMinute,
+            local.wSecond,
+        ))
     }
-    Some((
-        local.wYear,
-        local.wMonth,
-        local.wDay,
-        local.wHour,
-        local.wMinute,
-        local.wSecond,
-    ))
-}
-
-#[cfg(not(windows))]
-pub fn local_parts(_unix_ms: u64) -> Option<Parts> {
-    None
+    #[cfg(not(windows))]
+    {
+        let _ = unix_ms;
+        None
+    }
 }
 
 /// Seconds east of UTC at that instant (includes daylight saving), `None` when unknown.

@@ -666,7 +666,7 @@ fn serve_once(raw: Vec<u8>) -> (String, std::thread::JoinHandle<String>) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1/messages", l.local_addr().unwrap());
     let h = std::thread::spawn(move || {
-        let (mut s, _) = l.accept().unwrap();
+        let mut s = accept_within(&l, Duration::from_secs(10));
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
@@ -696,6 +696,26 @@ fn serve_once(raw: Vec<u8>) -> (String, std::thread::JoinHandle<String>) {
         String::from_utf8_lossy(&got).to_string()
     });
     (url, h)
+}
+
+/// The first connection to `l`. Panics when none arrives in time, so that a client which never
+/// connects fails the test instead of hanging it in `join`.
+fn accept_within(l: &std::net::TcpListener, limit: Duration) -> std::net::TcpStream {
+    l.set_nonblocking(true).unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        match l.accept() {
+            Ok((s, _)) => {
+                s.set_nonblocking(false).unwrap();
+                return s;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(start.elapsed() < limit, "no client connected");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accept: {e}"),
+        }
+    }
 }
 
 fn http_response(status_line: &str, extra: &str, body: &[u8]) -> Vec<u8> {
