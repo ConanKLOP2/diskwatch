@@ -20,6 +20,8 @@ pub const EVENT_OP_END: u16 = 24;
 const PENDING_CAP: usize = 100_000;
 /// An operation without an end event is flushed after this many seconds.
 const PENDING_MAX_AGE_SECS: u64 = 5;
+/// Window after the first event in which `DecodeStats::startup_names` counts (D78).
+const STARTUP_MS: u64 = 5_000;
 /// Look for stale pending operations every this many events.
 const SWEEP_EVERY: u32 = 2048;
 
@@ -57,6 +59,13 @@ pub enum RawEvent {
 pub struct DecodeStats {
     /// I/O whose file name is unknown (handle opened before the trace started).
     pub unnamed: u64,
+    /// Requested bytes of the `unnamed` events: how much traffic is missing from every view.
+    pub unnamed_bytes: u64,
+    /// The `unnamed` events seen after a name table was first cleared for being full (D78).
+    pub unnamed_after_clear: u64,
+    /// File-key names received in the first `STARTUP_MS` of the trace: close to zero means the
+    /// requested rundown of already open files delivered nothing (D78).
+    pub startup_names: u64,
     /// I/O whose path does not belong to a known volume (network, unmounted, relative).
     /// Always equals `not_attributable.total().events`.
     pub unmapped: u64,
@@ -86,6 +95,8 @@ pub struct Decoder {
     pending: HashMap<u64, Pending>,
     ticks_per_sec: u64,
     since_sweep: u32,
+    /// Timestamp of the first event fed.
+    first_ms: Option<u64>,
 }
 
 impl Decoder {
@@ -98,6 +109,7 @@ impl Decoder {
             pending: HashMap::new(),
             ticks_per_sec: ticks_per_sec.max(1),
             since_sweep: 0,
+            first_ms: None,
         }
     }
 
@@ -138,8 +150,12 @@ impl Decoder {
             self.since_sweep = 0;
             self.sweep(ts_ms, ticks, out);
         }
+        let first = *self.first_ms.get_or_insert(ts_ms);
         match raw {
             RawEvent::NameCreate { file_key, name } => {
+                if ts_ms.saturating_sub(first) <= STARTUP_MS {
+                    self.stats.startup_names = self.stats.startup_names.saturating_add(1);
+                }
                 self.names.set_key(file_key, Arc::from(name));
             }
             RawEvent::Create { file_object, name } => {
@@ -159,6 +175,12 @@ impl Decoder {
                 }
                 let Some(path) = self.names.lookup(file_object, file_key) else {
                     self.stats.unnamed = self.stats.unnamed.saturating_add(1);
+                    self.stats.unnamed_bytes =
+                        self.stats.unnamed_bytes.saturating_add(u64::from(size));
+                    if self.names.evictions() > 0 {
+                        self.stats.unnamed_after_clear =
+                            self.stats.unnamed_after_clear.saturating_add(1);
+                    }
                     return;
                 };
                 let target = self.volumes.target(&path);
@@ -494,6 +516,9 @@ mod tests {
             d.stats(),
             &DecodeStats {
                 unnamed: 1,
+                unnamed_bytes: 10,
+                unnamed_after_clear: 0,
+                startup_names: 0,
                 unmapped: 1,
                 empty: 1,
                 no_latency: 0,
@@ -516,6 +541,43 @@ mod tests {
             &mut out,
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn unnamed_traffic_is_sized_and_split_by_whether_a_table_was_cleared() {
+        let mut d = Decoder::new(VolumeMap::new(), 1, HZ);
+        feed(&mut d, 0, io(IoKind::Read, 5, 5, 100, 0));
+        assert_eq!(
+            (d.stats().unnamed_bytes, d.stats().unnamed_after_clear),
+            (100, 0)
+        );
+        name(&mut d, 1, "a");
+        name(&mut d, 2, "b"); // the table holds one name: cleared
+        feed(&mut d, 0, io(IoKind::Write, 5, 5, 20, 0));
+        let s = d.stats();
+        assert_eq!(
+            (s.unnamed, s.unnamed_bytes, s.unnamed_after_clear),
+            (2, 120, 1)
+        );
+    }
+
+    #[test]
+    fn only_names_of_the_first_seconds_count_as_startup_names() {
+        let mut d = dec();
+        let mut out = Vec::new();
+        for (ts, key) in [(1_000, 1), (1_000 + STARTUP_MS, 2), (1_001 + STARTUP_MS, 3)] {
+            d.feed(
+                ts,
+                0,
+                RawEvent::NameCreate {
+                    file_key: key,
+                    name: r"C:\a".into(),
+                },
+                who,
+                &mut out,
+            );
+        }
+        assert_eq!(d.stats().startup_names, 2);
     }
 
     #[test]
