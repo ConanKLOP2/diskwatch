@@ -159,7 +159,8 @@ impl Session {
         &self.tree
     }
 
-    pub fn totals(&self) -> &Cumulative {
+    #[cfg(test)]
+    fn totals(&self) -> &Cumulative {
         &self.totals
     }
 }

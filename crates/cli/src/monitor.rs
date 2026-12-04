@@ -400,12 +400,12 @@ fn watch_loop(
             };
             watch_tick_with_reads(live, &mut wd, &labeler, &sizes, &disk_reads);
         }
-        for _ in 0..10 {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        pause_unless_stopped(
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+            stop,
+            std::thread::sleep,
+        );
     }
 }
 
@@ -493,12 +493,12 @@ fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<Di
                 }
             }
         }
-        for _ in 0..10 {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        pause_unless_stopped(
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+            &stop,
+            std::thread::sleep,
+        );
     }
 }
 

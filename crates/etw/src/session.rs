@@ -14,7 +14,8 @@ use crate::diskio::{
 use crate::elevation::is_elevated;
 use crate::rundown::{Failure, SystemRundown};
 use crate::sessions::{
-    cleanup_stale_sessions, next_session_name, release_session_name, stop_owned_sessions,
+    cleanup_stale_sessions, next_session_name, process_image, release_session_name,
+    stop_owned_sessions,
 };
 use diskwatch_core::reconcile::PhysicalHistory;
 use diskwatch_core::{IoEvent, IoKind, VolumeMap, VolumeNotes};
@@ -36,11 +37,8 @@ use windows::Win32::System::Diagnostics::Etw::{
     EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
 };
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-};
 
-const KERNEL_FILE_GUID: &str = "edd08927-9cc4-4e65-b970-c2560fb5c289";
+const KERNEL_FILE_GUID: u128 = 0xedd08927_9cc4_4e65_b970_c2560fb5c289;
 /// Keywords: FILENAME 0x10 | OP_END 0x40 | CREATE 0x80 | READ 0x100 | WRITE 0x200.
 /// OP_END gives the end of each operation, whose distance from the start is the response time.
 const KEYWORDS: u64 = 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
@@ -645,30 +643,7 @@ fn image_name(pid: u32) -> Option<String> {
         4 => return Some("System".into()),
         _ => {}
     }
-    // SAFETY: plain query-limited open of a process by id; the handle is closed below.
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = [0u16; 1024];
-    let mut len = u32::try_from(buf.len()).ok()?;
-    // SAFETY: `buf` is writable for `len` u16s; `len` is updated to the written length.
-    let ok = unsafe {
-        QueryFullProcessImageNameW(
-            h,
-            PROCESS_NAME_FORMAT(0),
-            windows::core::PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    }
-    .is_ok();
-    // SAFETY: `h` was opened above and is closed exactly once.
-    unsafe {
-        let _ = windows::Win32::Foundation::CloseHandle(h);
-    }
-    if !ok {
-        return None;
-    }
-    let n = usize::try_from(len).ok()?.min(buf.len());
-    let full = String::from_utf16_lossy(&buf[..n]);
-    Some(full.rsplit('\\').next().unwrap_or(&full).to_string())
+    process_image(pid).ok().flatten()
 }
 
 /// Last resort when this process is about to be ended without running destructors (its console
@@ -728,7 +703,7 @@ fn request_rundown(session: &str, query: &dyn Fn(&str) -> Option<(u64, u64)>) ->
     let Some((handle, _)) = query(session) else {
         return u32::MAX;
     };
-    let guid = windows::core::GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
+    let guid = windows::core::GUID::from_u128(KERNEL_FILE_GUID);
     // SAFETY: `handle` is the live session handle just queried, `guid` outlives the call, and no
     // enable parameters are passed. CAPTURE_STATE only asks the provider to emit rundown events.
     let status = unsafe {
@@ -1308,8 +1283,7 @@ mod tests {
         const FLAG_64: u16 = 0x40;
         let len = u16::try_from(data.len()).unwrap();
         let mut r = raw_record(id, FLAG_64, data, len);
-        r.EventHeader.ProviderId =
-            windows::core::GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
+        r.EventHeader.ProviderId = windows::core::GUID::from_u128(KERNEL_FILE_GUID);
         r.EventHeader.EventDescriptor.Version = version;
         r.EventHeader.ProcessId = 4;
         on_event(shared, as_event(&r), &SchemaLocator::default());

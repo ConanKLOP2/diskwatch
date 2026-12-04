@@ -382,6 +382,7 @@ fn main() {
     }
     #[cfg(windows)]
     diskwatch_etw::rundown::set_enabled(!cli.no_name_rundown);
+    #[cfg(windows)]
     let code = run(cli.command);
     #[cfg(not(windows))]
     let code = {
