@@ -137,11 +137,21 @@ pub fn totals_lines(lang: Lang, totals: Option<&TotalRows>) -> Vec<String> {
 /// The two switches of a panel, drawn into the row of the filter box so that a wide panel
 /// loses no height to them.
 pub fn switches(ui: &mut Ui, lang: Lang, view: &mut ViewChoice) {
+    active_switch(ui, lang, view);
+    cumulative_switch(ui, lang, view);
+}
+
+/// The "Active only" switch.
+pub fn active_switch(ui: &mut Ui, lang: Lang, view: &mut ViewChoice) {
     ui.checkbox(&mut view.active_only, t(lang, Text::ActiveOnly))
         .on_hover_text(fill(
             t(lang, Text::ActiveOnlyTip),
             &[&ACTIVE_SECS.to_string()],
         ));
+}
+
+/// The "Cumulative since start" switch.
+pub fn cumulative_switch(ui: &mut Ui, lang: Lang, view: &mut ViewChoice) {
     ui.checkbox(&mut view.cumulative, t(lang, Text::Cumulative))
         .on_hover_text(t(lang, Text::CumulativeTip));
 }

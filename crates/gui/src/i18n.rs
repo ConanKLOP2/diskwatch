@@ -382,7 +382,10 @@ pub enum Text {
     ReconSrcDiskIo,
     ReconSrcPdh,
     ReconNoFile,
+    ReconSystemShort,
+    ReconNoFileShort,
     ReconTip,
+    MoreActions,
     SecExport,
     ExportFormatLabel,
     ExportPathsLabel,
@@ -449,7 +452,7 @@ pub enum Text {
 
 impl Text {
     #[cfg(test)]
-    pub const ALL: [Text; 395] = [
+    pub const ALL: [Text; 398] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -782,7 +785,10 @@ impl Text {
         Text::ReconSrcDiskIo,
         Text::ReconSrcPdh,
         Text::ReconNoFile,
+        Text::ReconSystemShort,
+        Text::ReconNoFileShort,
         Text::ReconTip,
+        Text::MoreActions,
         Text::SecExport,
         Text::ExportFormatLabel,
         Text::ExportPathsLabel,
@@ -959,6 +965,60 @@ pub fn reconcile_summary(lang: Lang, g: &diskwatch_core::reconcile::DiskGap) -> 
         ));
     }
     s
+}
+
+/// The same numbers as `reconcile_summary` as one short line for the disk panel header: short
+/// labels, the source by its name only. The full line and its explanation are the tooltip.
+pub fn reconcile_compact(lang: Lang, g: &diskwatch_core::reconcile::DiskGap) -> String {
+    reconcile_parts(lang, g, false).join(RECON_SEP)
+}
+
+/// Between two values of the compact reconciliation line.
+pub const RECON_SEP: &str = " \u{b7} ";
+
+/// The values of `reconcile_compact`, one "label value" each. `sample` swaps the live numbers for
+/// long ones, so that the room the line is given does not change while the numbers do.
+pub fn reconcile_parts(
+    lang: Lang,
+    g: &diskwatch_core::reconcile::DiskGap,
+    sample: bool,
+) -> Vec<String> {
+    use diskwatch_core::fmt::{human_bytes, signed_bytes};
+    use diskwatch_core::reconcile::PhysicalSource;
+    let total = g.total();
+    let source = match g.source {
+        PhysicalSource::DiskIo => "Kernel-Disk",
+        PhysicalSource::Pdh => "PDH",
+    };
+    let percent = total
+        .gap_percent
+        .map(|p| format!(" ({p:+.0}%)"))
+        .unwrap_or_default();
+    let part = |label: Text, value: String| {
+        let value = match label {
+            _ if !sample => value,
+            Text::ReconGap => "+1000.0 MB (+9999%)".to_string(),
+            _ => "1000.0 MB".to_string(),
+        };
+        format!("{} {value}", t(lang, label))
+    };
+    let mut parts = vec![
+        part(Text::ReconFiles, human_bytes(total.file_bytes as f64)),
+        part(Text::ReconDisk, human_bytes(total.physical_bytes as f64)),
+        part(
+            Text::ReconGap,
+            format!("{}{percent}", signed_bytes(total.gap_bytes)),
+        ),
+        part(
+            Text::ReconSystemShort,
+            human_bytes(total.unattributed_bytes as f64),
+        ),
+    ];
+    if let Some(n) = g.no_file_bytes {
+        parts.push(part(Text::ReconNoFileShort, human_bytes(n as f64)));
+    }
+    parts.push(format!("{source} {} s", g.window_secs));
+    parts
 }
 
 pub fn t(lang: Lang, key: Text) -> &'static str {
@@ -1307,6 +1367,9 @@ fn en(k: Text) -> &'static str {
         ReconSrcDiskIo => "measured (Kernel-Disk)",
         ReconSrcPdh => "sampled (PDH)",
         ReconNoFile => "disk transfers without a file",
+        ReconSystemShort => "System",
+        ReconNoFileShort => "No file",
+        MoreActions => "More actions",
         ReconTip => "Files: bytes the file system was asked to move (ETW), including reads answered from the OS cache. Disk: bytes the physical disk moved, measured from Kernel-Disk events or sampled from performance counters (the source is in brackets). Gap = disk - files: negative means the cache answered or the numbers do not line up; positive means the disk did more than any file event explains (metadata, paging, other callers) and is shown as System / not attributable.",
         SecExport => "Export",
         ExportFormatLabel => "Format",
@@ -1708,6 +1771,9 @@ fn vi(k: Text) -> &'static str {
         ReconSrcDiskIo => "đo trực tiếp (Kernel-Disk)",
         ReconSrcPdh => "lấy mẫu (PDH)",
         ReconNoFile => "lượt truyền đĩa không gắn với tệp",
+        ReconSystemShort => "Hệ thống",
+        ReconNoFileShort => "Không tệp",
+        MoreActions => "Thao tác khác",
         ReconTip => "Tệp: số byte hệ thống tệp được yêu cầu di chuyển (ETW), gồm cả phần đọc được bộ nhớ đệm của hệ điều hành trả lời. Đĩa: số byte đĩa vật lý thực sự di chuyển, đo từ sự kiện Kernel-Disk hoặc lấy mẫu từ bộ đếm hiệu năng (nguồn ghi trong ngoặc). Chênh lệch = đĩa - tệp: số âm nghĩa là bộ nhớ đệm đã trả lời hoặc hai số liệu không khớp thời điểm; số dương nghĩa là đĩa làm nhiều hơn mọi sự kiện tệp giải thích được (siêu dữ liệu, phân trang, bên gọi khác) và được hiện là Hệ thống / không gán được cho tệp.",
         SecExport => "Xuất dữ liệu",
         ExportFormatLabel => "Định dạng",
@@ -2109,6 +2175,9 @@ fn zh(k: Text) -> &'static str {
         ReconSrcDiskIo => "实测 (Kernel-Disk)",
         ReconSrcPdh => "采样 (PDH)",
         ReconNoFile => "未关联文件的磁盘传输",
+        ReconSystemShort => "系统",
+        ReconNoFileShort => "无文件",
+        MoreActions => "更多操作",
         ReconTip => "文件：文件系统被要求传输的字节数 (ETW)，包括由操作系统缓存满足的读取。磁盘：物理磁盘实际传输的字节数，来自 Kernel-Disk 事件的实测值或性能计数器的采样值（来源在括号中）。差额 = 磁盘 - 文件：负数表示缓存已响应或两组数据的时间不对齐；正数表示磁盘的工作量超出任何文件事件所能解释的范围（元数据、分页、其他调用方），显示为 系统 / 无法归属。",
         SecExport => "导出",
         ExportFormatLabel => "格式",
@@ -2512,6 +2581,9 @@ fn ja(k: Text) -> &'static str {
         ReconSrcDiskIo => "実測 (Kernel-Disk)",
         ReconSrcPdh => "サンプリング (PDH)",
         ReconNoFile => "ファイルに紐づかないディスク転送",
+        ReconSystemShort => "システム",
+        ReconNoFileShort => "ファイルなし",
+        MoreActions => "その他の操作",
         ReconTip => "ファイル：ファイル システムが転送を求められたバイト数 (ETW)。OS キャッシュが応答した読み取りを含みます。ディスク：物理ディスクが実際に転送したバイト数で、Kernel-Disk イベントの実測値またはパフォーマンス カウンターのサンプル値です（括弧内が取得元）。差分 = ディスク - ファイル：負の値はキャッシュが応答したか、2 つの数値の時間が揃っていないことを示します。正の値はファイル イベントでは説明できない分（メタデータ、ページング、他の呼び出し元）で、システム / 帰属不可 として表示されます。",
         SecExport => "エクスポート",
         ExportFormatLabel => "形式",

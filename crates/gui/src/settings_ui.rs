@@ -139,7 +139,7 @@ fn keep_focus_inside(ctx: &egui::Context) {
     }
 }
 
-fn focus_ring(ui: &Ui, p: &Palette, r: &egui::Response, rect: Rect, radius: f32) {
+pub(crate) fn focus_ring(ui: &Ui, p: &Palette, r: &egui::Response, rect: Rect, radius: f32) {
     if r.has_focus() {
         ui.painter().rect_stroke(
             rect.shrink(1.0),
