@@ -6385,29 +6385,44 @@ fn a_crowded_disk_panel_in_the_main_window_draws_nothing_under_its_scroll_bars()
     }
 }
 
-/// Panels side by side: each disk's table columns and range buttons against the edges of that
-/// panel (the window's edge says nothing about the ones further left).
+/// Panels side by side: each disk's graph, table columns and range buttons against the edges of
+/// that panel (the window's edge says nothing about the ones further left). The edges come from
+/// the dock's layout, not from anything the panel draws: content that is too wide as a whole
+/// must not move them.
 #[track_caller]
 fn each_panel_keeps_its_own_edges(h: &H, lang: Lang, disks: &[u32]) {
-    let graphs: Vec<egui::Rect> = disks.iter().map(|d| graph_rect(h, lang, *d)).collect();
-    for (i, (disk, graph)) in disks.iter().zip(&graphs).enumerate() {
-        // A panel owns what starts between its graph's left edge and the next panel's, so that
-        // a widget pushed over its own right edge is still counted as its own.
-        let next = graphs.get(i + 1).map_or(f32::INFINITY, |g| g.left());
-        assert!(next > graph.right(), "panels are not left to right");
-        let own = |r: &egui::Rect| r.left() >= graph.left() - 0.5 && r.left() < next - 0.5;
-        // the graph spans the panel's content; below it each table keeps room for its own bar
-        let columns: Vec<egui::Rect> = h
-            .query_all_by_label_contains(t(lang, Text::ColWrite))
-            .filter(|n| n.accesskit_node().role() != egui::accesskit::Role::Label)
-            .filter_map(|n| rect_of(&n))
-            .filter(|r| own(r) && r.top() >= graph.bottom())
-            .collect();
+    let bodies: Vec<egui::Rect> = disks.iter().map(|d| panel_body(h, *d)).collect();
+    let margin = f32::from(h.ctx.style().spacing.window_margin.right);
+    for (i, (disk, body)) in disks.iter().zip(&bodies).enumerate() {
+        // A panel owns what starts between its left edge and the next panel's, so that a widget
+        // pushed over its own right edge is still counted as its own.
+        let next = bodies.get(i + 1).map_or(f32::INFINITY, |b| b.left());
+        assert!(next >= body.right() - 0.5, "panels are not left to right");
+        let own = |r: &egui::Rect| r.left() >= body.left() - 0.5 && r.left() < next - 0.5;
+        // the dock's margin, then the bar of the panel; each table keeps room for its own too
+        let content = body.right() - margin - BAR;
+        let graph = graph_rect(h, lang, *disk);
+        assert!(
+            own(&graph) && graph.right() <= content + 0.5,
+            "disk {disk}: the graph {graph:?} reaches the scroll bar of {body:?}"
+        );
+        let headers = |label: &str| -> Vec<egui::Rect> {
+            h.query_all_by_label_contains(label)
+                .filter(|n| n.accesskit_node().role() != egui::accesskit::Role::Label)
+                .filter_map(|n| rect_of(&n))
+                .filter(|r| own(r) && r.top() >= graph.bottom())
+                .collect()
+        };
+        let mut columns = headers(t(lang, Text::ColWrite));
         assert!(columns.len() >= 2, "disk {disk}: Write columns {columns:?}");
+        // the columns a wide panel has to the right of Write
+        for label in [t(lang, Text::ColTotal), t(lang, Text::ColResponse), "IOPS"] {
+            columns.extend(headers(label));
+        }
         for r in columns {
             assert!(
-                r.right() <= graph.right() - BAR + 0.5,
-                "disk {disk}: a column {r:?} reaches the scroll bar of {graph:?}"
+                r.right() <= content - BAR + 0.5,
+                "disk {disk}: a column {r:?} reaches the scroll bar of {body:?}"
             );
         }
         let mut buttons = 0;
@@ -6416,13 +6431,24 @@ fn each_panel_keeps_its_own_edges(h: &H, lang: Lang, disks: &[u32]) {
             for r in label_rects(h, &name).into_iter().filter(|r| own(r)) {
                 buttons += 1;
                 assert!(
-                    r.right() <= graph.right() + 0.5,
-                    "disk {disk}: {name} {r:?} leaves {graph:?}"
+                    r.right() <= content + 0.5,
+                    "disk {disk}: {name} {r:?} reaches the scroll bar of {body:?}"
                 );
             }
         }
         assert!(buttons > 0, "disk {disk}: no range button");
     }
+}
+
+/// Where the dock drew the body of a disk's panel.
+#[track_caller]
+fn panel_body(h: &H, disk: u32) -> egui::Rect {
+    h.state()
+        .dock
+        .iter_leaves()
+        .find(|(_, leaf)| leaf.tabs.contains(&Pane::Disk(disk)))
+        .map(|(_, leaf)| leaf.viewport)
+        .unwrap_or_else(|| panic!("no panel of disk {disk}"))
 }
 
 /// A window narrower than the smallest table scrolls sideways to the last column.
