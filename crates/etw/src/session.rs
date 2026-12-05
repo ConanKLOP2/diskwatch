@@ -287,9 +287,17 @@ impl Collector {
         })
     }
 
-    /// Add names of already open files (see `rundown`, D81).
-    pub fn seed_names(&self, names: Vec<(u64, String)>) {
-        seed(&self.shared, names);
+    /// Call before collecting the names that `seed_names` will get.
+    pub fn begin_rundown(&self) {
+        begin_rundown(&self.shared);
+    }
+
+    /// Add names of already open files (see `rundown`, D81). False when none was added: more
+    /// files were deleted since `begin_rundown` (or since the start) than can be remembered, so
+    /// the list may be stale (D98).
+    #[must_use]
+    pub fn seed_names(&self, names: Vec<(u64, String)>) -> bool {
+        seed(&self.shared, names)
     }
 
     fn join_seeder(&mut self) {
@@ -373,10 +381,18 @@ impl Drop for Collector {
     }
 }
 
-fn seed(shared: &Shared, names: Vec<(u64, String)>) {
+fn begin_rundown(shared: &Shared) {
     if let Ok(mut d) = shared.decoder.lock() {
-        d.seed_names(names);
+        d.begin_rundown();
     }
+}
+
+/// False when the decoder refused the list as possibly stale (D98).
+fn seed(shared: &Shared, names: Vec<(u64, String)>) -> bool {
+    shared
+        .decoder
+        .lock()
+        .map_or(true, |mut d| d.seed_names(names))
 }
 
 /// How often the seeder looks whether the name table dropped names, and the least time between
@@ -404,7 +420,7 @@ struct Seeder {
 
 /// Run `collect` on its own thread, so tracing starts at once, and seed what it brings. Run it
 /// again after the name table had to drop names (files that stayed open meanwhile get theirs
-/// back), and when every system logger was taken (D89).
+/// back), when every system logger was taken (D89), and when the list was refused (D98).
 fn spawn_seeder(
     shared: Arc<Shared>,
     timing: Reseed,
@@ -415,17 +431,15 @@ fn spawn_seeder(
     let thread = std::thread::spawn(move || loop {
         // Read before collecting: names dropped while it runs ask for another one.
         let seen = name_evictions(&shared);
-        if let Ok(mut d) = shared.decoder.lock() {
-            d.begin_rundown();
-        }
-        let busy = run_seed(&shared, collect());
+        begin_rundown(&shared);
+        let again = run_seed(&shared, collect());
         let ran = Instant::now();
         loop {
             match stopped.recv_timeout(timing.poll) {
                 Err(RecvTimeoutError::Timeout) => {}
                 _ => return,
             }
-            if (busy || name_evictions(&shared) > seen) && ran.elapsed() >= timing.gap {
+            if (again || name_evictions(&shared) > seen) && ran.elapsed() >= timing.gap {
                 break;
             }
         }
@@ -437,23 +451,27 @@ fn name_evictions(shared: &Shared) -> u64 {
     shared.decoder.lock().map_or(0, |d| d.name_evictions())
 }
 
-/// True when it brought nothing only because every system logger was taken.
+/// True when another try may bring what this one could not: every system logger was taken, or the
+/// list was refused as possibly stale (D98).
 fn run_seed(shared: &Shared, names: Result<Vec<(u64, String)>, Failure>) -> bool {
-    let busy = matches!(names, Err(Failure::NoFreeLogger));
     match names {
         Ok(names) => {
             let n = u64::try_from(names.len()).unwrap_or(u64::MAX);
-            seed(shared, names);
-            set_system_rundown(shared, SystemRundown::Done(n));
+            let taken = seed(shared, names);
+            set_system_rundown(shared, SystemRundown::Done(if taken { n } else { 0 }));
+            !taken
         }
         // Not an application error (D35): the diagnostics say it.
-        Err(Failure::NoFreeLogger) => set_system_rundown(shared, SystemRundown::NoFreeLogger),
+        Err(Failure::NoFreeLogger) => {
+            set_system_rundown(shared, SystemRundown::NoFreeLogger);
+            true
+        }
         Err(e) => {
             diskwatch_core::error_log::log_error("etw-rundown", &e.to_string());
             set_system_rundown(shared, SystemRundown::Failed);
+            false
         }
     }
-    busy
 }
 
 fn set_system_rundown(shared: &Shared, state: SystemRundown) {
@@ -923,6 +941,106 @@ mod tests {
         );
         c.join_seeder();
         assert_eq!(c.stats().system_rundown, SystemRundown::Done(1));
+    }
+
+    /// More deletions than the decoder of `fake_collector` (cap 8) can remember.
+    fn delete_many(shared: &Shared) {
+        let mut d = shared.decoder.lock().unwrap();
+        for file_key in 100..109 {
+            d.feed(
+                0,
+                0,
+                RawEvent::NameDelete { file_key },
+                |_| Arc::from("p"),
+                &mut Vec::new(),
+            );
+        }
+    }
+
+    #[test]
+    fn a_rundown_that_lost_deletions_is_not_applied_and_is_run_again() {
+        let mut c = fake_collector("diskwatch-test-overflow", Arc::default());
+        let (ran_tx, ran) = std::sync::mpsc::channel();
+        let timing = Reseed {
+            poll: Duration::from_millis(5),
+            gap: Duration::ZERO,
+        };
+        let shared = Arc::clone(&c.shared);
+        let mut calls = 0u32;
+        c.seeder = Some(spawn_seeder(Arc::clone(&c.shared), timing, move || {
+            calls += 1;
+            // the state the rundown before this one left (this one has not reported yet)
+            let state = *shared.system_rundown.lock().unwrap();
+            let _ = ran_tx.send(state);
+            if calls == 1 {
+                delete_many(&shared);
+                Ok(vec![(100, r"\Device\Nowhere\deleted".to_string())])
+            } else {
+                Ok(vec![(7, r"\Device\Nowhere\f".to_string())])
+            }
+        }));
+        let wait = Duration::from_secs(10);
+        ran.recv_timeout(wait).expect("the first rundown");
+        let after_first = ran.recv_timeout(wait).expect("another rundown");
+        assert_eq!(after_first, SystemRundown::Done(0), "nothing was applied");
+        assert!(
+            ran.recv_timeout(Duration::from_millis(100)).is_err(),
+            "it was applied: no further try"
+        );
+        c.join_seeder();
+        assert_eq!(c.stats().system_rundown, SystemRundown::Done(1));
+        let mut d = c.shared.decoder.lock().unwrap();
+        for file_key in [100, 7] {
+            d.feed(
+                0,
+                0,
+                RawEvent::Io {
+                    kind: IoKind::Read,
+                    pid: 1,
+                    file_object: 99,
+                    file_key,
+                    size: 4,
+                    flags: None,
+                    thread: None,
+                    irp: 0,
+                },
+                |_| Arc::from("p"),
+                &mut Vec::new(),
+            );
+        }
+        // only the name of the second list: the deleted one did not come back
+        assert_eq!((d.stats().unnamed, d.stats().unmapped), (1, 1));
+    }
+
+    #[test]
+    fn a_caller_of_seed_names_is_told_when_the_list_is_refused() {
+        let c = fake_collector("diskwatch-test-refused", Arc::default());
+        let list = || vec![(7, r"\Device\Nowhere\f".to_string())];
+        assert!(c.seed_names(list()));
+        delete_many(&c.shared);
+        assert!(!c.seed_names(list()), "refused without a word");
+        c.begin_rundown();
+        assert!(c.seed_names(list()), "a new rundown starts afresh");
+    }
+
+    #[test]
+    fn a_rundown_that_lost_deletions_waits_for_the_gap() {
+        let mut c = fake_collector("diskwatch-test-overflow-gap", Arc::default());
+        let (ran_tx, ran) = std::sync::mpsc::channel();
+        let timing = Reseed {
+            poll: Duration::from_millis(5),
+            gap: Duration::from_secs(3600),
+        };
+        let shared = Arc::clone(&c.shared);
+        c.seeder = Some(spawn_seeder(Arc::clone(&c.shared), timing, move || {
+            delete_many(&shared);
+            let _ = ran_tx.send(());
+            Ok(Vec::new())
+        }));
+        ran.recv_timeout(Duration::from_secs(10))
+            .expect("the first rundown");
+        assert!(ran.recv_timeout(Duration::from_millis(100)).is_err());
+        c.join_seeder();
     }
 
     #[test]

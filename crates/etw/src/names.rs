@@ -75,6 +75,9 @@ pub struct NameTable {
     deleted: Aged,
     /// The part of `deleted` since the running rundown began: its list may still hold them.
     deleted_in_rundown: Aged,
+    /// A marker of `deleted_in_rundown` was dropped: the running rundown's list cannot be
+    /// checked any more, so nothing of it is taken (D98).
+    rundown_overflowed: bool,
     half: usize,
     evictions: u64,
 }
@@ -87,6 +90,7 @@ impl NameTable {
             keys_by_obj: Aged::default(),
             deleted: Aged::default(),
             deleted_in_rundown: Aged::default(),
+            rundown_overflowed: false,
             half: (cap / 2).max(1),
             evictions: 0,
         }
@@ -113,12 +117,19 @@ impl NameTable {
     /// A rundown is about to list the open files: it will know about every earlier deletion.
     pub fn begin_rundown(&mut self) {
         self.deleted_in_rundown = Aged::default();
+        self.rundown_overflowed = false;
+    }
+
+    /// More keys were deleted since the rundown began than can be remembered (D98).
+    pub fn rundown_overflowed(&self) -> bool {
+        self.rundown_overflowed
     }
 
     /// `set_key` unless the key already has a name or its name was deleted while the rundown
-    /// ran (its list may be older than that), and never dropping anything (D81).
+    /// ran (its list may be older than that; after an overflow any key may have been), and never
+    /// dropping anything (D81).
     pub fn seed_key(&mut self, key: u64, name: Arc<str>) {
-        if !self.deleted_in_rundown.contains(key) {
+        if !self.rundown_overflowed && !self.deleted_in_rundown.contains(key) {
             self.deleted.remove(key);
             self.by_key.seed(key, name, self.half);
         }
@@ -131,7 +142,7 @@ impl NameTable {
         }
         self.by_key.remove(key);
         self.keys_by_obj.remove(key);
-        self.deleted_in_rundown.set(key, Arc::from(""), self.half);
+        self.rundown_overflowed |= self.deleted_in_rundown.set(key, Arc::from(""), self.half);
     }
 
     /// Whether `key` had a name that was deleted, and none arrived since.
@@ -199,6 +210,40 @@ mod tests {
         // a rundown that was running may still hold an older name for it
         t.seed_key(3, Arc::from("old"));
         assert_eq!(t.lookup(0, 3), None);
+    }
+
+    #[test]
+    fn a_rundown_with_more_deletions_than_can_be_remembered_names_nothing() {
+        let mut t = NameTable::new(8);
+        t.set_key(1, Arc::from("a"));
+        t.begin_rundown();
+        t.delete_key(1);
+        for key in 100..108 {
+            t.delete_key(key);
+        }
+        // the marker of key 1 is gone: nothing in this list can be trusted any more
+        t.seed_key(1, Arc::from("a"));
+        t.seed_key(2, Arc::from("open"));
+        assert_eq!(t.lookup(0, 1), None);
+        assert_eq!(t.lookup(0, 2), None);
+        // the next rundown lists what is open then
+        t.begin_rundown();
+        t.seed_key(2, Arc::from("open"));
+        assert_eq!(t.lookup(0, 2).as_deref(), Some("open"));
+    }
+
+    #[test]
+    fn a_rundown_whose_deletions_all_fit_is_still_applied() {
+        let mut t = NameTable::new(8);
+        t.begin_rundown();
+        // as many as the two halves hold, the last one twice
+        for key in (100..108).chain([107]) {
+            t.delete_key(key);
+        }
+        t.seed_key(100, Arc::from("old"));
+        t.seed_key(2, Arc::from("open"));
+        assert_eq!(t.lookup(0, 100), None);
+        assert_eq!(t.lookup(0, 2).as_deref(), Some("open"));
     }
 
     #[test]

@@ -19,6 +19,7 @@ use diskwatch_pdh::{DiskSample, Sampler, VolumeSample, VolumeSampler};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -35,6 +36,9 @@ const SIZE_CACHE_MAX: usize = 1024;
 
 /// How long a file's change time is trusted before it is asked again (D97).
 const CHANGED_TTL_MS: u64 = 30_000;
+
+/// Most paths waiting for the next batch of change times.
+const DUE_MAX: usize = 256;
 
 /// What `SizeCache` remembers of one path.
 #[derive(Clone, Copy)]
@@ -56,21 +60,95 @@ impl Cached {
 
 /// File sizes for the watchdog, read with `std::fs::metadata` and remembered (also when the file
 /// is missing), so the size of a file that is read over and over is taken once. The time the file
-/// changed is asked again every `CHANGED_TTL_MS` (D97): `facts` only queues that question, and
-/// `refresh_changed` asks it, so that nothing slow is added to what runs under a lock. Only paths
-/// on a local drive letter (`C:\...`) are looked at: never a UNC path, a device path or a
-/// relative path.
+/// changed is asked again every `CHANGED_TTL_MS` (D97): `facts` only queues that question,
+/// `refresh_changed` hands the queue to a thread of its own and a later look finds the answer, so
+/// that no tick and no shutdown waits for a drive here (D98). The first look at a path is taken
+/// by `facts` itself. Only paths on a local drive letter (`C:\...`) are looked at: never a UNC
+/// path, a device path or a relative path.
 pub struct SizeCache {
     sizes: RefCell<HashMap<String, Cached>>,
-    /// Paths whose change time is due.
-    due: RefCell<Vec<String>>,
+    refresh: RefCell<Refresh>,
 }
+
+/// The change times that are being asked again.
+struct Refresh {
+    fixed: FixedHook,
+    stat: StatHook,
+    /// Paths for the next batch: no duplicates, at most `DUE_MAX`.
+    due: Vec<String>,
+    /// Paths of the batch the worker holds that it has not answered yet.
+    asked: Vec<String>,
+    /// Started with the first batch.
+    worker: Option<Worker>,
+}
+
+impl Refresh {
+    /// Queue `path` unless it already waits for an answer; false when there is no room for it.
+    fn queue(&mut self, path: &str) -> bool {
+        if self.due.iter().chain(&self.asked).any(|p| p == path) {
+            return true;
+        }
+        if self.due.len() >= DUE_MAX {
+            return false;
+        }
+        self.due.push(path.to_string());
+        true
+    }
+}
+
+/// The ends of the thread that asks a drive again. It is never joined and holds nothing but the
+/// two questions, so a drive that does not answer delays neither a tick nor the end of the trace.
+/// It ends when these are dropped (after the question it is in).
+struct Worker {
+    batches: Sender<Vec<String>>,
+    answers: Receiver<Answer>,
+}
+
+/// A path and what the drive said about its times.
+type Answer = (String, Option<FileTimes>);
+
+impl Worker {
+    fn start(fixed: FixedHook, stat: StatHook) -> Self {
+        let (batches, todo) = channel::<Vec<String>>();
+        let (done, answers) = channel();
+        std::thread::spawn(move || {
+            for path in todo.into_iter().flatten() {
+                let times = if fixed(&path) {
+                    stat(&path).times
+                } else {
+                    None
+                };
+                if done.send((path, times)).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { batches, answers }
+    }
+}
+
+type FixedHook = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type StatHook = Arc<dyn Fn(&str) -> FileStat + Send + Sync>;
 
 impl SizeCache {
     pub fn new() -> Self {
+        Self::with_refresh(is_fixed_drive, stat_file)
+    }
+
+    /// `new` with the two questions a refresh asks of a drive.
+    fn with_refresh(
+        fixed: impl Fn(&str) -> bool + Send + Sync + 'static,
+        stat: impl Fn(&str) -> FileStat + Send + Sync + 'static,
+    ) -> Self {
         Self {
             sizes: RefCell::new(HashMap::new()),
-            due: RefCell::new(Vec::new()),
+            refresh: RefCell::new(Refresh {
+                fixed: Arc::new(fixed),
+                stat: Arc::new(stat),
+                due: Vec::new(),
+                asked: Vec::new(),
+                worker: None,
+            }),
         }
     }
 
@@ -89,10 +167,13 @@ impl SizeCache {
         if !is_drive_path(path) {
             return FileFacts::default();
         }
+        self.take_answers();
         let mut map = self.sizes.borrow_mut();
         if let Some(c) = map.get_mut(path) {
-            if now_ms.saturating_sub(c.asked_ms) >= CHANGED_TTL_MS {
-                self.due.borrow_mut().push(path.to_string());
+            // With the queue full the path stays due and is queued by a later look.
+            if now_ms.saturating_sub(c.asked_ms) >= CHANGED_TTL_MS
+                && self.refresh.borrow_mut().queue(path)
+            {
                 c.asked_ms = now_ms;
             }
             return c.facts();
@@ -112,21 +193,76 @@ impl SizeCache {
         c.facts()
     }
 
-    /// Ask the queued change times, only of files on fixed local disks. Call it with no lock
-    /// held: a sleeping or failing drive can take seconds to answer.
+    /// Hand the queued change times to the worker, which asks only about files on fixed local
+    /// disks. Never waits: while the worker still holds a batch the queue stays as it is.
     pub fn refresh_changed(&self) {
-        self.refresh_changed_with(&is_fixed_drive, &stat_file);
+        self.take_answers();
+        let mut r = self.refresh.borrow_mut();
+        if !r.asked.is_empty() || r.due.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut r.due);
+        if r.worker.is_none() {
+            r.worker = Some(Worker::start(Arc::clone(&r.fixed), Arc::clone(&r.stat)));
+        }
+        let sent = r
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.batches.send(batch.clone()).is_ok());
+        if sent {
+            r.asked = batch;
+        } else {
+            r.worker = None;
+            r.due = batch;
+        }
     }
 
-    fn refresh_changed_with(&self, fixed: &dyn Fn(&str) -> bool, stat: &dyn Fn(&str) -> FileStat) {
-        let due = std::mem::take(&mut *self.due.borrow_mut());
-        for path in due.into_iter().filter(|p| fixed(p)) {
-            let look = stat(&path);
-            // Only the change time moves: the size decides whether there is an alert at all,
-            // so it stays as first seen.
-            if let Some(c) = self.sizes.borrow_mut().get_mut(&path) {
-                c.change.note(look.times);
+    /// Note what the worker has answered so far, without waiting.
+    fn take_answers(&self) {
+        let mut r = self.refresh.borrow_mut();
+        let Some(worker) = &r.worker else {
+            return;
+        };
+        let mut answers = Vec::new();
+        let ended = loop {
+            match worker.answers.try_recv() {
+                Ok(answer) => answers.push(answer),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
             }
+        };
+        for answer in answers {
+            self.note(&mut r, answer);
+        }
+        if ended {
+            // It only ends by itself when a question panicked: the next batch gets a new one.
+            r.worker = None;
+            r.asked.clear();
+        }
+    }
+
+    fn note(&self, r: &mut Refresh, (path, times): Answer) {
+        r.asked.retain(|p| *p != path);
+        // Only the change time moves: the size decides whether there is an alert at all, so it
+        // stays as first seen.
+        if let Some(c) = self.sizes.borrow_mut().get_mut(&path) {
+            c.change.note(times);
+        }
+    }
+
+    /// Wait for the whole batch the worker holds.
+    #[cfg(test)]
+    fn wait_for_answers(&self) {
+        let mut r = self.refresh.borrow_mut();
+        while !r.asked.is_empty() {
+            let answer = r
+                .worker
+                .as_ref()
+                .expect("a worker holds the batch")
+                .answers
+                .recv_timeout(Duration::from_secs(30))
+                .expect("an answer");
+            self.note(&mut r, answer);
         }
     }
 }
@@ -178,7 +314,8 @@ pub fn watch_tick_with_reads(
     sizes.refresh_changed();
 }
 
-/// `watch_tick_with_reads` for a shared watchdog: the queued files are asked after it is let go.
+/// `watch_tick_with_reads` for a shared watchdog: the queued files are handed on after it is let
+/// go.
 fn watch_tick_shared(
     live: &Live,
     watchdog: &Mutex<Watchdog>,
@@ -273,7 +410,7 @@ impl LiveSource {
         let watch_thread = live.as_ref().ok().map(|l| {
             let (l, w, st) = (Arc::clone(l), Arc::clone(&watchdog), Arc::clone(&stop));
             let rd = Arc::clone(&reads);
-            std::thread::spawn(move || watch_loop(&l, &w, &st, &rd))
+            std::thread::spawn(move || watch_loop(&l, &w, &st, &rd, &SizeCache::new()))
         });
         Self {
             state,
@@ -501,9 +638,9 @@ fn watch_loop(
     watchdog: &Mutex<Watchdog>,
     stop: &AtomicBool,
     reads: &Mutex<DiskReadHistory>,
+    sizes: &SizeCache,
 ) {
     let labeler = ServiceLabeler::new();
-    let sizes = SizeCache::new();
     while !stop.load(Ordering::Relaxed) {
         let disk_reads = |disk: u32, secs: u64| {
             reads
@@ -511,7 +648,7 @@ fn watch_loop(
                 .ok()
                 .and_then(|r| r.bytes_in(disk, crate::live::now_ms(), secs))
         };
-        watch_tick_shared(live, watchdog, &labeler, &sizes, &disk_reads);
+        watch_tick_shared(live, watchdog, &labeler, sizes, &disk_reads);
         pause_unless_stopped(
             Duration::from_secs(1),
             Duration::from_millis(100),
@@ -716,7 +853,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let reads = Mutex::new(DiskReadHistory::new());
         let seen = std::thread::scope(|s| {
-            let worker = s.spawn(|| watch_loop(&live, &watchdog, &stop, &reads));
+            let worker = s.spawn(|| watch_loop(&live, &watchdog, &stop, &reads, &SizeCache::new()));
             let begun = Instant::now();
             let mut seen = false;
             while !seen && !worker.is_finished() && begun.elapsed() < Duration::from_secs(30) {
@@ -888,34 +1025,60 @@ mod tests {
         }
     }
 
+    /// A pretend drive: what the next look finds, and how often it was looked at.
+    #[derive(Clone)]
+    struct Drive(Arc<Mutex<(FileStat, u32)>>);
+
+    impl Drive {
+        fn holding(stat: FileStat) -> Self {
+            Self(Arc::new(Mutex::new((stat, 0))))
+        }
+
+        fn set(&self, stat: FileStat) {
+            self.0.lock().unwrap().0 = stat;
+        }
+
+        fn look(&self) -> FileStat {
+            let mut d = self.0.lock().unwrap();
+            d.1 += 1;
+            d.0
+        }
+
+        fn looks(&self) -> u32 {
+            self.0.lock().unwrap().1
+        }
+
+        fn cache(&self) -> SizeCache {
+            let drive = self.clone();
+            SizeCache::with_refresh(|_| true, move |_| drive.look())
+        }
+    }
+
     #[test]
     fn the_change_time_is_asked_again_apart_and_the_size_stays_remembered() {
-        use std::cell::Cell;
-        let c = SizeCache::new();
-        let calls = Cell::new(0u32);
-        let disk = Cell::new(looked(100, 1));
-        let stat = |_: &str| {
-            calls.set(calls.get() + 1);
-            disk.get()
-        };
+        let disk = Drive::holding(looked(100, 1));
+        let c = disk.cache();
         let ask = |now| {
-            let f = c.facts_with(r"C:\x\f.log", now, &stat);
+            let f = c.facts_with(r"C:\x\f.log", now, &|_| disk.look());
             (f.len, f.changed_ms)
         };
-        let refresh = || c.refresh_changed_with(&|_| true, &stat);
+        let refresh = || {
+            c.refresh_changed();
+            c.wait_for_answers();
+        };
         assert_eq!(ask(1_000), (Some(100), Some(1)));
         // The file grows and is written again.
         disk.set(looked(900, 2_000));
         assert_eq!(ask(1_000 + CHANGED_TTL_MS - 1), (Some(100), Some(1)));
         refresh();
-        assert_eq!(calls.get(), 1);
+        assert_eq!(disk.looks(), 1);
         // Due: the lookup, which runs under the aggregator's lock, only queues the question.
         for t in 0..3 {
             assert_eq!(ask(1_000 + CHANGED_TTL_MS + t), (Some(100), Some(1)));
         }
-        assert_eq!(calls.get(), 1);
+        assert_eq!(disk.looks(), 1);
         refresh();
-        assert_eq!(calls.get(), 2, "asked once");
+        assert_eq!(disk.looks(), 2, "asked once");
         // The size decides whether there is an alert at all: it is not refreshed.
         let new = (Some(100), Some(2_000));
         assert_eq!(ask(1_000 + CHANGED_TTL_MS + 3), new);
@@ -923,16 +1086,177 @@ mod tests {
         disk.set(FileStat::default());
         ask(1_000 + 3 * CHANGED_TTL_MS);
         refresh();
-        assert_eq!(calls.get(), 3);
+        assert_eq!(disk.looks(), 3);
         assert_eq!(ask(1_000 + 3 * CHANGED_TTL_MS + 1), new);
     }
 
     #[test]
     fn a_drive_that_is_not_fixed_is_not_asked_again() {
-        let c = SizeCache::new();
+        let disk = Drive::holding(looked(100, 2_000));
+        let look = disk.clone();
+        let c = SizeCache::with_refresh(|_| false, move |_| look.look());
         c.facts_with(r"Z:\f", 0, &|_| FileStat::default());
         c.facts_with(r"Z:\f", CHANGED_TTL_MS, &|_| panic!("asked under the lock"));
-        c.refresh_changed_with(&|_| false, &|_| panic!("asked"));
+        c.refresh_changed();
+        c.wait_for_answers();
+        assert_eq!(disk.looks(), 0);
+    }
+
+    const HUNG: &str = r"C:\x\hung.log";
+
+    /// A cache with one path due on a drive that answers only after `release` was used or
+    /// dropped (or, so that a failing test ends, after ten seconds).
+    struct Hung {
+        cache: SizeCache,
+        release: std::sync::mpsc::Sender<()>,
+        entered: std::sync::mpsc::Receiver<()>,
+        answered: Arc<AtomicBool>,
+    }
+
+    fn hung() -> Hung {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let (enter, entered) = std::sync::mpsc::channel();
+        let (gate, enter) = (Mutex::new(gate), Mutex::new(enter));
+        let answered = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&answered);
+        let cache = SizeCache::with_refresh(
+            |_| true,
+            move |_| {
+                let _ = enter.lock().unwrap().send(());
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                done.store(true, Ordering::SeqCst);
+                looked(900, 2_000)
+            },
+        );
+        cache.facts_with(HUNG, 1_000, &|_| looked(100, 1));
+        cache.facts_with(HUNG, 1_000 + CHANGED_TTL_MS, &|_| panic!("asked again"));
+        Hung {
+            cache,
+            release,
+            entered,
+            answered,
+        }
+    }
+
+    #[test]
+    fn a_tick_does_not_wait_for_a_hung_drive() {
+        let h = hung();
+        h.cache.refresh_changed();
+        assert!(!h.answered.load(Ordering::SeqCst), "the tick waited");
+        h.entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("asked");
+        // later ticks serve the old answer meanwhile
+        h.cache.refresh_changed();
+        let now = 1_000 + CHANGED_TTL_MS + 1;
+        let f = h.cache.facts_with(HUNG, now, &|_| panic!("asked again"));
+        assert_eq!((f.len, f.changed_ms), (Some(100), Some(1)));
+        // and the answer arrives when the drive gives it
+        h.release.send(()).unwrap();
+        h.cache.wait_for_answers();
+        let f = h.cache.facts_with(HUNG, now, &|_| panic!("asked again"));
+        assert_eq!((f.len, f.changed_ms), (Some(100), Some(2_000)));
+    }
+
+    #[test]
+    fn one_batch_at_a_time_holds_each_path_once_and_the_queue_is_bounded() {
+        let h = hung();
+        let c = &h.cache;
+        let path = |i: usize| format!(r"C:\x\{i}.log");
+        for i in 0..DUE_MAX + 5 {
+            c.facts_with(&path(i), 1_000, &|_| FileStat::default());
+        }
+        c.refresh_changed();
+        // The worker hangs on the first batch: the others wait, each once.
+        for round in 1..4 {
+            for i in 0..DUE_MAX + 5 {
+                c.facts_with(&path(i), 1_000 + round * CHANGED_TTL_MS, &|_| {
+                    panic!("asked")
+                });
+            }
+            c.facts_with(HUNG, 1_000 + (round + 1) * CHANGED_TTL_MS, &|_| {
+                panic!("asked")
+            });
+            c.refresh_changed();
+            let r = c.refresh.borrow();
+            assert_eq!(r.asked, [HUNG]);
+            assert_eq!(r.due.len(), DUE_MAX);
+            assert!(!r.due.iter().any(|p| p == HUNG), "already being asked");
+            let mut once = r.due.clone();
+            once.sort();
+            once.dedup();
+            assert_eq!(once.len(), DUE_MAX);
+        }
+        // A path that found no room stays due: it gets in once there is room.
+        let left_out = path(DUE_MAX + 4);
+        assert!(!c.refresh.borrow().due.contains(&left_out));
+        h.release.send(()).unwrap();
+        drop(h.release);
+        c.wait_for_answers();
+        c.refresh_changed();
+        c.facts_with(&left_out, 1_000 + 3 * CHANGED_TTL_MS + 1, &|_| {
+            panic!("asked")
+        });
+        assert_eq!(c.refresh.borrow().due, [left_out]);
+        c.wait_for_answers();
+        assert!(c.refresh.borrow().asked.is_empty());
+    }
+
+    #[test]
+    fn a_worker_that_died_is_replaced() {
+        let calls = Arc::new(Mutex::new(0u32));
+        let counted = Arc::clone(&calls);
+        let c = SizeCache::with_refresh(
+            |_| true,
+            move |_| {
+                let n = {
+                    let mut n = counted.lock().unwrap();
+                    *n += 1;
+                    *n
+                };
+                assert!(n > 1, "the first question fails on purpose");
+                looked(900, 2_000)
+            },
+        );
+        c.facts_with(HUNG, 0, &|_| looked(100, 1));
+        c.facts_with(HUNG, CHANGED_TTL_MS, &|_| panic!("asked"));
+        c.refresh_changed();
+        let begun = Instant::now();
+        while c.refresh.borrow().worker.is_some() && begun.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5));
+            c.take_answers();
+        }
+        c.facts_with(HUNG, 2 * CHANGED_TTL_MS, &|_| panic!("asked"));
+        c.refresh_changed();
+        c.wait_for_answers();
+        let f = c.facts_with(HUNG, 2 * CHANGED_TTL_MS + 1, &|_| panic!("asked"));
+        assert_eq!(f.changed_ms, Some(2_000));
+    }
+
+    #[test]
+    fn dropping_the_source_does_not_wait_for_a_hung_drive() {
+        let Hung {
+            cache,
+            release,
+            entered,
+            answered,
+        } = hung();
+        let mut source = LiveSource::over(Live::offline(Vec::new()));
+        let live = Arc::clone(source.live.as_ref().unwrap());
+        let view = Arc::downgrade(&live);
+        let (watchdog, stop) = (Arc::clone(&source.watchdog), Arc::clone(&source.stop));
+        source.watch_thread = Some(std::thread::spawn(move || {
+            let reads = Mutex::new(DiskReadHistory::new());
+            watch_loop(&live, &watchdog, &stop, &reads, &cache);
+        }));
+        entered
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the watch thread asked");
+        drop(source);
+        assert!(!answered.load(Ordering::SeqCst), "shutdown waited");
+        // nothing of the view, and so of the trace, is held by whoever still waits
+        assert!(view.upgrade().is_none());
+        drop(release);
     }
 
     /// A new empty folder of this test run.
@@ -1019,6 +1343,7 @@ mod tests {
             } else {
                 watch_tick(&live, &mut primed(), &NoLabel, &sizes);
             }
+            sizes.wait_for_answers();
             let f = sizes.facts(&path, now);
             assert!(f.changed_ms.is_some(), "shared {shared}: {f:?}");
         }
