@@ -287,9 +287,17 @@ impl Collector {
         })
     }
 
-    /// Add names of already open files (see `rundown`, D81).
-    pub fn seed_names(&self, names: Vec<(u64, String)>) {
-        let _ = seed(&self.shared, names);
+    /// Call before collecting the names that `seed_names` will get.
+    pub fn begin_rundown(&self) {
+        begin_rundown(&self.shared);
+    }
+
+    /// Add names of already open files (see `rundown`, D81). False when none was added: more
+    /// files were deleted since `begin_rundown` (or since the start) than can be remembered, so
+    /// the list may be stale (D98).
+    #[must_use]
+    pub fn seed_names(&self, names: Vec<(u64, String)>) -> bool {
+        seed(&self.shared, names)
     }
 
     fn join_seeder(&mut self) {
@@ -373,6 +381,12 @@ impl Drop for Collector {
     }
 }
 
+fn begin_rundown(shared: &Shared) {
+    if let Ok(mut d) = shared.decoder.lock() {
+        d.begin_rundown();
+    }
+}
+
 /// False when the decoder refused the list as possibly stale (D98).
 fn seed(shared: &Shared, names: Vec<(u64, String)>) -> bool {
     shared
@@ -417,9 +431,7 @@ fn spawn_seeder(
     let thread = std::thread::spawn(move || loop {
         // Read before collecting: names dropped while it runs ask for another one.
         let seen = name_evictions(&shared);
-        if let Ok(mut d) = shared.decoder.lock() {
-            d.begin_rundown();
-        }
+        begin_rundown(&shared);
         let again = run_seed(&shared, collect());
         let ran = Instant::now();
         loop {
@@ -998,6 +1010,17 @@ mod tests {
         }
         // only the name of the second list: the deleted one did not come back
         assert_eq!((d.stats().unnamed, d.stats().unmapped), (1, 1));
+    }
+
+    #[test]
+    fn a_caller_of_seed_names_is_told_when_the_list_is_refused() {
+        let c = fake_collector("diskwatch-test-refused", Arc::default());
+        let list = || vec![(7, r"\Device\Nowhere\f".to_string())];
+        assert!(c.seed_names(list()));
+        delete_many(&c.shared);
+        assert!(!c.seed_names(list()), "refused without a word");
+        c.begin_rundown();
+        assert!(c.seed_names(list()), "a new rundown starts afresh");
     }
 
     #[test]
