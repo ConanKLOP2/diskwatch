@@ -121,11 +121,13 @@ pub fn detail(lang: Lang, a: &Alert) -> String {
             window_secs,
             file_size,
             ratio,
+            modified_between_reads,
+            process_count,
             ..
         } => {
             let bytes = human_bytes(*read_bytes as f64);
             let window = window_text(lang, *window_secs);
-            match (file_size, ratio) {
+            let mut s = match (file_size, ratio) {
                 (Some(size), Some(r)) => fill_n(
                     t(lang, Text::AlDetRepeatedRatio),
                     &[
@@ -136,7 +138,20 @@ pub fn detail(lang: Lang, a: &Alert) -> String {
                     ],
                 ),
                 _ => fill_n(t(lang, Text::AlDetRepeated), &[&bytes, &window]),
+            };
+            if let Some(n) = process_count.filter(|n| *n > 1) {
+                s.push(' ');
+                let text = match a.label {
+                    Some(_) => Text::AlDetProcessesNamed,
+                    None => Text::AlDetProcesses,
+                };
+                s.push_str(&fill_n(t(lang, text), &[&n.to_string()]));
             }
+            if *modified_between_reads {
+                s.push(' ');
+                s.push_str(t(lang, Text::AlDetModified));
+            }
+            s
         }
     }
 }
@@ -287,6 +302,8 @@ pub(crate) mod tests {
             window_secs: 120.0,
             file_size: ratio.then_some(size),
             ratio: ratio.then(|| read as f64 / size as f64),
+            modified_between_reads: false,
+            process_count: None,
             suggestion: sug,
         };
         let detail = params.english_detail("camsvc.exe", None, 77, Some(PATH));
@@ -430,6 +447,105 @@ pub(crate) mod tests {
             // the disk number is in the title, whatever the language
             assert!(title(lang, &s).contains('1'), "{lang:?}");
             assert!(title(lang, &s).contains("svchost.exe (camsvc)"), "{lang:?}");
+        }
+    }
+
+    /// A re-read alert with the notes of D97.
+    fn noted(modified: bool, processes: Option<u32>) -> Alert {
+        let mut a = repeated(true, None);
+        if let Some(AlertParams::RepeatedRead {
+            modified_between_reads,
+            process_count,
+            ..
+        }) = a.params.as_mut()
+        {
+            *modified_between_reads = modified;
+            *process_count = processes;
+        }
+        let p = a.params.clone().expect("params");
+        a.detail = p.english_detail(&a.process, None, a.pid, a.file.as_deref());
+        a
+    }
+
+    #[test]
+    fn the_notes_of_a_repeated_read_are_said_in_every_language() {
+        let plain = repeated(true, None);
+        for lang in Lang::ALL {
+            let base = detail(lang, &plain);
+            // One process, or an unknown number, adds nothing.
+            assert_eq!(detail(lang, &noted(false, Some(1))), base, "{lang:?}");
+            assert_eq!(detail(lang, &noted(false, None)), base, "{lang:?}");
+            let many = detail(lang, &noted(false, Some(37)));
+            assert!(many.starts_with(&base) && many.contains("37"), "{many}");
+            let changed = detail(lang, &noted(true, None));
+            assert!(changed.starts_with(&base) && changed.len() > base.len());
+            let both = detail(lang, &noted(true, Some(37)));
+            assert!(both.starts_with(&many), "{both}");
+            assert!(both.ends_with(&changed[base.len()..]), "{both}");
+            let a = noted(true, Some(37));
+            // (a language may reorder them)
+            let (mut got, mut want) = (numbers(&both), english_numbers(&a));
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "{lang:?}: {both}");
+            assert!(!both.contains('{'), "{both}");
+            if lang != Lang::En {
+                for word in ["modified", "processes"] {
+                    assert!(!both.contains(word), "{lang:?}: {both}");
+                }
+            }
+        }
+        let d = detail(Lang::En, &noted(true, Some(37)));
+        assert_eq!(
+            d,
+            "512.0 MB read in the last 2 minutes (about 24 times the file size of 21.0 MB). At least 37 processes with this name read it in this time; the amount is for all of them together, and the PID shown is only one of them. The file was modified after the first of these reads, so they may not all be reads of the same contents."
+        );
+        assert!(noted(true, Some(37))
+            .detail
+            .ends_with(&d[d.find("At least").unwrap()..]));
+        let vi = detail(Lang::Vi, &noted(true, None));
+        assert!(vi.ends_with("Tệp đã bị sửa sau lần đọc đầu tiên trong số này, nên có thể không phải mọi lượt đều đọc cùng một nội dung."), "{vi}");
+    }
+
+    #[test]
+    fn with_a_service_name_the_name_is_said_to_be_of_only_one_process() {
+        for lang in Lang::ALL {
+            let mut a = noted(false, Some(3));
+            let unnamed = detail(lang, &a);
+            a.label = Some("camsvc".into());
+            let named = detail(lang, &a);
+            assert_ne!(named, unnamed, "{lang:?}");
+            let want = fill_n(t(lang, Text::AlDetProcessesNamed), &["3"]);
+            assert!(named.ends_with(&want), "{lang:?}: {named}");
+            // One process: the name is its own.
+            let mut one = noted(false, Some(1));
+            one.label = Some("camsvc".into());
+            assert_eq!(detail(lang, &one), detail(lang, &noted(false, Some(1))));
+        }
+        let p = noted(false, Some(3)).params.expect("params");
+        let core = p.english_detail("svchost.exe", Some("camsvc"), 7, Some(PATH));
+        assert!(core.ends_with(&fill_n(t(Lang::En, Text::AlDetProcessesNamed), &["3"])));
+    }
+
+    #[test]
+    fn the_program_file_advice_names_the_file_and_does_not_lead_with_reinstalling() {
+        let a = repeated(
+            true,
+            Some(SuggestionKind::ProgramFileOther {
+                file_name: "cargo.exe".into(),
+                reader: "svchost.exe".into(),
+            }),
+        );
+        for (lang, old) in [
+            (Lang::En, "update or reinstall it"),
+            (Lang::Vi, "hãy cập nhật hoặc cài đặt lại nó"),
+            (Lang::Zh, "请更新或重新安装它"),
+            (Lang::Ja, "更新または再インストールしてください"),
+        ] {
+            let text = advice(lang, &a).expect("advice").text;
+            assert!(text.starts_with("cargo.exe"), "{text}");
+            assert!(!text.contains(old), "{lang:?}: {text}");
+            assert!(!text.contains('{'), "{text}");
         }
     }
 

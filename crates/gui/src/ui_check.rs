@@ -17,7 +17,7 @@ use crate::graph_zoom::Span;
 use crate::row_ui;
 use crate::source::AlertEngine;
 use diskwatch_core::cache::{CacheClass, CacheEvidence};
-use diskwatch_core::watch::{ProcessLabeler, Watchdog};
+use diskwatch_core::watch::{AlertParams, FileFacts, ProcessLabeler, Watchdog};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 
@@ -259,22 +259,27 @@ fn click_and_copy(h: &mut H, label: &str) -> Vec<String> {
 struct Grouped(Watchdog);
 
 impl Grouped {
-    fn extend(&self, mut v: Vec<Alert>) -> Vec<Alert> {
-        let extra: Vec<Alert> = v
-            .iter()
-            .filter(|a| a.code == "repeated_read")
-            .flat_map(|a| {
-                ["games.pak", "textures.pak"].into_iter().map(move |f| {
-                    let mut b = a.clone();
-                    b.key = format!("{}#{f}", a.key);
-                    b.file = Some(format!(r"C:\Program Files\Cloudflare\Cloudflare WARP\{f}"));
-                    b
-                })
-            })
-            .collect();
-        v.extend(extra);
-        v
+    fn extend(&self, v: Vec<Alert>) -> Vec<Alert> {
+        with_two_more_files(v)
     }
+}
+
+/// `v` plus two copies of each `repeated_read` alert about other files of the same folder.
+fn with_two_more_files(mut v: Vec<Alert>) -> Vec<Alert> {
+    let extra: Vec<Alert> = v
+        .iter()
+        .filter(|a| a.code == "repeated_read")
+        .flat_map(|a| {
+            ["games.pak", "textures.pak"].into_iter().map(move |f| {
+                let mut b = a.clone();
+                b.key = format!("{}#{f}", a.key);
+                b.file = Some(format!(r"C:\Program Files\Cloudflare\Cloudflare WARP\{f}"));
+                b
+            })
+        })
+        .collect();
+    v.extend(extra);
+    v
 }
 
 impl AlertEngine for Grouped {
@@ -383,6 +388,162 @@ impl AlertEngine for AsSvchost {
     }
     fn ignored_processes(&self) -> Vec<String> {
         AlertEngine::ignored_processes(&self.0)
+    }
+}
+
+/// A watchdog told that every file changed just now, whose re-read alerts also claim the most
+/// processes it remembers and a service name: both notes of D97, in their longest form (the
+/// demo has no file metadata and one process per file). Only those alerts are kept, so the
+/// banner shows one; `grouped` makes it a card of three files.
+struct Reread {
+    wd: Watchdog,
+    grouped: bool,
+}
+
+impl Reread {
+    fn mark(&self, mut v: Vec<Alert>) -> Vec<Alert> {
+        v.retain(|a| a.code == "repeated_read");
+        for a in &mut v {
+            a.label = Some("InventorySvc".into());
+            if let Some(AlertParams::RepeatedRead { process_count, .. }) = a.params.as_mut() {
+                *process_count = Some(1024);
+            }
+        }
+        if self.grouped {
+            v = with_two_more_files(v);
+        }
+        v
+    }
+}
+
+impl AlertEngine for Reread {
+    fn observe(
+        &mut self,
+        now_ms: u64,
+        agg: &diskwatch_core::Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_size: &dyn Fn(&str) -> Option<u64>,
+    ) {
+        AlertEngine::observe(&mut self.wd, now_ms, agg, labeler, file_size);
+    }
+    fn observe_files(
+        &mut self,
+        now_ms: u64,
+        agg: &diskwatch_core::Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_facts: &dyn Fn(&str) -> FileFacts,
+        disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+    ) {
+        let changed = |p: &str| FileFacts {
+            changed_ms: Some(now_ms),
+            ..file_facts(p)
+        };
+        AlertEngine::observe_files(&mut self.wd, now_ms, agg, labeler, &changed, disk_reads);
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        self.mark(self.wd.alerts())
+    }
+    fn take_new(&mut self) -> Vec<Alert> {
+        let v = self.wd.take_new();
+        self.mark(v)
+    }
+    fn dismiss(&mut self, key: &str, now_ms: u64) {
+        AlertEngine::dismiss(&mut self.wd, key, now_ms);
+    }
+    fn ignore_process(&mut self, image: &str) {
+        AlertEngine::ignore_process(&mut self.wd, image);
+    }
+}
+
+/// The demo whose only alerts are re-reads that carry both notes of D97.
+fn reread_demo(lang: Lang, size: (f32, f32), preset: Preset, grouped: bool) -> H {
+    fresh_clock();
+    let source = Arc::new(Source::demo(move |c| {
+        Box::new(Reread {
+            wd: Watchdog::new(c),
+            grouped,
+        })
+    }));
+    let app = App::with_source(source, true, preset, Vec::new(), lang, ProfileChoice::Auto);
+    let mut h = harness_for(app, size);
+    h.run_steps(3);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    h
+}
+
+/// The expanded Findings pane scrolled to the re-read card.
+fn reread_notes(lang: Lang, size: (f32, f32), preset: Preset, grouped: bool) -> H {
+    let mut h = reread_demo(lang, size, preset, grouped);
+    show_findings_expanded(&mut h, lang);
+    expand_cards(&mut h, lang);
+    // bring the first of the sentences near the top of the pane
+    let top = contains_rects(&h, t(lang, Text::AlDetModified))
+        .first()
+        .expect("the sentence")
+        .top();
+    if top > 260.0 {
+        scroll_findings(&mut h, size, top - 260.0);
+    }
+    h
+}
+
+#[test]
+fn the_notes_of_a_repeated_read_are_wholly_visible_in_every_language() {
+    for preset in [Preset::Tabs, Preset::SideBySide, Preset::Monitor] {
+        for grouped in [false, true] {
+            for size in [BIG, MID, SMALL] {
+                for lang in Lang::ALL {
+                    let h = reread_notes(lang, size, preset, grouped);
+                    let place = format!("{preset:?} grouped {grouped} {lang:?} {size:?}");
+                    let details = contains_rects(&h, t(lang, Text::AlDetModified));
+                    assert!(
+                        details.len() >= if grouped { 3 } else { 1 },
+                        "{place}: {} cards or lines",
+                        details.len()
+                    );
+                    assert!(count_contains(&h, "1024") >= 1, "{place}: the count");
+                    for r in &details {
+                        assert!(
+                            r.left() >= 0.0 && r.right() <= size.0 - BAR,
+                            "{place}: detail spans {r:?}"
+                        );
+                    }
+                    let first = details[0];
+                    assert!(
+                        first.top() >= 0.0 && first.bottom() <= size.1,
+                        "{place}: detail spans {first:?}"
+                    );
+                    let advice =
+                        crate::alert_text::fill_n(t(lang, Text::AlSugProgram), &["warp-svc.exe"]);
+                    for r in contains_rects(&h, &advice) {
+                        assert!(
+                            r.left() >= 0.0 && r.right() <= size.0 - BAR,
+                            "{place}: advice spans {r:?}"
+                        );
+                    }
+                    if !grouped {
+                        assert!(!contains_rects(&h, &advice).is_empty(), "{place}: advice");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_banner_of_a_repeated_read_with_both_notes_keeps_its_buttons_inside() {
+    for preset in [Preset::Tabs, Preset::SideBySide, Preset::Monitor] {
+        for size in [BIG, MID, SMALL, NARROW] {
+            for lang in Lang::ALL {
+                let h = reread_demo(lang, size, preset, false);
+                for r in banner_buttons(&h, lang) {
+                    assert!(
+                        r.left() >= 0.0 && r.right() <= size.0 && r.bottom() <= size.1,
+                        "{preset:?} {lang:?} {size:?}: a button at {r:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -514,7 +675,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 55] = [
+const SCENES: [&str; 57] = [
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -570,6 +731,8 @@ const SCENES: [&str; 55] = [
     "banner-narrow-520",
     "banner-menu",
     "help-open",
+    "alerts-reread",
+    "alerts-reread-grouped",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -624,6 +787,8 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             show_findings_expanded(&mut h, lang);
             h
         }
+        "alerts-reread" => reread_notes(lang, size, Preset::Tabs, false),
+        "alerts-reread-grouped" => reread_notes(lang, size, Preset::Tabs, true),
         "findings-grouped" => {
             fresh_clock();
             let source = Arc::new(Source::demo(|c| Box::new(Grouped(Watchdog::new(c)))));
