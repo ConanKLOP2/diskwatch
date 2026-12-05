@@ -338,11 +338,17 @@ impl Decoder {
         self.names.begin_rundown();
     }
 
-    /// Add names of already open files (D81); a name the trace itself reported wins.
-    pub fn seed_names(&mut self, names: Vec<(u64, String)>) {
+    /// Add names of already open files (D81); a name the trace itself reported wins. False when
+    /// none was added because too many names were deleted since `begin_rundown` to tell which
+    /// entries of the list are stale (D98).
+    pub fn seed_names(&mut self, names: Vec<(u64, String)>) -> bool {
+        if self.names.rundown_overflowed() {
+            return false;
+        }
         for (key, name) in names {
             self.names.seed_key(key, Arc::from(name));
         }
+        true
     }
 
     /// Feed one event; finished operations are appended to `out`.
