@@ -6379,7 +6379,76 @@ fn a_crowded_disk_panel_in_the_main_window_draws_nothing_under_its_scroll_bars()
         }
         // a narrow graph shows only the chosen range, but never none
         assert!(buttons > 0, "no range button");
+        if place == Crowded::SideBySide {
+            each_panel_keeps_its_own_edges(&h, Lang::En, &[0, 1, 2]);
+        }
     }
+}
+
+/// Panels side by side: each disk's graph, table columns and range buttons against the edges of
+/// that panel (the window's edge says nothing about the ones further left). The edges come from
+/// the dock's layout, not from anything the panel draws: content that is too wide as a whole
+/// must not move them.
+#[track_caller]
+fn each_panel_keeps_its_own_edges(h: &H, lang: Lang, disks: &[u32]) {
+    let bodies: Vec<egui::Rect> = disks.iter().map(|d| panel_body(h, *d)).collect();
+    let margin = f32::from(h.ctx.style().spacing.window_margin.right);
+    for (i, (disk, body)) in disks.iter().zip(&bodies).enumerate() {
+        // A panel owns what starts between its left edge and the next panel's, so that a widget
+        // pushed over its own right edge is still counted as its own.
+        let next = bodies.get(i + 1).map_or(f32::INFINITY, |b| b.left());
+        assert!(next >= body.right() - 0.5, "panels are not left to right");
+        let own = |r: &egui::Rect| r.left() >= body.left() - 0.5 && r.left() < next - 0.5;
+        // the dock's margin, then the bar of the panel; each table keeps room for its own too
+        let content = body.right() - margin - BAR;
+        let graph = graph_rect(h, lang, *disk);
+        assert!(
+            own(&graph) && graph.right() <= content + 0.5,
+            "disk {disk}: the graph {graph:?} reaches the scroll bar of {body:?}"
+        );
+        let headers = |label: &str| -> Vec<egui::Rect> {
+            h.query_all_by_label_contains(label)
+                .filter(|n| n.accesskit_node().role() != egui::accesskit::Role::Label)
+                .filter_map(|n| rect_of(&n))
+                .filter(|r| own(r) && r.top() >= graph.bottom())
+                .collect()
+        };
+        let mut columns = headers(t(lang, Text::ColWrite));
+        assert!(columns.len() >= 2, "disk {disk}: Write columns {columns:?}");
+        // the columns a wide panel has to the right of Write
+        for label in [t(lang, Text::ColTotal), t(lang, Text::ColResponse), "IOPS"] {
+            columns.extend(headers(label));
+        }
+        for r in columns {
+            assert!(
+                r.right() <= content - BAR + 0.5,
+                "disk {disk}: a column {r:?} reaches the scroll bar of {body:?}"
+            );
+        }
+        let mut buttons = 0;
+        for span in Span::ALL {
+            let name = crate::graph_zoom::range_button_name(lang, span);
+            for r in label_rects(h, &name).into_iter().filter(|r| own(r)) {
+                buttons += 1;
+                assert!(
+                    r.right() <= content + 0.5,
+                    "disk {disk}: {name} {r:?} reaches the scroll bar of {body:?}"
+                );
+            }
+        }
+        assert!(buttons > 0, "disk {disk}: no range button");
+    }
+}
+
+/// Where the dock drew the body of a disk's panel.
+#[track_caller]
+fn panel_body(h: &H, disk: u32) -> egui::Rect {
+    h.state()
+        .dock
+        .iter_leaves()
+        .find(|(_, leaf)| leaf.tabs.contains(&Pane::Disk(disk)))
+        .map(|(_, leaf)| leaf.viewport)
+        .unwrap_or_else(|| panic!("no panel of disk {disk}"))
 }
 
 /// A window narrower than the smallest table scrolls sideways to the last column.
@@ -6704,6 +6773,35 @@ fn esc_that_closes_a_popup_keeps_the_selected_row() {
     press_key(&mut h, egui::Key::Escape);
     h.run_steps(3);
     assert!(sel(&h, 0).is_none());
+}
+
+#[test]
+fn ctrl_f_closes_an_open_popup_so_that_esc_belongs_to_the_filter_it_focused() {
+    for place in [Crowded::Tabs, Crowded::Window] {
+        let mut h = crowded(Lang::En, BIG, place);
+        press_with(&mut h, egui::Key::F, ctrl());
+        h.input_mut()
+            .events
+            .push(egui::Event::Text("worker-07".to_string()));
+        h.run_steps(3);
+        assert_eq!(h.state().panels[&0].filter, "worker-07", "{place:?}");
+        h.get_by_label(&row_ui::help_text(Lang::En)).focus();
+        h.run_steps(2);
+        press_key(&mut h, egui::Key::Enter);
+        h.run_steps(3);
+        assert!(egui::Popup::is_any_open(&h.ctx), "{place:?}: help is open");
+        press_with(&mut h, egui::Key::F, ctrl());
+        h.run_steps(2);
+        assert!(
+            !egui::Popup::is_any_open(&h.ctx),
+            "{place:?}: the popup stays open beside the focused filter"
+        );
+        assert_eq!(h.state().panels[&0].filter, "worker-07", "{place:?}");
+        // with the popup gone, Esc is the filter's, as always
+        press_key(&mut h, egui::Key::Escape);
+        h.run_steps(3);
+        assert_eq!(h.state().panels[&0].filter, "", "{place:?}");
+    }
 }
 
 #[test]

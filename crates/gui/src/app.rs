@@ -2590,10 +2590,12 @@ fn filter_target(panels: &HashMap<u32, PanelState>, only: Option<u32>) -> Option
         .map(|(_, _, id)| id)
 }
 
-/// Ctrl+F (Cmd+F on macOS) focuses the filter box of the panel last used.
+/// Ctrl+F (Cmd+F on macOS) focuses the filter box of the panel last used and closes any popup:
+/// the next Esc then clears the filter it is in, not the filter behind a popup (D98).
 fn focus_filter(ctx: &egui::Context, panels: &HashMap<u32, PanelState>, only: Option<u32>) {
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
         if let Some(id) = filter_target(panels, only) {
+            egui::Popup::close_all(ctx);
             ctx.memory_mut(|m| m.request_focus(id));
         }
     }
