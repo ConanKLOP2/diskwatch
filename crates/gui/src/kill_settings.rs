@@ -831,6 +831,23 @@ fn kill_a_segmented_control_splits_its_width_and_slides_the_pill() {
             Rect::from_min_size(pos2(102.0, 2.0), vec2(96.0, height - 4.0)),
         );
         assert_f(pill[0].radius, radius - 1.0);
+        // both outlines: the track's, and the pill's one point less round
+        let outlines: Vec<_> = seen
+            .rects
+            .iter()
+            .filter(|r| r.stroke.color == p.control_border)
+            .collect();
+        assert_eq!(outlines.len(), 2, "{seen:?}");
+        let pill_outline = outlines
+            .iter()
+            .find(|r| near_rect(r.rect, pill[0].rect))
+            .expect("the pill has an outline");
+        assert_f(pill_outline.radius, radius - 1.0);
+        let track_outline = outlines
+            .iter()
+            .find(|r| near_rect(r.rect, track[0].rect))
+            .expect("the track has an outline");
+        assert_f(track_outline.radius, radius);
         for (i, name) in labels.iter().enumerate() {
             let t = seen.text(name);
             assert_pos(t.center(), pos2(50.0 + 100.0 * i as f32, height / 2.0));
@@ -1607,7 +1624,8 @@ fn kill_the_done_button_text_is_centred_in_its_pill_at_the_column_edge() {
         assert_eq!(pill.len(), 1, "{seen:?}");
         assert_pos(done.center(), pill[0].rect.center());
         assert_f(pill[0].rect.height(), 36.0);
-        assert!(pill[0].rect.width() >= 72.0);
+        // the pill is the text plus 16 on each side, at least 72 wide
+        assert_f(pill[0].rect.width(), (done.size.x + 32.0).max(72.0));
         assert_f(pill[0].radius, 10.0);
         // the pill ends PAD short of the column's right edge, in the 56 high header
         let right = w - sui::column_inset(sheet_w) - PAD;
