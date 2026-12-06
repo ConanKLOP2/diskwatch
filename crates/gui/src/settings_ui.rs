@@ -42,11 +42,11 @@ const SLIDE_SECS: f32 = 0.2;
 const SWITCH_W: f32 = 46.0;
 const SWITCH_H: f32 = 28.0;
 
-fn body_font() -> FontId {
+pub(crate) fn body_font() -> FontId {
     FontId::proportional(14.5)
 }
 
-fn small_font() -> FontId {
+pub(crate) fn small_font() -> FontId {
     FontId::proportional(12.5)
 }
 
@@ -62,12 +62,12 @@ pub fn sheet_width(screen_w: f32) -> f32 {
 /// Space between the header's hairline and the first card.
 const BODY_GAP: f32 = 6.0;
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+pub(crate) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
-fn dim(c: Color32, enabled: bool) -> Color32 {
+pub(crate) fn dim(c: Color32, enabled: bool) -> Color32 {
     if enabled {
         c
     } else {
@@ -97,14 +97,14 @@ fn track(r: &egui::Response) {
     }
 }
 
-fn focus_list_id() -> Id {
+pub(crate) fn focus_list_id() -> Id {
     Id::new("settings-focus-list")
 }
 
 /// Tab and Shift+Tab never leave the sheet (D64). egui's own order also stops at things that
 /// are not controls (the scroll bar) and, past the last control, at nothing: here the focus
 /// wraps from the last control to Done and back, over the controls drawn this frame only.
-fn keep_focus_inside(ctx: &egui::Context) {
+pub(crate) fn keep_focus_inside(ctx: &egui::Context) {
     let list: Vec<Id> = ctx
         .data(|d| d.get_temp(focus_list_id()))
         .unwrap_or_default();
@@ -156,7 +156,7 @@ fn label_galley(ui: &Ui, text: &str, color: Color32, wrap: f32) -> std::sync::Ar
 }
 
 /// A full-width row of at least `ROW_H`, clickable when enabled. Paints the hover highlight.
-fn row_rect(ui: &mut Ui, p: &Palette, h: f32, enabled: bool) -> (Rect, egui::Response) {
+pub(crate) fn row_rect(ui: &mut Ui, p: &Palette, h: f32, enabled: bool) -> (Rect, egui::Response) {
     let sense = if enabled {
         Sense::click()
     } else {
@@ -171,7 +171,7 @@ fn row_rect(ui: &mut Ui, p: &Palette, h: f32, enabled: bool) -> (Rect, egui::Res
 }
 
 /// A thin separator inset like iOS (it starts under the text, not at the card edge).
-fn separator(ui: &mut Ui, p: &Palette) {
+pub(crate) fn separator(ui: &mut Ui, p: &Palette) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().line_segment(
         [
@@ -225,7 +225,7 @@ fn footnote(ui: &mut Ui, p: &Palette, text: &str) {
 }
 
 /// One iOS switch: the track colours from grey to green and the knob slides.
-fn paint_switch(ui: &Ui, p: &Palette, rect: Rect, on: bool, id: Id, enabled: bool) {
+pub(crate) fn paint_switch(ui: &Ui, p: &Palette, rect: Rect, on: bool, id: Id, enabled: bool) {
     let k = ui
         .ctx()
         .animate_bool_with_time_and_easing(id, on, 0.16, easing::cubic_out);
@@ -354,7 +354,7 @@ pub fn button_row(
 /// A row that opens and closes `body` (small text under it, inside the card): the profile's
 /// detected disks and threshold numbers live behind one (D64). The state is kept in memory for
 /// the session only.
-fn details_row(ui: &mut Ui, p: &Palette, label: &str, body: &str) {
+pub(crate) fn details_row(ui: &mut Ui, p: &Palette, label: &str, body: &str) {
     let text_color = p.label;
     let wrap = ui.available_width() - PAD * 2.0 - 28.0;
     let galley = label_galley(ui, label, text_color, wrap);
@@ -414,7 +414,7 @@ fn details_row(ui: &mut Ui, p: &Palette, label: &str, body: &str) {
 }
 
 /// A row that only shows `label` and a grey `value` at the right.
-fn value_row(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
+pub(crate) fn value_row(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
     let text_color = p.label;
     let value_galley = ui
         .painter()
@@ -795,7 +795,7 @@ fn export_rows(
     pressed
 }
 
-fn profile_rows(ui: &mut Ui, p: &Palette, lang: Lang, profile: &mut ProfileState) {
+pub(crate) fn profile_rows(ui: &mut Ui, p: &Palette, lang: Lang, profile: &mut ProfileState) {
     let auto = profile.auto_resolved();
     let choices = [
         ProfileChoice::Auto,
@@ -817,7 +817,7 @@ fn profile_rows(ui: &mut Ui, p: &Palette, lang: Lang, profile: &mut ProfileState
     }
 }
 
-fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
+pub(crate) fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
     let lang = *m.lang;
     caption(ui, p, t(lang, Text::SecDisplay));
     card(ui, p, |ui| {
