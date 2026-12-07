@@ -78,37 +78,70 @@ fn window_icon() -> eframe::egui::IconData {
         .unwrap_or_default()
 }
 
-fn main() -> eframe::Result {
-    diskwatch_core::buildinfo::init(env!("DW_GIT"));
-    let args: Vec<String> = std::env::args().collect();
-    let demo = args.iter().any(|a| a == "--demo");
-    // Panics and collector failures go to errors.jsonl (D35): a release build has no console.
-    // Never in demo mode; `--no-error-log` turns it off.
-    if !demo && !args.iter().any(|a| a == "--no-error-log") {
-        diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "gui");
-    }
-    // The names of already open files are asked for by default (D81).
-    diskwatch_etw::rundown::set_enabled(!args.iter().any(|a| a == "--no-name-rundown"));
-    // Starting arrangement (the user can rearrange everything afterwards).
-    let preset_flag = if args.iter().any(|a| a == "--monitor") {
+/// What the plain flags of the command line choose (everything but `--profile` and the helper
+/// flags, which have their own parsers).
+#[derive(Debug, PartialEq)]
+struct Startup {
+    /// `--demo`: synthetic data.
+    demo: bool,
+    /// Whether panics and collector failures go to `errors.jsonl` (D35): never in demo mode,
+    /// and `--no-error-log` turns it off.
+    error_log: bool,
+    /// The names of already open files are asked for by default (D81); `--no-name-rundown`.
+    name_rundown: bool,
+    /// `--monitor` or `--tabs`; `None` when the command line does not say.
+    preset: Option<app::Preset>,
+    /// `--open-window N` opens disk N in its own window at start (repeatable).
+    open: Vec<u32>,
+    /// `--lang en|vi|zh|ja`; `None` when absent or not a language.
+    lang: Option<i18n::Lang>,
+}
+
+fn parse_startup(args: &[String]) -> Startup {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let demo = has("--demo");
+    let preset = if has("--monitor") {
         Some(app::Preset::Monitor)
-    } else if args.iter().any(|a| a == "--tabs") {
+    } else if has("--tabs") {
         Some(app::Preset::Tabs)
     } else {
         None
     };
+    Startup {
+        demo,
+        error_log: !demo && !has("--no-error-log"),
+        name_rundown: !has("--no-name-rundown"),
+        preset,
+        open: args
+            .windows(2)
+            .filter(|w| w[0] == "--open-window")
+            .filter_map(|w| w[1].parse().ok())
+            .collect(),
+        lang: args
+            .windows(2)
+            .find(|w| w[0] == "--lang")
+            .and_then(|w| i18n::Lang::parse(&w[1])),
+    }
+}
+
+fn main() -> eframe::Result {
+    diskwatch_core::buildinfo::init(env!("DW_GIT"));
+    let args: Vec<String> = std::env::args().collect();
+    let Startup {
+        demo,
+        error_log,
+        name_rundown,
+        preset: preset_flag,
+        open,
+        lang: lang_flag,
+    } = parse_startup(&args);
+    // Panics and collector failures go to errors.jsonl (D35): a release build has no console.
+    if error_log {
+        diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "gui");
+    }
+    diskwatch_etw::rundown::set_enabled(name_rundown);
+    // Starting arrangement (the user can rearrange everything afterwards).
     let preset = preset_flag.unwrap_or(app::Preset::SideBySide);
-    // `--open-window N` opens disk N in its own window at start (repeatable).
-    let open: Vec<u32> = args
-        .windows(2)
-        .filter(|w| w[0] == "--open-window")
-        .filter_map(|w| w[1].parse().ok())
-        .collect();
-    // `--lang en|vi|zh|ja` (default English).
-    let lang_flag = args
-        .windows(2)
-        .find(|w| w[0] == "--lang")
-        .and_then(|w| i18n::Lang::parse(&w[1]));
     let lang = lang_flag.unwrap_or_default();
     // `--profile auto|standard|nvme` (default auto): threshold profile of the findings and alerts.
     let profile_flag = match parse_profile_arg(&args) {

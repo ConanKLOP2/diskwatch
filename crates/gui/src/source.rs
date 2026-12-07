@@ -500,7 +500,7 @@ impl ProcessLabeler for DemoLabeler {
 const DEMO_SVCHOST_PID: u32 = 4360;
 
 #[derive(Default)]
-struct PdhShared {
+pub(crate) struct PdhShared {
     latest: Vec<diskwatch_pdh::DiskSample>,
     hist: BTreeMap<u32, VecDeque<(f64, f64)>>,
     space: BTreeMap<u32, Option<(u64, u64)>>,
@@ -828,6 +828,16 @@ impl Source {
     /// without Administrator rights or with a failed ETW start, with `disks` known from PDH.
     #[cfg(test)]
     pub(crate) fn fixed_state(state: EtwState, disks: Vec<diskwatch_pdh::DiskSample>) -> Self {
+        Self::fixed_state_with(state, disks, |c| Box::new(Watchdog::new(c)))
+    }
+
+    /// `fixed_state` with the engine `make` builds from the default thresholds (UI checks only).
+    #[cfg(test)]
+    pub(crate) fn fixed_state_with(
+        state: EtwState,
+        disks: Vec<diskwatch_pdh::DiskSample>,
+        make: impl FnOnce(WatchConfig) -> Box<dyn AlertEngine + Send>,
+    ) -> Self {
         let pdh = PdhShared {
             space: disks
                 .iter()
@@ -846,11 +856,17 @@ impl Source {
             options: SourceOptions::default(),
             level: Arc::default(),
             helper: Mutex::default(),
-            watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
+            watch: Mutex::new(make(WatchConfig::default())),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
             totals: Arc::default(),
         }
+    }
+
+    /// Pretend the PDH thread failed with `error` (UI checks only).
+    #[cfg(test)]
+    pub(crate) fn set_pdh_error(&self, error: &str) {
+        self.pdh.lock().unwrap().error = Some(error.to_string());
     }
 
     /// Everything the UI needs for one frame: all disks and the tables of every disk.
@@ -1490,7 +1506,7 @@ impl PdhShared {
     }
 }
 
-fn pdh_loop(
+pub(crate) fn pdh_loop(
     shared: Arc<Mutex<PdhShared>>,
     stop: Arc<AtomicBool>,
     reads: Arc<Mutex<DiskReadHistory>>,
@@ -1618,7 +1634,7 @@ fn notes_due(round: u64, every: u64) -> bool {
 }
 
 /// Refresh free/total space every few seconds, OUTSIDE the shared lock: the syscall may block.
-fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
+pub(crate) fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
     const EVERY: Duration = Duration::from_secs(5);
     let mut round: u64 = 0;
     while !stop.load(Ordering::Relaxed) {

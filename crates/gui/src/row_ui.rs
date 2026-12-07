@@ -24,8 +24,6 @@ pub struct RowEnv<'a> {
     pub reveal: fn(&str) -> Result<(), String>,
     /// Where the tables write byte units (D82).
     pub units: crate::units::ByteUnits,
-    /// What the tables count and how the choice stands (D100).
-    pub level: crate::level::LevelStatus,
 }
 
 /// Show `path` selected in Explorer: `explorer.exe` from the system folder, the validated path

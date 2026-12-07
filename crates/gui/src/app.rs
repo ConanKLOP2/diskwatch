@@ -24,7 +24,7 @@ use crate::layout::{
     findings_tab_title, fit_middle, needs_short_label, table_layout, toolbar_rows, Density,
     TableLayout, FILE_FIXED, PROC_FIXED, RESP_W,
 };
-use crate::level::{Level, LevelStatus};
+use crate::level::Level;
 use crate::model::{
     file_row_tsv, file_table_tsv, filter_files, filter_processes, next_snapshot, process_row_tsv,
     process_table_tsv, sort_files, sort_processes, FileCol, ProcCol, Sort,
@@ -1000,7 +1000,7 @@ struct LayoutUndo {
 /// The shape of a dock without screen positions: the tabs of every group in order and the split
 /// fractions (to 1 %), so two docks compare equal exactly when the user would see the same
 /// arrangement.
-fn layout_signature(dock: &DockState<Pane>, with_fractions: bool) -> Vec<String> {
+pub(crate) fn layout_signature(dock: &DockState<Pane>, with_fractions: bool) -> Vec<String> {
     dock.iter_all_nodes()
         .map(|(_, node)| match node {
             Node::Leaf(leaf) => format!("{:?}", leaf.tabs),
@@ -1033,7 +1033,6 @@ fn preset_text(kind: Preset) -> Text {
 struct Viewer<'a> {
     snap: &'a Snapshot,
     units: ByteUnits,
-    level_status: LevelStatus,
     /// Alerts the user may see (empty when the switch is off), most severe first.
     alerts: &'a [Alert],
     alert_actions: &'a mut Vec<AlertAction>,
@@ -1279,7 +1278,6 @@ impl TabViewer for Viewer<'_> {
             alert_actions: &mut *self.alert_actions,
             reveal: self.reveal,
             units: self.units,
-            level: self.level_status,
         };
         match *tab {
             Pane::Storage | Pane::Findings | Pane::Ai | Pane::Bridge => {}
@@ -1578,6 +1576,19 @@ impl eframe::App for App {
                         ui.label(etw_stats(self.lang, lost, dropped, unnamed, unmapped));
                     }
                 }
+                // Which level the tables count (D100): in the bar, so no room is taken from them.
+                let level = self.source.level_status();
+                let level_text = if level.restarting {
+                    Some(Text::LevelRestarting)
+                } else if level.active == Level::Disk {
+                    Some(Text::LevelDiskLine)
+                } else {
+                    None
+                };
+                if let Some(text) = level_text {
+                    ui.label(secondary(ui, t(self.lang, text)))
+                        .on_hover_text(t(self.lang, Text::LevelDiskTip));
+                }
                 if let Some(e) = self.source.pdh_error() {
                     ui.colored_label(
                         pal(ui).err,
@@ -1656,11 +1667,9 @@ impl eframe::App for App {
                 .as_ref()
                 .filter(|_| self.log_on)
                 .map(|l| l.path().to_string_lossy().into_owned());
-            let level_status = self.source.level_status();
             let mut viewer = Viewer {
                 snap: &self.snap,
                 units: self.units,
-                level_status,
                 alerts: &alerts,
                 alert_actions: &mut alert_actions,
                 history: &ended,
@@ -1874,7 +1883,6 @@ impl App {
         let mut win_actions: Vec<AlertAction> = Vec::new();
         let reveal = self.reveal;
         let units = self.units;
-        let level_status = self.source.level_status();
         for d in self.detached.clone() {
             let Some(disk) = self.snap.disks.iter().find(|x| x.disk == d).cloned() else {
                 continue;
@@ -1918,7 +1926,6 @@ impl App {
                                 alert_actions: &mut win_actions,
                                 reveal,
                                 units,
-                                level: level_status,
                             },
                         );
                     });
@@ -2430,7 +2437,7 @@ const FILTER_X_W: f32 = 18.0;
 
 /// Width of the filter box for the room left in the row: it shrinks with the panel (never
 /// clipped) and stops growing at a comfortable size.
-fn filter_width(available: f32) -> f32 {
+pub(crate) fn filter_width(available: f32) -> f32 {
     (available - 8.0).clamp(48.0, 220.0)
 }
 
@@ -2982,14 +2989,14 @@ fn byte_columns<'a>(
 }
 
 /// A header with a unit line is taller.
-fn header_height(units: ByteUnits) -> f32 {
+pub(crate) fn header_height(units: ByteUnits) -> f32 {
     match units {
         ByteUnits::Cell => HEADER_H,
         _ => HEADER_H * 1.7,
     }
 }
 
-fn response_header(lang: Lang, units: ByteUnits) -> String {
+pub(crate) fn response_header(lang: Lang, units: ByteUnits) -> String {
     let label = t(lang, Text::ColResponse);
     match units {
         ByteUnits::Cell => label.to_string(),
@@ -3041,7 +3048,7 @@ const SLIVER_BELOW: f32 = 200.0;
 
 /// Where the two header rows of a disk panel go, by its width.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum HeaderPlace {
+pub(crate) enum HeaderPlace {
     /// Both above the scrolled body.
     Above,
     SecondRowInBody,
@@ -3049,7 +3056,7 @@ enum HeaderPlace {
 }
 
 impl HeaderPlace {
-    fn of(width: f32) -> Self {
+    pub(crate) fn of(width: f32) -> Self {
         if width < SLIVER_BELOW {
             Self::Sliver
         } else if width < RECONCILE_IN_BODY_BELOW {
@@ -3156,7 +3163,6 @@ fn disk_body(
         // The sections are always shown (empty when there is no data), so it is clear that
         // process and file tables exist; a notice explains why they are empty.
         state_notice(ui, lang, state, restart);
-        level_line(ui, lang, env.level);
         let empty = DiskTables::default();
         let all = tables.unwrap_or(&empty);
         volume_choice(ui, lang, all, st);
@@ -3535,7 +3541,7 @@ fn status_line(
 }
 
 /// The longest drive-letter text of any disk, by which `status_line` plans its rows.
-fn widest_label(disks: &[DiskInfo]) -> &str {
+pub(crate) fn widest_label(disks: &[DiskInfo]) -> &str {
     disks
         .iter()
         .map(|d| d.label.as_str())
@@ -3691,20 +3697,6 @@ fn volume_choice(ui: &mut Ui, lang: Lang, all: &DiskTables, st: &mut PanelState)
     });
 }
 
-/// One small line above the tables while they count what reaches the physical disk, or while the
-/// trace restarts for another level (D100). Nothing at the file level.
-fn level_line(ui: &mut Ui, lang: Lang, status: LevelStatus) {
-    let text = if status.restarting {
-        Text::LevelRestarting
-    } else if status.active == Level::Disk {
-        Text::LevelDiskLine
-    } else {
-        return;
-    };
-    ui.add(egui::Label::new(secondary(ui, t(lang, text))).truncate())
-        .on_hover_text(t(lang, Text::LevelDiskTip));
-}
-
 /// One compact line under the summary: file-level against physical bytes (D67).
 /// (D96). Hidden while there is nothing to compare (no ETW, nothing measured yet). The full line
 /// and the explanation are the tooltip (also shown while the line has the keyboard focus) and the
@@ -3829,7 +3821,7 @@ const STORAGE_ACTION_MIN: f32 = 60.0;
 /// Starting widths of the nine data columns (Disk .. Total). They fit the header and a typical
 /// value (`465.7 GB`, `62.5 MB/s`) so the table needs no sideways scrolling in a ~860 px pane;
 /// the Vietnamese "Mức hoạt động (%)" header needs the wide Active column.
-fn storage_widths(lang: Lang) -> [f32; 9] {
+pub(crate) fn storage_widths(lang: Lang) -> [f32; 9] {
     let active = match lang {
         Lang::Vi => 125.0,
         Lang::En => 76.0,

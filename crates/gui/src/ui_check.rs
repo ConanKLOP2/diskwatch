@@ -661,7 +661,6 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
                     alert_actions: &mut actions,
                     reveal: row_ui::reveal_in_explorer,
                     units: crate::units::ByteUnits::Cell,
-                    level: crate::level::LevelStatus::default(),
                 },
             );
         });
@@ -7247,3 +7246,11 @@ fn the_single_table_panes_of_the_monitor_keep_filter_and_help_inside() {
         }
     }
 }
+
+// Tests that kill surviving mutants, one file per area (D99).
+#[path = "kill_app.rs"]
+mod kill_app;
+#[path = "kill_misc.rs"]
+mod kill_misc;
+#[path = "kill_settings.rs"]
+mod kill_settings;
