@@ -1891,7 +1891,8 @@ fn kill_the_row_bar_the_section_heights_the_header_cells_and_the_open_button() {
             last = Some(full);
         }
     }
-    assert_eq!(out, vec![(400, false), (1038, true)]);
+    // the table is as wide as its content, so the full label fits from about 800
+    assert_eq!(out, vec![(400, false), (798, true)]);
 }
 
 #[test]

@@ -6994,7 +6994,8 @@ fn visible_process_rows(h: &H, lang: Lang) -> usize {
         column.x_range(),
         handles[0].bottom()..=handles[1].top().min(bottom),
     );
-    h.query_all_by_label_contains("build-worker-")
+    // a narrow panel cuts the middle of a name; the end stays
+    h.query_all_by_label_contains(".exe")
         .filter_map(|n| rect_of(&n))
         .filter(|r| area.contains_rect(*r))
         .count()
@@ -7243,6 +7244,186 @@ fn the_single_table_panes_of_the_monitor_keep_filter_and_help_inside() {
                     );
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// the Storage table as wide as its content, the hidden-columns cue on one line
+// ---------------------------------------------------------------------------------------------
+
+/// The body of the dock leaf that holds `pane`.
+fn pane_rect(h: &H, pane: Pane) -> egui::Rect {
+    let dock = &h.state().dock;
+    let (surface, node, _) = dock.find_tab(&pane).expect("the pane is open");
+    match &dock[surface][node] {
+        Node::Leaf(leaf) => leaf.viewport,
+        _ => panic!("{pane:?} is not in a leaf"),
+    }
+}
+
+/// What the dock leaves around the body of a tab.
+const TAB_MARGIN: f32 = 4.0;
+
+#[test]
+fn the_window_buttons_of_the_storage_table_are_inside_its_pane() {
+    for size in [BIG, MID] {
+        for lang in Lang::ALL {
+            for place in [Crowded::Tabs, Crowded::SideBySide, Crowded::Monitor] {
+                // the Storage pane of the monitor is about two thirds of the window: at 950 the
+                // table scrolls sideways there
+                if place == Crowded::Monitor && size == MID {
+                    continue;
+                }
+                let h = crowded(lang, size, place);
+                let what = format!("{lang:?} {size:?} {place:?}");
+                let pane = pane_rect(&h, Pane::Storage);
+                // the text buttons: the disk headers below have an icon with the same name
+                let buttons: Vec<egui::Rect> = [Text::OpenWindow, Text::OpenWindowShort]
+                    .into_iter()
+                    .flat_map(|k| label_rects(&h, t(lang, k)))
+                    .filter(|r| r.size() != egui::vec2(OPEN_ICON_W, OPEN_ICON_H))
+                    .collect();
+                assert_eq!(buttons.len(), h.state().snap.disks.len(), "{what}");
+                for r in buttons {
+                    assert!(
+                        r.left() >= pane.left()
+                            && r.right() <= pane.right() - TAB_MARGIN - BAR + 0.5,
+                        "{what}: the button {r:?} is cut by the pane {pane:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A text the last frame painted.
+#[derive(Debug)]
+struct Painted {
+    /// The whole text, also when only a part of it is shown.
+    text: String,
+    /// Where its glyphs are.
+    rect: egui::Rect,
+    clip: egui::Rect,
+    /// Cut short with an ellipsis for want of room.
+    cut: bool,
+}
+
+/// Every text the last frame painted. (The accessibility rectangle of a label is its cell, so it
+/// cannot show a text that does not fit.)
+fn painted(h: &H) -> Vec<Painted> {
+    fn walk(s: &egui::Shape, clip: egui::Rect, v: &mut Vec<Painted>) {
+        match s {
+            egui::Shape::Text(t) if !t.galley.text().is_empty() => v.push(Painted {
+                text: t.galley.text().to_string(),
+                rect: t.galley.mesh_bounds.translate(t.pos.to_vec2()),
+                clip,
+                cut: t.galley.elided,
+            }),
+            egui::Shape::Vec(inner) => inner.iter().for_each(|x| walk(x, clip, v)),
+            _ => {}
+        }
+    }
+    let mut v = Vec::new();
+    h.output()
+        .shapes
+        .iter()
+        .for_each(|c| walk(&c.shape, c.clip_rect, &mut v));
+    v
+}
+
+#[test]
+fn the_storage_columns_grow_for_very_large_numbers_and_tags_without_overlapping() {
+    // wide enough for the grown table: only its own columns could cut or cover a text
+    let wide = (2200.0, 700.0);
+    for lang in Lang::ALL {
+        let mut h = crowded(lang, wide, Crowded::Tabs);
+        let app = h.state_mut();
+        app.dock = DockState::new(vec![Pane::Storage]);
+        for d in &mut app.snap.disks {
+            d.read_bps = 9.0e30;
+            d.write_bps = 9.0e30;
+            d.queue = 1.0e24;
+            d.latency_ms = 1.0e24;
+            d.active_percent = Some(100.0);
+            d.space = Some((u64::MAX, u64::MAX));
+            for v in &mut d.volumes {
+                v.read_bps = 9.0e30;
+                v.write_bps = 9.0e30;
+                v.space = Some((u64::MAX, u64::MAX));
+                v.note.kind = diskwatch_core::VolumeKind::Removable;
+            }
+        }
+        h.run_steps(8);
+        let pane = pane_rect(&h, Pane::Storage);
+        let cells: Vec<Painted> = painted(&h)
+            .into_iter()
+            .filter(|c| pane.contains(c.rect.center()))
+            .collect();
+        // the queue and response of every disk row, twenty digits and more
+        let huge = cells
+            .iter()
+            .filter(|c| c.text.starts_with("999999999999999"))
+            .count();
+        assert_eq!(
+            huge,
+            2 * h.state().snap.disks.len(),
+            "{lang:?}: the large numbers are not there: {cells:?}"
+        );
+        for (i, a) in cells.iter().enumerate() {
+            assert!(
+                !a.cut && a.clip.expand(0.5).contains_rect(a.rect),
+                "{lang:?}: the column cuts {a:?}"
+            );
+            for b in &cells[i + 1..] {
+                assert!(
+                    !a.rect.shrink(0.5).intersects(b.rect.shrink(0.5)),
+                    "{lang:?}: {a:?} over {b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_hidden_columns_cue_is_one_line_with_the_whole_sentence_on_hover() {
+    for lang in Lang::ALL {
+        let mut h = crowded(lang, MID, Crowded::SideBySide);
+        let column = column_of(&h, lang, 0);
+        let cue = format!("\u{2026} {}", t(lang, Text::ColumnsHidden));
+        let small = egui::TextStyle::Small.resolve(&h.ctx.style());
+        let line = h.ctx.fonts(|f| f.row_height(&small));
+        let found: Vec<egui::Rect> = label_rects(&h, &cue)
+            .into_iter()
+            .filter(|r| column.x_range().contains(r.left()))
+            .collect();
+        assert!(!found.is_empty(), "{lang:?}: no cue");
+        for r in &found {
+            assert!(r.height() < 1.5 * line, "{lang:?}: {r:?}, a line is {line}");
+            assert!(
+                r.right() <= column.right() + 0.5,
+                "{lang:?}: {r:?} {column:?}"
+            );
+        }
+        let whole = h.ctx.fonts(|f| {
+            f.layout_no_wrap(cue.clone(), small.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+        });
+        // with the cue on two lines the Vietnamese panel showed two rows
+        let rows = visible_process_rows(&h, lang);
+        assert!(
+            rows >= 3,
+            "{lang:?}: {rows} process rows side by side at {MID:?}"
+        );
+        // cut short on one line, the whole sentence is its tooltip
+        if whole > found[0].width() + 0.5 {
+            let painted = |h: &H| painted_texts(h).iter().filter(|x| **x == cue).count();
+            let before = painted(&h);
+            let at = found[0].left_center() + egui::vec2(8.0, 0.0);
+            h.input_mut().events.push(egui::Event::PointerMoved(at));
+            h.run_steps(8);
+            assert_eq!(painted(&h), before + 1, "{lang:?}: no tooltip");
         }
     }
 }

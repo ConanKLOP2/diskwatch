@@ -2727,7 +2727,10 @@ fn storage_table(
         for width in widths {
             // `auto`: as wide as the widest cell of any row, never under the starting width.
             // A fixed width would let a long cell push only the rest of ITS row to the right.
-            table = table.column(Column::auto().at_least(width));
+            // The starting width is also the suggestion: a right-aligned number fills whatever
+            // it is offered, so with `Column::auto()` (which offers 100 points) the seven number
+            // columns never shrank to their widths and the button was cut at 950.
+            table = table.column(Column::auto_with_initial_suggestion(width).at_least(width));
         }
         table
             .column(Column::remainder().at_least(STORAGE_ACTION_MIN))
@@ -3899,11 +3902,12 @@ fn row_hover(
 /// A one-line cue above a table that hides columns because the panel is narrow.
 fn columns_cue(ui: &mut Ui, lang: Lang, density: Density) {
     if density != Density::Full {
-        ui.label(
-            RichText::new(format!("\u{2026} {}", t(lang, Text::ColumnsHidden)))
-                .small()
-                .color(guidance_color(ui)),
-        );
+        let text = RichText::new(format!("\u{2026} {}", t(lang, Text::ColumnsHidden)))
+            .small()
+            .color(guidance_color(ui));
+        // one line, so that a narrow panel keeps its height for rows; a cut sentence shows
+        // whole on hover
+        ui.add(egui::Label::new(text).truncate());
     }
 }
 
