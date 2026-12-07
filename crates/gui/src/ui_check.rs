@@ -3376,12 +3376,39 @@ fn copied_during(h: &mut H, frames: usize) -> Vec<String> {
     copied
 }
 
+/// Where `row_color` samples a row.
+fn row_sample(label: egui::Rect) -> (u32, u32) {
+    // just after the text: the bar that marks the selected row stands before it (D64)
+    ((label.right() + 3.0) as u32, label.center().y as u32)
+}
+
 /// What the panel paints just after the name of a row (where only the row background shows).
 fn row_color(h: &mut H, label: egui::Rect) -> [u8; 4] {
     let img = h.render().expect("render");
-    // just after the text: the bar that marks the selected row stands before it (D64)
-    let (x, y) = ((label.right() + 3.0) as u32, label.center().y as u32);
+    let (x, y) = row_sample(label);
     img.get_pixel(x, y).0
+}
+
+/// The adapter that renders the tests.
+fn adapter_note() -> String {
+    let eframe::egui_wgpu::WgpuSetup::Existing(s) = shared_wgpu() else {
+        return "unknown adapter".into();
+    };
+    let i = s.adapter.get_info();
+    format!(
+        "adapter {:?} ({:?}), driver {:?} {:?}",
+        i.name, i.backend, i.driver, i.driver_info
+    )
+}
+
+/// What a failed row colour check says, so it can be diagnosed on the machine where it fails:
+/// the colour read and where, the colour it was compared with and the renderer.
+fn pixel_note(label: egui::Rect, read: [u8; 4], compared: [u8; 4]) -> String {
+    format!(
+        "read {read:?} at {:?}, compared with {compared:?}, {}",
+        row_sample(label),
+        adapter_note()
+    )
 }
 
 fn near(a: [u8; 4], c: egui::Color32) -> bool {
@@ -3425,13 +3452,20 @@ fn the_selected_row_is_painted_stronger_than_the_zebra_stripes() {
     let mut h = disk0(Lang::En);
     let label = proc_label(&h, "chrome.exe");
     let before = row_color(&mut h, label);
-    assert!(!near(before, selection_fill(&h)));
+    let fill = selection_fill(&h);
+    assert!(
+        !near(before, fill),
+        "no selection yet: {}",
+        pixel_note(label, before, fill.to_array())
+    );
     click_proc(&mut h, "chrome.exe");
     let label = proc_label(&h, "chrome.exe");
     let after = row_color(&mut h, label);
+    let fill = selection_fill(&h);
     assert!(
-        near(after, selection_fill(&h)),
-        "the selected row has the selection colour: {after:?}"
+        near(after, fill),
+        "the selected row has the selection colour: {}",
+        pixel_note(label, after, fill.to_array())
     );
 }
 
@@ -3449,7 +3483,12 @@ fn the_highlight_follows_the_row_when_the_table_is_resorted_or_refreshed() {
     assert_ne!(y0, label.top(), "the sort moved the row");
     assert_eq!(sel(&h, 0), id0, "the identity is kept");
     let c = row_color(&mut h, label);
-    assert!(near(c, selection_fill(&h)), "the moved row is the lit one");
+    let fill = selection_fill(&h);
+    assert!(
+        near(c, fill),
+        "the moved row is the lit one: {}",
+        pixel_note(label, c, fill.to_array())
+    );
     // another sort order and a minute of refreshes
     panel0(&mut h).proc_sort = Sort {
         col: ProcCol::Pid,
@@ -3459,7 +3498,12 @@ fn the_highlight_follows_the_row_when_the_table_is_resorted_or_refreshed() {
     let label = proc_label(&h, "chrome.exe");
     let c = row_color(&mut h, label);
     assert_eq!(sel(&h, 0), id0);
-    assert!(near(c, selection_fill(&h)));
+    let fill = selection_fill(&h);
+    assert!(
+        near(c, fill),
+        "lit after the refreshes: {}",
+        pixel_note(label, c, fill.to_array())
+    );
 }
 
 #[test]
@@ -3476,7 +3520,12 @@ fn a_selected_row_that_is_not_in_view_is_kept_with_a_hint_and_comes_back() {
     assert_eq!(count_label(&h, "Selected row not in view"), 0);
     let label = proc_label(&h, "chrome.exe");
     let c = row_color(&mut h, label);
-    assert!(near(c, selection_fill(&h)), "lit again");
+    let fill = selection_fill(&h);
+    assert!(
+        near(c, fill),
+        "lit again: {}",
+        pixel_note(label, c, fill.to_array())
+    );
 }
 
 #[test]
@@ -3490,7 +3539,12 @@ fn the_selection_belongs_to_the_disk_and_survives_moving_the_panel() {
     assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
     let label = proc_label(&h, "chrome.exe");
     let c = row_color(&mut h, label);
-    assert!(near(c, selection_fill(&h)));
+    let fill = selection_fill(&h);
+    assert!(
+        near(c, fill),
+        "lit after the move: {}",
+        pixel_note(label, c, fill.to_array())
+    );
     assert_eq!(sel(&h, 1), None, "another disk has its own selection");
 }
 
@@ -3516,14 +3570,27 @@ fn selecting_a_process_softly_lights_its_files_and_the_reverse() {
         row_color(&mut h, c),
         row_color(&mut h, d),
     ];
-    assert!(near(now[0], selection_fill(&h)));
-    assert_ne!(now[1], base[1], "the file of the process is tinted");
-    assert!(
-        !near(now[1], selection_fill(&h)),
-        "softer than the selected row"
+    let fill = selection_fill(&h);
+    let f = fill.to_array();
+    assert!(near(now[0], fill), "{}", pixel_note(a, now[0], f));
+    assert_ne!(
+        now[1],
+        base[1],
+        "the file of the process is tinted: {}",
+        pixel_note(b, now[1], base[1])
     );
-    assert_eq!(now[2], base[2], "another process's file is untouched");
-    assert_eq!(now[3], base[3]);
+    assert!(
+        !near(now[1], fill),
+        "softer than the selected row: {}",
+        pixel_note(b, now[1], f)
+    );
+    assert_eq!(
+        now[2],
+        base[2],
+        "another process's file is untouched: {}",
+        pixel_note(c, now[2], base[2])
+    );
+    assert_eq!(now[3], base[3], "{}", pixel_note(d, now[3], base[3]));
     // a file: the process row is tinted, the file itself is the strongest
     click_file(&mut h, "data_3");
     let (a, b) = (proc_label(&h, "chrome.exe"), file_label(&h, "data_3"));
@@ -3533,10 +3600,15 @@ fn selecting_a_process_softly_lights_its_files_and_the_reverse() {
         row_color(&mut h, b),
         row_color(&mut h, c),
     ];
-    assert_ne!(now[0], base[0], "the process of the file is tinted");
-    assert!(!near(now[0], selection_fill(&h)));
-    assert!(near(now[1], selection_fill(&h)));
-    assert_eq!(now[2], base[3]);
+    assert_ne!(
+        now[0],
+        base[0],
+        "the process of the file is tinted: {}",
+        pixel_note(a, now[0], base[0])
+    );
+    assert!(!near(now[0], fill), "{}", pixel_note(a, now[0], f));
+    assert!(near(now[1], fill), "{}", pixel_note(b, now[1], f));
+    assert_eq!(now[2], base[3], "{}", pixel_note(c, now[2], base[3]));
 }
 
 /// Every node id of the accessibility tree.
@@ -4377,12 +4449,23 @@ fn rects_of_filter(h: &H) -> egui::Rect {
         .expect("the filter box")
 }
 
-/// True when the render has a pixel of `color` in the 6 px wide strip left of `label`.
-fn bar_before(h: &mut H, label: egui::Rect, color: egui::Color32) -> bool {
+/// True when the render has a pixel of `color` in the strip up to 40 px left of `label`, with
+/// what was read for the message of a failed check.
+fn bar_before(h: &mut H, label: egui::Rect, color: egui::Color32) -> (bool, String) {
     let img = h.render().expect("render");
     let y = label.center().y as u32;
-    ((label.left() as u32).saturating_sub(40)..=label.left() as u32)
-        .any(|x| near(img.get_pixel(x, y).0, color))
+    let (from, to) = (
+        (label.left() as u32).saturating_sub(40),
+        label.left() as u32,
+    );
+    let read: Vec<[u8; 4]> = (from..=to).map(|x| img.get_pixel(x, y).0).collect();
+    let found = read.iter().any(|p| near(*p, color));
+    let note = format!(
+        "bar colour {:?}, read at x {from}..={to}, y {y}: {read:?}, {}",
+        color.to_array(),
+        adapter_note()
+    );
+    (found, note)
 }
 
 #[test]
@@ -4398,33 +4481,32 @@ fn the_selected_row_has_a_solid_bar_and_the_related_rows_only_the_soft_tint() {
         let accent = crate::theme::Palette::of(dark).accent;
         let chrome_row = proc_label(&h, "chrome.exe");
         let file_row = file_label(&h, "data_3");
-        assert!(
-            !bar_before(&mut h, chrome_row, accent),
-            "dark={dark}: no bar before a click"
-        );
+        let (found, note) = bar_before(&mut h, chrome_row, accent);
+        assert!(!found, "dark={dark}: no bar before a click: {note}");
         click_proc(&mut h, "chrome.exe");
         let chrome_row = proc_label(&h, "chrome.exe");
         let file_row2 = file_label(&h, "data_3");
         assert_eq!(file_row, file_row2, "rows did not move");
+        let (found, note) = bar_before(&mut h, chrome_row, accent);
         assert!(
-            bar_before(&mut h, chrome_row, accent),
-            "dark={dark}: the selected process row has the accent bar"
+            found,
+            "dark={dark}: the selected process row has the accent bar: {note}"
         );
+        let (found, note) = bar_before(&mut h, file_row2, accent);
         assert!(
-            !bar_before(&mut h, file_row2, accent),
-            "dark={dark}: its file row (related) has the tint but no bar"
+            !found,
+            "dark={dark}: its file row (related) has the tint but no bar: {note}"
         );
         // the other way round
         click_file(&mut h, "data_3");
         let file_row3 = file_label(&h, "data_3");
-        assert!(
-            bar_before(&mut h, file_row3, accent),
-            "dark={dark}: the file row has the bar"
-        );
+        let (found, note) = bar_before(&mut h, file_row3, accent);
+        assert!(found, "dark={dark}: the file row has the bar: {note}");
         let chrome_row = proc_label(&h, "chrome.exe");
+        let (found, note) = bar_before(&mut h, chrome_row, accent);
         assert!(
-            !bar_before(&mut h, chrome_row, accent),
-            "dark={dark}: the process of a selected file is only tinted"
+            !found,
+            "dark={dark}: the process of a selected file is only tinted: {note}"
         );
     }
 }
