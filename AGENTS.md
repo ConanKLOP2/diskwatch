@@ -34,6 +34,14 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 - Privacy model and threat model: `docs/SECURITY.md`. Anything that can leave the machine goes through `core::report::redact` / `limit_alerts`; never send raw reports.
 - Parallel work: agents work in git worktrees, one crate each, never staging `Cargo.lock`; the lead merges and reruns fmt, clippy and the tests. E2E tests (`crates/cli/tests/e2e.rs`) run the real binary and must pass on both an elevated and a non-elevated machine.
 
+## Prove it on real data (learned from D100 → D102)
+D100 assumed that Kernel-Disk has no file key, wrote a test that asserted the assumption, ran a real probe that only checked that rows and totals appeared, and shipped a default view in which almost every file was `<unknown>`.
+- What an ETW or PDH field means is a hypothesis until a real elevated run shows it. A unit test with made-up events cannot prove it.
+- A real run checks what the user will read: for anything that names things, count the rows without a name and put the number in the PR. A high share is a bug to investigate, not a platform limitation to document.
+- Record something as a limitation only after trying the other way of getting it (here: looking the same value up as a file key).
+- A new mode is checked with every option and output it combines with (`--cumulative`, export, MCP, the bridge, alerts), and a probe is only evidence if that command really takes the new path.
+- When the user reports a symptom, reproduce it where they see it (GUI, CLI or MCP) before explaining it. State a cause only when it has been checked; otherwise say it is a guess.
+
 ## UI checks without taking over the machine
 The GUI is checked headless by `crates/gui/src/ui_check.rs` (D53): the real `App` runs in `egui_kittest` on the demo source with an injected clock, driven by synthetic egui input, rendered by a software wgpu adapter. No window is ever shown.
 - E2E checks (about a minute in a debug build, part of the normal run): `cargo test -p diskwatch-gui ui_check`
