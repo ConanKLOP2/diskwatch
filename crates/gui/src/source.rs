@@ -140,6 +140,10 @@ pub trait AlertEngine {
         self.observe_with_disk_reads(now_ms, agg, labeler, &size, disk_reads);
     }
     fn alerts(&self) -> Vec<Alert>;
+    /// The alerts that cleared (fakes may leave it empty).
+    fn ended_alerts(&self) -> Vec<Alert> {
+        Vec::new()
+    }
     fn take_new(&mut self) -> Vec<Alert>;
     fn dismiss(&mut self, key: &str, now_ms: u64);
     /// Undo `dismiss` (fakes may leave it a no-op).
@@ -200,6 +204,9 @@ impl AlertEngine for Watchdog {
     }
     fn alerts(&self) -> Vec<Alert> {
         Watchdog::alerts(self)
+    }
+    fn ended_alerts(&self) -> Vec<Alert> {
+        Watchdog::ended_alerts(self)
     }
     fn take_new(&mut self) -> Vec<Alert> {
         Watchdog::take_new(self)
@@ -734,6 +741,14 @@ impl Source {
     /// The active alerts right now, without consuming anything.
     pub fn alerts_now(&self) -> Vec<Alert> {
         self.watch.lock().map(|w| w.alerts()).unwrap_or_default()
+    }
+
+    /// The alerts that cleared, without consuming anything.
+    pub fn ended_alerts(&self) -> Vec<Alert> {
+        self.watch
+            .lock()
+            .map(|w| w.ended_alerts())
+            .unwrap_or_default()
     }
 
     /// What the collector is doing, without taking a snapshot.
@@ -2236,6 +2251,8 @@ mod tests {
             last_seen_ms: 0,
             cache_served: None,
             params: None,
+            top_files: Vec::new(),
+            top_files_secs: 0,
         }
     }
 

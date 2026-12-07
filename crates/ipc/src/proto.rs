@@ -157,6 +157,7 @@ fn report_response(report: &Report, paths: PathDetail) -> Vec<u8> {
 
 pub(crate) fn alerts_response(mut alerts: Vec<diskwatch_core::watch::Alert>) -> Vec<u8> {
     alerts.truncate(MAX_ALERTS);
+    let mut files_dropped = false;
     loop {
         let b = encode(&json!({"ok": true, "data": alerts_to_json(&alerts)}));
         if b.len() <= MAX_LINE_BYTES {
@@ -164,6 +165,15 @@ pub(crate) fn alerts_response(mut alerts: Vec<diskwatch_core::watch::Alert>) -> 
         }
         if alerts.is_empty() {
             return error_line("response too large");
+        }
+        // The file lists are extra detail: they go before any alert does.
+        if !files_dropped {
+            files_dropped = true;
+            for a in &mut alerts {
+                a.top_files.clear();
+                a.top_files_secs = 0;
+            }
+            continue;
         }
         let keep = alerts.len() / 2;
         alerts.truncate(keep);
@@ -231,6 +241,10 @@ pub(crate) fn respond(
             }
         }
         "alerts" => match catch_unwind(AssertUnwindSafe(|| provider.alerts())) {
+            Ok(a) => alerts_response(limit_alerts(&a, current(limits))),
+            Err(_) => error_line("internal error"),
+        },
+        "ended_alerts" => match catch_unwind(AssertUnwindSafe(|| provider.ended_alerts())) {
             Ok(a) => alerts_response(limit_alerts(&a, current(limits))),
             Err(_) => error_line("internal error"),
         },

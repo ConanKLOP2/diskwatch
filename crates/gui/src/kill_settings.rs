@@ -1787,6 +1787,8 @@ fn alert(key: &str, process: &str) -> diskwatch_core::watch::Alert {
         last_seen_ms: 0,
         cache_served: None,
         params: None,
+        top_files: Vec::new(),
+        top_files_secs: 0,
     }
 }
 

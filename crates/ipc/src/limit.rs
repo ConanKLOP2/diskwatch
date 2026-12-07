@@ -2,10 +2,10 @@
 //! alerts need their own pass because they embed names and paths in free text.
 
 use crate::BridgeLimits;
-use diskwatch_core::aggregate::FileRow;
+use diskwatch_core::aggregate::{FileRow, OTHER, UNKNOWN_FILE};
 use diskwatch_core::model::Counters;
 use diskwatch_core::report::{redact, DiskReport, PathDetail, Redaction, Report, Severity};
-use diskwatch_core::watch::{Alert, AlertParams};
+use diskwatch_core::watch::{Alert, AlertFile, AlertParams};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -47,6 +47,30 @@ fn extension_pattern(path: &str) -> String {
         .first()
         .and_then(|d| d.top_files.first())
         .map_or_else(|| "*".to_string(), |f| f.path.to_string())
+}
+
+/// The files taken with an alert under the path ceiling, with their window: nothing at all
+/// when file names are withheld. The fixed words for unnamed or folded bytes name no file.
+fn limit_files(a: &Alert, paths: PathDetail) -> (Vec<AlertFile>, u64) {
+    match paths {
+        PathDetail::None => (Vec::new(), 0),
+        PathDetail::Extension => {
+            let files = a
+                .top_files
+                .iter()
+                .map(|f| AlertFile {
+                    path: if f.path == UNKNOWN_FILE || f.path == OTHER {
+                        f.path.clone()
+                    } else {
+                        extension_pattern(&f.path)
+                    },
+                    ..f.clone()
+                })
+                .collect();
+            (files, a.top_files_secs)
+        }
+        PathDetail::Full => (a.top_files.clone(), a.top_files_secs),
+    }
 }
 
 fn duration_text(first_ms: u64, last_ms: u64) -> String {
@@ -120,6 +144,7 @@ pub fn limit_alerts(alerts: &[Alert], limits: BridgeLimits) -> Vec<Alert> {
         }
         key.push('#');
         key.push_str(&index.to_string());
+        let (top_files, top_files_secs) = limit_files(a, limits.paths);
         out.push(Alert {
             key,
             severity: a.severity,
@@ -139,6 +164,8 @@ pub fn limit_alerts(alerts: &[Alert], limits: BridgeLimits) -> Vec<Alert> {
             // D56 rule: the same hiding as the text above. Names, the file size and the advice
             // go; the numbers the redacted detail would not have shown stay as numbers only.
             params: a.params.as_ref().map(AlertParams::numbers_only),
+            top_files,
+            top_files_secs,
         });
     }
     out

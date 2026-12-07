@@ -489,6 +489,13 @@ impl LiveSource {
         s
     }
 
+    /// `over` an offline view whose watchdog has seen one alert come and go.
+    pub(crate) fn with_a_cleared_alert() -> Self {
+        let s = Self::over(Live::offline(Vec::new()));
+        tests::clear_one(&mut s.watchdog.lock().unwrap());
+        s
+    }
+
     /// One tick of what the watch thread does.
     pub(crate) fn tick(&self) {
         if let Ok(l) = &self.live {
@@ -627,6 +634,13 @@ impl ReportSource for LiveSource {
 
     fn alerts(&self) -> Vec<Alert> {
         self.watchdog.lock().map(|w| w.alerts()).unwrap_or_default()
+    }
+
+    fn ended_alerts(&self) -> Vec<Alert> {
+        self.watchdog
+            .lock()
+            .map(|w| w.ended_alerts())
+            .unwrap_or_default()
     }
 
     fn status(&self) -> String {
@@ -878,6 +892,27 @@ mod tests {
         assert!(source.alerts().is_empty());
         source.tick();
         assert_eq!(source.alerts().len(), 1);
+    }
+
+    #[test]
+    fn the_source_hands_out_the_cleared_alerts_of_its_watchdog() {
+        let source = LiveSource::over(Live::offline(Vec::new()));
+        clear_one(&mut source.watchdog.lock().unwrap());
+        assert!(source.alerts().is_empty());
+        assert_eq!(source.ended_alerts().len(), 1);
+    }
+
+    /// Let `a.exe` write for two minutes and then be quiet until its alert clears.
+    pub(crate) fn clear_one(wd: &mut Watchdog) {
+        let mut agg = Aggregator::new(Config::default());
+        for ev in busy_minutes() {
+            agg.record(&ev);
+        }
+        let now = crate::live::now_ms();
+        for sec in 0..600u64 {
+            let at = now - 120_000 + sec * 1000;
+            wd.observe_with_disk_reads(at, &agg, &NoLabel, &|_| None, &|_, _| None);
+        }
     }
 
     #[test]

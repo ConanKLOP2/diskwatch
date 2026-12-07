@@ -34,6 +34,10 @@ pub const UNKNOWN_SIZE_MULTIPLE: u64 = CRITICAL_READ_MULTIPLE;
 pub const MAX_CATCHUP_SECS: u64 = 60;
 /// Rows read from the aggregator per disk and second.
 pub const TOP_ROWS: usize = 50;
+/// Most files kept with a `sustained_io` alert.
+pub const MAX_ALERT_FILES: usize = 10;
+/// Most cleared alerts remembered (memory only); the oldest goes first.
+pub const MAX_ENDED_ALERTS: usize = 20;
 
 /// Gives a human label to a process, e.g. `svchost.exe` -> `camsvc` (the services it hosts).
 /// Implemented by the Windows layer.
@@ -84,6 +88,16 @@ impl Default for WatchConfig {
     }
 }
 
+/// One file of the process behind a `sustained_io` alert, with the bytes moved in the window
+/// the list was taken over. All ids of the image (and service label) are added together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertFile {
+    /// The path, or `<unknown>` for the bytes no file name is known for.
+    pub path: String,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+}
+
 /// Something the user should look at.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Alert {
@@ -119,6 +133,13 @@ pub struct Alert {
     /// its own language. `None` for alerts that did not come from `observe` (old peers, tests).
     /// The English strings are built from these very values, so the two cannot drift.
     pub params: Option<AlertParams>,
+    /// For `sustained_io`: the files the process moved the most bytes in, taken when the alert
+    /// was raised or escalated and kept as they were afterwards. The list can be incomplete:
+    /// it holds at most `MAX_ALERT_FILES` and rows the aggregator folded into `<other>` have no
+    /// process and are not in it. Memory only.
+    pub top_files: Vec<AlertFile>,
+    /// The seconds before that moment `top_files` was taken over; 0 when it was not taken.
+    pub top_files_secs: u64,
 }
 
 impl Alert {
@@ -529,6 +550,10 @@ pub struct Watchdog {
     /// was still unknown (see `SIZE_GRACE_SECS`). Absent means 0.
     unknown_ticks: HashMap<SeriesKey, u32>,
     alerts: HashMap<AlertId, AlertState>,
+    /// Cleared alerts, the newest first.
+    ended: VecDeque<Alert>,
+    /// Alerts whose files are to be taken at the end of this tick.
+    capture: Vec<AlertId>,
     pending: BTreeSet<String>,
     snoozed: HashMap<String, u64>,
     ignored: HashSet<String>,
@@ -548,6 +573,8 @@ impl Watchdog {
             files: HashMap::new(),
             unknown_ticks: HashMap::new(),
             alerts: HashMap::new(),
+            ended: VecDeque::new(),
+            capture: Vec::new(),
             pending: BTreeSet::new(),
             snoozed: HashMap::new(),
             ignored: HashSet::new(),
@@ -643,6 +670,7 @@ impl Watchdog {
             self.seen_io |= !self.procs.is_empty() || !self.files.is_empty();
             self.evict_and_cap(sec);
             self.evaluate(file_facts, disk_reads);
+            self.capture_files(sec, agg, labeler);
         }
     }
 
@@ -821,6 +849,21 @@ impl Watchdog {
         }
     }
 
+    /// Take the files of the `sustained_io` alerts raised or escalated at second `sec`
+    /// (a `repeated_read` alert names its file already).
+    fn capture_files(&mut self, sec: u64, agg: &Aggregator, labeler: &dyn ProcessLabeler) {
+        let win = self.span_secs().min(agg.kept_secs_at(sec));
+        for id in std::mem::take(&mut self.capture) {
+            let AlertId::Sustained(key) = &id else {
+                continue;
+            };
+            if let Some(st) = self.alerts.get_mut(&id) {
+                st.alert.top_files = top_files_of(key, sec, win, agg, labeler);
+                st.alert.top_files_secs = win;
+            }
+        }
+    }
+
     fn apply(&mut self, id: AlertId, verdict: Verdict, now: u64) {
         match verdict {
             Verdict::Hold(new) => match self.alerts.get_mut(&id) {
@@ -828,12 +871,17 @@ impl Watchdog {
                     st.below = 0;
                     let escalated = new.severity > st.alert.severity;
                     let (key, first) = (st.alert.key.clone(), st.alert.first_seen_ms);
+                    let files = std::mem::take(&mut st.alert.top_files);
+                    let files_secs = st.alert.top_files_secs;
                     st.alert = *new;
+                    st.alert.top_files = files;
+                    st.alert.top_files_secs = files_secs;
                     st.alert.key = key;
                     st.alert.first_seen_ms = first;
                     st.alert.last_seen_ms = now;
                     if escalated {
                         self.pending.insert(st.alert.key.clone());
+                        self.capture.push(id);
                         self.cap_pending();
                     }
                 }
@@ -842,6 +890,7 @@ impl Watchdog {
                     alert.first_seen_ms = now;
                     alert.last_seen_ms = now;
                     self.pending.insert(alert.key.clone());
+                    self.capture.push(id.clone());
                     self.alerts.insert(id, AlertState { alert, below: 0 });
                     self.cap_pending();
                 }
@@ -858,6 +907,8 @@ impl Watchdog {
                         if let Some(gone) = self.alerts.remove(&id) {
                             // A cleared alert must not stay queued for `take_new`.
                             self.pending.remove(&gone.alert.key);
+                            self.ended.push_front(gone.alert);
+                            self.ended.truncate(MAX_ENDED_ALERTS);
                         }
                     }
                 }
@@ -918,6 +969,17 @@ impl Watchdog {
         )
     }
 
+    /// Alerts that cleared since the start, the last cleared first, as they were when last
+    /// seen; at most `MAX_ENDED_ALERTS`. Never part of `alerts`. Dismissed (snoozed) ones are
+    /// not returned.
+    pub fn ended_alerts(&self) -> Vec<Alert> {
+        self.ended
+            .iter()
+            .filter(|a| self.visible(&a.key))
+            .cloned()
+            .collect()
+    }
+
     /// Alerts raised since the previous call (new keys only, or an alert that escalated to a
     /// higher severity). Used to notify the user exactly once per event.
     pub fn take_new(&mut self) -> Vec<Alert> {
@@ -954,6 +1016,7 @@ impl Watchdog {
         let lc = clean_text(image).to_lowercase();
         self.procs.retain(|k, _| k.1 != lc);
         self.files.retain(|k, _| k.1 != lc);
+        self.ended.retain(|a| a.process.to_lowercase() != lc);
         let gone: Vec<AlertId> = self
             .alerts
             .keys()
@@ -983,6 +1046,48 @@ impl Watchdog {
         v.sort();
         v
     }
+}
+
+/// The files of the series `key` over the `win` seconds up to `sec`: the rows of its image and
+/// service label, added up per path, the most bytes first, at most `MAX_ALERT_FILES`.
+fn top_files_of(
+    key: &SeriesKey,
+    sec: u64,
+    win: u64,
+    agg: &Aggregator,
+    labeler: &dyn ProcessLabeler,
+) -> Vec<AlertFile> {
+    let (disk, image, label) = key;
+    let at_ms = sec.saturating_mul(1000);
+    let mut labels: HashMap<u32, String> = HashMap::new();
+    let mut by_path: HashMap<String, (u64, u64)> = HashMap::new();
+    let f = Filter::default();
+    for row in agg.top_files(*disk, at_ms, win, SortBy::Bytes, usize::MAX, &f) {
+        if row.counters.bytes() == 0 || clean_text(&row.process).to_lowercase() != *image {
+            continue;
+        }
+        let of_row = labels.entry(row.pid).or_insert_with(|| {
+            clean_label(labeler.label(row.pid, &row.process)).unwrap_or_default()
+        });
+        if of_row != label {
+            continue;
+        }
+        let e = by_path.entry(clean_text(&row.path)).or_default();
+        e.0 = e.0.saturating_add(row.counters.read_bytes);
+        e.1 = e.1.saturating_add(row.counters.write_bytes);
+    }
+    let mut files: Vec<AlertFile> = by_path
+        .into_iter()
+        .map(|(path, (read_bytes, write_bytes))| AlertFile {
+            path,
+            read_bytes,
+            write_bytes,
+        })
+        .collect();
+    let total = |f: &AlertFile| f.read_bytes.saturating_add(f.write_bytes);
+    files.sort_by(|a, b| total(b).cmp(&total(a)).then_with(|| a.path.cmp(&b.path)));
+    files.truncate(MAX_ALERT_FILES);
+    files
 }
 
 /// The cache flag of a held alert (D49). A `sustained_io` series gets one only when reads are
@@ -1184,6 +1289,8 @@ fn sustained_verdict(cfg: &WatchConfig, s: &Series, denom: f64, now: u64) -> Ver
         last_seen_ms: now,
         cache_served: None,
         params: Some(params),
+        top_files: Vec::new(),
+        top_files_secs: 0,
     }))
 }
 
@@ -1279,6 +1386,8 @@ fn repeated_verdict(
         last_seen_ms: now,
         cache_served: None,
         params: Some(params),
+        top_files: Vec::new(),
+        top_files_secs: 0,
     }))
 }
 
@@ -2474,6 +2583,8 @@ mod tests {
                 last_seen_ms: t,
                 cache_served: None,
                 params: None,
+                top_files: Vec::new(),
+                top_files_secs: 0,
             },
             below: 0,
         };
@@ -3603,5 +3714,202 @@ mod tests {
             Verdict::Hold(_)
         ));
         assert_eq!(ticks, SIZE_GRACE_SECS);
+    }
+
+    /// A write of `bytes` to `file`.
+    fn wrf(pid: u32, proc_: &str, file: &str, bytes: u64) -> IoEvent {
+        ev(0, pid, proc_, Some(file), IoKind::Write, bytes)
+    }
+
+    fn sustained(alerts: &[Alert]) -> &Alert {
+        alerts
+            .iter()
+            .find(|a| a.code == "sustained_io")
+            .unwrap_or_else(|| panic!("{alerts:?}"))
+    }
+
+    fn paths(a: &Alert) -> Vec<&str> {
+        a.top_files.iter().map(|f| f.path.as_str()).collect()
+    }
+
+    #[test]
+    fn a_new_sustained_alert_names_the_files_of_that_process_only() {
+        let mut r = Rig::new(cfg60());
+        let mut load = vec![
+            wrf(1, "a.exe", r"C:\small", 4 * MIB),
+            wrf(1, "a.exe", r"C:\big", 6 * MIB),
+            // the same file by another process id of the image, and by a read
+            wrf(2, "A.exe", r"C:\big", 3 * MIB),
+            ev(0, 2, "a.exe", Some(r"C:\big"), IoKind::Read, MIB),
+            ev(0, 1, "a.exe", Some(r"C:\big"), IoKind::Read, MIB),
+            // bytes without a file name stay visible
+            wr(1, "a.exe", 5 * MIB),
+            // another process, and the same process on another disk
+            wrf(3, "b.exe", r"C:\other-process", 100 * 1024),
+            ev(1, 1, "a.exe", Some(r"D:\other-disk"), IoKind::Write, 100),
+        ];
+        r.run(60, &load);
+        let a = sustained(&r.wd.alerts()).clone();
+        assert_eq!(a.disk, 0);
+        assert_eq!(paths(&a), [r"C:\big", UNKNOWN_FILE, r"C:\small"]);
+        let secs = a.top_files_secs;
+        assert_eq!(secs, 60);
+        assert_eq!(a.top_files[0].write_bytes, 9 * MIB * secs);
+        assert_eq!(a.top_files[0].read_bytes, 2 * MIB * secs);
+
+        // never more than ten, the biggest ones
+        load = (0..14u64)
+            .map(|i| wrf(1, "c.exe", &format!(r"C:\f{i:02}"), MIB + i * 1000))
+            .collect();
+        let mut r = Rig::new(cfg60());
+        r.run(60, &load);
+        let a = sustained(&r.wd.alerts()).clone();
+        assert_eq!(a.top_files.len(), MAX_ALERT_FILES);
+        assert_eq!(a.top_files[0].path, r"C:\f13");
+        assert_eq!(a.top_files[9].path, r"C:\f04");
+    }
+
+    #[test]
+    fn the_files_of_a_service_alert_are_those_of_that_service() {
+        let mut r = Rig::new(cfg60());
+        r.labels = Labels(vec![(1, "camsvc"), (2, "dnscache")]);
+        r.run(
+            60,
+            &[
+                wrf(1, "svchost.exe", r"C:\cam", 3 * MIB),
+                wrf(2, "svchost.exe", r"C:\dns", 3 * MIB),
+                wrf(3, "svchost.exe", r"C:\unlabelled", 3 * MIB),
+            ],
+        );
+        let alerts = r.wd.alerts();
+        let of = |label: Option<&str>| {
+            let a = alerts
+                .iter()
+                .find(|a| a.label.as_deref() == label)
+                .unwrap_or_else(|| panic!("{alerts:?}"));
+            paths(a)
+        };
+        assert_eq!(of(Some("camsvc")), [r"C:\cam"]);
+        assert_eq!(of(Some("dnscache")), [r"C:\dns"]);
+        assert_eq!(of(None), [r"C:\unlabelled"]);
+    }
+
+    #[test]
+    fn the_files_say_the_window_they_were_really_taken_over() {
+        let mut r = Rig::new(WatchConfig::default());
+        r.agg = Aggregator::new(Config {
+            history_secs: 120,
+            ..Config::default()
+        });
+        r.run(20, &[wrf(1, "a.exe", r"C:\early", MIB)]);
+        r.run(180, &[wrf(1, "a.exe", r"C:\late", MIB)]);
+        assert!(r.wd.alerts().is_empty());
+        r.run(60, &[wrf(1, "a.exe", r"C:\burst", 30 * MIB)]);
+        let a = sustained(&r.wd.alerts()).clone();
+        assert_eq!(a.top_files_secs, 120, "not the window of 300");
+        // what is older than the history is not in the list
+        assert_eq!(paths(&a), [r"C:\burst", r"C:\late"]);
+    }
+
+    #[test]
+    fn newer_rows_in_the_history_shorten_the_window_of_the_files() {
+        // As behind a helper: second S is read when rows up to S+3 have arrived, and those
+        // pushed the three oldest seconds of the window out of the history.
+        let mut r = Rig::new(WatchConfig::default());
+        r.agg = Aggregator::new(Config {
+            history_secs: 120,
+            ..Config::default()
+        });
+        r.wd.set_settle_secs(3);
+        r.run(200, &[wrf(1, "a.exe", r"C:\late", MIB)]);
+        r.run(60, &[wrf(1, "a.exe", r"C:\burst", 30 * MIB)]);
+        let a = sustained(&r.wd.alerts()).clone();
+        assert_eq!(a.top_files_secs, 117);
+        let bytes: u64 = a.top_files.iter().map(|f| f.write_bytes).sum();
+        let burst = a.top_files.iter().find(|f| f.path == r"C:\burst").unwrap();
+        let burst_secs = burst.write_bytes / (30 * MIB);
+        assert_eq!(bytes, burst.write_bytes + (117 - burst_secs) * MIB);
+    }
+
+    #[test]
+    fn the_files_stay_as_they_were_until_the_alert_escalates() {
+        let mut r = Rig::new(cfg60());
+        r.run(60, &[wrf(1, "a.exe", r"C:\first", 3 * MIB)]);
+        let first = sustained(&r.wd.alerts()).clone();
+        assert_eq!(first.severity, Severity::Warning);
+        assert_eq!(paths(&first), [r"C:\first"]);
+        // Still held, other files: the numbers move on, the files do not.
+        r.run(30, &[wrf(1, "a.exe", r"C:\second", 4 * MIB)]);
+        let held = sustained(&r.wd.alerts()).clone();
+        assert_eq!(held.severity, Severity::Warning);
+        assert!(held.last_seen_ms > first.last_seen_ms);
+        assert_eq!(
+            (&held.top_files, held.top_files_secs),
+            (&first.top_files, first.top_files_secs)
+        );
+        // Escalated: taken again.
+        r.run(60, &[wrf(1, "a.exe", r"C:\third", 60 * MIB)]);
+        let escalated = sustained(&r.wd.alerts()).clone();
+        assert_eq!(escalated.severity, Severity::Critical);
+        assert_eq!(paths(&escalated)[0], r"C:\third");
+    }
+
+    #[test]
+    fn a_repeated_read_alert_takes_no_file_list() {
+        let mut r = Rig::new(cfg60());
+        r.run(60, &[rd(1, "a.exe", r"C:\x.bin", 10 * MIB)]);
+        let alerts = r.wd.alerts();
+        let a = alerts.iter().find(|a| a.code == "repeated_read").unwrap();
+        assert!(a.top_files.is_empty() && a.top_files_secs == 0, "{a:?}");
+        assert_eq!(paths(sustained(&alerts)), [r"C:\x.bin"]);
+    }
+
+    /// Long enough for every alert of a 60 s window to clear.
+    const QUIET: u64 = CLEAR_SECS as u64 + 70;
+
+    #[test]
+    fn a_cleared_alert_is_kept_apart_with_its_files() {
+        let mut r = Rig::new(cfg60());
+        r.run(60, &[wrf(1, "a.exe", r"C:\a", 3 * MIB)]);
+        assert!(r.wd.ended_alerts().is_empty());
+        r.run(QUIET, &[]);
+        assert!(r.wd.alerts().is_empty());
+        let ended = r.wd.ended_alerts();
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(paths(&ended[0]), [r"C:\a"]);
+        // the newest first
+        r.run(60, &[wrf(1, "b.exe", r"C:\b", 3 * MIB)]);
+        r.run(QUIET, &[]);
+        let names: Vec<String> = r.wd.ended_alerts().into_iter().map(|a| a.process).collect();
+        assert_eq!(names, ["b.exe", "a.exe"]);
+
+        // dismissed ones are hidden for the snooze time
+        let key = r.wd.ended_alerts()[0].key.clone();
+        r.run(60, &[wrf(1, "b.exe", r"C:\b", 3 * MIB)]);
+        r.wd.dismiss(&key, r.now());
+        let names: Vec<String> = r.wd.ended_alerts().into_iter().map(|a| a.process).collect();
+        assert_eq!(names, ["a.exe"]);
+        r.wd.undismiss(&key);
+        assert_eq!(r.wd.ended_alerts().len(), 2);
+
+        // an ignored process is forgotten, also after it is watched again
+        r.wd.ignore_process("B.EXE");
+        r.wd.unignore_process("b.exe");
+        let names: Vec<String> = r.wd.ended_alerts().into_iter().map(|a| a.process).collect();
+        assert_eq!(names, ["a.exe"]);
+    }
+
+    #[test]
+    fn only_the_last_cleared_alerts_are_kept() {
+        let mut r = Rig::new(cfg60());
+        let n = MAX_ENDED_ALERTS + 5;
+        let load: Vec<IoEvent> = (0..n)
+            .map(|i| wr(u32::try_from(i).unwrap(), &format!("p{i:02}.exe"), 3 * MIB))
+            .collect();
+        r.run(60, &load);
+        assert_eq!(r.wd.alerts().len(), n);
+        r.run(QUIET, &[]);
+        assert_eq!(r.wd.ended.len(), MAX_ENDED_ALERTS);
+        assert_eq!(r.wd.ended_alerts().len(), MAX_ENDED_ALERTS);
     }
 }

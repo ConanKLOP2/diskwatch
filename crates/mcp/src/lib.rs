@@ -50,6 +50,10 @@ pub trait ReportSource {
     fn alerts(&self) -> Vec<diskwatch_core::watch::Alert> {
         Vec::new()
     }
+    /// Alerts that cleared (see `Watchdog::ended_alerts`).
+    fn ended_alerts(&self) -> Vec<diskwatch_core::watch::Alert> {
+        Vec::new()
+    }
 }
 
 /// What the server may reveal. The defaults are the safe ones.
@@ -105,7 +109,8 @@ administrator (check get_status: etw_available); without elevation those lists a
 File-level response time is measured per request at the file system and is not the same as the \
 physical disk response time. File paths are withheld by default; the user decides what is \
 shared. get_alerts returns the long-term watchdog alerts (a process or service that keeps \
-reading or writing for minutes, or re-reads the same file); check it after find_anomalies. \
+reading or writing for minutes, or re-reads the same file), and under `ended` the ones that \
+cleared; check it after find_anomalies. \
 Start with get_status, then list_disks, find_anomalies and get_alerts.";
 
 /// Per-connection state: the negotiated protocol version decides whether JSON-RPC batches are

@@ -470,6 +470,8 @@ use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
 struct AlertFake {
     report: Report,
     alerts: Vec<Alert>,
+    ended: Vec<Alert>,
+    ceiling: Option<PathDetail>,
 }
 
 impl ReportSource for AlertFake {
@@ -481,6 +483,12 @@ impl ReportSource for AlertFake {
     }
     fn alerts(&self) -> Vec<Alert> {
         self.alerts.clone()
+    }
+    fn ended_alerts(&self) -> Vec<Alert> {
+        self.ended.clone()
+    }
+    fn source_path_ceiling(&self) -> Option<PathDetail> {
+        self.ceiling
     }
 }
 
@@ -503,6 +511,8 @@ fn sustained_alert() -> Alert {
         last_seen_ms: 721_000,
         cache_served: None,
         params: None,
+        top_files: Vec::new(),
+        top_files_secs: 0,
     }
 }
 
@@ -523,6 +533,8 @@ fn repeated_alert() -> Alert {
         last_seen_ms: 65_500,
         cache_served: None,
         params: None,
+        top_files: Vec::new(),
+        top_files_secs: 0,
     }
 }
 
@@ -530,6 +542,8 @@ fn alert_src(alerts: Vec<Alert>) -> AlertFake {
     AlertFake {
         report: report(),
         alerts,
+        ended: Vec::new(),
+        ceiling: None,
     }
 }
 
@@ -661,6 +675,8 @@ fn get_alerts_reports_when_the_watchdog_cannot_run() {
     let src = AlertFake {
         report: rep,
         alerts: Vec::new(),
+        ended: Vec::new(),
+        ceiling: None,
     };
     let v = tool_json(&call_with(
         &src,
@@ -3061,4 +3077,103 @@ fn an_empty_file_table_says_when_the_app_withholds_the_names() {
         note.contains("withheld by the running diskwatch app"),
         "{note}"
     );
+}
+
+// ---- the files of an alert, and cleared alerts ------------------------------------------
+
+fn alert_with_files() -> Alert {
+    let file = |path: &str, read_bytes| diskwatch_core::watch::AlertFile {
+        path: path.into(),
+        read_bytes,
+        write_bytes: 7,
+    };
+    Alert {
+        top_files: vec![file(ALERT_FILE, 5), file("<unknown>", 3)],
+        top_files_secs: 120,
+        ..sustained_alert()
+    }
+}
+
+#[test]
+fn get_alerts_shows_files_only_as_far_as_the_server_may() {
+    let mut src = alert_src(vec![alert_with_files()]);
+    src.ended = vec![alert_with_files()];
+    for names in [true, false] {
+        let r = call_with(&src, &opts(false, names), "get_alerts", json!({}));
+        let t = tool_text(&r);
+        for secret in ["alice", "holiday", "private"] {
+            assert!(!t.contains(secret), "{t}");
+        }
+        let v = tool_json(&r);
+        for a in [&v["alerts"][0], &v["ended"][0]] {
+            assert_eq!(
+                a["top_files"],
+                json!([
+                    {"path": r"C:\*.mkv", "read_bytes": 5, "write_bytes": 7},
+                    {"path": "<unknown>", "read_bytes": 3, "write_bytes": 7},
+                ])
+            );
+            assert_eq!(a["top_files_secs"], 120);
+        }
+        let v = tool_json(&call_with(
+            &src,
+            &opts(true, names),
+            "get_alerts",
+            json!({}),
+        ));
+        for a in [&v["alerts"][0], &v["ended"][0]] {
+            assert_eq!(a["top_files"][0]["path"], ALERT_FILE);
+        }
+    }
+}
+
+#[test]
+fn cleared_alerts_are_listed_apart_and_not_counted() {
+    let mut src = alert_src(Vec::new());
+    src.ended = vec![alert_with_files()];
+    let o = opts(false, true);
+    let v = tool_json(&call_with(&src, &o, "get_alerts", json!({})));
+    assert_eq!(v["count"], 0);
+    assert_eq!(v["alerts"], json!([]));
+    assert_eq!(v["ended"].as_array().unwrap().len(), 1);
+    assert!(v.get("ended_truncated").is_none());
+    assert!(v.get("note").is_none());
+    let status = tool_json(&call_with(&src, &o, "get_status", json!({})));
+    assert_eq!(status["active_alerts"], 0);
+    // an alert without files has neither field
+    src.ended = vec![sustained_alert()];
+    let v = tool_json(&call_with(&src, &o, "get_alerts", json!({})));
+    assert!(v["ended"][0].get("top_files").is_none());
+    assert!(v["ended"][0].get("top_files_secs").is_none());
+}
+
+#[test]
+fn get_alerts_says_when_the_app_withholds_file_names() {
+    let mut src = alert_src(vec![sustained_alert()]);
+    src.ceiling = Some(PathDetail::None);
+    let v = tool_json(&call_with(&src, &opts(true, true), "get_alerts", json!({})));
+    let note = v["note"].as_str().unwrap_or_default();
+    assert!(note.contains("file names"), "{v}");
+    src.ceiling = Some(PathDetail::Extension);
+    let v = tool_json(&call_with(&src, &opts(true, true), "get_alerts", json!({})));
+    assert!(v.get("note").is_none(), "{v}");
+}
+
+#[test]
+fn a_long_list_of_cleared_alerts_leaves_room_for_the_active_ones() {
+    let big = Alert {
+        detail: "d".repeat(5_000),
+        ..sustained_alert()
+    };
+    let mut src = alert_src(vec![big.clone(); 20]);
+    src.ended = vec![big; 20];
+    let r = call_with(&src, &opts(false, true), "get_alerts", json!({}));
+    assert!(tool_text(&r).len() <= MAX_TOOL_OUTPUT_BYTES);
+    let v = tool_json(&r);
+    let ended = v["ended"].as_array().unwrap();
+    assert!(!ended.is_empty() && ended.len() < 20, "{}", ended.len());
+    assert_eq!(v["ended_truncated"], true);
+    let size: usize = ended.iter().map(|a| a.to_string().len()).sum();
+    assert!(size <= MAX_TOOL_OUTPUT_BYTES / 2, "{size}");
+    assert!(v["alerts"].as_array().unwrap().len() >= ended.len());
 }
