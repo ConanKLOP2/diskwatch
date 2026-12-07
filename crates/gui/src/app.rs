@@ -81,23 +81,28 @@ fn font_files() -> &'static [(&'static str, Vec<u8>)] {
     })
 }
 
+/// egui's fonts with `files` in front. The bytes are lent, not copied: egui clones an owned
+/// font again for its parser, which kept three copies of some 33 MB of fonts in memory.
+fn font_definitions(files: &'static [(&'static str, Vec<u8>)]) -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    for (order, (name, bytes)) in files.iter().enumerate() {
+        fonts
+            .font_data
+            .insert((*name).into(), egui::FontData::from_static(bytes).into());
+        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            list.insert(order, (*name).into());
+        }
+    }
+    fonts
+}
+
 /// Size of the small text (tags, badges, notes). egui's 9 pt is too small for Vietnamese: the
 /// stacked accents run together.
 const SMALL_TEXT: f32 = 11.5;
 
 /// Use Segoe UI when present: egui's built-in font lacks some Vietnamese letters.
 pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    for (order, (name, bytes)) in font_files().iter().enumerate() {
-        fonts.font_data.insert(
-            (*name).into(),
-            egui::FontData::from_owned(bytes.clone()).into(),
-        );
-        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            list.insert(order, (*name).into());
-        }
-    }
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(font_definitions(font_files()));
     ctx.all_styles_mut(|style| {
         style.visuals.text_alpha_from_coverage = TEXT_COVERAGE;
         style.spacing.scroll = crate::theme::scroll_style();
@@ -5513,5 +5518,26 @@ ms"
         assert_eq!(graph_pane_height(206.0), 200.0);
         assert_eq!(graph_pane_height(10.0), 60.0);
         assert_eq!(graph_pane_height(5_000.0), 600.0);
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use eframe::egui;
+
+    #[test]
+    fn the_font_files_are_lent_to_egui_in_order_not_copied() {
+        let files = super::font_files();
+        let fonts = super::font_definitions(files);
+        let list = &fonts.families[&egui::FontFamily::Proportional];
+        for (order, (name, bytes)) in files.iter().enumerate() {
+            assert_eq!(list[order], *name);
+            match &fonts.font_data[*name].font {
+                std::borrow::Cow::Borrowed(lent) => {
+                    assert!(std::ptr::eq(lent.as_ptr(), bytes.as_ptr()), "{name}");
+                }
+                std::borrow::Cow::Owned(_) => panic!("{name} was copied"),
+            }
+        }
     }
 }
