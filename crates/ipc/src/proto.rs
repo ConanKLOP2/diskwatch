@@ -2,7 +2,7 @@
 //! is shared by the server and tested without one. The ceiling is applied HERE, on every
 //! response, whatever the request contains.
 
-use crate::limit::limit_alerts;
+use crate::limit::{limit_alerts_numbered, ProcessNumbers};
 use crate::wire::{
     alerts_to_json, report_to_json, MAX_ALERTS, MAX_DISKS, MAX_HISTORY, MAX_ROWS, MAX_VOLUMES,
 };
@@ -202,11 +202,37 @@ fn current(limits: &Mutex<BridgeLimits>) -> BridgeLimits {
     *limits.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Answer one request line (without its newline). Always returns exactly one line.
+/// `respond_numbered` for a single request, with numbers of its own.
+#[cfg(test)]
 pub(crate) fn respond(
     line: &[u8],
     provider: &dyn BridgeProvider,
     limits: &Mutex<BridgeLimits>,
+) -> Vec<u8> {
+    respond_numbered(line, provider, limits, &Mutex::default())
+}
+
+/// An alert list under the current ceiling, as a response line.
+fn alert_list_response(
+    alerts: Vec<diskwatch_core::watch::Alert>,
+    limits: &Mutex<BridgeLimits>,
+    numbers: &Mutex<ProcessNumbers>,
+) -> Vec<u8> {
+    let mut numbers = numbers.lock().unwrap_or_else(|e| e.into_inner());
+    alerts_response(limit_alerts_numbered(
+        &alerts,
+        current(limits),
+        &mut numbers,
+    ))
+}
+
+/// Answer one request line (without its newline). Always returns exactly one line. `numbers`
+/// belongs to the server: hidden process names keep their number across requests.
+pub(crate) fn respond_numbered(
+    line: &[u8],
+    provider: &dyn BridgeProvider,
+    limits: &Mutex<BridgeLimits>,
+    numbers: &Mutex<ProcessNumbers>,
 ) -> Vec<u8> {
     let Ok(req) = serde_json::from_slice::<Value>(line) else {
         return error_line("bad json");
@@ -241,11 +267,11 @@ pub(crate) fn respond(
             }
         }
         "alerts" => match catch_unwind(AssertUnwindSafe(|| provider.alerts())) {
-            Ok(a) => alerts_response(limit_alerts(&a, current(limits))),
+            Ok(a) => alert_list_response(a, limits, numbers),
             Err(_) => error_line("internal error"),
         },
         "ended_alerts" => match catch_unwind(AssertUnwindSafe(|| provider.ended_alerts())) {
-            Ok(a) => alerts_response(limit_alerts(&a, current(limits))),
+            Ok(a) => alert_list_response(a, limits, numbers),
             Err(_) => error_line("internal error"),
         },
         "status" => match catch_unwind(AssertUnwindSafe(|| provider.status())) {

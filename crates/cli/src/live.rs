@@ -332,7 +332,7 @@ impl Live {
 
     /// The most seconds a window asked at `now_ms` can really cover: the time since collection
     /// started, within the history, and at least one second.
-    pub(crate) fn window_limit_secs(&self, now_ms: u64) -> u64 {
+    pub fn window_limit_secs(&self, now_ms: u64) -> u64 {
         crate::reconcile::covered_secs(self.started_ms, now_ms, self.history_secs).max(1)
     }
 

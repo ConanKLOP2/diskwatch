@@ -3159,21 +3159,85 @@ fn get_alerts_says_when_the_app_withholds_file_names() {
     assert!(v.get("note").is_none(), "{v}");
 }
 
+/// A `sustained_io` alert with ten long paths, about 2.5 KB as an item of the answer.
+fn alert_with_long_paths() -> Alert {
+    let file = diskwatch_core::watch::AlertFile {
+        path: format!(r"C:\data\{}.bin", "n".repeat(110)),
+        read_bytes: 1,
+        write_bytes: 2,
+    };
+    Alert {
+        top_files: vec![file; 10],
+        top_files_secs: 120,
+        ..sustained_alert()
+    }
+}
+
+/// `get_alerts` with full paths for `active` and `ended` copies of `alert`.
+fn many_alerts(alert: &Alert, active: usize, ended: usize) -> Value {
+    let mut src = alert_src(vec![alert.clone(); active]);
+    src.ended = vec![alert.clone(); ended];
+    let r = call_with(&src, &opts(true, true), "get_alerts", json!({}));
+    assert!(tool_text(&r).len() <= MAX_TOOL_OUTPUT_BYTES);
+    tool_json(&r)
+}
+
+fn len_of(v: &Value, key: &str) -> usize {
+    v[key].as_array().unwrap().len()
+}
+
 #[test]
-fn a_long_list_of_cleared_alerts_leaves_room_for_the_active_ones() {
+fn cleared_alerts_never_take_the_place_of_active_ones() {
+    let v = many_alerts(&alert_with_long_paths(), 20, 20);
+    assert_eq!(len_of(&v, "alerts"), 20);
+    assert_eq!(v["truncated"], false);
+    assert_eq!(len_of(&v, "alerts"), v["count"]);
+    // what is left goes to the cleared ones, and the answer says some did not fit
+    let ended = len_of(&v, "ended");
+    assert!(ended > 0 && ended < 20, "{ended}");
+    assert_eq!(v["ended_truncated"], true);
+    // the active alerts fit with their files, so they keep them
+    assert_eq!(v["alerts"][19]["top_files"].as_array().unwrap().len(), 10);
+    assert!(v.get("top_files_dropped").is_none());
+}
+
+#[test]
+fn files_of_active_alerts_are_dropped_before_any_active_alert() {
+    for ended in [0, 20] {
+        let v = many_alerts(&alert_with_long_paths(), 40, ended);
+        assert_eq!(len_of(&v, "alerts"), 40, "ended: {ended}");
+        assert_eq!(v["truncated"], false);
+        assert_eq!(v["top_files_dropped"], true);
+        for a in v["alerts"].as_array().unwrap() {
+            assert!(a.get("top_files").is_none() && a.get("top_files_secs").is_none());
+        }
+    }
+}
+
+#[test]
+fn active_alerts_that_overflow_are_as_many_with_cleared_ones_as_without() {
     let big = Alert {
         detail: "d".repeat(5_000),
         ..sustained_alert()
     };
-    let mut src = alert_src(vec![big.clone(); 20]);
-    src.ended = vec![big; 20];
-    let r = call_with(&src, &opts(false, true), "get_alerts", json!({}));
-    assert!(tool_text(&r).len() <= MAX_TOOL_OUTPUT_BYTES);
-    let v = tool_json(&r);
+    let alone = many_alerts(&big, 20, 0);
+    let both = many_alerts(&big, 20, 20);
+    assert!(len_of(&alone, "alerts") < 20);
+    assert_eq!(len_of(&both, "alerts"), len_of(&alone, "alerts"));
+    assert_eq!(both["truncated"], true);
+    assert_eq!(both["ended_truncated"], true);
+}
+
+#[test]
+fn a_long_list_of_cleared_alerts_gets_at_most_half_of_the_answer() {
+    let big = Alert {
+        detail: "d".repeat(5_000),
+        ..sustained_alert()
+    };
+    let v = many_alerts(&big, 1, 20);
     let ended = v["ended"].as_array().unwrap();
     assert!(!ended.is_empty() && ended.len() < 20, "{}", ended.len());
     assert_eq!(v["ended_truncated"], true);
     let size: usize = ended.iter().map(|a| a.to_string().len()).sum();
     assert!(size <= MAX_TOOL_OUTPUT_BYTES / 2, "{size}");
-    assert!(v["alerts"].as_array().unwrap().len() >= ended.len());
 }

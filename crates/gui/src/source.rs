@@ -751,6 +751,15 @@ impl Source {
             .unwrap_or_default()
     }
 
+    /// The most seconds a window asked now can cover in this process's own trace; `None` for
+    /// the demo and without a trace.
+    pub fn collected_secs(&self) -> Option<u64> {
+        match &self.mode {
+            Mode::Real(live) => Some(live.as_ref().as_ref().ok()?.window_limit_secs(now_ms())),
+            Mode::Demo(_) => None,
+        }
+    }
+
     /// What the collector is doing, without taking a snapshot.
     /// Counters about events without a file name (D80), for a trace of this process.
     pub fn name_diag(&self) -> Option<diskwatch_etw::session::NameDiag> {

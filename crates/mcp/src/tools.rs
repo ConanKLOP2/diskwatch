@@ -195,7 +195,10 @@ pub(crate) fn definitions() -> Value {
     are lost, and `<unknown>` stands for bytes without a file name. It is missing when file names \
     are withheld. `ended` lists alerts that have cleared since the app or server started \
     watching, the last cleared first, at most 20, kept in memory only; they are not active and \
-    not part of `count` (`ended_truncated` true when some did not fit). \
+    not part of `count` (`ended_truncated` true when some did not fit). The active `alerts` are \
+    served first: `ended` gets only the room they leave. When the active ones do not fit with \
+    their file lists, all their `top_files` are left out (`top_files_dropped` true) before any \
+    alert is. \
     Process names, labels and file names follow the user's privacy options; with hidden process \
     names the text fields are generic. An empty `alerts` list means nothing suspicious right \
     now.",
@@ -1289,18 +1292,67 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
     v
 }
 
+/// How many items from the head of a list fit in `room` bytes, and the bytes they take.
+fn fitting(items: &[Value], room: usize) -> (usize, usize) {
+    let mut used = 0usize;
+    let mut count = 0usize;
+    for item in items {
+        let next = used.saturating_add(item.to_string().len().saturating_add(1));
+        if next > room {
+            break;
+        }
+        used = next;
+        count = count.saturating_add(1);
+    }
+    (count, used)
+}
+
+/// Take the file lists out of alert items. True when there was any.
+fn drop_top_files(items: &mut [Value]) -> bool {
+    let mut any = false;
+    for m in items.iter_mut().filter_map(Value::as_object_mut) {
+        any |= m.remove("top_files").is_some();
+        m.remove("top_files_secs");
+    }
+    any
+}
+
 fn get_alerts(src: &dyn ReportSource, options: &ServerOptions) -> Value {
     let alerts = src.alerts();
     // The watchdog is fed by ETW, so it runs exactly when ETW does.
     let watching = src.report(DEFAULT_WINDOW_SECS).etw_available;
     let mut aliases = Aliases::default();
-    let items: Vec<Value> = alerts
+    let mut items: Vec<Value> = alerts
         .iter()
         .map(|a| alert_json(a, options, &mut aliases))
         .collect();
-    // The cleared alerts come second: they get at most half of the answer.
     let ended = src.ended_alerts();
-    let mut room = MAX_TOOL_OUTPUT_BYTES / 2;
+    let mut m = Map::new();
+    m.insert("count".into(), json!(items.len()));
+    m.insert("watching".into(), json!(watching));
+    if !watching {
+        m.insert("note".into(), json!(ETW_NOTE));
+    } else if src.source_path_ceiling() == Some(PathDetail::None) {
+        m.insert("note".into(), json!(SOURCE_HIDES_ALERT_FILES_NOTE));
+    }
+    // The room for the two lists: everything else, with every flag that may be added, is taken
+    // off first. The active alerts are served from it before any cleared one.
+    let mut shell = m.clone();
+    for flag in ["truncated", "ended_truncated", "top_files_dropped"] {
+        shell.insert(flag.into(), Value::Bool(false));
+    }
+    shell.insert("ended".into(), Value::Array(Vec::new()));
+    shell.insert("alerts".into(), Value::Array(Vec::new()));
+    let free = MAX_TOOL_OUTPUT_BYTES
+        .saturating_sub(Value::Object(shell).to_string().len().saturating_add(1));
+    // The file lists are extra detail: they go before any active alert does, as on the bridge.
+    if fitting(&items, free).0 < items.len() && drop_top_files(&mut items) {
+        m.insert("top_files_dropped".into(), Value::Bool(true));
+    }
+    // The cleared alerts get what the active ones leave, at most half of the answer.
+    let mut room = free
+        .saturating_sub(fitting(&items, free).1)
+        .min(MAX_TOOL_OUTPUT_BYTES / 2);
     let mut cleared = Vec::new();
     for a in &ended {
         let item = alert_json(a, options, &mut aliases);
@@ -1309,14 +1361,6 @@ fn get_alerts(src: &dyn ReportSource, options: &ServerOptions) -> Value {
         };
         room = left;
         cleared.push(item);
-    }
-    let mut m = Map::new();
-    m.insert("count".into(), json!(items.len()));
-    m.insert("watching".into(), json!(watching));
-    if !watching {
-        m.insert("note".into(), json!(ETW_NOTE));
-    } else if src.source_path_ceiling() == Some(PathDetail::None) {
-        m.insert("note".into(), json!(SOURCE_HIDES_ALERT_FILES_NOTE));
     }
     if cleared.len() < ended.len() {
         m.insert("ended_truncated".into(), Value::Bool(true));

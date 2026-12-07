@@ -32,6 +32,11 @@ pub trait BridgeSource: Send + Sync {
     fn ended_alerts(&self) -> Vec<Alert> {
         Vec::new()
     }
+    /// The most seconds a window asked now can really cover, `None` when there is no own
+    /// collector to ask (demo, no trace).
+    fn collected_secs(&self) -> Option<u64> {
+        None
+    }
     fn etw_state(&self) -> EtwState;
     /// Counters about events without a file name, for a trace of this process.
     fn name_diag(&self) -> Option<NameDiag> {
@@ -48,6 +53,9 @@ impl BridgeSource for Source {
     }
     fn ended_alerts(&self) -> Vec<Alert> {
         Source::ended_alerts(self)
+    }
+    fn collected_secs(&self) -> Option<u64> {
+        Source::collected_secs(self)
     }
     fn etw_state(&self) -> EtwState {
         Source::etw_state(self)
@@ -134,7 +142,11 @@ impl BridgeProvider for AppProvider {
     fn report(&self, window_secs: u64) -> Report {
         // The app keeps this many seconds of rows: dividing them by a longer window would
         // understate every rate. The report says the window it really covers.
-        let window_secs = window_secs.clamp(1, HISTORY_SECS as u64);
+        let mut window_secs = window_secs.clamp(1, HISTORY_SECS as u64);
+        // Nor has it more than the time it has been collecting (D83).
+        if let Some(collected) = self.source.collected_secs() {
+            window_secs = window_secs.min(collected.max(1));
+        }
         if let Some(r) = self.fresh(window_secs) {
             return r;
         }
@@ -512,6 +524,7 @@ mod tests {
         etw: EtwState,
         builds: AtomicUsize,
         windows: Mutex<Vec<u64>>,
+        collected: Mutex<Option<u64>>,
         /// `(entered, release)`: the next build announces itself and waits.
         gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     }
@@ -522,6 +535,7 @@ mod tests {
                 etw,
                 builds: AtomicUsize::new(0),
                 windows: Mutex::new(Vec::new()),
+                collected: Mutex::new(None),
                 gate: Mutex::new(None),
             })
         }
@@ -540,6 +554,9 @@ mod tests {
         }
         fn alerts_now(&self) -> Vec<Alert> {
             vec![alert("a")]
+        }
+        fn collected_secs(&self) -> Option<u64> {
+            *self.collected.lock().unwrap()
         }
         fn etw_state(&self) -> EtwState {
             self.etw.clone()
@@ -585,6 +602,19 @@ mod tests {
         let alerts = BridgeSource::alerts_now(&src);
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].key, "live");
+    }
+
+    #[test]
+    fn a_report_covers_no_more_time_than_the_app_has_collected() {
+        let fake = FakeSource::new(EtwState::Running);
+        let p = AppProvider::new(fake.clone());
+        *fake.collected.lock().unwrap() = Some(10);
+        assert_eq!(p.report(300).window_secs, 10);
+        assert_eq!(*fake.windows.lock().unwrap(), [10]);
+        // a shorter window stays as asked, and more history than the app keeps changes nothing
+        assert_eq!(p.report(5).window_secs, 5);
+        *fake.collected.lock().unwrap() = Some(1_000);
+        assert_eq!(p.report(300).window_secs, HISTORY_SECS as u64);
     }
 
     #[test]

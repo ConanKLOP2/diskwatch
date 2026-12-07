@@ -92,22 +92,52 @@ fn severity_word(s: Severity) -> &'static str {
     }
 }
 
+/// The most process names that get a number of their own.
+pub(crate) const MAX_NUMBERED: usize = 4096;
+
+/// The `process-N` numbers standing in for hidden process names, by first appearance. A server
+/// keeps one: the active and the cleared alerts are two requests, and a number has to mean the
+/// same process in both.
+#[derive(Default)]
+pub(crate) struct ProcessNumbers(HashMap<String, usize>);
+
+impl ProcessNumbers {
+    pub(crate) fn label(&mut self, name: &str) -> String {
+        if let Some(n) = self.0.get(name) {
+            return format!("process-{n}");
+        }
+        if self.0.len() >= MAX_NUMBERED {
+            return "process-other".to_string();
+        }
+        let n = self.0.len().saturating_add(1);
+        self.0.insert(name.to_string(), n);
+        format!("process-{n}")
+    }
+}
+
 /// Apply the ceiling to an alert list: file paths and process names beyond `limits` are removed
 /// or generalised. The free text (title, detail, suggestion) embeds names and paths and cannot be
 /// scrubbed safely, so it is rebuilt from the structured fields.
 pub fn limit_alerts(alerts: &[Alert], limits: BridgeLimits) -> Vec<Alert> {
+    limit_alerts_numbered(alerts, limits, &mut ProcessNumbers::default())
+}
+
+/// `limit_alerts` with the numbers of hidden names shared with other lists.
+pub(crate) fn limit_alerts_numbered(
+    alerts: &[Alert],
+    limits: BridgeLimits,
+    numbers: &mut ProcessNumbers,
+) -> Vec<Alert> {
     if limits.paths == PathDetail::Full && limits.process_names {
         return alerts.to_vec();
     }
-    let mut numbers: HashMap<&str, usize> = HashMap::new();
     let mut out = Vec::with_capacity(alerts.len());
     for (index, a) in alerts.iter().enumerate() {
         let (process, label, pid, subject) = if limits.process_names {
             (a.process.clone(), a.label.clone(), a.pid, a.process.clone())
         } else {
-            let next = numbers.len().saturating_add(1);
-            let n = *numbers.entry(a.process.as_str()).or_insert(next);
-            (format!("process-{n}"), None, 0, "A process".to_string())
+            let alias = numbers.label(&a.process);
+            (alias, None, 0, "A process".to_string())
         };
         let file = match (limits.paths, a.file.as_deref()) {
             (PathDetail::None, _) | (_, None) => None,

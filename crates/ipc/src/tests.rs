@@ -1157,6 +1157,24 @@ mod pipe {
     }
 
     #[test]
+    fn hidden_process_names_are_numbered_alike_in_both_alert_lists() {
+        let r = rig("aliases");
+        r.limits.lock().unwrap().process_names = false;
+        let mut c = client(&r);
+        // active: two alerts of SECRET_PROC, one of SECRET_PROC2; cleared: SECRET_PROC2
+        let ended = c.ended_alerts().unwrap();
+        let active = c.alerts().unwrap();
+        assert_eq!(active[0].process, active[1].process);
+        assert_ne!(active[0].process, active[2].process);
+        assert_eq!(ended[0].process, active[2].process);
+        // another connection of the same server sees the same numbers
+        drop(c);
+        let mut again = client(&r);
+        assert_eq!(again.alerts().unwrap(), active);
+        assert_eq!(again.ended_alerts().unwrap(), ended);
+    }
+
+    #[test]
     fn many_requests_on_one_connection_and_pipelined() {
         let r = rig("pipelined");
         let mut raw = Raw::open(&r.name);
@@ -3635,4 +3653,18 @@ fn both_alert_ops_answer_under_the_ceiling() {
             );
         }
     }
+}
+
+#[test]
+fn the_stand_ins_for_hidden_names_are_bounded() {
+    let mut numbers = crate::limit::ProcessNumbers::default();
+    let max = crate::limit::MAX_NUMBERED;
+    for i in 0..max {
+        assert_eq!(
+            numbers.label(&format!("p{i}.exe")),
+            format!("process-{}", i + 1)
+        );
+    }
+    assert_eq!(numbers.label("late.exe"), "process-other");
+    assert_eq!(numbers.label("p0.exe"), "process-1");
 }
