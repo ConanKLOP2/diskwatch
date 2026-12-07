@@ -514,7 +514,11 @@ impl Drop for LiveSource {
 impl ReportSource for LiveSource {
     fn report(&self, window_secs: u64) -> Report {
         self.wait_for_first_sample();
-        let window_secs = window_secs.max(1);
+        // The window the rows really cover (D83): rates are divided by it.
+        let mut window_secs = window_secs.max(1);
+        if let Ok(l) = &self.live {
+            window_secs = window_secs.min(l.window_limit_secs(crate::live::now_ms()));
+        }
         let tables = |disk: u32| -> (Vec<ProcessRow>, Vec<FileRow>) {
             match &self.live {
                 Ok(l) => l
@@ -896,6 +900,34 @@ mod tests {
         let report = source.report(5);
         assert_eq!(report.disks.len(), 1);
         assert!((report.disks[0].latency_ms - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_report_covers_no_more_time_than_has_been_collected() {
+        let mut live = Live::offline(busy_minutes());
+        live.started_ago(100);
+        let source = LiveSource::over(live);
+        let sample = DiskSample::new(3, Vec::new());
+        store_disk_samples(&mut source.state.lock().unwrap(), vec![sample]);
+        let report = source.report(300);
+        assert!(
+            (100..=101).contains(&report.window_secs),
+            "{}",
+            report.window_secs
+        );
+        // the rate of the table is over that time too: 50 MiB/s, not a third of it
+        let row = &report.disks[0].top_processes[0];
+        let rate = row.counters.write_bytes / report.window_secs;
+        assert!(rate > 40 * 1024 * 1024, "{row:?}");
+        // a shorter window than what was collected stays as asked
+        assert_eq!(source.report(30).window_secs, 30);
+    }
+
+    #[test]
+    fn a_report_right_after_the_start_covers_one_second() {
+        let mut live = Live::offline(Vec::new());
+        live.started_ago(0);
+        assert_eq!(LiveSource::over(live).report(300).window_secs, 1);
     }
 
     #[test]
