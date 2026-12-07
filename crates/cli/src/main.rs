@@ -170,7 +170,7 @@ enum Cmd {
         sort: Sort,
         /// What is counted: every file operation (`file`, includes reads the cache answered) or
         /// only what reaches the physical disk (`disk`, Administrator; process rows, and a file
-        /// only when it was opened while diskwatch ran)
+        /// when Windows can still say which one it is)
         #[arg(long, value_enum, default_value = "file")]
         level: Level,
         /// Refresh interval, e.g. 500ms, 1s, 2m

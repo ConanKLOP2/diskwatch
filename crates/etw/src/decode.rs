@@ -354,8 +354,8 @@ impl Decoder {
 
     /// An I/O that reached the physical disk (D100) as an event of the aggregator. The disk, the
     /// size and the service time are the provider's own; the process is whoever issued it; the
-    /// file is named only when its file object was opened while the trace ran (the provider has
-    /// no file key), so paging, metadata and older files come without a name.
+    /// file is named through the file key (what the rundown of open files lists, and what the
+    /// provider's `FileObject` field holds), else through a file object opened in the trace.
     pub fn physical_event(
         &mut self,
         ts_ms: u64,
@@ -364,7 +364,13 @@ impl Decoder {
         process: Arc<str>,
     ) -> IoEvent {
         let path = (e.file_object != 0)
-            .then(|| self.names.lookup(e.file_object, 0))
+            .then(|| {
+                // the field matches the file key (what the rundown lists); a file object is
+                // tried second
+                self.names
+                    .lookup(0, e.file_object)
+                    .or_else(|| self.names.lookup(e.file_object, 0))
+            })
             .flatten();
         IoEvent {
             ts_ms,
@@ -631,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn a_physical_event_is_named_by_its_file_object_when_one_was_opened_in_the_trace() {
+    fn a_physical_event_is_named_by_file_key_or_by_an_object_opened_in_the_trace() {
         let mut d = dec();
         let mut out = Vec::new();
         let create = RawEvent::Create {
@@ -660,10 +666,10 @@ mod tests {
         let mut placed = Decoder::new(v, 100, HZ);
         let e = placed.physical_event(5_000, &disk_event(0), 42, Arc::from("p.exe"));
         assert_eq!(e.volume.as_deref(), Some("D:"));
-        // a name found by file key only (a rundown) is not used: the provider has no key
+        // a name listed by file key (a rundown, a file opened before the trace) is used
         name(&mut d, 5, r"\Device\HarddiskVolume3\b.txt");
         let e = d.physical_event(5_000, &disk_event(5), 42, Arc::from("p.exe"));
-        assert_eq!(e.file, None);
+        assert_eq!(e.file.as_deref(), Some(r"\Device\HarddiskVolume3\b.txt"));
     }
 
     #[test]

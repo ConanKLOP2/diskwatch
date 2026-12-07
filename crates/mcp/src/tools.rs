@@ -827,9 +827,10 @@ fn redacted(
     (report, r)
 }
 
-/// Said when the file table is empty because the app that serves the data withholds it.
-const SOURCE_HIDES_FILES_NOTE: &str = "file rows are withheld by the running diskwatch app: its \
-AI bridge is set to show no file names. This says nothing about disk activity; ask the user to \
+/// Said when the app that serves the data withholds the file names (no rows, or rows whose path
+/// is `<redacted>`).
+const SOURCE_HIDES_FILES_NOTE: &str = "file names are withheld by the running diskwatch app: its \
+AI bridge is set to show no file names, so rows are missing or read <redacted>. This says nothing about disk activity; ask the user to \
 choose \"extension\" or \"full\" file names in that panel.";
 
 /// Said when a volume was asked for, its tables are empty and the disk's are not: the source
@@ -958,7 +959,7 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
             "note".into(),
             json!("paths is none: file rows are withheld."),
         );
-    } else if rows.is_empty() && src.source_path_ceiling() == Some(PathDetail::None) {
+    } else if src.source_path_ceiling() == Some(PathDetail::None) {
         m.insert("note".into(), json!(SOURCE_HIDES_FILES_NOTE));
     } else if vol.is_some_and(|v| v.top_files.is_empty()) && !d.top_files.is_empty() {
         m.insert("note".into(), json!(NO_VOLUME_TABLES_NOTE));

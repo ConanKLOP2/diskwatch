@@ -208,7 +208,8 @@ impl Live {
         Self::start_observed(cfg, options, Box::new(|_| {}))
     }
 
-    /// `start_with`, plus `observer`: called once for every event, right after the aggregator
+    /// `start_with`, plus `observer`: called once for every event of the level that is shown (the
+    /// physical one when it is kept, else the file one), right after the aggregator
     /// recorded it and while it is still locked (so `with` and the observer's own data stay
     /// consistent). The observer must never call back into this `Live`.
     pub fn start_observed(
@@ -233,6 +234,11 @@ impl Live {
         let agg = Arc::new(Mutex::new(Aggregator::new(cfg)));
         let stop = Arc::new(AtomicBool::new(false));
         let (a, s) = (Arc::clone(&agg), Arc::clone(&stop));
+        // The observer follows the level that is shown, so totals and tables agree.
+        let mut phys_observer: Observer = Box::new(|_| {});
+        if phys.is_some() {
+            std::mem::swap(&mut observer, &mut phys_observer);
+        }
         let volumes = collector.volume_handle();
         let refresh: Arc<dyn Fn() -> _ + Send + Sync> = Arc::new(build_volume_map);
         let worker = std::thread::spawn(move || {
@@ -260,7 +266,7 @@ impl Live {
         let phys_worker = phys_channel.zip(phys.clone()).map(|((tx, rx), agg)| {
             drop(tx);
             let s = Arc::clone(&stop);
-            std::thread::spawn(move || drain_physical(&rx, &s, &agg))
+            std::thread::spawn(move || drain_physical(&rx, &s, &agg, phys_observer))
         });
         Ok(Self {
             agg,
@@ -471,12 +477,18 @@ impl Drop for Live {
 }
 
 /// Move the physical events into their aggregator until `stop` is set or nothing can arrive.
-fn drain_physical(rx: &Receiver<IoEvent>, stop: &AtomicBool, agg: &Mutex<Aggregator>) {
+fn drain_physical(
+    rx: &Receiver<IoEvent>,
+    stop: &AtomicBool,
+    agg: &Mutex<Aggregator>,
+    mut observer: Observer,
+) {
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(ev) => {
                 if let Ok(mut g) = agg.lock() {
                     g.record(&ev);
+                    observer(&ev);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
