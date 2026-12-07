@@ -1,6 +1,6 @@
 //! ETW session for `Microsoft-Windows-Kernel-File` (administrator only).
 //!
-//! Each `Collector` owns a session named `diskwatch-kernel-file-<pid>-<n>` (see `sessions`), so
+//! Each `Collector` owns a session named `diskwatch-kernel-file-<pid>-<n>-<created>` (see `sessions`), so
 //! several collectors and processes coexist. Stale sessions of dead owners (left by a crash) are
 //! stopped before starting, and the session is stopped when `Collector` is dropped.
 
@@ -1389,7 +1389,7 @@ mod tests {
         assert!(names.contains(&a.name) && names.contains(&b.name));
         assert!(matches!(
             parse_session_owner(&a.name),
-            SessionOwner::Instance(_)
+            SessionOwner::Instance { .. }
         ));
         assert!(a.stats().etw_lost.is_some() && b.stats().etw_lost.is_some());
         let keep = b.name.clone();
