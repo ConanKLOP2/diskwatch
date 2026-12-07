@@ -3212,8 +3212,13 @@ fn files_of_active_alerts_are_dropped_before_any_active_alert() {
         assert_eq!(len_of(&v, "alerts"), 40, "ended: {ended}");
         assert_eq!(v["truncated"], false);
         assert_eq!(v["top_files_dropped"], true);
-        for a in v["alerts"].as_array().unwrap() {
-            assert!(a.get("top_files").is_none() && a.get("top_files_secs").is_none());
+        for key in ["alerts", "ended"] {
+            for a in v[key].as_array().unwrap() {
+                assert!(
+                    a.get("top_files").is_none() && a.get("top_files_secs").is_none(),
+                    "{key}"
+                );
+            }
         }
     }
 }

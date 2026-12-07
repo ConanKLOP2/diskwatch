@@ -197,8 +197,8 @@ pub(crate) fn definitions() -> Value {
     watching, the last cleared first, at most 20, kept in memory only; they are not active and \
     not part of `count` (`ended_truncated` true when some did not fit). The active `alerts` are \
     served first: `ended` gets only the room they leave. When the active ones do not fit with \
-    their file lists, all their `top_files` are left out (`top_files_dropped` true) before any \
-    alert is. \
+    their file lists, all their `top_files`, and those of `ended`, are left out \
+    (`top_files_dropped` true) before any alert is. \
     Process names, labels and file names follow the user's privacy options; with hidden process \
     names the text fields are generic. An empty `alerts` list means nothing suspicious right \
     now.",
@@ -1347,7 +1347,8 @@ fn get_alerts(src: &dyn ReportSource, options: &ServerOptions) -> Value {
     let free = MAX_TOOL_OUTPUT_BYTES
         .saturating_sub(Value::Object(shell).to_string().len().saturating_add(1));
     // The file lists are extra detail: they go before any active alert does, as on the bridge.
-    if fitting(&items, free).0 < items.len() && drop_top_files(&mut items) {
+    let dropped = fitting(&items, free).0 < items.len() && drop_top_files(&mut items);
+    if dropped {
         m.insert("top_files_dropped".into(), Value::Bool(true));
     }
     // The cleared alerts get what the active ones leave, at most half of the answer.
@@ -1356,7 +1357,11 @@ fn get_alerts(src: &dyn ReportSource, options: &ServerOptions) -> Value {
         .min(MAX_TOOL_OUTPUT_BYTES / 2);
     let mut cleared = Vec::new();
     for a in &ended {
-        let item = alert_json(a, options, &mut aliases);
+        let mut item = alert_json(a, options, &mut aliases);
+        if dropped {
+            // Detail of a cleared alert never takes the place of that of an active one.
+            drop_top_files(std::slice::from_mut(&mut item));
+        }
         let Some(left) = room.checked_sub(item.to_string().len().saturating_add(1)) else {
             break;
         };

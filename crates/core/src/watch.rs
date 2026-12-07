@@ -554,6 +554,8 @@ pub struct Watchdog {
     ended: VecDeque<Alert>,
     /// Alerts whose files are to be taken at the end of this tick.
     capture: Vec<AlertId>,
+    /// The second the source of the rows last started over, see `source_restarted`.
+    restarted_sec: Option<u64>,
     pending: BTreeSet<String>,
     snoozed: HashMap<String, u64>,
     ignored: HashSet<String>,
@@ -575,6 +577,7 @@ impl Watchdog {
             alerts: HashMap::new(),
             ended: VecDeque::new(),
             capture: Vec::new(),
+            restarted_sec: None,
             pending: BTreeSet::new(),
             snoozed: HashMap::new(),
             ignored: HashSet::new(),
@@ -599,6 +602,12 @@ impl Watchdog {
     /// data is judged late: snoozes and alert times keep the clock given to `observe`.
     pub fn set_settle_secs(&mut self, secs: u64) {
         self.settle_secs = secs;
+    }
+
+    /// The aggregator given to `observe` from now on started over at `now_ms` (a new collector):
+    /// it holds nothing older, whatever the series here have seen. Only the file lists care.
+    pub fn source_restarted(&mut self, now_ms: u64) {
+        self.restarted_sec = Some(now_ms / 1000);
     }
 
     fn window(&self) -> u64 {
@@ -852,12 +861,20 @@ impl Watchdog {
     /// Take the files of the `sustained_io` alerts raised or escalated at second `sec`
     /// (a `repeated_read` alert names its file already).
     fn capture_files(&mut self, sec: u64, agg: &Aggregator, labeler: &dyn ProcessLabeler) {
-        let win = self.span_secs().min(agg.kept_secs_at(sec));
+        let held = self.span_secs().min(agg.kept_secs_at(sec));
+        let since = self
+            .restarted_sec
+            .map_or(u64::MAX, |start| (sec + 1).saturating_sub(start).max(1));
+        let win = held.min(since);
         for id in std::mem::take(&mut self.capture) {
             let AlertId::Sustained(key) = &id else {
                 continue;
             };
             if let Some(st) = self.alerts.get_mut(&id) {
+                // Right after a restart the list taken before it says far more than a new one.
+                if since < held && win < st.alert.top_files_secs / 2 {
+                    continue;
+                }
                 st.alert.top_files = top_files_of(key, sec, win, agg, labeler);
                 st.alert.top_files_secs = win;
             }
@@ -3852,6 +3869,34 @@ mod tests {
         let escalated = sustained(&r.wd.alerts()).clone();
         assert_eq!(escalated.severity, Severity::Critical);
         assert_eq!(paths(&escalated)[0], r"C:\third");
+    }
+
+    #[test]
+    fn a_restarted_source_covers_only_the_time_since_and_keeps_a_longer_list() {
+        let restart = |r: &mut Rig| {
+            r.agg = Aggregator::new(Config::default());
+            let now = r.now();
+            r.wd.source_restarted(now);
+        };
+        // A list taken before the restart outlives an escalation right after it.
+        let mut r = Rig::new(cfg60());
+        r.run(60, &[wrf(1, "a.exe", r"C:\first", 3 * MIB)]);
+        let first = sustained(&r.wd.alerts()).clone();
+        restart(&mut r);
+        r.run(10, &[wrf(1, "a.exe", r"C:\burst", 200 * MIB)]);
+        let escalated = sustained(&r.wd.alerts()).clone();
+        assert_eq!(escalated.severity, Severity::Critical);
+        assert_eq!(paths(&escalated), paths(&first));
+        assert_eq!(escalated.top_files_secs, first.top_files_secs);
+
+        // An alert raised after it says how little the list covers.
+        let mut r = Rig::new(cfg60());
+        r.run(50, &[wrf(1, "a.exe", r"C:\before", 3 * MIB)]);
+        restart(&mut r);
+        r.run(10, &[wrf(1, "a.exe", r"C:\after", 3 * MIB)]);
+        let a = sustained(&r.wd.alerts()).clone();
+        assert_eq!(paths(&a), [r"C:\after"]);
+        assert!(a.top_files_secs <= 10, "{}", a.top_files_secs);
     }
 
     #[test]

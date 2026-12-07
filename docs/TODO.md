@@ -31,18 +31,25 @@ Things known but not done. Remove a line when the change that settles it lands; 
     unnamed bytes when the name arrives later. Attribution to `IssuingThreadId` was not measured (D93 counts it).
 - One session of 91 minutes with builds reached 5 million unnamed events. A full name table is the
   suspect, not confirmed. With D87 installed, read the counters after a long session with builds.
+- D105 added counters to measure the NameDelete idea and the rundown: in an elevated run with
+  builds, read `key got a name delete later` with `no longer watched for a name delete`, and the
+  rundown lists and names they added.
 
 ## Bridge and alerts
 - A `sustained_io` alert (5 minute average) was far above the process table for the same minutes.
-  D83 fixed one cause (the app keeps 120 s but divided by 300); whether that explains all of it is
-  not verified.
-- Through the bridge only the top 20 rows of the last 120 s exist, so the files behind an alert
-  cannot be listed once the burst is over.
+  D83 and D106 fixed two causes (a divisor longer than the data); whether that explains all of it is
+  not verified. Left as designed (D29): the numbers of an alert stay as last measured while it waits
+  to clear, and it sums every PID of one image while the table lists each.
+- Not checked on a real machine: `get_alerts` through the bridge after a real burst, showing `ended`
+  with `top_files` (D106).
 
 ## Install and sessions
-- Replacing a running `diskwatch-gui.exe` by renaming it makes the next instance treat the old
-  window's trace as a leftover (the image name no longer matches) and stop it (D32).
+- Not verified on a live elevated machine (D105): start the GUI as administrator, rename its exe
+  while it runs, start a new copy; `logman query -ets` must show both sessions, and none after both
+  are closed.
 
 ## Tests
 - On one Windows 10 PC, six row selection checks in `ui_check` fail when run in parallel (also on
-  unchanged `master`, d6d7c84) and pass with `--test-threads=1`; CI is green. Cause unknown.
+  unchanged `master`, d6d7c84) and pass with `--test-threads=1`; CI is green. Cause unknown. Seen
+  with egui 0.31 / wgpu 24, not re-checked since; a failure now prints the colour read, its position
+  and the adapter.

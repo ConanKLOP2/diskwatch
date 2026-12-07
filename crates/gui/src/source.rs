@@ -21,7 +21,7 @@ use diskwatch_etw::session::Error as EtwError;
 use diskwatch_etw::volumes::is_fixed_drive;
 use diskwatch_pdh::Sampler;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
@@ -143,6 +143,8 @@ pub trait AlertEngine {
         let size = |p: &str| file_facts(p).len;
         self.observe_with_disk_reads(now_ms, agg, labeler, &size, disk_reads);
     }
+    /// The rows start over at `now_ms` (fakes may leave it a no-op).
+    fn source_restarted(&mut self, _now_ms: u64) {}
     fn alerts(&self) -> Vec<Alert>;
     /// The alerts that cleared (fakes may leave it empty).
     fn ended_alerts(&self) -> Vec<Alert> {
@@ -173,6 +175,9 @@ pub trait AlertEngine {
 impl AlertEngine for Watchdog {
     fn set_settle_secs(&mut self, secs: u64) {
         Watchdog::set_settle_secs(self, secs);
+    }
+    fn source_restarted(&mut self, now_ms: u64) {
+        Watchdog::source_restarted(self, now_ms);
     }
     fn set_config(&mut self, cfg: WatchConfig) {
         Watchdog::set_config(self, cfg);
@@ -589,6 +594,7 @@ fn restart_for_level(
     mode: &RwLock<Mode>,
     state: &Mutex<LevelState>,
     totals: &Mutex<BTreeMap<u32, DiskTotals>>,
+    restarted: &AtomicU64,
     options: SourceOptions,
 ) {
     loop {
@@ -602,6 +608,8 @@ fn restart_for_level(
         );
         match started {
             Ok(live) => {
+                // Before the swap: a tick must not read the new rows as old ones.
+                restarted.store(now_ms(), Ordering::Relaxed);
                 let old = {
                     let mut g = mode
                         .write()
@@ -683,6 +691,8 @@ pub struct Source {
     /// it looks at the data.
     helper: Mutex<Option<Arc<Live>>>,
     watch: Mutex<Box<dyn AlertEngine + Send>>,
+    /// When a new collector took over the rows, not yet told to the watchdog; 0 otherwise.
+    restarted: Arc<AtomicU64>,
     sizes: Arc<Mutex<SizeBook>>,
     labeler: Box<dyn ProcessLabeler + Send + Sync>,
     /// The disks whose totals the user switched on (D73). Empty by default.
@@ -753,13 +763,14 @@ impl Source {
         }
         st.restarting = true;
         drop(st);
+        let restarted = Arc::clone(&self.restarted);
         let (mode, state, totals, options) = (
             Arc::clone(&self.mode),
             Arc::clone(&self.level),
             Arc::clone(&self.totals),
             self.options,
         );
-        std::thread::spawn(move || restart_for_level(&mode, &state, &totals, options));
+        std::thread::spawn(move || restart_for_level(&mode, &state, &totals, &restarted, options));
     }
 
     #[cfg(test)]
@@ -807,6 +818,7 @@ impl Source {
             level,
             helper: Mutex::default(),
             watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
+            restarted: Arc::default(),
             sizes,
             labeler: Box::new(ServiceLabeler::new()),
             totals: Arc::default(),
@@ -827,6 +839,7 @@ impl Source {
             level: Arc::default(),
             helper: Mutex::default(),
             watch: Mutex::new(make(demo_watch_config())),
+            restarted: Arc::default(),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
             totals: Arc::default(),
@@ -866,6 +879,7 @@ impl Source {
             level: Arc::default(),
             helper: Mutex::default(),
             watch: Mutex::new(make(WatchConfig::default())),
+            restarted: Arc::default(),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
             totals: Arc::default(),
@@ -975,6 +989,7 @@ impl Source {
         // second only once. This process has no data of its own, so the delay stays.
         if let Ok(mut wd) = self.watch.lock() {
             wd.set_settle_secs(SETTLE_SECS);
+            wd.source_restarted(now_ms());
         }
         if let Ok(mut totals) = self.totals.lock() {
             totals.values_mut().for_each(DiskTotals::reset);
@@ -1225,6 +1240,10 @@ impl Source {
         let Ok(mut wd) = self.watch.lock() else {
             return (Vec::new(), Vec::new());
         };
+        let since = self.restarted.swap(0, Ordering::Relaxed);
+        if since != 0 {
+            wd.source_restarted(since);
+        }
         // Cache-only: never touches the disk here (the aggregator lock is held by the caller).
         let sizes = &self.sizes;
         let facts = |p: &str| {

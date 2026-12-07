@@ -119,6 +119,8 @@ Có những chuyện chỉ thấy khi nhìn theo phút: một dịch vụ cứ �
 
 Hiện ở: dải cảnh báo trong giao diện (có thể nhấp nháy thanh taskbar, tắt được), mục Alerts của tab Cảnh báo & phân tích, lệnh `diskwatch watch` (in từng cảnh báo mới ra màn hình, `--duration`, `--min-severity`), và công cụ MCP `get_alerts`. Cần quyền Administrator vì dùng dữ liệu process và file.
 
+Cảnh báo `sustained_io` giữ kèm tối đa 10 tệp mà tiến trình đó đọc/ghi nhiều nhất trước lúc cảnh báo (danh sách có thể thiếu), và 20 cảnh báo đã kết thúc được nhớ, chỉ trong bộ nhớ. Agent xem qua `get_alerts` (`top_files`, `ended`); đường dẫn theo mức cầu nối cho phép (mặc định không hiện tên tệp) và `--allow-full-paths`.
+
 ## Cho AI agent dùng (MCP)
 
 `diskwatch mcp` là một MCP server chạy qua stdin/stdout (không mở cổng mạng, không gửi gì ra ngoài). Agent của bạn (Claude Code, Claude Desktop...) hỏi được ổ nào đang bận, process và file nào đang dùng ổ đó, và các bất thường. Công cụ: `get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`.
