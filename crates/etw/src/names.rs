@@ -47,16 +47,19 @@ impl Aged {
         self.young.contains_key(&id) || self.old.contains_key(&id)
     }
 
-    /// Add `name` only where there is room and no name yet.
-    fn seed(&mut self, id: u64, name: Arc<str>, half: usize) {
+    /// Add `name` only where there is room and no name yet; true when it was added.
+    fn seed(&mut self, id: u64, name: Arc<str>, half: usize) -> bool {
         if self.contains(id) {
-            return;
+            return false;
         }
         if self.young.len() < half {
             self.young.insert(id, name);
         } else if self.old.len() < half {
             self.old.insert(id, name);
+        } else {
+            return false;
         }
+        true
     }
 }
 
@@ -127,12 +130,13 @@ impl NameTable {
 
     /// `set_key` unless the key already has a name or its name was deleted while the rundown
     /// ran (its list may be older than that; after an overflow any key may have been), and never
-    /// dropping anything (D81).
-    pub fn seed_key(&mut self, key: u64, name: Arc<str>) {
-        if !self.rundown_overflowed && !self.deleted_in_rundown.contains(key) {
-            self.deleted.remove(key);
-            self.by_key.seed(key, name, self.half);
+    /// dropping anything (D81). True when the name was added.
+    pub fn seed_key(&mut self, key: u64, name: Arc<str>) -> bool {
+        if self.rundown_overflowed || self.deleted_in_rundown.contains(key) {
+            return false;
         }
+        self.deleted.remove(key);
+        self.by_key.seed(key, name, self.half)
     }
 
     /// ETW deleted the name of `key`: the key no longer stands for that file (D93).
@@ -267,6 +271,26 @@ mod tests {
         assert_eq!(t.lookup(0, 2).as_deref(), Some("seeded"));
         assert_eq!(t.lookup(0, 3), None);
         assert_eq!(t.evictions(), 0);
+    }
+
+    #[test]
+    fn seeding_tells_whether_the_name_was_added() {
+        let mut t = NameTable::new(4);
+        t.set_key(1, Arc::from("traced"));
+        assert!(!t.seed_key(1, Arc::from("old")), "already named");
+        // one in each half, then there is no room
+        assert!(t.seed_key(2, Arc::from("a")));
+        assert!(t.seed_key(3, Arc::from("b")));
+        assert!(t.seed_key(4, Arc::from("c")));
+        assert!(!t.seed_key(5, Arc::from("over the cap")));
+        t.begin_rundown();
+        t.delete_key(2);
+        assert!(!t.seed_key(2, Arc::from("a")), "deleted during the rundown");
+        for key in 100..105 {
+            t.delete_key(key);
+        }
+        assert!(t.rundown_overflowed());
+        assert!(!t.seed_key(6, Arc::from("open")), "list refused");
     }
 
     #[test]

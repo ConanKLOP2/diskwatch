@@ -781,6 +781,8 @@ mod tests {
             startup_names: 0,
             rundown: 0,
             system: diskwatch_etw::rundown::SystemRundown::Done(44),
+            rundown_lists: 8,
+            rundown_names_added: 9,
         });
         assert_eq!(
             line,

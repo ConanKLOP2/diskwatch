@@ -900,11 +900,12 @@ pub fn name_diag_line(lang: Lang, d: &diskwatch_etw::session::NameDiag) -> Strin
     let size = diskwatch_core::fmt::human_bytes(d.unnamed_bytes as f64);
     let (after, clears, startup) = (d.unnamed_after_clear, d.table_clears, d.startup_names);
     let (code, system) = (d.rundown, d.system);
+    let (lists, added) = (d.rundown_lists, d.rundown_names_added);
     match lang {
-        Lang::En => format!("Names: {size} unnamed ({after} events after the name table first dropped names); name table drops: {clears}; names in the first 5 s: {startup}; rundown result: {code} (0 = accepted); system rundown: {system}"),
-        Lang::Vi => format!("Tên file: {size} không có tên ({after} sự kiện sau lần đầu bảng tên bỏ tên); số lần bảng tên bỏ tên cũ: {clears}; tên nhận trong 5 giây đầu: {startup}; kết quả rundown: {code} (0 = được chấp nhận); rundown hệ thống: {system}"),
-        Lang::Zh => format!("文件名：{size} 无名称（名称表首次丢弃名称后 {after} 个事件）；名称表丢弃旧名称次数：{clears}；前 5 秒收到的名称：{startup}；rundown 结果：{code}（0 = 已接受）；系统 rundown：{system}"),
-        Lang::Ja => format!("ファイル名：{size} が名前なし（名前表が初めて名前を破棄した後 {after} 件）；名前表が古い名前を破棄した回数：{clears}；最初の 5 秒で受信した名前：{startup}；rundown の結果：{code}（0 = 受理）；システム rundown：{system}"),
+        Lang::En => format!("Names: {size} unnamed ({after} events after the name table first dropped names); name table drops: {clears}; names in the first 5 s: {startup}; rundown result: {code} (0 = accepted); system rundown: {system}; rundown lists: {lists}; names added by rundown: {added}"),
+        Lang::Vi => format!("Tên file: {size} không có tên ({after} sự kiện sau lần đầu bảng tên bỏ tên); số lần bảng tên bỏ tên cũ: {clears}; tên nhận trong 5 giây đầu: {startup}; kết quả rundown: {code} (0 = được chấp nhận); rundown hệ thống: {system}; số danh sách rundown: {lists}; số tên rundown đã thêm: {added}"),
+        Lang::Zh => format!("文件名：{size} 无名称（名称表首次丢弃名称后 {after} 个事件）；名称表丢弃旧名称次数：{clears}；前 5 秒收到的名称：{startup}；rundown 结果：{code}（0 = 已接受）；系统 rundown：{system}；rundown 列表数：{lists}；rundown 添加的名称：{added}"),
+        Lang::Ja => format!("ファイル名：{size} が名前なし（名前表が初めて名前を破棄した後 {after} 件）；名前表が古い名前を破棄した回数：{clears}；最初の 5 秒で受信した名前：{startup}；rundown の結果：{code}（0 = 受理）；システム rundown：{system}；rundown の一覧数：{lists}；rundown が追加した名前：{added}"),
     }
 }
 
@@ -924,16 +925,17 @@ pub fn unnamed_processes_line(
                 size(k.key_named_before),
                 size(k.key_named_after),
             );
+            let (x, y) = (size(k.key_named_by_delete), size(k.key_delete_unwatched));
             let (d, o, u) = (
                 size(k.key_deleted),
                 size(k.other_thread),
                 size(k.unknown_thread),
             );
             match lang {
-                Lang::En => format!("{name} {total} ({n} events; writes {w}, paging {p}, no flags {f}, no file key {z}, key named before {b}, key named after {a}, key deleted {d}, thread of another process {o}, thread unknown {u})"),
-                Lang::Vi => format!("{name} {total} ({n} sự kiện; ghi {w}, phân trang {p}, không có cờ {f}, không có khóa file {z}, khóa đã có tên trước đó {b}, khóa có tên ngay sau đó {a}, khóa đã bị xoá tên {d}, luồng thuộc tiến trình khác {o}, không rõ luồng {u})"),
-                Lang::Zh => format!("{name} {total}（{n} 个事件；写入 {w}，分页 {p}，无标志 {f}，无文件键 {z}，文件键此前已有名称 {b}，文件键随后获得名称 {a}，文件键名称已删除 {d}，线程属于其他进程 {o}，线程未知 {u}）"),
-                Lang::Ja => format!("{name} {total}（{n} 件；書き込み {w}、ページング {p}、フラグなし {f}、ファイルキーなし {z}、キーに以前名前あり {b}、キーに直後に名前あり {a}、キーの名前は削除済み {d}、別プロセスのスレッド {o}、スレッド不明 {u}）"),
+                Lang::En => format!("{name} {total} ({n} events; writes {w}, paging {p}, no flags {f}, no file key {z}, key named before {b}, key named after {a}, key deleted {d}, key got a name delete later {x}, no longer watched for a name delete (memory limit) {y}, thread of another process {o}, thread unknown {u})"),
+                Lang::Vi => format!("{name} {total} ({n} sự kiện; ghi {w}, phân trang {p}, không có cờ {f}, không có khóa file {z}, khóa đã có tên trước đó {b}, khóa có tên ngay sau đó {a}, khóa đã bị xoá tên {d}, khóa về sau có sự kiện xoá tên {x}, thôi chờ sự kiện xoá tên (giới hạn bộ nhớ) {y}, luồng thuộc tiến trình khác {o}, không rõ luồng {u})"),
+                Lang::Zh => format!("{name} {total}（{n} 个事件；写入 {w}，分页 {p}，无标志 {f}，无文件键 {z}，文件键此前已有名称 {b}，文件键随后获得名称 {a}，文件键名称已删除 {d}，文件键之后收到删除名称事件 {x}，因内存上限不再等待删除名称事件 {y}，线程属于其他进程 {o}，线程未知 {u}）"),
+                Lang::Ja => format!("{name} {total}（{n} 件；書き込み {w}、ページング {p}、フラグなし {f}、ファイルキーなし {z}、キーに以前名前あり {b}、キーに直後に名前あり {a}、キーの名前は削除済み {d}、キーに後で名前削除イベントあり {x}、メモリ上限で名前削除の待機を終了 {y}、別プロセスのスレッド {o}、スレッド不明 {u}）"),
             }
         })
         .collect();
@@ -2801,6 +2803,32 @@ mod tests {
     }
 
     #[test]
+    fn the_name_line_ends_with_the_rundown_counters_in_every_language() {
+        let d = diskwatch_etw::session::NameDiag {
+            unnamed_bytes: 1,
+            unnamed_after_clear: 2,
+            table_clears: 3,
+            startup_names: 4,
+            rundown: 5,
+            system: diskwatch_etw::rundown::SystemRundown::Done(6),
+            rundown_lists: 71,
+            rundown_names_added: 72,
+        };
+        for (lang, end) in [
+            (Lang::En, "rundown lists: 71; names added by rundown: 72"),
+            (
+                Lang::Vi,
+                "số danh sách rundown: 71; số tên rundown đã thêm: 72",
+            ),
+            (Lang::Zh, "rundown 列表数：71；rundown 添加的名称：72"),
+            (Lang::Ja, "rundown の一覧数：71；rundown が追加した名前：72"),
+        ] {
+            let line = name_diag_line(lang, &d);
+            assert!(line.ends_with(end), "{lang:?}: {line}");
+        }
+    }
+
+    #[test]
     fn every_unnamed_part_is_shown_after_its_own_label() {
         let kinds = diskwatch_etw::decode::UnnamedKinds {
             writes: 101,
@@ -2810,8 +2838,10 @@ mod tests {
             key_named_before: 105,
             key_named_after: 106,
             key_deleted: 107,
-            other_thread: 108,
-            unknown_thread: 109,
+            key_named_by_delete: 108,
+            key_delete_unwatched: 109,
+            other_thread: 110,
+            unknown_thread: 111,
         };
         let rows = [diskwatch_etw::decode::UnnamedProcess {
             process: "a.exe".into(),
@@ -2830,6 +2860,8 @@ mod tests {
                     "key named before",
                     "key named after",
                     "key deleted",
+                    "key got a name delete later",
+                    "no longer watched for a name delete (memory limit)",
                     "thread of another process",
                     "thread unknown",
                 ],
@@ -2844,6 +2876,8 @@ mod tests {
                     "khóa đã có tên trước đó",
                     "khóa có tên ngay sau đó",
                     "khóa đã bị xoá tên",
+                    "khóa về sau có sự kiện xoá tên",
+                    "thôi chờ sự kiện xoá tên (giới hạn bộ nhớ)",
                     "luồng thuộc tiến trình khác",
                     "không rõ luồng",
                 ],
@@ -2858,6 +2892,8 @@ mod tests {
                     "文件键此前已有名称",
                     "文件键随后获得名称",
                     "文件键名称已删除",
+                    "文件键之后收到删除名称事件",
+                    "因内存上限不再等待删除名称事件",
                     "线程属于其他进程",
                     "线程未知",
                 ],
@@ -2872,6 +2908,8 @@ mod tests {
                     "キーに以前名前あり",
                     "キーに直後に名前あり",
                     "キーの名前は削除済み",
+                    "キーに後で名前削除イベントあり",
+                    "メモリ上限で名前削除の待機を終了",
                     "別プロセスのスレッド",
                     "スレッド不明",
                 ],

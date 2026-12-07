@@ -1,13 +1,18 @@
 //! Naming and stale-session cleanup for the ETW sessions of diskwatch.
 //!
 //! Every [`crate::session::Collector`] owns a session called
-//! `diskwatch-kernel-file-<pid>-<n>`, so several diskwatch processes (and several collectors in
-//! one process) can trace at the same time. At start only sessions of dead owners are removed.
+//! `diskwatch-kernel-file-<pid>-<n>-<created>`, so several diskwatch processes (and several
+//! collectors in one process) can trace at the same time. At start only sessions of dead owners
+//! are removed. `<created>` is the creation time of the owning process: with the pid it names one
+//! process, whatever its image file is called by now. Names without it (written by earlier
+//! versions, or when the time cannot be read) are judged by the image file name.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, STILL_ACTIVE,
+};
 use windows::Win32::System::Diagnostics::Etw::{
     QueryAllTracesW, EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
 };
@@ -15,7 +20,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 /// Prefix of every diskwatch kernel-file session; the bare prefix is the legacy fixed name.
@@ -59,16 +65,24 @@ pub fn stop_owned_sessions(stop: &mut dyn FnMut(&str)) -> Vec<String> {
     names
 }
 
-/// Build the session name for `pid` and instance counter `n`.
-pub fn session_name(pid: u32, n: u32) -> String {
-    format!("{SESSION_PREFIX}-{pid}-{n}")
+/// Build the session name for `pid`, instance counter `n` and the creation time of the process
+/// (left out when it could not be read).
+pub fn session_name(pid: u32, n: u32, created: Option<u64>) -> String {
+    match created {
+        Some(c) => format!("{SESSION_PREFIX}-{pid}-{n}-{c}"),
+        None => format!("{SESSION_PREFIX}-{pid}-{n}"),
+    }
 }
 
-/// A fresh session name for this process: current pid plus a per-process counter.
+/// A fresh session name for this process: current pid, a per-process counter and the creation
+/// time of this process.
 pub fn next_session_name() -> String {
+    // SAFETY: the pseudo handle of the current process is always valid and is not closed.
+    let me = unsafe { GetCurrentProcess() };
     let name = session_name(
         std::process::id(),
         NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+        creation_time(me),
     );
     owned_lock()
         .get_or_insert_with(HashSet::new)
@@ -83,8 +97,8 @@ pub enum SessionOwner {
     Foreign,
     /// The old fixed name `diskwatch-kernel-file`.
     Legacy,
-    /// `diskwatch-kernel-file-<pid>-<n>`.
-    Instance(u32),
+    /// `diskwatch-kernel-file-<pid>-<n>` with an optional `-<created>`.
+    Instance { pid: u32, created: Option<u64> },
     /// Has our prefix but not a form we know: left alone.
     Malformed,
 }
@@ -103,26 +117,33 @@ pub fn parse_session_owner(name: &str) -> SessionOwner {
     let Some((pid, n)) = rest.split_once('-') else {
         return SessionOwner::Malformed;
     };
+    let (n, created) = match n.split_once('-') {
+        Some((n, created)) => (n, Some(created)),
+        None => (n, None),
+    };
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(pid) || !digits(n) {
+    if !digits(pid) || !digits(n) || !created.is_none_or(digits) {
         return SessionOwner::Malformed;
     }
-    match (pid.parse::<u32>(), n.parse::<u32>()) {
-        (Ok(pid), Ok(_)) => SessionOwner::Instance(pid),
-        _ => SessionOwner::Malformed,
+    let (Ok(pid), Ok(_)) = (pid.parse::<u32>(), n.parse::<u32>()) else {
+        return SessionOwner::Malformed;
+    };
+    match created.map(str::parse::<u64>).transpose() {
+        Ok(created) => SessionOwner::Instance { pid, created },
+        Err(_) => SessionOwner::Malformed,
     }
 }
 
 /// Decide which of `names` are stale diskwatch sessions that may be stopped.
 ///
 /// * names without the diskwatch prefix and malformed names are never returned;
-/// * `-<pid>-<n>` names are returned when `is_live_diskwatch_pid(pid)` is false (the process is
-///   gone, or the pid was reused by another program);
+/// * `-<pid>-<n>[-<created>]` names are returned when `is_live_diskwatch_pid(pid, created)` is
+///   false (the process is gone, or the pid was reused);
 /// * the legacy fixed name is returned only when `diskwatch_running` is false (an old-version
 ///   diskwatch may still use it).
 pub fn stale_session_names_with<S: AsRef<str>>(
     names: &[S],
-    is_live_diskwatch_pid: impl Fn(u32) -> bool,
+    is_live_diskwatch_pid: impl Fn(u32, Option<u64>) -> bool,
     diskwatch_running: bool,
 ) -> Vec<String> {
     names
@@ -131,7 +152,7 @@ pub fn stale_session_names_with<S: AsRef<str>>(
         .filter(|n| match parse_session_owner(n) {
             SessionOwner::Foreign | SessionOwner::Malformed => false,
             SessionOwner::Legacy => !diskwatch_running,
-            SessionOwner::Instance(pid) => !is_live_diskwatch_pid(pid),
+            SessionOwner::Instance { pid, created } => !is_live_diskwatch_pid(pid, created),
         })
         .map(str::to_string)
         .collect()
@@ -141,7 +162,7 @@ pub fn stale_session_names_with<S: AsRef<str>>(
 /// process and still in use) is never returned, whatever its pid says.
 pub fn stale_session_names_owned<S: AsRef<str>>(
     names: &[S],
-    is_live_diskwatch_pid: impl Fn(u32) -> bool,
+    is_live_diskwatch_pid: impl Fn(u32, Option<u64>) -> bool,
     diskwatch_running: bool,
     is_owned: impl Fn(&str) -> bool,
 ) -> Vec<String> {
@@ -157,19 +178,73 @@ fn is_diskwatch_image(file: &str) -> bool {
         .any(|i| file.eq_ignore_ascii_case(i))
 }
 
-/// True when `pid` is a running diskwatch process. The current process always counts (its own
-/// sessions are never stale). When the process exists but cannot be inspected the answer is
-/// "live", so that nothing is stopped on doubt.
-pub fn is_live_diskwatch_pid(pid: u32) -> bool {
+/// True when the owner of a session still runs: with `created`, the process `pid` that was
+/// created at that time, whatever its image is called; without it, a diskwatch image under `pid`.
+/// The current process always counts (its own sessions are never stale). When the process exists
+/// but cannot be inspected the answer is "live", so that nothing is stopped on doubt.
+pub fn is_live_diskwatch_pid(pid: u32, created: Option<u64>) -> bool {
     if pid == std::process::id() {
         return true;
     }
+    match created {
+        Some(created) => is_same_running_process(created, process_run(pid)),
+        None => is_live_diskwatch_image(pid),
+    }
+}
+
+/// The rule for names without a creation time (and for the legacy ones).
+fn is_live_diskwatch_image(pid: u32) -> bool {
     match process_image(pid) {
         // "invalid parameter" is what Windows answers for a pid that does not exist.
         Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
         Ok(None) => true,
         Ok(Some(file)) => is_diskwatch_image(&file),
     }
+}
+
+/// What Windows says about one run of a process.
+#[derive(Debug, Clone, Copy)]
+struct ProcessRun {
+    created: u64,
+    exited: bool,
+}
+
+/// `found` is the answer of [`process_run`] for the owner pid: is it still the run that was
+/// created at `created`? Only a clear "no" is false.
+fn is_same_running_process(created: u64, found: windows::core::Result<Option<ProcessRun>>) -> bool {
+    match found {
+        // "invalid parameter" is what Windows answers for a pid that does not exist.
+        Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+        Ok(None) => true,
+        Ok(Some(run)) => !run.exited && run.created == created,
+    }
+}
+
+/// Creation time (a `FILETIME` as one number) of the process behind `h`.
+fn creation_time(h: HANDLE) -> Option<u64> {
+    let mut created = FILETIME::default();
+    let (mut exit, mut kernel, mut user) = (created, created, created);
+    // SAFETY: `h` is a process handle with query rights; the four out-pointers are valid.
+    unsafe { GetProcessTimes(h, &mut created, &mut exit, &mut kernel, &mut user) }.ok()?;
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// Creation time and state of process `pid`: `Err` when the process cannot be opened, `Ok(None)`
+/// when it is open but its times cannot be queried.
+fn process_run(pid: u32) -> windows::core::Result<Option<ProcessRun>> {
+    // SAFETY: plain query-limited open of a process by id; the handle is closed below.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }?;
+    let created = creation_time(h);
+    let mut code = 0u32;
+    // SAFETY: `h` was opened with query rights and `code` is a valid out-pointer.
+    let answered = unsafe { GetExitCodeProcess(h, &mut code) }.is_ok();
+    // SAFETY: `h` was opened above and is closed exactly once.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    // An exited process stays openable while somebody holds a handle to it. No answer is doubt.
+    let exited = answered && i32::from_ne_bytes(code.to_ne_bytes()) != STILL_ACTIVE.0;
+    Ok(created.map(|created| ProcessRun { created, exited }))
 }
 
 /// The image file name of process `pid`: `Err` when the process cannot be opened, `Ok(None)`
@@ -330,7 +405,7 @@ pub fn cleanup_stale_sessions(stop: &mut dyn FnMut(&str)) -> Vec<String> {
 /// `other_diskwatch_running` is only asked when the legacy session is among the names.
 fn cleanup_sessions(
     names: &[String],
-    is_live_diskwatch_pid: impl Fn(u32) -> bool,
+    is_live_diskwatch_pid: impl Fn(u32, Option<u64>) -> bool,
     other_diskwatch_running: impl FnOnce() -> bool,
     stop: &mut dyn FnMut(&str),
 ) -> Vec<String> {
@@ -343,7 +418,7 @@ fn cleanup_sessions(
     let me = std::process::id();
     let stale = stale_session_names_owned(
         names,
-        |p| p != me && is_live_diskwatch_pid(p),
+        |p, created| p != me && is_live_diskwatch_pid(p, created),
         running,
         is_owned_session,
     );
@@ -357,19 +432,31 @@ fn cleanup_sessions(
 mod tests {
     use super::*;
 
-    fn live(pids: &'static [u32]) -> impl Fn(u32) -> bool {
-        move |p| pids.contains(&p)
+    fn live(pids: &'static [u32]) -> impl Fn(u32, Option<u64>) -> bool {
+        move |p, _| pids.contains(&p)
+    }
+
+    fn owner(pid: u32, created: Option<u64>) -> SessionOwner {
+        SessionOwner::Instance { pid, created }
     }
 
     #[test]
     fn name_format_and_uniqueness() {
-        assert_eq!(session_name(42, 7), "diskwatch-kernel-file-42-7");
+        assert_eq!(session_name(42, 7, None), "diskwatch-kernel-file-42-7");
+        assert_eq!(
+            session_name(42, 7, Some(u64::MAX)),
+            "diskwatch-kernel-file-42-7-18446744073709551615"
+        );
         let a = next_session_name();
         let b = next_session_name();
         assert_ne!(a, b);
         let pid = std::process::id();
         assert!(a.starts_with(&format!("{SESSION_PREFIX}-{pid}-")));
-        assert!(matches!(parse_session_owner(&a), SessionOwner::Instance(p) if p == pid));
+        // the creation time of this very process, as Windows reports it for our pid
+        let created = process_run(pid).unwrap().expect("own times").created;
+        assert!(created > 0);
+        assert_eq!(parse_session_owner(&a), owner(pid, Some(created)));
+        assert_eq!(parse_session_owner(&b), owner(pid, Some(created)));
     }
 
     #[test]
@@ -379,11 +466,19 @@ mod tests {
         assert_eq!(parse_session_owner("diskwatch-kernel-file"), Legacy);
         assert_eq!(
             parse_session_owner("diskwatch-kernel-file-12-3"),
-            Instance(12)
+            owner(12, None)
         );
         assert_eq!(
             parse_session_owner("diskwatch-kernel-file-4294967295-0"),
-            Instance(u32::MAX)
+            owner(u32::MAX, None)
+        );
+        assert_eq!(
+            parse_session_owner("diskwatch-kernel-file-12-3-456"),
+            owner(12, Some(456))
+        );
+        assert_eq!(
+            parse_session_owner("diskwatch-kernel-file-1-2-18446744073709551615"),
+            owner(1, Some(u64::MAX))
         );
         for bad in [
             "diskwatch-kernel-file-",
@@ -395,7 +490,16 @@ mod tests {
             "diskwatch-kernel-file-1-abc",
             "diskwatch-kernel-file-4294967296-1",
             "diskwatch-kernel-file-99999999999999999999999-1",
-            "diskwatch-kernel-file-1-2-3",
+            "diskwatch-kernel-file-1-2-3-4",
+            "diskwatch-kernel-file-1-2-",
+            "diskwatch-kernel-file-1--3",
+            "diskwatch-kernel-file-1-2-x",
+            "diskwatch-kernel-file-1-2-+3",
+            "diskwatch-kernel-file-1-2-18446744073709551616",
+            "diskwatch-kernel-file-1-2-\u{663}",
+            "diskwatch-kernel-file-1-2-3\u{0}",
+            "diskwatch-kernel-file-4294967296-1-3",
+            "diskwatch-kernel-file-1-4294967296-3",
             "diskwatch-kernel-file-+1-2",
             "diskwatch-kernel-file-\u{661}\u{662}-3",
             "diskwatch-kernel-file-1-2\u{0}",
@@ -433,7 +537,10 @@ mod tests {
     fn pid_reuse_counts_as_dead() {
         // The closure is false for a pid whose image is not diskwatch: the session is stale.
         let names = ["diskwatch-kernel-file-777-1"];
-        assert_eq!(stale_session_names_with(&names, |_| false, false).len(), 1);
+        assert_eq!(
+            stale_session_names_with(&names, |_, _| false, false).len(),
+            1
+        );
     }
 
     #[test]
@@ -441,11 +548,11 @@ mod tests {
         let legacy = "diskwatch-kernel-file";
         // No diskwatch process anywhere: removed.
         assert_eq!(
-            stale_session_names_with(&[legacy], |_| false, false),
+            stale_session_names_with(&[legacy], |_, _| false, false),
             vec![legacy.to_string()]
         );
         // A diskwatch process runs: kept, and so is its live instance session.
-        assert!(stale_session_names_with(&[legacy], |_| false, true).is_empty());
+        assert!(stale_session_names_with(&[legacy], |_, _| false, true).is_empty());
         let names = [legacy, "diskwatch-kernel-file-5-1"];
         assert!(stale_session_names_with(&names, live(&[5]), true).is_empty());
         // Only dead instances and nothing running: legacy goes with them.
@@ -462,7 +569,7 @@ mod tests {
             "diskwatch-kernel-fileX",
             "",
         ];
-        assert!(stale_session_names_with(&names, |_| false, false).is_empty());
+        assert!(stale_session_names_with(&names, |_, _| false, false).is_empty());
     }
 
     #[test]
@@ -472,10 +579,10 @@ mod tests {
         let leftover = "diskwatch-kernel-file-4242-1";
         let names = [mine, leftover, "diskwatch-kernel-file-9-1"];
         // Own pid reported dead (as cleanup does) and only `mine` registered.
-        let got = stale_session_names_owned(&names, |p| p != me && p == 9, false, |n| n == mine);
+        let got = stale_session_names_owned(&names, |p, _| p != me && p == 9, false, |n| n == mine);
         assert_eq!(got, vec![leftover.to_string()]);
         // Nothing registered: both own-pid sessions are stale.
-        let got = stale_session_names_owned(&names, |p| p == 9, false, |_| false);
+        let got = stale_session_names_owned(&names, |p, _| p == 9, false, |_| false);
         assert_eq!(got.len(), 2);
     }
 
@@ -512,8 +619,10 @@ mod tests {
 
     #[test]
     fn own_pid_is_live_and_absurd_pid_is_not() {
-        assert!(is_live_diskwatch_pid(std::process::id()));
-        assert!(!is_live_diskwatch_pid(u32::MAX - 1));
+        for created in [None, Some(1)] {
+            assert!(is_live_diskwatch_pid(std::process::id(), created));
+            assert!(!is_live_diskwatch_pid(u32::MAX - 1, created));
+        }
     }
 
     #[test]
@@ -611,7 +720,7 @@ mod tests {
         let mut stopped = Vec::new();
         let got = cleanup_sessions(
             &names,
-            |p| live_pids.contains(&p),
+            |p, _| live_pids.contains(&p),
             || other.expect("no legacy session: nobody asks for other processes"),
             &mut |n| stopped.push(n.to_string()),
         );
@@ -632,11 +741,11 @@ mod tests {
         // neither can be our own pid
         let alive = me.wrapping_add(1);
         let dead = me.wrapping_add(2);
-        let leftover = session_name(me, u32::MAX);
+        let leftover = session_name(me, u32::MAX, None);
         let mine = next_session_name();
         let names = [
-            session_name(alive, 1),
-            session_name(dead, 1),
+            session_name(alive, 1, None),
+            session_name(dead, 1, None),
             leftover.clone(),
             mine.clone(),
             "NT Kernel Logger".to_string(),
@@ -645,7 +754,43 @@ mod tests {
         // the process check calls our own pid live; cleanup must not rely on that
         let got = cleaned(&refs, &[alive, me], None);
         release_session_name(&mine);
-        assert_eq!(got, vec![session_name(dead, 1), leftover]);
+        assert_eq!(got, vec![session_name(dead, 1, None), leftover]);
+    }
+
+    #[test]
+    fn cleanup_judges_each_name_by_its_own_pid_and_creation_time() {
+        let me = std::process::id();
+        let other = me.wrapping_add(1);
+        // same pid twice: only the run created at 50 is the one that lives
+        let kept = session_name(other, 1, Some(50));
+        let reused = session_name(other, 2, Some(49));
+        let ours = session_name(me, u32::MAX, Some(50));
+        let names = vec![kept, reused.clone(), ours.clone(), "x-trace".to_string()];
+        let mut stopped = Vec::new();
+        let got = cleanup_sessions(
+            &names,
+            |p, created| p == other && created == Some(50),
+            || unreachable!("no legacy session"),
+            &mut |n| stopped.push(n.to_string()),
+        );
+        assert_eq!(got, stopped);
+        assert_eq!(got, vec![reused, ours]);
+    }
+
+    #[test]
+    fn a_session_owner_is_dead_only_on_a_clear_answer() {
+        let run = |created, exited| Ok(Some(ProcessRun { created, exited }));
+        let error = |code: u32| {
+            Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::WIN32_ERROR(code).to_hresult(),
+            ))
+        };
+        assert!(is_same_running_process(7, run(7, false)));
+        assert!(!is_same_running_process(7, run(8, false)), "pid reused");
+        assert!(!is_same_running_process(7, run(7, true)), "exited");
+        assert!(!is_same_running_process(7, error(87)), "no such pid");
+        assert!(is_same_running_process(7, error(5)), "access denied");
+        assert!(is_same_running_process(7, Ok(None)), "times unreadable");
     }
 
     /// Safe on every machine: the stop function only records.
@@ -708,9 +853,44 @@ mod tests {
     #[test]
     fn only_a_running_diskwatch_image_counts_as_a_live_owner() {
         let other = Waiting::start("other", "dw-not-it.exe");
-        assert!(!is_live_diskwatch_pid(other.child.id()));
+        assert!(!is_live_diskwatch_pid(other.child.id(), None));
         let ours = Waiting::start("ours", "diskwatch.exe");
-        assert!(is_live_diskwatch_pid(ours.child.id()));
+        assert!(is_live_diskwatch_pid(ours.child.id(), None));
+    }
+
+    #[test]
+    fn a_renamed_running_exe_still_owns_its_session() {
+        let child = Waiting::start("renamed", "diskwatch-gui.exe");
+        let pid = child.child.id();
+        let created = process_run(pid).unwrap().expect("times").created;
+        std::fs::rename(
+            child.dir.join("diskwatch-gui.exe"),
+            child.dir.join("diskwatch-gui.old.exe"),
+        )
+        .expect("rename a running exe");
+        // the cause: Windows now answers with the new file name
+        assert_eq!(
+            process_image(pid).unwrap().as_deref(),
+            Some("diskwatch-gui.old.exe")
+        );
+        assert!(is_live_diskwatch_pid(pid, Some(created)));
+        // a name without creation time is still judged by the image name
+        assert!(!is_live_diskwatch_pid(pid, None));
+    }
+
+    #[test]
+    fn another_creation_time_or_an_exited_process_is_not_the_owner() {
+        let mut child = Waiting::start("created", "diskwatch.exe");
+        let pid = child.child.id();
+        let created = process_run(pid).unwrap().expect("times").created;
+        assert!(is_live_diskwatch_pid(pid, Some(created)));
+        // a reused pid is dead even when a diskwatch image has it now
+        assert!(!is_live_diskwatch_pid(pid, Some(created + 1)));
+        child.child.kill().unwrap();
+        child.child.wait().unwrap();
+        // `child` still holds its handle, so the exited process can still be opened
+        assert!(process_run(pid).unwrap().expect("still there").exited);
+        assert!(!is_live_diskwatch_pid(pid, Some(created)));
     }
 
     #[test]

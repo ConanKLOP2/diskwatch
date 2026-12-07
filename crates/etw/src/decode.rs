@@ -87,6 +87,10 @@ pub struct DecodeStats {
     /// File-key names received in the first `STARTUP_MS` of the trace: close to zero means the
     /// Kernel-File rundown (D15) of already open files delivered nothing (D80).
     pub startup_names: u64,
+    /// Lists of open files handed over by the system rundown (D81), refused ones included.
+    pub rundown_lists: u64,
+    /// Names those lists really added to the name table (not the number they listed).
+    pub rundown_names_added: u64,
     /// I/O whose path does not belong to a known volume (network, unmounted, relative).
     /// Always equals `not_attributable.total().events`.
     pub unmapped: u64,
@@ -133,6 +137,14 @@ pub struct UnnamedKinds {
     pub key_named_after: u64,
     /// The name of the file key was deleted and no new one had arrived (D93).
     pub key_deleted: u64,
+    /// A `NameDelete` for the file key arrived later, with no new name for the key in between.
+    /// Measurement only: nothing is named from it. It can be too high (a key can be reused
+    /// unseen) and leaves out `key_delete_unwatched`.
+    pub key_named_by_delete: u64,
+    /// Bytes no longer waited for because of the memory limits (too many keys, or too many
+    /// processes on one key): whether a `NameDelete` followed is unknown. Lost events aside,
+    /// a name learnt at deletion could have recovered at most this plus `key_named_by_delete`.
+    pub key_delete_unwatched: u64,
     /// The issuing thread belongs to another process than the one the event is counted for.
     pub other_thread: u64,
     /// The process of the issuing thread could not be told (no id, or the thread is gone).
@@ -149,11 +161,61 @@ struct UnnamedTally {
     kinds: UnnamedKinds,
 }
 
-/// Unnamed operations whose file key may still get a name: key -> (process, bytes).
+/// Unnamed operations by file key: key -> (process, bytes).
+type Waiting = HashMap<u64, Vec<(Arc<str>, u64)>>;
+
+/// Add `bytes` of `process` to what waits for `key`, for at most `WAIT_PROCESS_CAP` processes.
+/// Gives back what was not taken.
+fn add_waiting(
+    map: &mut Waiting,
+    key: u64,
+    process: Arc<str>,
+    bytes: u64,
+) -> Option<(Arc<str>, u64)> {
+    let waiting = map.entry(key).or_default();
+    if let Some((_, sum)) = waiting.iter_mut().find(|(p, _)| *p == process) {
+        *sum = sum.saturating_add(bytes);
+    } else if waiting.len() < WAIT_PROCESS_CAP {
+        waiting.push((process, bytes));
+    } else {
+        return Some((process, bytes));
+    }
+    None
+}
+
+/// Unnamed operations whose file key may still get a `NameDelete`. No time limit; at most two
+/// halves of `WAIT_KEY_CAP` keys, the older half being forgotten when the younger one is full.
+#[derive(Default)]
+struct DeleteWaits {
+    young: Waiting,
+    old: Waiting,
+}
+
+impl DeleteWaits {
+    /// Gives back what is not waited for because of the limits.
+    fn wait(&mut self, key: u64, process: Arc<str>, bytes: u64) -> Vec<(Arc<str>, u64)> {
+        let mut forgotten = Vec::new();
+        if self.young.len() >= WAIT_KEY_CAP && !self.young.contains_key(&key) {
+            let old = std::mem::replace(&mut self.old, std::mem::take(&mut self.young));
+            forgotten.extend(old.into_values().flatten());
+        }
+        forgotten.extend(add_waiting(&mut self.young, key, process, bytes));
+        forgotten
+    }
+
+    /// Everything waiting for `key`, which is waited for no longer.
+    fn take(&mut self, key: u64) -> impl Iterator<Item = (Arc<str>, u64)> {
+        let young = self.young.remove(&key).unwrap_or_default();
+        let old = self.old.remove(&key).unwrap_or_default();
+        young.into_iter().chain(old)
+    }
+}
+
+/// Unnamed operations whose file key may still get a name.
 #[derive(Default)]
 struct LateNames {
-    current: HashMap<u64, Vec<(Arc<str>, u64)>>,
-    previous: HashMap<u64, Vec<(Arc<str>, u64)>>,
+    current: Waiting,
+    previous: Waiting,
     turned_ms: u64,
 }
 
@@ -175,12 +237,8 @@ impl LateNames {
         if self.current.len() >= WAIT_KEY_CAP && !self.current.contains_key(&key) {
             return;
         }
-        let waiting = self.current.entry(key).or_default();
-        if let Some((_, sum)) = waiting.iter_mut().find(|(p, _)| *p == process) {
-            *sum = sum.saturating_add(bytes);
-        } else if waiting.len() < WAIT_PROCESS_CAP {
-            waiting.push((process, bytes));
-        }
+        // processes over the limit are left out of this count (D91)
+        let _ = add_waiting(&mut self.current, key, process, bytes);
     }
 
     /// The key no longer stands for the file that was waited for.
@@ -215,6 +273,7 @@ pub struct Decoder {
     /// Events and bytes without a file name, by process name (D89).
     unnamed_by: HashMap<Arc<str>, UnnamedTally>,
     late: LateNames,
+    delete_waits: DeleteWaits,
     /// Asked for unnamed events only (D93); without it nothing is counted about threads.
     thread_owner: Option<ThreadOwner>,
 }
@@ -232,6 +291,7 @@ impl Decoder {
             first_ms: None,
             unnamed_by: HashMap::new(),
             late: LateNames::default(),
+            delete_waits: DeleteWaits::default(),
             thread_owner: None,
         }
     }
@@ -306,6 +366,15 @@ impl Decoder {
             }
         }
         if file_key != 0 {
+            for (waiter, lost) in self
+                .delete_waits
+                .wait(file_key, Arc::clone(&process), bytes)
+            {
+                if let Some(t) = self.unnamed_by.get_mut(&waiter) {
+                    t.kinds.key_delete_unwatched =
+                        t.kinds.key_delete_unwatched.saturating_add(lost);
+                }
+            }
             self.late.wait(ts_ms, file_key, process, bytes);
         }
     }
@@ -315,6 +384,15 @@ impl Decoder {
         for (process, bytes) in self.late.named(ts_ms, file_key) {
             if let Some(t) = self.unnamed_by.get_mut(&process) {
                 t.kinds.key_named_after = t.kinds.key_named_after.saturating_add(bytes);
+            }
+        }
+    }
+
+    /// The name of `file_key` was deleted: count the unnamed operations that were waiting.
+    fn count_deleted_names(&mut self, file_key: u64) {
+        for (process, bytes) in self.delete_waits.take(file_key) {
+            if let Some(t) = self.unnamed_by.get_mut(&process) {
+                t.kinds.key_named_by_delete = t.kinds.key_named_by_delete.saturating_add(bytes);
             }
         }
     }
@@ -343,11 +421,16 @@ impl Decoder {
     /// none was added because too many names were deleted since `begin_rundown` to tell which
     /// entries of the list are stale (D98).
     pub fn seed_names(&mut self, names: Vec<(u64, String)>) -> bool {
+        self.stats.rundown_lists = self.stats.rundown_lists.saturating_add(1);
         if self.names.rundown_overflowed() {
             return false;
         }
         for (key, name) in names {
-            self.names.seed_key(key, Arc::from(name));
+            if self.names.seed_key(key, Arc::from(name)) {
+                self.stats.rundown_names_added = self.stats.rundown_names_added.saturating_add(1);
+                // named from now on: a later deletion says nothing about the earlier I/O
+                let _ = self.delete_waits.take(key);
+            }
         }
         true
     }
@@ -417,10 +500,13 @@ impl Decoder {
                 }
                 self.names.set_key(file_key, Arc::from(name));
                 self.count_late_names(ts_ms, file_key);
+                // the key may stand for another file now: its deletion counts nothing earlier
+                let _ = self.delete_waits.take(file_key);
             }
             RawEvent::NameDelete { file_key } => {
                 self.names.delete_key(file_key);
                 self.late.forget(file_key);
+                self.count_deleted_names(file_key);
             }
             RawEvent::Create { file_object, name } => {
                 self.names.set_object(file_object, Arc::from(name));
@@ -860,6 +946,8 @@ mod tests {
                 unnamed_bytes: 10,
                 unnamed_after_clear: 0,
                 startup_names: 0,
+                rundown_lists: 0,
+                rundown_names_added: 0,
                 unmapped: 1,
                 empty: 1,
                 no_latency: 0,
@@ -1023,6 +1111,143 @@ mod tests {
             at(&mut d, 11_300, next);
         }
         assert_eq!(kinds_of(&d).key_named_after, 0);
+    }
+
+    #[test]
+    fn a_later_name_delete_counts_the_unnamed_bytes_of_its_key_once() {
+        let mut d = dec();
+        // sizes are powers of two, so every sum tells which events are in it
+        let at = |d: &mut Decoder, ms: u64, raw: RawEvent| {
+            let mut out = Vec::new();
+            d.feed(ms, 0, raw, who, &mut out);
+            out.len()
+        };
+        assert_eq!(at(&mut d, 0, io(IoKind::Read, 0, 60, 1, 0)), 0);
+        assert_eq!(at(&mut d, 100, io(IoKind::Write, 0, 60, 2, 0)), 0);
+        assert_eq!(at(&mut d, 100, io(IoKind::Read, 0, 61, 4, 0)), 0);
+        // no key: nothing to wait for
+        assert_eq!(at(&mut d, 100, io(IoKind::Read, 0, 0, 8, 0)), 0);
+        at(&mut d, 100, RawEvent::NameDelete { file_key: 62 });
+        at(&mut d, 100, RawEvent::NameDelete { file_key: 0 });
+        assert_eq!(kinds_of(&d).key_named_by_delete, 0, "other keys");
+        // long after: there is no time limit
+        at(&mut d, 3_600_000, RawEvent::NameDelete { file_key: 60 });
+        assert_eq!(kinds_of(&d).key_named_by_delete, 3);
+        at(&mut d, 3_600_001, RawEvent::NameDelete { file_key: 60 });
+        assert_eq!(kinds_of(&d).key_named_by_delete, 3, "once");
+        // counting names nothing: the key is as unnamed as before
+        assert_eq!(at(&mut d, 3_600_002, io(IoKind::Read, 0, 60, 16, 0)), 0);
+        assert_eq!(d.stats().unnamed, 5);
+        assert_eq!(d.stats().unnamed_bytes, 31);
+    }
+
+    #[test]
+    fn a_new_name_in_between_keeps_a_later_delete_from_counting() {
+        let mut d = dec();
+        feed(&mut d, 0, io(IoKind::Read, 0, 63, 1, 0));
+        feed(&mut d, 0, io(IoKind::Read, 0, 64, 2, 0));
+        feed(&mut d, 0, io(IoKind::Read, 0, 65, 4, 0));
+        name(&mut d, 63, "C:\\created");
+        d.begin_rundown();
+        assert!(d.seed_names(vec![(64, "C:\\seeded".into())]));
+        for file_key in [63, 64, 65] {
+            feed(&mut d, 0, RawEvent::NameDelete { file_key });
+        }
+        assert_eq!(kinds_of(&d).key_named_by_delete, 4);
+    }
+
+    #[test]
+    fn the_keys_waiting_for_a_delete_are_bounded_and_the_oldest_go_first() {
+        let mut d = dec();
+        let cap = u64::try_from(WAIT_KEY_CAP).unwrap();
+        // three halves: the first one is forgotten
+        for key in 1..=2 * cap + 1 {
+            feed(&mut d, 0, io(IoKind::Read, 0, key, 1, 0));
+        }
+        assert_eq!(d.delete_waits.old.len(), WAIT_KEY_CAP);
+        assert_eq!(d.delete_waits.young.len(), 1);
+        assert_eq!(kinds_of(&d).key_delete_unwatched, cap, "the forgotten half");
+        for file_key in [1, cap, cap + 1, 2 * cap + 1] {
+            feed(&mut d, 0, RawEvent::NameDelete { file_key });
+        }
+        assert_eq!(kinds_of(&d).key_named_by_delete, 2);
+    }
+
+    #[test]
+    fn a_key_waiting_in_both_halves_is_counted_for_both() {
+        let mut d = dec();
+        let cap = u64::try_from(WAIT_KEY_CAP).unwrap();
+        for key in 1..=cap {
+            feed(&mut d, 0, io(IoKind::Read, 0, key, 1, 0));
+        }
+        feed(&mut d, 0, io(IoKind::Read, 0, cap + 1, 1, 0));
+        feed(&mut d, 0, io(IoKind::Read, 0, 1, 2, 0));
+        feed(&mut d, 0, RawEvent::NameDelete { file_key: 1 });
+        assert_eq!(kinds_of(&d).key_named_by_delete, 3);
+    }
+
+    #[test]
+    fn bytes_of_a_process_over_the_limit_of_a_key_are_counted_as_unwatched() {
+        let mut d = dec();
+        // one process more than a key remembers, each with its own power of two
+        for i in 0..=WAIT_PROCESS_CAP {
+            let mut out = Vec::new();
+            let process = format!("p{i}.exe");
+            d.feed(
+                0,
+                0,
+                io(IoKind::Read, 0, 90, 1 << i, 0),
+                |_| Arc::from(process.as_str()),
+                &mut out,
+            );
+        }
+        feed(&mut d, 0, RawEvent::NameDelete { file_key: 90 });
+        let all = d.top_unnamed(WAIT_PROCESS_CAP + 1);
+        assert_eq!(all.len(), WAIT_PROCESS_CAP + 1);
+        for row in all {
+            let watched = *row.process != *format!("p{WAIT_PROCESS_CAP}.exe");
+            let expected = if watched {
+                (row.bytes, 0)
+            } else {
+                (0, row.bytes)
+            };
+            let k = row.kinds;
+            assert_eq!(
+                (k.key_named_by_delete, k.key_delete_unwatched),
+                expected,
+                "{}",
+                row.process
+            );
+        }
+    }
+
+    #[test]
+    fn the_rundown_lists_and_the_names_they_added_are_counted() {
+        let mut d = dec();
+        name(&mut d, 1, "C:\\a");
+        d.begin_rundown();
+        let list = vec![(1, "C:\\old".into()), (2, "C:\\b".into()), (3, "c".into())];
+        assert!(d.seed_names(list.clone()));
+        assert_eq!(
+            (d.stats().rundown_lists, d.stats().rundown_names_added),
+            (1, 2)
+        );
+        d.begin_rundown();
+        assert!(d.seed_names(list.clone()));
+        assert_eq!(
+            (d.stats().rundown_lists, d.stats().rundown_names_added),
+            (2, 2)
+        );
+        // a refused list (D98) arrived, and added nothing
+        d.begin_rundown();
+        for file_key in 100..250 {
+            feed(&mut d, 0, RawEvent::NameDelete { file_key });
+        }
+        assert!(!d.seed_names(list));
+        assert_eq!(
+            (d.stats().rundown_lists, d.stats().rundown_names_added),
+            (3, 2)
+        );
     }
 
     #[test]
