@@ -647,3 +647,18 @@ const GOLDEN_TOTALS: [(u32, u64, u64); 3] = [
     (1, 2_253_172_902, 2_883_498_182),
     (2, 281_682_942, 4_746_581_445),
 ];
+
+// ---------------------------------------------------------------------------------------------
+// main.rs: the window itself (built, never opened)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn kill_the_window_starts_with_its_title_sizes_and_icon() {
+    let viewport = crate::window_options().viewport;
+    let title = viewport.title.expect("a title");
+    assert!(title.starts_with("diskwatch "), "{title}");
+    assert!(title.contains(env!("CARGO_PKG_VERSION")), "{title}");
+    assert_eq!(viewport.inner_size, Some(egui::vec2(1280.0, 800.0)));
+    assert_eq!(viewport.min_inner_size, Some(egui::vec2(640.0, 400.0)));
+    assert!(viewport.icon.is_some());
+}

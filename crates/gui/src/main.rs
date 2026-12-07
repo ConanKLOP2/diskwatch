@@ -123,6 +123,22 @@ fn parse_startup(args: &[String]) -> Startup {
     }
 }
 
+/// The main window: title, sizes and icon.
+fn window_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_icon(window_icon())
+            .with_title(format!(
+                "diskwatch {} {}",
+                env!("CARGO_PKG_VERSION"),
+                env!("DW_GIT")
+            ))
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([640.0, 400.0]),
+        ..Default::default()
+    }
+}
+
 fn main() -> eframe::Result {
     diskwatch_core::buildinfo::init(env!("DW_GIT"));
     let args: Vec<String> = std::env::args().collect();
@@ -167,18 +183,7 @@ fn main() -> eframe::Result {
         disk_io: parse_disk_io_arg(&args),
         helper_only: connect,
     };
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_icon(window_icon())
-            .with_title(format!(
-                "diskwatch {} {}",
-                env!("CARGO_PKG_VERSION"),
-                env!("DW_GIT")
-            ))
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([640.0, 400.0]),
-        ..Default::default()
-    };
+    let options = window_options();
     eframe::run_native(
         "diskwatch",
         options,
