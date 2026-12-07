@@ -3030,12 +3030,14 @@ fn no_tool_description_has_a_run_of_spaces_from_a_lost_line_continuation() {
 }
 
 #[test]
-fn an_empty_file_table_says_when_the_app_withholds_the_names() {
-    struct Hiding(Report);
+fn top_files_says_when_the_app_withholds_the_names() {
+    struct Hiding(Report, bool);
     impl ReportSource for Hiding {
         fn report(&self, _window_secs: u64) -> Report {
             let mut r = self.0.clone();
-            r.disks.iter_mut().for_each(|d| d.top_files.clear());
+            if self.1 {
+                r.disks.iter_mut().for_each(|d| d.top_files.clear());
+            }
             r
         }
         fn status(&self) -> String {
@@ -3045,20 +3047,22 @@ fn an_empty_file_table_says_when_the_app_withholds_the_names() {
             Some(PathDetail::None)
         }
     }
-    let src = Hiding(fake().report);
-    let disk = src.0.disks[0].disk;
-    let resp = call_with(
-        &src,
-        &ServerOptions::default(),
-        "top_files",
-        json!({"disk": disk}),
-    );
-    let note = tool_json(&resp)["note"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    assert!(
-        note.contains("withheld by the running diskwatch app"),
-        "{note}"
-    );
+    // with an empty table, and with rows whose names the app already took out
+    for empty in [true, false] {
+        let src = Hiding(fake().report, empty);
+        let disk = src.0.disks[0].disk;
+        let resp = call_with(
+            &src,
+            &ServerOptions::default(),
+            "top_files",
+            json!({"disk": disk}),
+        );
+        let answer = tool_json(&resp);
+        assert_eq!(answer["files"].as_array().unwrap().is_empty(), empty);
+        let note = answer["note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("withheld by the running diskwatch app"),
+            "{note}"
+        );
+    }
 }

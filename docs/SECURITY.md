@@ -6,7 +6,7 @@ somewhere, and the user decides how much.**
 
 ## What is collected and where it lives
 - Per-disk numbers come from Windows performance counters (PDH, no administrator rights).
-- Process and file data come from an ETW real-time session (needs administrator rights). The GUI's session also enables the Kernel-Disk provider by default (D100, the "physical disk" level; Settings > Display > Measure turns it off): it adds I/O events by process and disk, with a file name only for files opened during the trace, and writes nothing. It is a
+- Process and file data come from an ETW real-time session (needs administrator rights). The GUI's session also enables the Kernel-Disk provider by default (D100, the "physical disk" level; Settings > Display > Measure turns it off): it adds I/O events by process and disk, with the same file names as the file level where they are known, and writes nothing. It is a
   memory-only session: no `.etl` file is written. Each collector has its own session name
   (`diskwatch-kernel-file-<pid>-<n>`); a session is stopped on exit, and at start only sessions of
   **dead** owners are cleaned (D32). When a collector starts, a second session of the same kind (a
