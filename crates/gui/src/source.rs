@@ -3,6 +3,7 @@
 
 use crate::clock::now_ms;
 use crate::cumulative::{DiskTotals, TotalRows};
+use crate::level::{Level, LevelStatus};
 use diskwatch::export::{self, ExportFormat};
 use diskwatch::live::{disk_labels, HelperPlan, Link, Live, LiveOptions};
 use diskwatch_core::activity::{active_files, active_processes};
@@ -21,7 +22,7 @@ use diskwatch_etw::volumes::is_fixed_drive;
 use diskwatch_pdh::Sampler;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
@@ -78,6 +79,9 @@ pub struct DiskTables {
     pub active_files: Vec<FileRow>,
     /// "Cumulative since start" totals; `None` unless the user switched it on for this disk.
     pub totals: Option<Arc<TotalRows>>,
+    /// The same rows of each volume of this disk, when it has more than one (D100): C: and D: on
+    /// one physical disk. The nested tables have no totals and no volumes of their own.
+    pub volumes: Vec<(Arc<str>, Arc<DiskTables>)>,
 }
 
 pub struct Snapshot {
@@ -545,9 +549,77 @@ fn history_export_options(now_ms: u64, include_paths: bool) -> export::ExportOpt
 pub struct SourceOptions {
     /// Also trace Kernel-Disk events so the physical bytes are measured, not sampled.
     pub disk_io: bool,
+    /// Keep what reaches the physical disk (D100): the default level of the GUI.
+    pub physical_level: bool,
     /// `--connect-collector` (D75): never trace in this process, the data is to come from the
     /// elevated helper.
     pub helper_only: bool,
+}
+
+/// The level a source starts at: the one its options ask for, when it has a collector of its own.
+fn level_at_start(mode: &Mode, options: SourceOptions) -> Arc<Mutex<LevelState>> {
+    let level = match mode {
+        Mode::Real(live) if live.is_ok() && options.physical_level => Level::Disk,
+        _ => Level::File,
+    };
+    Arc::new(Mutex::new(LevelState {
+        wanted: if options.physical_level {
+            Level::Disk
+        } else {
+            Level::File
+        },
+        active: level,
+        ..LevelState::default()
+    }))
+}
+
+/// Start a collector for the level that is wanted and swap it in; repeat while the wish changed
+/// meanwhile. The old collector is stopped after the swap, outside the lock. A failed start keeps
+/// the old one and says so.
+fn restart_for_level(
+    mode: &RwLock<Mode>,
+    state: &Mutex<LevelState>,
+    totals: &Mutex<BTreeMap<u32, DiskTotals>>,
+    options: SourceOptions,
+) {
+    loop {
+        let want = state.lock().map_or(Level::File, |s| s.wanted);
+        let started = Live::start_with(
+            live_config(),
+            LiveOptions {
+                disk_io: options.disk_io,
+                physical_level: want == Level::Disk,
+            },
+        );
+        match started {
+            Ok(live) => {
+                let old = {
+                    let mut g = mode
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    std::mem::replace(&mut *g, Mode::Real(Box::new(Ok(live))))
+                };
+                drop(old);
+                if let Ok(mut t) = totals.lock() {
+                    t.values_mut().for_each(DiskTotals::reset);
+                }
+            }
+            Err(e) => {
+                diskwatch_core::error_log::log_error("gui-etw", &format!("level: {e}"));
+                if let Ok(mut s) = state.lock() {
+                    s.restarting = false;
+                    s.failed = true;
+                }
+                return;
+            }
+        }
+        if let Ok(mut s) = state.lock() {
+            if s.wanted == want {
+                s.restarting = false;
+                return;
+            }
+        }
+    }
 }
 
 /// This process's own collector, or why there is none. With `helper_only` nothing is started.
@@ -560,6 +632,7 @@ fn local_collector<T>(
     }
     match start(LiveOptions {
         disk_io: options.disk_io,
+        physical_level: options.physical_level,
     }) {
         Ok(l) => Ok(l),
         Err(EtwError::NotElevated) => Err(EtwState::NeedsAdmin),
@@ -575,6 +648,15 @@ enum Mode {
     Demo(Box<Mutex<Demo>>),
 }
 
+/// The level choice and what became of it (D100).
+#[derive(Debug, Default)]
+struct LevelState {
+    wanted: Level,
+    active: Level,
+    restarting: bool,
+    failed: bool,
+}
+
 pub struct Source {
     pdh: Arc<Mutex<PdhShared>>,
     /// Physical read bytes per disk from the PDH thread (D49). Own lock, never held together
@@ -583,7 +665,10 @@ pub struct Source {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     labels: HashMap<u32, String>,
-    mode: Mode,
+    /// Replaced when the level changes (D100): a new collector for the new level.
+    mode: Arc<RwLock<Mode>>,
+    options: SourceOptions,
+    level: Arc<Mutex<LevelState>>,
     /// The connection to the elevated helper (D75), once the user asked for it. Only ever set
     /// when this process has no collector of its own. Shared, so no reader holds the lock while
     /// it looks at the data.
@@ -592,10 +677,82 @@ pub struct Source {
     sizes: Arc<Mutex<SizeBook>>,
     labeler: Box<dyn ProcessLabeler + Send + Sync>,
     /// The disks whose totals the user switched on (D73). Empty by default.
-    totals: Mutex<BTreeMap<u32, DiskTotals>>,
+    totals: Arc<Mutex<BTreeMap<u32, DiskTotals>>>,
 }
 
 impl Source {
+    fn mode(&self) -> RwLockReadGuard<'_, Mode> {
+        self.mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What the tables count and how the choice stands (D100).
+    pub fn level_status(&self) -> LevelStatus {
+        let st = self
+            .level
+            .lock()
+            .map_or((Level::default(), false, false, Level::default()), |s| {
+                (s.wanted, s.restarting, s.failed, s.active)
+            });
+        let (wanted, restarting, failed, shown) = st;
+        let (active, available) = match &*self.mode() {
+            Mode::Demo(_) => (shown, true),
+            Mode::Real(live) => match live.as_ref() {
+                Ok(l) => (
+                    if l.has_physical() {
+                        Level::Disk
+                    } else {
+                        Level::File
+                    },
+                    true,
+                ),
+                Err(_) => (Level::File, false),
+            },
+        };
+        LevelStatus {
+            wanted,
+            active,
+            restarting,
+            failed,
+            available,
+        }
+    }
+
+    /// Count at this level from now on, for every disk (D100). The demo only remembers it. With
+    /// a collector of this process, a different level starts a new trace in the background: the
+    /// tables keep the old level until it runs, and the history starts again.
+    pub fn set_level(&self, level: Level) {
+        let Ok(mut st) = self.level.lock() else {
+            return;
+        };
+        st.wanted = level;
+        st.failed = false;
+        let has_physical = match &*self.mode() {
+            Mode::Demo(_) => {
+                st.active = level;
+                return;
+            }
+            Mode::Real(live) => match live.as_ref() {
+                Ok(l) => l.has_physical(),
+                // no trace of this process: nothing to restart
+                Err(_) => return,
+            },
+        };
+        if has_physical == (level == Level::Disk) || st.restarting {
+            return;
+        }
+        st.restarting = true;
+        drop(st);
+        let (mode, state, totals, options) = (
+            Arc::clone(&self.mode),
+            Arc::clone(&self.level),
+            Arc::clone(&self.totals),
+            self.options,
+        );
+        std::thread::spawn(move || restart_for_level(&mode, &state, &totals, options));
+    }
+
     #[cfg(test)]
     pub fn new(demo: bool) -> Self {
         Self::with_options(demo, SourceOptions::default())
@@ -618,6 +775,7 @@ impl Source {
         let mode = Mode::Real(Box::new(local_collector(options, |o| {
             Live::start_with(live_config(), o)
         })));
+        let level = level_at_start(&mode, options);
         let reads = Arc::new(Mutex::new(DiskReadHistory::new()));
         let (p, s, rd) = (Arc::clone(&pdh), Arc::clone(&stop), Arc::clone(&reads));
         let thread = std::thread::spawn(move || pdh_loop(p, s, rd));
@@ -635,12 +793,14 @@ impl Source {
             stop,
             thread: Some(thread),
             labels: disk_labels(),
-            mode,
+            mode: Arc::new(RwLock::new(mode)),
+            options,
+            level,
             helper: Mutex::default(),
             watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
             sizes,
             labeler: Box::new(ServiceLabeler::new()),
-            totals: Mutex::default(),
+            totals: Arc::default(),
         }
     }
 
@@ -653,12 +813,14 @@ impl Source {
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             labels: HashMap::new(),
-            mode: Mode::Demo(Box::new(Mutex::new(Demo::new()))),
+            mode: Arc::new(RwLock::new(Mode::Demo(Box::new(Mutex::new(Demo::new()))))),
+            options: SourceOptions::default(),
+            level: Arc::default(),
             helper: Mutex::default(),
             watch: Mutex::new(make(demo_watch_config())),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
-            totals: Mutex::default(),
+            totals: Arc::default(),
         }
     }
 
@@ -690,12 +852,14 @@ impl Source {
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             labels: HashMap::new(),
-            mode: Mode::Real(Box::new(Err(state))),
+            mode: Arc::new(RwLock::new(Mode::Real(Box::new(Err(state))))),
+            options: SourceOptions::default(),
+            level: Arc::default(),
             helper: Mutex::default(),
             watch: Mutex::new(make(WatchConfig::default())),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
-            totals: Mutex::default(),
+            totals: Arc::default(),
         }
     }
 
@@ -726,7 +890,7 @@ impl Source {
 
     /// Apply a threshold profile to the watchdog (not in demo mode, see `profile_watch_config`).
     pub fn set_profile(&self, profile: Profile) {
-        if let Some(cfg) = profile_watch_config(matches!(self.mode, Mode::Demo(_)), profile) {
+        if let Some(cfg) = profile_watch_config(matches!(*self.mode(), Mode::Demo(_)), profile) {
             self.set_watch_config(cfg);
         }
     }
@@ -739,14 +903,14 @@ impl Source {
     /// What the collector is doing, without taking a snapshot.
     /// Counters about events without a file name (D80), for a trace of this process.
     pub fn name_diag(&self) -> Option<diskwatch_etw::session::NameDiag> {
-        match &self.mode {
+        match &*self.mode() {
             Mode::Real(live) => live.as_ref().as_ref().ok()?.stats()?.name_diag(),
             Mode::Demo(_) => None,
         }
     }
 
     pub fn etw_state(&self) -> EtwState {
-        match &self.mode {
+        match &*self.mode() {
             Mode::Demo(_) => EtwState::Demo,
             Mode::Real(live) => match live.as_ref() {
                 Ok(_) => EtwState::Running,
@@ -766,7 +930,7 @@ impl Source {
     /// there is nothing to do: this process traces itself, it is the demo, or a helper is
     /// already starting or running. After a loss a new helper starts a new history.
     pub fn connect_helper(&self, plan: HelperPlan) -> std::io::Result<bool> {
-        if !matches!(&self.mode, Mode::Real(live) if live.is_err()) {
+        if !matches!(&*self.mode(), Mode::Real(live) if live.is_err()) {
             return Ok(false);
         }
         let Ok(mut slot) = self.helper.lock() else {
@@ -796,7 +960,7 @@ impl Source {
     /// not tick the watchdog or step the demo. `None` without a collector (no Administrator
     /// rights, a failed ETW start).
     fn with_aggregator<R>(&self, f: impl FnOnce(&Aggregator, u64) -> R) -> Option<R> {
-        match &self.mode {
+        match &*self.mode() {
             Mode::Demo(d) => {
                 let d = d.lock().ok()?;
                 Some(f(&d.agg, now_ms()))
@@ -822,7 +986,7 @@ impl Source {
             return None;
         }
         let options = |now| history_export_options(now, include_paths);
-        match &self.mode {
+        match &*self.mode() {
             Mode::Demo(_) => {
                 self.with_aggregator(|agg, now| export::render(agg, &options(now), format))
             }
@@ -881,7 +1045,7 @@ impl Source {
     /// `tick`: advance the watchdog (UI frame) or only read its active alerts (other threads).
     fn snapshot_inner(&self, window: u64, now: u64, tick: bool) -> Snapshot {
         let window = window.max(1);
-        match &self.mode {
+        match &*self.mode() {
             Mode::Demo(d) => {
                 let Ok(mut d) = d.lock() else {
                     return empty(EtwState::Demo);
@@ -964,10 +1128,22 @@ impl Source {
                 for d in &mut disks {
                     d.gap = l.gap_in(agg, n, d.disk, window, &d.history);
                 }
-                let mut tables = all_tables(agg, &disks, n, window);
-                if tick {
-                    self.add_totals(&mut tables, agg, n, helper_late);
-                }
+                // Lock order: the file aggregator, then the physical one.
+                let tables = l
+                    .with_physical(|p, pn| {
+                        let mut t = all_tables(p, &disks, pn, window);
+                        if tick {
+                            self.add_totals(&mut t, p, pn, helper_late);
+                        }
+                        t
+                    })
+                    .unwrap_or_else(|| {
+                        let mut t = all_tables(agg, &disks, n, window);
+                        if tick {
+                            self.add_totals(&mut t, agg, n, helper_late);
+                        }
+                        t
+                    });
                 (tables, a, na)
             })
             .unwrap_or_default();
@@ -1177,9 +1353,34 @@ pub(crate) const TABLE_ROWS: usize = 500;
 
 fn disk_tables(agg: &Aggregator, disk: u32, now: u64, window: u64) -> DiskTables {
     let none = Filter::default();
-    let mut procs = agg.top_processes(disk, now, window, SortBy::Bytes, usize::MAX, &none);
-    let mut files = agg.top_files(disk, now, window, SortBy::Bytes, usize::MAX, &none);
+    let procs = agg.top_processes(disk, now, window, SortBy::Bytes, usize::MAX, &none);
+    let files = agg.top_files(disk, now, window, SortBy::Bytes, usize::MAX, &none);
     let running = ActiveKeys::of_disk(agg, disk, now, &none);
+    let mut tables = cut_tables(procs, files, &running);
+    let volumes = agg.volumes_of_disk(disk);
+    if volumes.len() > 1 {
+        tables.volumes = volumes
+            .into_iter()
+            .map(|v| {
+                let procs =
+                    agg.top_processes_volume(&v, now, window, SortBy::Bytes, usize::MAX, &none);
+                let files = agg.top_files_volume(&v, now, window, SortBy::Bytes, usize::MAX, &none);
+                let running = ActiveKeys::of_volume(agg, &v, now, &none);
+                let rows = cut_tables(procs, files, &running);
+                (v, Arc::new(rows))
+            })
+            .collect();
+    }
+    tables
+}
+
+/// The rows of a table pair as the snapshot keeps them: the active ones picked from the uncut
+/// lists, then every list cut to `TABLE_ROWS`.
+fn cut_tables(
+    mut procs: Vec<ProcessRow>,
+    mut files: Vec<FileRow>,
+    running: &ActiveKeys,
+) -> DiskTables {
     // the rule needs the uncut lists: a light row that is running now may rank below the cut
     let mut active_procs = active_processes(procs.clone(), &running.procs, TABLE_ROWS);
     let mut active_files = active_files(files.clone(), &running.files, TABLE_ROWS);
@@ -1196,6 +1397,7 @@ fn disk_tables(agg: &Aggregator, disk: u32, now: u64, window: u64) -> DiskTables
         active_procs,
         active_files,
         totals: None,
+        volumes: Vec::new(),
     }
 }
 
@@ -1873,9 +2075,14 @@ mod tests {
         for disk_io in [false, true] {
             let options = SourceOptions {
                 disk_io,
+                physical_level: !disk_io,
                 helper_only: false,
             };
             assert_eq!(local_collector(options, |o| Ok(o.disk_io)), Ok(disk_io));
+            assert_eq!(
+                local_collector(options, |o| Ok(o.physical_level)),
+                Ok(!disk_io)
+            );
         }
         let fail = |e: EtwError| local_collector::<()>(SourceOptions::default(), |_| Err(e));
         assert_eq!(fail(EtwError::NotElevated), Err(EtwState::NeedsAdmin));

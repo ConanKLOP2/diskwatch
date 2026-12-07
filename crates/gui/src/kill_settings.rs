@@ -1366,10 +1366,16 @@ fn draw_content(
     let mut export = ExportState::default();
     let (mut same, mut tips, mut alerts, mut flash, mut log) = (true, true, true, true, true);
     lab.frame(vec![], |ui| {
+        let mut level = crate::level::Level::default();
         let mut m = SheetModel {
             lang,
             appearance,
             units,
+            level: &mut level,
+            level_status: crate::level::LevelStatus {
+                available: true,
+                ..Default::default()
+            },
             same_scale: &mut same,
             show_tips: &mut tips,
             alerts_on: &mut alerts,
@@ -1490,6 +1496,7 @@ struct Fields {
     lang: Lang,
     appearance: Appearance,
     units: ByteUnits,
+    level: crate::level::Level,
     flags: [bool; 5],
     profile: ProfileState,
     export: ExportState,
@@ -1502,6 +1509,7 @@ impl Fields {
             lang,
             appearance: Appearance::System,
             units: ByteUnits::Cell,
+            level: crate::level::Level::default(),
             flags: [true; 5],
             profile: ProfileState::new(ProfileChoice::Auto, true),
             export: ExportState::default(),
@@ -1515,6 +1523,11 @@ impl Fields {
             lang: &mut self.lang,
             appearance: &mut self.appearance,
             units: &mut self.units,
+            level: &mut self.level,
+            level_status: crate::level::LevelStatus {
+                available: true,
+                ..Default::default()
+            },
             same_scale: same,
             show_tips: tips,
             alerts_on: alerts,

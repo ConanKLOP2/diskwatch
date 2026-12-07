@@ -24,6 +24,7 @@ use crate::layout::{
     findings_tab_title, fit_middle, needs_short_label, table_layout, toolbar_rows, Density,
     TableLayout, FILE_FIXED, PROC_FIXED, RESP_W,
 };
+use crate::level::Level;
 use crate::model::{
     file_row_tsv, file_table_tsv, filter_files, filter_processes, next_snapshot, process_row_tsv,
     process_table_tsv, sort_files, sort_processes, FileCol, ProcCol, Sort,
@@ -321,6 +322,8 @@ pub(crate) struct PanelState {
     pub(crate) view: ViewChoice,
     /// "Reset totals" was pressed.
     reset_totals: bool,
+    /// The volume of this disk the tables are narrowed to (D100); `None` = the whole disk.
+    volume: Option<Arc<str>>,
 }
 
 impl PanelState {
@@ -347,6 +350,7 @@ impl Default for PanelState {
             filter: String::new(),
             filter_id: None,
             filter_touched: 0,
+            volume: None,
             sizes: SectionHeights::default(),
             shown: [
                 resize::GRAPH_DEFAULT,
@@ -433,6 +437,8 @@ pub struct App {
     applied_appearance: Option<Appearance>,
     /// Where the byte units of the tables are written (D82).
     units: ByteUnits,
+    /// What the tables count (D100); the source follows it.
+    level: Level,
     /// The dragged table columns (D86), as last drawn.
     widths: Widths,
     /// Widths read from the settings file, to be given to the tables.
@@ -577,6 +583,7 @@ impl App {
         profile: ProfileChoice,
     ) -> Self {
         let window = 5;
+        let level = source.level_status().wanted;
         let snap = source.snapshot(window);
         let bridge = BridgeState::new(Arc::clone(&source) as _, real_start());
         Self {
@@ -624,6 +631,7 @@ impl App {
             focus_gear: false,
             appearance: Appearance::System,
             units: ByteUnits::default(),
+            level,
             applied_appearance: None,
             widths: Widths::default(),
             load_widths: false,
@@ -714,6 +722,9 @@ impl App {
         if let Some(u) = s.units {
             self.units = u;
         }
+        if let Some(l) = s.level {
+            self.level = l;
+        }
         if let Some(e) = s.proc_columns {
             self.widths.processes = e;
         }
@@ -795,6 +806,7 @@ impl App {
             lang: Some(self.lang),
             appearance: Some(self.appearance),
             units: Some(self.units),
+            level: Some(self.level),
             proc_columns: Some(self.widths.processes).filter(|e| *e != Extra::default()),
             file_columns: Some(self.widths.files).filter(|e| *e != Extra::default()),
             profile: Some(self.profile.choice),
@@ -1407,6 +1419,10 @@ impl eframe::App for App {
         let popup_was_open = egui::Popup::is_any_open(ctx);
         // A fresh snapshot is always taken so the watchdog keeps ticking and its "new alerts"
         // are consumed once; while paused only the tables and graphs stay frozen.
+        // The level is one choice for every disk; the source restarts its trace when it changes.
+        if self.source.level_status().wanted != self.level {
+            self.source.set_level(self.level);
+        }
         let fresh = self.source.snapshot(self.window);
         let new_alerts = fresh.new_alerts.clone();
         // From the fresh data, not the shown one: a frozen display must not end or hide an alert,
@@ -1559,6 +1575,19 @@ impl eframe::App for App {
                     if let Some((lost, dropped, unnamed, unmapped)) = self.snap.stats {
                         ui.label(etw_stats(self.lang, lost, dropped, unnamed, unmapped));
                     }
+                }
+                // Which level the tables count (D100): in the bar, so no room is taken from them.
+                let level = self.source.level_status();
+                let level_text = if level.restarting {
+                    Some(Text::LevelRestarting)
+                } else if level.active == Level::Disk {
+                    Some(Text::LevelDiskLine)
+                } else {
+                    None
+                };
+                if let Some(text) = level_text {
+                    ui.label(secondary(ui, t(self.lang, text)))
+                        .on_hover_text(t(self.lang, Text::LevelDiskTip));
                 }
                 if let Some(e) = self.source.pdh_error() {
                     ui.colored_label(
@@ -1776,10 +1805,13 @@ impl eframe::App for App {
             // The history is only asked about while the sheet is open (one short lock).
             let export_has_data = self.settings_open && self.source.has_history();
             let about_copied = copied_visible(self.about_copied_until, now_ms());
+            let level_status = self.source.level_status();
             let mut model = SheetModel {
                 lang: &mut self.lang,
                 appearance: &mut self.appearance,
                 units: &mut self.units,
+                level: &mut self.level,
+                level_status,
                 same_scale: &mut self.same_scale,
                 show_tips: &mut tips,
                 alerts_on: &mut self.alerts_on,
@@ -3133,6 +3165,8 @@ fn disk_body(
         state_notice(ui, lang, state, restart);
         let empty = DiskTables::default();
         let all = tables.unwrap_or(&empty);
+        volume_choice(ui, lang, all, st);
+        let all = volume_tables(all, st.volume.as_deref(), st.view);
 
         // The heading of the process table also holds the filter and the view switches (D96);
         // they act on both tables and stay when a section is closed.
@@ -3609,7 +3643,61 @@ fn open_window_icon(ui: &mut Ui, lang: Lang) -> bool {
     r.on_hover_text(full).clicked()
 }
 
-/// The second header row of a disk panel: file-level against physical bytes (D67) in short form
+/// The tables of the chosen volume, or of the whole disk. The totals of "Cumulative since start"
+/// are kept per disk, so with that switch on the choice is not used (D100).
+fn volume_tables<'a>(
+    all: &'a DiskTables,
+    volume: Option<&str>,
+    view: ViewChoice,
+) -> &'a DiskTables {
+    match volume.filter(|_| !view.cumulative) {
+        Some(v) => all
+            .volumes
+            .iter()
+            .find(|(name, _)| &**name == v)
+            .map_or(all, |(_, rows)| rows),
+        None => all,
+    }
+}
+
+/// "Volume: All C: D:" above the tables of a disk that holds more than one volume (D100): their
+/// processes and files, each on its own, though the disk is one.
+fn volume_choice(ui: &mut Ui, lang: Lang, all: &DiskTables, st: &mut PanelState) {
+    if all.volumes.len() < 2 {
+        st.volume = None;
+        return;
+    }
+    if st
+        .volume
+        .as_ref()
+        .is_some_and(|v| !all.volumes.iter().any(|(n, _)| n == v))
+    {
+        st.volume = None;
+    }
+    let enabled = !st.view.cumulative;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(secondary(ui, t(lang, Text::VolumeLabel)));
+        let shown = ui.add_enabled_ui(enabled, |ui| {
+            if ui
+                .selectable_label(st.volume.is_none(), t(lang, Text::VolumeAll))
+                .clicked()
+            {
+                st.volume = None;
+            }
+            for (name, _) in &all.volumes {
+                let on = st.volume.as_ref() == Some(name);
+                if ui.selectable_label(on, &**name).clicked() {
+                    st.volume = Some(Arc::clone(name));
+                }
+            }
+        });
+        shown
+            .response
+            .on_disabled_hover_text(t(lang, Text::VolumeCumulativeTip));
+    });
+}
+
+/// One compact line under the summary: file-level against physical bytes (D67).
 /// (D96). Hidden while there is nothing to compare (no ETW, nothing measured yet). The full line
 /// and the explanation are the tooltip (also shown while the line has the keyboard focus) and the
 /// accessible name. A narrow panel wraps it between two values, and keeps the room that long

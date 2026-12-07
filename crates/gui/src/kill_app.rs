@@ -1759,14 +1759,14 @@ fn kill_the_disk_heading_moves_its_parts_into_rows_as_the_width_shrinks() {
             (258, vec![0, 1, 2, 2]),
             (304, vec![0, 1, 1, 2]),
             (460, vec![0, 0, 1, 1]),
-            (554, vec![0, 0, 0, 1]),
+            (544, vec![0, 0, 0, 1]),
             (698, vec![0, 0, 0, 0]),
         ]
     );
     let golden: [(f32, [f32; 6]); 5] = [
         (800.0, [6.0, 254.84375, 549.125, 642.3125, 293.125, 535.125]),
-        (640.0, [6.0, 254.84375, 536.8125, 6.0, 293.125, 522.8125]),
-        (520.0, [6.0, 254.84375, 6.0, 99.1875, 293.125, 496.0]),
+        (640.0, [6.0, 254.84375, 546.8125, 6.0, 293.125, 532.8125]),
+        (520.0, [6.0, 254.84375, 6.0, 99.1875, 293.125, 506.0]),
         (420.0, [6.0, 6.0, 300.28125, 6.0, 44.28125, 286.28125]),
         (330.0, [6.0, 6.0, 226.8125, 6.0, 44.28125, 212.8125]),
     ];
@@ -1849,7 +1849,7 @@ fn kill_the_row_bar_the_section_heights_the_header_cells_and_the_open_button() {
         c.set_size(egui::vec2(size.0, size.1));
         c.run_steps(4);
         let want = if size.1 > 800.0 {
-            [90.0, 170.0, 351.0]
+            [90.0, 170.0, 371.0]
         } else {
             [90.0, 170.0, 140.0]
         };
@@ -1905,7 +1905,7 @@ fn kill_the_menu_opens_beside_the_selected_row_and_the_table_shows_the_rows_that
     let pos = rows_of(&h, 0).menu.as_ref().map(|m| m.pos);
     let pos = pos.expect("the menu is open");
     assert!(
-        (pos.x - 48.0).abs() < 0.2 && (pos.y - 340.9).abs() < 0.2,
+        (pos.x - 48.0).abs() < 0.2 && (pos.y - 330.9).abs() < 0.2,
         "{pos:?} label {label:?}"
     );
     // visible rows of a crowded single table for each height

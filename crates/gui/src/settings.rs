@@ -15,6 +15,7 @@ use crate::app::Preset;
 use crate::column_resize::{extra_from, Extra};
 use crate::graph_zoom::Span;
 use crate::i18n::Lang;
+use crate::level::Level;
 use crate::section_resize::SectionHeights;
 use crate::units::ByteUnits;
 use diskwatch_core::profile::ProfileChoice;
@@ -87,6 +88,8 @@ pub struct Saved {
     pub appearance: Option<Appearance>,
     /// Where the tables write byte units (D82).
     pub units: Option<ByteUnits>,
+    /// What the tables count (D100); absent = the default, the physical disk.
+    pub level: Option<Level>,
     /// What dragging added to the table columns (D86); absent while nothing was dragged.
     pub proc_columns: Option<Extra>,
     pub file_columns: Option<Extra>,
@@ -130,6 +133,7 @@ impl Saved {
         put("lang", self.lang.map(|l| json!(l.code())));
         put("appearance", self.appearance.map(|a| json!(a.code())));
         put("units", self.units.map(|u| json!(u.code())));
+        put("level", self.level.map(|l| json!(l.code())));
         put("proc_columns", self.proc_columns.map(|e| json!(e)));
         put("file_columns", self.file_columns.map(|e| json!(e)));
         put("profile", self.profile.map(|p| json!(p.name())));
@@ -165,6 +169,7 @@ impl Saved {
             lang: text("lang").and_then(Lang::parse),
             appearance: text("appearance").and_then(Appearance::parse),
             units: text("units").and_then(ByteUnits::parse),
+            level: text("level").and_then(Level::parse),
             proc_columns: widths_in(&v, "proc_columns"),
             file_columns: widths_in(&v, "file_columns"),
             profile: text("profile").and_then(ProfileChoice::parse),
@@ -201,6 +206,15 @@ pub enum Loaded {
     Absent,
     /// The file is there: "Remember settings" is on. Unreadable parts are already defaults.
     Present(Saved),
+}
+
+/// The level the settings file asks for (D100), read before the collector starts so that a user
+/// who chose files does not get a physical trace first. The default without a file or a value.
+pub fn level_at_start() -> Level {
+    match Store::default_dir().map(|s| s.load()) {
+        Some(Loaded::Present(saved)) => saved.level.unwrap_or_default(),
+        _ => Level::default(),
+    }
 }
 
 /// The folder holding `settings.json`.
@@ -383,6 +397,7 @@ mod tests {
             lang: Some(Lang::Zh),
             appearance: Some(Appearance::Light),
             units: Some(ByteUnits::Column),
+            level: Some(Level::File),
             proc_columns: Some([0.0, 12.0, -8.5, 0.0, 40.0, 0.0, 0.0]),
             file_columns: Some([60.0, 0.0, 0.0, 0.0, 0.0, 0.0, -4.0]),
             profile: Some(ProfileChoice::Fixed(Profile::Nvme)),
@@ -565,6 +580,7 @@ mod tests {
                 "keep_log",
                 "lang",
                 "layout",
+                "level",
                 "log_on",
                 "proc_columns",
                 "profile",

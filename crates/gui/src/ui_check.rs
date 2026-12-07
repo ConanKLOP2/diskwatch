@@ -1758,6 +1758,105 @@ fn drag_by(h: &mut H, from: egui::Pos2, dy: f32) {
     h.run_steps(3);
 }
 
+/// D100: one measurement level for every disk, in Settings; the physical disk is the default.
+#[test]
+fn the_measurement_level_is_one_choice_in_settings_and_the_disk_is_the_default() {
+    use crate::level::Level;
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    h.state_mut().dock = DockState::new(vec![Pane::Disk(0)]);
+    h.run_steps(3);
+    assert_eq!(h.state().level, Level::Disk);
+    let line = t(Lang::En, Text::LevelDiskLine);
+    assert!(
+        count_contains(&h, line) >= 1,
+        "the disk level says so above the tables"
+    );
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Files");
+    h.run_steps(3);
+    assert_eq!(h.state().level, Level::File);
+    assert_eq!(h.state().source.level_status().wanted, Level::File);
+    assert_eq!(
+        count_contains(&h, line),
+        0,
+        "nothing is said at the file level"
+    );
+    assert_eq!(h.state().saved().level, Some(Level::File));
+    click_exact(&mut h, "Physical disk");
+    h.run_steps(3);
+    assert_eq!(h.state().level, Level::Disk);
+    assert!(count_contains(&h, line) >= 1);
+}
+
+/// D100: the saved level comes back at the next start, and a missing or bad one is the default.
+#[test]
+fn the_saved_level_comes_back() {
+    use crate::level::Level;
+    let dir = temp_dir("level");
+    let store = Store::in_dir(dir.clone());
+    store
+        .save(&Saved {
+            level: Some(Level::File),
+            ..Saved::default()
+        })
+        .unwrap();
+    fresh_clock();
+    let app = App::new(
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        Lang::En,
+        ProfileChoice::Auto,
+    )
+    .with_settings(Some(store), crate::app::Given::default());
+    let mut h = harness_for(app, BIG);
+    h.run_steps(3);
+    assert_eq!(h.state().level, Level::File);
+    assert_eq!(h.state().source.level_status().wanted, Level::File);
+    let bad = Saved::parse(br#"{"version": 1, "level": "cache"}"#);
+    assert_eq!(bad.level, None);
+}
+
+/// D100: a disk that holds two volumes lets the tables be narrowed to one of them.
+#[test]
+fn the_volume_choice_narrows_the_tables_of_a_disk_with_two_volumes() {
+    use diskwatch_core::aggregate::ProcessRow;
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    h.state_mut().dock = DockState::new(vec![Pane::Disk(0)]);
+    h.run_steps(3);
+    let row = |name: &str| ProcessRow {
+        pid: 7,
+        process: name.into(),
+        counters: diskwatch_core::Counters::default(),
+    };
+    let nested = |name: &str| {
+        std::sync::Arc::new(crate::source::DiskTables {
+            procs: vec![row(name)],
+            ..Default::default()
+        })
+    };
+    {
+        let t = h.state_mut().snap.tables.get_mut(&0).expect("disk 0");
+        t.procs = vec![row("whole-disk.exe")];
+        t.volumes = vec![
+            ("C:".into(), nested("on-c.exe")),
+            ("D:".into(), nested("on-d.exe")),
+        ];
+    }
+    h.state_mut().paused = true;
+    h.run_steps(3);
+    assert!(count_contains(&h, "whole-disk.exe") >= 1);
+    assert_eq!(count_contains(&h, "on-d.exe"), 0);
+    click_exact(&mut h, "D:");
+    h.run_steps(3);
+    assert!(count_contains(&h, "on-d.exe") >= 1);
+    assert_eq!(count_contains(&h, "on-c.exe"), 0);
+    assert_eq!(count_contains(&h, "whole-disk.exe"), 0);
+    click_exact(&mut h, t(Lang::En, Text::VolumeAll));
+    h.run_steps(3);
+    assert!(count_contains(&h, "whole-disk.exe") >= 1);
+}
+
 /// D86: the border left of a column follows the pointer, the columns before it move with it, and
 /// a double click restores the width.
 #[test]
@@ -1875,8 +1974,8 @@ fn a_disk_panel_has_three_named_handles_with_a_tall_hit_area_and_no_size_before_
         assert_eq!(sizes(&h, 0), SectionHeights::default());
         for r in &rects {
             assert!(
-                (20.0..=24.0).contains(&r.height()),
-                "{lang:?}: hit area {} px tall",
+                (10.0..=14.0).contains(&r.height()),
+                "{lang:?}: hit area {} px tall (D101: about 12)",
                 r.height()
             );
         }
@@ -2837,6 +2936,8 @@ fn sheet_control_labels(lang: Lang) -> Vec<String> {
         Text::UnitsCell,
         Text::UnitsMb,
         Text::UnitsColumn,
+        Text::LevelDisk,
+        Text::LevelFile,
         Text::SameScale,
         Text::ShowTips,
         Text::AlertsSwitch,

@@ -9,7 +9,8 @@ use crate::decode::{
     EVENT_NAME_DELETE, EVENT_OP_END, EVENT_READ, EVENT_WRITE,
 };
 use crate::diskio::{
-    record_disk_io, EVENT_DISK_READ, EVENT_DISK_WRITE, KERNEL_DISK_GUID, KERNEL_DISK_KEYWORDS,
+    decode_disk_io, record_disk_io, EVENT_DISK_READ, EVENT_DISK_WRITE, KERNEL_DISK_GUID,
+    KERNEL_DISK_KEYWORDS,
 };
 use crate::elevation::is_elevated;
 use crate::rundown::{Failure, SystemRundown};
@@ -102,6 +103,10 @@ struct Shared {
     system_rundown: Mutex<SystemRundown>,
     /// Bytes per disk from the Kernel-Disk provider; `Some` only when the user opted in (D67).
     physical: Option<Arc<Mutex<PhysicalHistory>>>,
+    /// Where the physical I/O goes as events, when the user asked for the disk level (D100).
+    disk_tx: Option<SyncSender<IoEvent>>,
+    /// Thread id to the pid that owns it, with the time it was asked (ms).
+    threads: Mutex<HashMap<u32, (Option<u32>, u64)>>,
 }
 
 /// What the collector traces beyond the default. Every field is off by default, so the default
@@ -222,6 +227,17 @@ impl Collector {
         tx: SyncSender<IoEvent>,
         options: CollectorOptions,
     ) -> Result<Self, Error> {
+        Self::start_split(volumes, tx, options, None)
+    }
+
+    /// `start_with`, plus `disk_tx`: every I/O that reaches a physical disk is also sent there as
+    /// an event of its own (D100). It needs `options.disk_io`, and is ignored without it.
+    pub fn start_split(
+        volumes: VolumeMap,
+        tx: SyncSender<IoEvent>,
+        options: CollectorOptions,
+        disk_tx: Option<SyncSender<IoEvent>>,
+    ) -> Result<Self, Error> {
         if !is_elevated() {
             return Err(Error::NotElevated);
         }
@@ -238,6 +254,8 @@ impl Collector {
             physical: options
                 .disk_io
                 .then(|| Arc::new(Mutex::new(PhysicalHistory::new(now_ms())))),
+            disk_tx: disk_tx.filter(|_| options.disk_io),
+            threads: Mutex::default(),
         });
         let cb_shared = Arc::clone(&shared);
         let provider = Provider::by_guid(KERNEL_FILE_GUID)
@@ -252,10 +270,12 @@ impl Collector {
             .enable(provider);
         if let Some(history) = shared.physical.as_ref().map(Arc::clone) {
             let hz = qpc_frequency();
+            let disk_shared = Arc::clone(&shared);
             let disk = Provider::by_guid(KERNEL_DISK_GUID)
                 .any(KERNEL_DISK_KEYWORDS)
                 .add_callback(move |rec: &EventRecord, _: &SchemaLocator| {
-                    on_disk_event(&history, rec, hz)
+                    on_disk_event(&history, rec, hz);
+                    on_physical_io(&disk_shared, rec, hz);
                 })
                 .build();
             session = session.enable(disk);
@@ -618,6 +638,64 @@ fn on_disk_event(history: &Mutex<PhysicalHistory>, rec: &EventRecord, ticks_per_
     record_disk_io(history, id, ptr_size, payload, ticks_per_sec, now_ms());
 }
 
+/// How long the owner of a thread id is believed (ms): ids are reused.
+const THREAD_OWNER_TTL_MS: u64 = 5_000;
+/// Thread ids remembered; the table starts over when it is full.
+const THREAD_OWNER_CAP: usize = 4096;
+
+/// Callback part of the physical level (D100): turn a DiskRead or DiskWrite into an event of the
+/// process that issued it. The thread that issued the I/O is asked first, since the process of
+/// the event header is often the one that happened to be running; the header's is the fallback.
+fn on_physical_io(shared: &Shared, rec: &EventRecord, ticks_per_sec: u64) {
+    let Some(tx) = &shared.disk_tx else {
+        return;
+    };
+    let id = rec.event_id();
+    let (payload, ptr_size) = payload_of(rec);
+    let Some(e) = decode_disk_io(id, ptr_size, payload, ticks_per_sec) else {
+        return;
+    };
+    if e.bytes == 0 {
+        return;
+    }
+    let pid = e
+        .thread
+        .and_then(|t| owner_of_thread(shared, t, now_ms(), thread_owner))
+        .unwrap_or_else(|| rec.process_id());
+    let process = process_name(shared, pid);
+    let ev = match shared.decoder.lock() {
+        Ok(mut d) => d.physical_event(now_ms(), &e, pid, process),
+        Err(_) => return,
+    };
+    if tx.try_send(ev).is_err() {
+        shared.backpressure.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `owner(tid)`, remembered for `THREAD_OWNER_TTL_MS`.
+fn owner_of_thread(
+    shared: &Shared,
+    tid: u32,
+    now: u64,
+    owner: impl FnOnce(u32) -> Option<u32>,
+) -> Option<u32> {
+    if let Ok(map) = shared.threads.lock() {
+        if let Some((pid, at)) = map.get(&tid) {
+            if now.saturating_sub(*at) < THREAD_OWNER_TTL_MS {
+                return *pid;
+            }
+        }
+    }
+    let pid = owner(tid);
+    if let Ok(mut map) = shared.threads.lock() {
+        if map.len() >= THREAD_OWNER_CAP {
+            map.clear();
+        }
+        map.insert(tid, (pid, now));
+    }
+    pid
+}
+
 /// The decoder of a real trace.
 fn live_decoder(volumes: VolumeMap) -> Decoder {
     let mut decoder = Decoder::new(volumes, NAME_TABLE_CAP, qpc_frequency());
@@ -819,6 +897,8 @@ mod tests {
                 backpressure: AtomicU64::new(0),
                 system_rundown: Mutex::default(),
                 physical: None,
+                disk_tx: None,
+                threads: Mutex::default(),
             }),
             name: name.to_string(),
             stop_fn: Box::new(move |n| log.lock().unwrap().push(n.to_string())),
@@ -1346,6 +1426,82 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_owner_is_asked_once_until_it_may_have_changed() {
+        let (shared, _rx) = file_shared(1);
+        let asked = std::cell::Cell::new(0);
+        let owner = |pid: Option<u32>| {
+            let asked = &asked;
+            move |_: u32| {
+                asked.set(asked.get() + 1);
+                pid
+            }
+        };
+        assert_eq!(owner_of_thread(&shared, 7, 1_000, owner(Some(4))), Some(4));
+        assert_eq!(
+            owner_of_thread(&shared, 7, 1_000 + THREAD_OWNER_TTL_MS - 1, owner(Some(9))),
+            Some(4)
+        );
+        assert_eq!(asked.get(), 1);
+        // later it is asked again, and a thread that is gone is remembered as unknown too
+        let late = 1_000 + THREAD_OWNER_TTL_MS;
+        assert_eq!(owner_of_thread(&shared, 7, late, owner(None)), None);
+        assert_eq!(owner_of_thread(&shared, 7, late + 1, owner(Some(9))), None);
+        assert_eq!(asked.get(), 2);
+        // a full table starts over instead of growing
+        for tid in 0..THREAD_OWNER_CAP as u32 + 10 {
+            owner_of_thread(&shared, 1_000 + tid, late, owner(Some(1)));
+        }
+        assert!(shared.threads.lock().unwrap().len() <= THREAD_OWNER_CAP);
+    }
+
+    #[test]
+    fn physical_io_becomes_an_event_only_when_asked_for() {
+        let pl = disk_payload(3, 4096);
+        let len = u16::try_from(pl.len()).unwrap();
+        let (mut shared, _rx) = file_shared(1);
+        // no channel: nothing is built
+        on_physical_io(
+            &shared,
+            as_event(&raw_record(EVENT_DISK_READ, 0, &pl, len)),
+            10_000_000,
+        );
+        let (tx, rx) = sync_channel(4);
+        shared.disk_tx = Some(tx);
+        on_physical_io(
+            &shared,
+            as_event(&raw_record(EVENT_DISK_READ, 0, &pl, len)),
+            10_000_000,
+        );
+        on_physical_io(
+            &shared,
+            as_event(&raw_record(EVENT_DISK_WRITE, 0, &pl, len)),
+            10_000_000,
+        );
+        // other event ids and empty transfers give nothing
+        on_physical_io(&shared, as_event(&raw_record(12, 0, &pl, len)), 10_000_000);
+        let empty = disk_payload(3, 0);
+        on_physical_io(
+            &shared,
+            as_event(&raw_record(EVENT_DISK_READ, 0, &empty, len)),
+            10_000_000,
+        );
+        let got: Vec<_> = rx.try_iter().collect();
+        let seen: Vec<_> = got.iter().map(|e| (e.disk, e.bytes, e.kind)).collect();
+        assert_eq!(seen, [(3, 4096, IoKind::Read), (3, 4096, IoKind::Write)]);
+        // a full channel is counted, not waited for
+        let (tx, _rx) = sync_channel(1);
+        shared.disk_tx = Some(tx);
+        for _ in 0..3 {
+            on_physical_io(
+                &shared,
+                as_event(&raw_record(EVENT_DISK_READ, 0, &pl, len)),
+                10_000_000,
+            );
+        }
+        assert_eq!(shared.backpressure.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn disk_io_is_off_by_default() {
         assert!(!CollectorOptions::default().disk_io);
         let c = fake_collector(
@@ -1369,6 +1525,8 @@ mod tests {
             backpressure: AtomicU64::new(0),
             system_rundown: Mutex::default(),
             physical: Some(Arc::clone(&h)),
+            disk_tx: None,
+            threads: Mutex::default(),
         });
         assert!(Arc::ptr_eq(&c.physical().expect("handle"), &h));
     }
@@ -1528,6 +1686,8 @@ mod tests {
             backpressure: AtomicU64::new(0),
             system_rundown: Mutex::default(),
             physical: None,
+            disk_tx: None,
+            threads: Mutex::default(),
         };
         (shared, rx)
     }

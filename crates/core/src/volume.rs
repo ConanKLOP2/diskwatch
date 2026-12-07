@@ -43,6 +43,17 @@ pub struct VolumeMap {
     /// Normalised drive letter -> kind, for letters that have no disk behind them (a mapped
     /// network drive, a RAM disk without extents): their I/O is not attributable to a disk.
     unattributed: HashMap<String, VolumeKind>,
+    /// Where each volume lies on its disks (D100), to tell a physical I/O's volume from its offset.
+    spans: Vec<Span>,
+}
+
+/// A stretch of a disk, in bytes from its start, that belongs to one volume.
+#[derive(Debug, Clone)]
+struct Span {
+    disk: u32,
+    start: u64,
+    end: u64,
+    key: String,
 }
 
 /// Where an I/O target lives, as far as the map can tell (D70).
@@ -65,6 +76,39 @@ impl VolumeMap {
             .entry(key.clone())
             .or_insert_with(|| Arc::from(volume_name(&key).as_str()));
         self.map.insert(key, disks);
+    }
+
+    /// Remember where the volume `key` lies on its disks: `(disk, start offset, length)` of each
+    /// extent. A zero length, or one that does not fit in a u64 offset, is ignored.
+    pub fn insert_spans(&mut self, key: &str, spans: &[(u32, u64, u64)]) {
+        let key = normalise(key);
+        for &(disk, start, len) in spans {
+            let Some(end) = start.checked_add(len).filter(|_| len > 0) else {
+                continue;
+            };
+            self.spans.push(Span {
+                disk,
+                start,
+                end,
+                key: key.clone(),
+            });
+        }
+    }
+
+    /// The volume that holds byte `offset` of `disk` (D100): what tells where a physical I/O went
+    /// when no file name is known. `None` when no known volume covers it (unallocated space, a
+    /// disk without volumes).
+    pub fn volume_at(&self, disk: u32, offset: u64) -> Option<Arc<str>> {
+        let span = self
+            .spans
+            .iter()
+            .find(|s| s.disk == disk && s.start <= offset && offset < s.end)?;
+        Some(
+            self.names
+                .get(&span.key)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(volume_name(&span.key).as_str())),
+        )
     }
 
     /// `insert` plus the kind of the volume (from the drive type).
@@ -322,6 +366,38 @@ mod tests {
             m.volume_for_path(r"\Device\HarddiskVolume3\f").as_deref(),
             Some("E:")
         );
+    }
+
+    #[test]
+    fn the_volume_of_a_disk_offset_comes_from_the_extents() {
+        let mut m = VolumeMap::new();
+        m.insert(r"\Device\HarddiskVolume3", vec![0]);
+        m.insert_letter(r"\Device\HarddiskVolume3", "c:");
+        m.insert(r"\Device\HarddiskVolume5", vec![0, 1]);
+        m.insert_spans(r"\Device\HarddiskVolume3", &[(0, 1_000, 5_000)]);
+        m.insert_spans(
+            r"\Device\HarddiskVolume5",
+            &[(0, 6_000, 4_000), (1, 0, 100)],
+        );
+        let at = |m: &VolumeMap, d, o| m.volume_at(d, o).map(|v| v.to_string());
+        let at = |d, o| at(&m, d, o);
+        assert_eq!(at(0, 1_000).as_deref(), Some("C:"));
+        assert_eq!(at(0, 5_999).as_deref(), Some("C:"));
+        // the end is exclusive, and the next extent starts there; a device without a letter is
+        // named by its key
+        assert_eq!(at(0, 6_000).as_deref(), Some(r"\device\harddiskvolume5"));
+        assert_eq!(at(1, 99).as_deref(), Some(r"\device\harddiskvolume5"));
+        assert_eq!(at(0, 999), None, "before the first volume");
+        assert_eq!(at(0, 10_000), None, "after the last");
+        assert_eq!(at(2, 1_000), None, "another disk");
+        // a zero length and an overflowing extent are not kept
+        m.insert_spans(
+            r"\Device\HarddiskVolume3",
+            &[(0, 20_000, 0), (0, u64::MAX, 5)],
+        );
+        let after = |d, o| m.volume_at(d, o);
+        assert_eq!(after(0, 20_000), None);
+        assert_eq!(after(0, u64::MAX), None);
     }
 
     #[test]

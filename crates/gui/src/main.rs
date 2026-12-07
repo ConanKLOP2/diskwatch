@@ -22,6 +22,7 @@ mod findings_keep;
 mod graph_zoom;
 mod i18n;
 mod layout;
+mod level;
 mod model;
 mod profile_ui;
 mod report_build;
@@ -165,6 +166,7 @@ fn main() -> eframe::Result {
     };
     let source_options = source::SourceOptions {
         disk_io: parse_disk_io_arg(&args),
+        physical_level: settings::level_at_start() == level::Level::Disk,
         helper_only: connect,
     };
     let options = eframe::NativeOptions {
