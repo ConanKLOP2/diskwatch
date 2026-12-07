@@ -37,15 +37,24 @@ const NARROW: (f32, f32) = (520.0, 670.0);
 /// its own fresh `RenderState` (renderer and textures) on top of them, so creating a harness
 /// creates no device: many harnesses in one process (and several test threads) stay well
 /// inside the limits of the software adapter.
+///
+/// The instance has Direct3D 12 only (WARP is always there). Every harness enumerates the
+/// adapters of the shared instance, and the OpenGL backend takes a per-instance lock there that
+/// panics after 1 s ("Could not lock adapter context") when many test threads wait for it.
 fn shared_wgpu() -> eframe::egui_wgpu::WgpuSetup {
-    use eframe::egui_wgpu::{wgpu, WgpuSetupExisting};
+    use eframe::egui_wgpu::{wgpu, WgpuSetup, WgpuSetupExisting};
     static SHARED: std::sync::OnceLock<WgpuSetupExisting> = std::sync::OnceLock::new();
     SHARED
         .get_or_init(|| {
-            let first =
-                egui_kittest::wgpu::create_render_state(egui_kittest::wgpu::default_wgpu_setup());
+            let mut setup = egui_kittest::wgpu::default_wgpu_setup();
+            let WgpuSetup::CreateNew(new) = &mut setup else {
+                unreachable!("the default test setup creates its own instance")
+            };
+            new.instance_descriptor.backends = wgpu::Backends::DX12;
+            let instance = wgpu::Instance::new(&new.instance_descriptor);
+            let first = egui_kittest::wgpu::create_render_state(setup);
             WgpuSetupExisting {
-                instance: wgpu::Instance::default(),
+                instance,
                 adapter: first.adapter.clone(),
                 device: first.device.clone(),
                 queue: first.queue.clone(),
@@ -53,6 +62,16 @@ fn shared_wgpu() -> eframe::egui_wgpu::WgpuSetup {
         })
         .clone()
         .into()
+}
+
+#[test]
+fn the_test_renderer_never_loads_opengl() {
+    use eframe::egui_wgpu::{wgpu, WgpuSetup};
+    let WgpuSetup::Existing(s) = shared_wgpu() else {
+        panic!("the shared setup")
+    };
+    assert_eq!(s.instance.enumerate_adapters(wgpu::Backends::GL).len(), 0);
+    assert_eq!(s.adapter.get_info().backend, wgpu::Backend::Dx12);
 }
 
 fn harness_for(app: App, (w, h): (f32, f32)) -> H {
