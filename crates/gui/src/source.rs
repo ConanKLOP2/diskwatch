@@ -920,7 +920,7 @@ impl Source {
     /// The most seconds a window asked now can cover in this process's own trace; `None` for
     /// the demo and without a trace.
     pub fn collected_secs(&self) -> Option<u64> {
-        match &self.mode {
+        match &*self.mode() {
             Mode::Real(live) => Some(live.as_ref().as_ref().ok()?.window_limit_secs(now_ms())),
             Mode::Demo(_) => None,
         }
