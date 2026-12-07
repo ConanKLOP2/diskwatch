@@ -4,6 +4,7 @@
 //! the time between the two is the response time of the operation. Operations that never end
 //! (lost event) are flushed without a latency after a few seconds, so their bytes still count.
 
+use crate::diskio::DiskIoEvent;
 use crate::names::NameTable;
 use diskwatch_core::{IoEvent, IoKind, KindTally, VolumeMap, VolumeNotes};
 use std::collections::HashMap;
@@ -351,6 +352,39 @@ impl Decoder {
         true
     }
 
+    /// An I/O that reached the physical disk (D100) as an event of the aggregator. The disk, the
+    /// size and the service time are the provider's own; the process is whoever issued it; the
+    /// file is named only when its file object was opened while the trace ran (the provider has
+    /// no file key), so paging, metadata and older files come without a name.
+    pub fn physical_event(
+        &mut self,
+        ts_ms: u64,
+        e: &DiskIoEvent,
+        pid: u32,
+        process: Arc<str>,
+    ) -> IoEvent {
+        let path = (e.file_object != 0)
+            .then(|| self.names.lookup(e.file_object, 0))
+            .flatten();
+        IoEvent {
+            ts_ms,
+            disk: e.disk,
+            pid,
+            process,
+            file: path
+                .as_deref()
+                .map(|p| Arc::from(self.volumes.friendly_path(p))),
+            kind: e.kind,
+            bytes: e.bytes,
+            latency_us: e.service_us,
+            // a named file knows its volume; any other I/O is placed by where on the disk it went
+            volume: path
+                .as_deref()
+                .and_then(|p| self.volumes.volume_for_path(p))
+                .or_else(|| self.volumes.volume_at(e.disk, e.offset)),
+        }
+    }
+
     /// Feed one event; finished operations are appended to `out`.
     /// `ticks` is the event timestamp in session clock ticks. `process` is only called for
     /// events that are kept and for those counted as unnamed.
@@ -581,6 +615,55 @@ mod tests {
         let mut out = Vec::new();
         d.feed(ticks as u64 / 1000, ticks, raw, who, &mut out);
         out
+    }
+
+    fn disk_event(file_object: u64) -> DiskIoEvent {
+        DiskIoEvent {
+            disk: 1,
+            kind: IoKind::Write,
+            bytes: 8192,
+            service_us: Some(300),
+            has_file: file_object != 0,
+            file_object,
+            thread: Some(9),
+            offset: 500,
+        }
+    }
+
+    #[test]
+    fn a_physical_event_is_named_by_its_file_object_when_one_was_opened_in_the_trace() {
+        let mut d = dec();
+        let mut out = Vec::new();
+        let create = RawEvent::Create {
+            file_object: 77,
+            name: r"\Device\HarddiskVolume3\a.txt".into(),
+        };
+        d.feed(0, 0, create, who, &mut out);
+        let e = d.physical_event(5_000, &disk_event(77), 42, Arc::from("p.exe"));
+        assert_eq!(
+            (e.ts_ms, e.disk, e.pid, e.bytes, e.kind, e.latency_us),
+            (5_000, 1, 42, 8192, IoKind::Write, Some(300))
+        );
+        assert_eq!(&*e.process, "p.exe");
+        assert_eq!(e.file.as_deref(), Some(r"\Device\HarddiskVolume3\a.txt"));
+        assert!(e.volume.is_some());
+        // an unknown object, and no object at all, give an event without a name; the offset
+        // still says which volume it was
+        for object in [78, 0] {
+            let e = d.physical_event(5_000, &disk_event(object), 42, Arc::from("p.exe"));
+            assert_eq!((e.file, e.volume, e.bytes), (None, None, 8192));
+        }
+        let mut v = VolumeMap::new();
+        v.insert(r"DeviceHarddiskVolume3", vec![1]);
+        v.insert_letter(r"DeviceHarddiskVolume3", "D:");
+        v.insert_spans(r"DeviceHarddiskVolume3", &[(1, 100, 1_000)]);
+        let mut placed = Decoder::new(v, 100, HZ);
+        let e = placed.physical_event(5_000, &disk_event(0), 42, Arc::from("p.exe"));
+        assert_eq!(e.volume.as_deref(), Some("D:"));
+        // a name found by file key only (a rundown) is not used: the provider has no key
+        name(&mut d, 5, r"\Device\HarddiskVolume3\b.txt");
+        let e = d.physical_event(5_000, &disk_event(5), 42, Arc::from("p.exe"));
+        assert_eq!(e.file, None);
     }
 
     #[test]

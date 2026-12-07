@@ -19,7 +19,9 @@
 //! | 24 + P      | `Irp`                | pointer |
 //! | 24 + 2P     | `HighResResponseTime`| u64     |
 //!
-//! `P` is the pointer size of the event (4 or 8). Later fields (`IssuingThreadId`) are ignored.
+//! | 24 + 2P + 8 | `IssuingThreadId`    | u32     |
+//!
+//! `P` is the pointer size of the event (4 or 8). The thread is what D100 attributes an I/O to.
 //! `HighResResponseTime` is read as session clock ticks (see `Decoder::new`); that is the
 //! documented expectation, not something verified on a live machine (see D67).
 
@@ -47,6 +49,13 @@ pub struct DiskIoEvent {
     pub service_us: Option<u64>,
     /// False when the event names no file object (metadata, paging, flushes).
     pub has_file: bool,
+    /// The file object, 0 when there is none (D100: the key to the name of a file opened while
+    /// the trace ran).
+    pub file_object: u64,
+    /// The thread that issued the I/O, when the payload has it (D100).
+    pub thread: Option<u32>,
+    /// Where on the disk it went (`ByteOffset`), which names the volume (D100).
+    pub offset: u64,
 }
 
 /// Decode one DiskRead or DiskWrite payload. `ptr_size` is 4 or 8, `ticks_per_sec` the frequency
@@ -72,12 +81,16 @@ pub fn decode_disk_io(
     let file_object = uint_at(payload, 24, ptr_size)?;
     let irp_end = 24usize.checked_add(ptr_size.checked_mul(2)?)?;
     let service_us = u64_at(payload, irp_end).and_then(|t| ticks_to_us(t, ticks_per_sec));
+    let thread = irp_end.checked_add(8).and_then(|at| u32_at(payload, at));
     Some(DiskIoEvent {
         disk,
         kind,
         bytes,
         service_us,
         has_file: file_object != 0,
+        file_object,
+        thread,
+        offset: u64_at(payload, 16)?,
     })
 }
 
@@ -172,7 +185,10 @@ mod tests {
                 kind: IoKind::Read,
                 bytes: 4096,
                 service_us: Some(2_500),
-                has_file: true
+                has_file: true,
+                file_object: 0xFFFF_8000_DEAD_BEEF,
+                thread: Some(1234),
+                offset: 0xAABB_CCDD_1122_3344,
             }
         );
     }
@@ -240,6 +256,28 @@ mod tests {
                 .unwrap()
                 .service_us,
             Some(77)
+        );
+    }
+
+    #[test]
+    fn the_thread_follows_the_response_time_and_may_be_missing() {
+        let p = payload(1, 8, 5, Some(9), 8);
+        let e = decode_disk_io(EVENT_DISK_READ, 8, &p, HZ).unwrap();
+        assert_eq!((e.thread, e.file_object), (Some(1234), 5));
+        let p = payload(1, 8, 5, Some(9), 4);
+        assert_eq!(
+            decode_disk_io(EVENT_DISK_READ, 4, &p, HZ).unwrap().thread,
+            Some(1234)
+        );
+        // cut inside the thread id, or before it: no thread, the rest still decodes
+        let mut q = payload(1, 8, 5, Some(9), 8);
+        q.truncate(24 + 16 + 8 + 3);
+        let e = decode_disk_io(EVENT_DISK_READ, 8, &q, HZ).unwrap();
+        assert_eq!((e.thread, e.service_us), (None, Some(0)));
+        let q = payload(1, 8, 5, None, 8);
+        assert_eq!(
+            decode_disk_io(EVENT_DISK_READ, 8, &q, HZ).unwrap().thread,
+            None
         );
     }
 

@@ -31,6 +31,13 @@ struct Cli {
     command: Cmd,
 }
 
+/// What `top` counts (D100).
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Level {
+    File,
+    Disk,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum By {
     File,
@@ -161,6 +168,11 @@ enum Cmd {
         by: By,
         #[arg(long, value_enum, default_value = "bytes")]
         sort: Sort,
+        /// What is counted: every file operation (`file`, includes reads the cache answered) or
+        /// only what reaches the physical disk (`disk`, Administrator; process rows, and a file
+        /// only when it was opened while diskwatch ran)
+        #[arg(long, value_enum, default_value = "file")]
+        level: Level,
         /// Refresh interval, e.g. 500ms, 1s, 2m
         #[arg(short = 'd', long, default_value = "1s", value_parser = parse_interval)]
         interval: Duration,
@@ -504,6 +516,7 @@ fn run(cmd: Cmd) -> i32 {
             reconcile,
             by,
             sort,
+            level,
             interval,
             window,
             count,
@@ -517,6 +530,7 @@ fn run(cmd: Cmd) -> i32 {
             reconcile,
             by,
             sort_by(sort),
+            level,
             interval,
             window.clamp(1, 3600),
             count,
@@ -637,7 +651,10 @@ fn disks_reconcile(disks: &[u32], window: u64, disk_io: bool) -> i32 {
     let stop = install_ctrlc();
     let live = match Live::start_with(
         diskwatch::reconcile::window_config(window),
-        LiveOptions { disk_io },
+        LiveOptions {
+            disk_io,
+            ..LiveOptions::default()
+        },
     ) {
         Ok(l) => l,
         Err(e) => {
@@ -727,6 +744,7 @@ fn top(
     reconcile: ReconcileOpt,
     by: By,
     sort: SortBy,
+    level: Level,
     interval: Duration,
     window: u64,
     count: usize,
@@ -744,6 +762,7 @@ fn top(
         Config::default(),
         LiveOptions {
             disk_io: reconcile.disk_io,
+            physical_level: level == Level::Disk,
         },
         observer,
     ) {
@@ -760,34 +779,41 @@ fn top(
     let labels = disk_labels();
     let wait = || sleep_unless_stopped(interval, &stop);
     refresh_loop(iterations, &stop, wait, || {
-        let text = live
-            .with(|agg, now| {
-                // `gap_in`, not `gap`: the aggregator is already locked here.
-                let gap_of = |d: u32| {
-                    let r = recorder.as_ref()?;
-                    live.gap_in(agg, now, d, window, &r.history(d))
-                };
-                // Lock order: the aggregator (held here) before the totals.
-                let running = totals.as_ref().and_then(|t| t.lock().ok());
-                diskwatch::volume::top_text(
-                    agg,
-                    now,
-                    &diskwatch::volume::TopView {
-                        disk,
-                        volume: volume.as_deref(),
-                        by_file: matches!(by, By::File),
-                        sort,
-                        window,
-                        count,
-                        filter: &filter,
-                        gap: recorder.as_ref().map(|_| &gap_of as &dyn Fn(u32) -> _),
-                        active_only,
-                        cumulative: running.as_deref(),
-                    },
-                    &labels,
-                )
-            })
-            .unwrap_or_default();
+        let render = |agg: &diskwatch_core::Aggregator, now: u64| {
+            // `gap_in`, not `gap`: the aggregator is already locked here. The gap compares
+            // file level with the disk, so it has no meaning at the disk level.
+            let gap_of = |d: u32| {
+                let r = recorder.as_ref()?;
+                live.gap_in(agg, now, d, window, &r.history(d))
+            };
+            // Lock order: the aggregator (held here) before the totals.
+            let running = totals.as_ref().and_then(|t| t.lock().ok());
+            diskwatch::volume::top_text(
+                agg,
+                now,
+                &diskwatch::volume::TopView {
+                    disk,
+                    volume: volume.as_deref(),
+                    by_file: matches!(by, By::File),
+                    sort,
+                    window,
+                    count,
+                    filter: &filter,
+                    gap: recorder
+                        .as_ref()
+                        .filter(|_| level == Level::File)
+                        .map(|_| &gap_of as &dyn Fn(u32) -> _),
+                    active_only,
+                    cumulative: running.as_deref(),
+                },
+                &labels,
+            )
+        };
+        let text = match level {
+            Level::File => live.with(render),
+            Level::Disk => live.with_physical(render),
+        }
+        .unwrap_or_default();
         let stats = live.stats();
         println!("{text}{}", stats_line(stats.as_ref()));
     });
@@ -1411,8 +1437,11 @@ fn mcp(
         profile.name(),
         choice.name()
     );
-    let source = ChainSource::new(!no_bridge, profile)
-        .with_live_options(diskwatch::live::LiveOptions { disk_io });
+    let source =
+        ChainSource::new(!no_bridge, profile).with_live_options(diskwatch::live::LiveOptions {
+            disk_io,
+            ..Default::default()
+        });
     eprintln!(
         "diskwatch mcp: {}",
         diskwatch_mcp::ReportSource::status(&source)

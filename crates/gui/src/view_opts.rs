@@ -211,6 +211,7 @@ mod tests {
                 secs: 90,
                 ..TotalRows::default()
             })),
+            volumes: Vec::new(),
         }
     }
 

@@ -9,6 +9,7 @@
 use crate::buildline::BuildLine;
 use crate::export_ui::{self, ExportState, Gate};
 use crate::i18n::{t, Lang, Text};
+use crate::level::{Level, LevelStatus};
 use crate::profile_ui::{self, ProfileState};
 use crate::settings::Appearance;
 use crate::states::fill;
@@ -636,6 +637,8 @@ pub struct SheetModel<'a> {
     pub lang: &'a mut Lang,
     pub appearance: &'a mut Appearance,
     pub units: &'a mut ByteUnits,
+    pub level: &'a mut Level,
+    pub level_status: LevelStatus,
     pub same_scale: &'a mut bool,
     pub show_tips: &'a mut bool,
     pub alerts_on: &'a mut bool,
@@ -817,6 +820,32 @@ fn profile_rows(ui: &mut Ui, p: &Palette, lang: Lang, profile: &mut ProfileState
     }
 }
 
+/// The measurement level: one choice for all disks (D100).
+fn level_card(ui: &mut Ui, p: &Palette, lang: Lang, m: &mut SheetModel) {
+    card(ui, p, |ui| {
+        let names: Vec<String> = [Text::LevelDisk, Text::LevelFile]
+            .into_iter()
+            .map(|k| t(lang, k).to_string())
+            .collect();
+        let sel = Level::ALL.iter().position(|l| l == m.level).unwrap_or(0);
+        ui.add_enabled_ui(m.level_status.available, |ui| {
+            if let Some(i) = segmented_row(ui, p, "level", t(lang, Text::LevelLabel), &names, sel) {
+                *m.level = Level::ALL[i];
+            }
+        });
+    });
+    let note = if !m.level_status.available {
+        Text::LevelUnavailable
+    } else if m.level_status.restarting {
+        Text::LevelRestarting
+    } else if m.level_status.failed {
+        Text::LevelFailed
+    } else {
+        Text::NoteLevel
+    };
+    footnote(ui, p, t(lang, note));
+}
+
 fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
     let lang = *m.lang;
     caption(ui, p, t(lang, Text::SecDisplay));
@@ -863,6 +892,7 @@ fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
         toggle_row(ui, p, t(lang, Text::ShowTips), m.show_tips, true);
     });
     footnote(ui, p, t(lang, Text::NoteDisplay));
+    level_card(ui, p, lang, m);
 
     caption(ui, p, t(lang, Text::SecAlerts));
     card(ui, p, |ui| {

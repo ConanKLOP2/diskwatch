@@ -20,9 +20,10 @@ pub const FILE_DEFAULT_MIN: f32 = 140.0;
 pub const FILE_DEFAULT_MAX: f32 = 420.0;
 /// Room kept under the auto-sized file table.
 pub const FILE_BOTTOM_GAP: f32 = 10.0;
-/// Height of the handle strip: the whole strip is the hit area (20 to 24 px), the visible line in
+/// Height of the handle strip: the whole strip is the hit area (about 12 px, reduced from 22 at the
+/// user's request, D101), the visible line in
 /// its middle is thin (D62).
-pub const HANDLE_H: f32 = 22.0;
+pub const HANDLE_H: f32 = 12.0;
 /// Arrow-key step of a focused handle, and with Shift (px).
 pub const KEY_STEP: f32 = 12.0;
 pub const KEY_STEP_BIG: f32 = 48.0;

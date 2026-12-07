@@ -42,6 +42,9 @@ fn refresh_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
 pub struct LiveOptions {
     /// Also trace Kernel-Disk events: the measured physical bytes for the reconcile view.
     pub disk_io: bool,
+    /// Also keep what reaches the physical disk as events of its own, in a second aggregator
+    /// (`Live::with_physical`, D100). Implies `disk_io`.
+    pub physical_level: bool,
 }
 
 /// A second consumer of the events, see `Live::start_observed`.
@@ -176,6 +179,8 @@ enum Backend {
         collector: Option<Box<Collector>>,
         stop: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
+        /// The thread of the physical level (D100).
+        phys_worker: Option<JoinHandle<()>>,
     },
     Helper(Helper),
 }
@@ -186,6 +191,9 @@ pub struct Live {
     /// When collection started and how much the aggregator keeps (for the reconcile window).
     started_ms: u64,
     history_secs: u64,
+    /// What reached the physical disk, by process and, where the name is known, by file; `Some`
+    /// only with `LiveOptions::physical_level`.
+    phys: Option<Arc<Mutex<Aggregator>>>,
     backend: Backend,
 }
 
@@ -209,14 +217,19 @@ impl Live {
         mut observer: Observer,
     ) -> Result<Self, Error> {
         let (tx, rx) = sync_channel(200_000);
-        let collector = Collector::start_with(
+        let phys_channel = options.physical_level.then(|| sync_channel(200_000));
+        let collector = Collector::start_split(
             build_volume_map(),
             tx,
             CollectorOptions {
-                disk_io: options.disk_io,
+                disk_io: options.disk_io || options.physical_level,
             },
+            phys_channel.as_ref().map(|(tx, _)| tx.clone()),
         )?;
         let history_secs = cfg.history_secs;
+        let phys = phys_channel
+            .is_some()
+            .then(|| Arc::new(Mutex::new(Aggregator::new(cfg.clone()))));
         let agg = Arc::new(Mutex::new(Aggregator::new(cfg)));
         let stop = Arc::new(AtomicBool::new(false));
         let (a, s) = (Arc::clone(&agg), Arc::clone(&stop));
@@ -243,14 +256,22 @@ impl Live {
                 },
             );
         });
+        // The physical level has its own worker: its events never wait for the file events.
+        let phys_worker = phys_channel.zip(phys.clone()).map(|((tx, rx), agg)| {
+            drop(tx);
+            let s = Arc::clone(&stop);
+            std::thread::spawn(move || drain_physical(&rx, &s, &agg))
+        });
         Ok(Self {
             agg,
             started_ms: now_ms(),
             history_secs,
+            phys,
             backend: Backend::Local {
                 collector: Some(Box::new(collector)),
                 stop,
                 worker: Some(worker),
+                phys_worker,
             },
         })
     }
@@ -313,6 +334,7 @@ impl Live {
             agg,
             started_ms: now_ms(),
             history_secs,
+            phys: None,
             backend: Backend::Helper(Helper {
                 stop,
                 shared,
@@ -334,6 +356,18 @@ impl Live {
     pub fn with<R>(&self, f: impl FnOnce(&Aggregator, u64) -> R) -> Option<R> {
         let g = self.agg.lock().ok()?;
         Some(f(&g, now_ms()))
+    }
+
+    /// Run `f` on the aggregator of what reached the physical disk (D100) with the current time
+    /// in milliseconds; `None` without `LiveOptions::physical_level`.
+    pub fn with_physical<R>(&self, f: impl FnOnce(&Aggregator, u64) -> R) -> Option<R> {
+        let g = self.phys.as_ref()?.lock().ok()?;
+        Some(f(&g, now_ms()))
+    }
+
+    /// True when this collector keeps the physical level.
+    pub fn has_physical(&self) -> bool {
+        self.phys.is_some()
     }
 
     pub fn stats(&self) -> Option<CollectorStats> {
@@ -420,6 +454,7 @@ impl Drop for Live {
             collector,
             stop,
             worker,
+            phys_worker,
         } = &mut self.backend
         {
             let collector = collector.take();
@@ -428,6 +463,24 @@ impl Drop for Live {
                     let _ = (*c).stop();
                 }
             });
+            if let Some(w) = phys_worker.take() {
+                let _ = w.join();
+            }
+        }
+    }
+}
+
+/// Move the physical events into their aggregator until `stop` is set or nothing can arrive.
+fn drain_physical(rx: &Receiver<IoEvent>, stop: &AtomicBool, agg: &Mutex<Aggregator>) {
+    while !stop.load(Ordering::Relaxed) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(ev) => {
+                if let Ok(mut g) = agg.lock() {
+                    g.record(&ev);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -522,10 +575,12 @@ impl Live {
             agg: Arc::new(Mutex::new(agg)),
             started_ms: now_ms(),
             history_secs: Config::default().history_secs,
+            phys: None,
             backend: Backend::Local {
                 collector: None,
                 stop: Arc::default(),
                 worker: None,
+                phys_worker: None,
             },
         }
     }
