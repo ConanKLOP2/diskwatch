@@ -9,7 +9,7 @@ use diskwatch_core::model::Counters;
 use diskwatch_core::report::{
     DiskReport, Finding, FindingParams, Report, Severity, SlowKind, SpikeKind,
 };
-use diskwatch_core::watch::{AlertParams, SuggestionKind};
+use diskwatch_core::watch::{AlertFile, AlertParams, SuggestionKind, MAX_ALERT_FILES};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -102,6 +102,8 @@ fn alert(code: &'static str, process: &str, file: Option<&str>, disk: u32) -> Al
         last_seen_ms: 1_000 + 12 * 60_000,
         cache_served: None,
         params: None,
+        top_files: Vec::new(),
+        top_files_secs: 0,
     }
 }
 
@@ -113,9 +115,26 @@ fn sample_alerts() -> Vec<Alert> {
     ]
 }
 
+/// A `sustained_io` alert with files, as the watchdog hands it out.
+fn alert_with_files(process: &str) -> Alert {
+    let mut a = alert("sustained_io", process, None, 0);
+    a.top_files = [SECRET_PATH, "<unknown>", "<other>"]
+        .iter()
+        .enumerate()
+        .map(|(i, p)| AlertFile {
+            path: p.to_string(),
+            read_bytes: i as u64,
+            write_bytes: 10,
+        })
+        .collect();
+    a.top_files_secs = 120;
+    a
+}
+
 struct Fake {
     report: Mutex<Report>,
     alerts: Vec<Alert>,
+    ended: Vec<Alert>,
     status: String,
     last_window: AtomicU64,
 }
@@ -125,6 +144,7 @@ impl Fake {
         Arc::new(Fake {
             report: Mutex::new(report),
             alerts,
+            ended: vec![alert_with_files(SECRET_PROC2)],
             status: "ETW running".to_string(),
             last_window: AtomicU64::new(u64::MAX),
         })
@@ -138,6 +158,9 @@ impl BridgeProvider for Fake {
     }
     fn alerts(&self) -> Vec<Alert> {
         self.alerts.clone()
+    }
+    fn ended_alerts(&self) -> Vec<Alert> {
+        self.ended.clone()
     }
     fn status(&self) -> String {
         self.status.clone()
@@ -785,6 +808,10 @@ impl BridgeProvider for Lowering {
         *self.limits.lock().unwrap() = limits(PathDetail::None, false);
         self.inner.alerts()
     }
+    fn ended_alerts(&self) -> Vec<Alert> {
+        *self.limits.lock().unwrap() = limits(PathDetail::None, false);
+        self.inner.ended_alerts()
+    }
     fn status(&self) -> String {
         self.inner.status()
     }
@@ -792,7 +819,7 @@ impl BridgeProvider for Lowering {
 
 #[test]
 fn a_ceiling_lowered_during_the_provider_call_applies_to_that_response() {
-    for op in ["report", "alerts"] {
+    for op in ["report", "alerts", "ended_alerts"] {
         let l = shared(limits(PathDetail::Full, true));
         let p = Lowering {
             inner: Fake::new(sample_report(), sample_alerts()),
@@ -832,6 +859,7 @@ fn respond_status_is_cleaned_and_capped() {
     let mut f = Fake {
         report: Mutex::new(Report::default()),
         alerts: vec![],
+        ended: vec![],
         status: format!("line1\nline2\u{7}{}", "x".repeat(2000)),
         last_window: AtomicU64::new(0),
     };
@@ -1112,6 +1140,38 @@ mod pipe {
         assert_eq!(r.provider.last_window.load(Ordering::SeqCst), 3600);
         c.report(0).unwrap();
         assert_eq!(r.provider.last_window.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_client_reads_cleared_alerts_apart_from_the_active_ones() {
+        let r = rig("ended");
+        let mut c = client(&r);
+        let ended = c.ended_alerts().unwrap();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].process, SECRET_PROC2);
+        // the default ceiling: no file at all
+        assert!(ended[0].top_files.is_empty());
+        r.limits.lock().unwrap().paths = PathDetail::Full;
+        assert_eq!(c.ended_alerts().unwrap()[0].top_files[0].path, SECRET_PATH);
+        assert_eq!(c.alerts().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn hidden_process_names_are_numbered_alike_in_both_alert_lists() {
+        let r = rig("aliases");
+        r.limits.lock().unwrap().process_names = false;
+        let mut c = client(&r);
+        // active: two alerts of SECRET_PROC, one of SECRET_PROC2; cleared: SECRET_PROC2
+        let ended = c.ended_alerts().unwrap();
+        let active = c.alerts().unwrap();
+        assert_eq!(active[0].process, active[1].process);
+        assert_ne!(active[0].process, active[2].process);
+        assert_eq!(ended[0].process, active[2].process);
+        // another connection of the same server sees the same numbers
+        drop(c);
+        let mut again = client(&r);
+        assert_eq!(again.alerts().unwrap(), active);
+        assert_eq!(again.ended_alerts().unwrap(), ended);
     }
 
     #[test]
@@ -3499,4 +3559,112 @@ fn the_findings_cap_is_exact() {
     assert_eq!(findings_from_json(&findings_to_json(&at)).unwrap(), at);
     let over = vec![one; MAX_FINDINGS + 1];
     assert!(findings_from_json(&findings_to_json(&over)).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The files taken with an alert, and cleared alerts
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn alert_files_cross_the_wire_and_are_optional() {
+    let a = vec![alert_with_files("a.exe")];
+    let json = alerts_to_json(&a);
+    assert_eq!(alerts_from_json(&json).unwrap(), a);
+    // none: the JSON of an older app, read as none
+    let plain = alerts_to_json(&[alert("sustained_io", "a.exe", None, 0)]);
+    let o = plain[0].as_object().unwrap();
+    assert!(!o.contains_key("top_files") && !o.contains_key("top_files_secs"));
+    let read = alerts_from_json(&plain).unwrap();
+    assert!(read[0].top_files.is_empty() && read[0].top_files_secs == 0);
+}
+
+#[test]
+fn a_peer_cannot_send_more_files_than_an_alert_can_hold() {
+    let mut json = alerts_to_json(&[alert_with_files("a.exe")]);
+    let one = json[0]["top_files"][0].clone();
+    json[0]["top_files"] = Value::Array(vec![one.clone(); MAX_ALERT_FILES]);
+    assert!(alerts_from_json(&json).is_ok());
+    json[0]["top_files"] = Value::Array(vec![one; MAX_ALERT_FILES + 1]);
+    assert!(alerts_from_json(&json).unwrap_err().contains("top_files"));
+}
+
+#[test]
+fn the_ceiling_decides_what_an_alert_tells_about_its_files() {
+    let a = vec![alert_with_files(SECRET_PROC)];
+    for process_names in [true, false] {
+        let none = limit_alerts(&a, limits(PathDetail::None, process_names));
+        assert!(none[0].top_files.is_empty() && none[0].top_files_secs == 0);
+
+        let ext = limit_alerts(&a, limits(PathDetail::Extension, process_names));
+        assert_eq!(ext[0].top_files_secs, 120);
+        let shown: Vec<&str> = ext[0].top_files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(shown.len(), 3);
+        assert!(
+            shown[0].contains('*') && shown[0] != SECRET_PATH,
+            "{shown:?}"
+        );
+        assert_eq!(&shown[1..], ["<unknown>", "<other>"]);
+        let bytes: Vec<u64> = ext[0].top_files.iter().map(|f| f.read_bytes).collect();
+        assert_eq!(bytes, [0, 1, 2]);
+
+        let full = limit_alerts(&a, limits(PathDetail::Full, process_names));
+        assert_eq!(full[0].top_files, a[0].top_files);
+        assert_eq!(full[0].top_files_secs, 120);
+    }
+}
+
+#[test]
+fn file_lists_are_dropped_before_alerts_when_an_answer_is_too_big() {
+    let mut big = alert_with_files("a.exe");
+    big.top_files[0].path = "x".repeat(MAX_LINE_BYTES / 50);
+    let line = crate::proto::alerts_response(vec![big; 100]);
+    assert!(line.len() <= MAX_LINE_BYTES);
+    let v: Value = serde_json::from_slice(&line).unwrap();
+    let back = alerts_from_json(&v["data"]).unwrap();
+    assert_eq!(back.len(), 100, "no alert was lost");
+    assert!(back
+        .iter()
+        .all(|a| a.top_files.is_empty() && a.top_files_secs == 0));
+}
+
+#[test]
+fn both_alert_ops_answer_under_the_ceiling() {
+    let mut p = Fake::new(sample_report(), vec![alert_with_files(SECRET_PROC)]);
+    Arc::get_mut(&mut p).unwrap().ended = vec![alert_with_files(SECRET_PROC2)];
+    for (op, process) in [("alerts", SECRET_PROC), ("ended_alerts", SECRET_PROC2)] {
+        for paths in [PathDetail::None, PathDetail::Extension, PathDetail::Full] {
+            let l = shared(limits(paths, true));
+            let out = respond(format!(r#"{{"op":"{op}"}}"#).as_bytes(), &*p, &l);
+            let v: Value = serde_json::from_slice(&out).unwrap();
+            let got = alerts_from_json(&v["data"]).unwrap();
+            assert_eq!(got.len(), 1, "{op}");
+            assert_eq!(got[0].process, process, "{op}");
+            let text = String::from_utf8(out).unwrap();
+            let full = serde_json::to_string(SECRET_PATH).unwrap();
+            assert_eq!(
+                text.contains(&full),
+                paths == PathDetail::Full,
+                "{op} {paths:?}"
+            );
+            assert_eq!(
+                got[0].top_files.is_empty(),
+                paths == PathDetail::None,
+                "{op} {paths:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_stand_ins_for_hidden_names_are_bounded() {
+    let mut numbers = crate::limit::ProcessNumbers::default();
+    let max = crate::limit::MAX_NUMBERED;
+    for i in 0..max {
+        assert_eq!(
+            numbers.label(&format!("p{i}.exe")),
+            format!("process-{}", i + 1)
+        );
+    }
+    assert_eq!(numbers.label("late.exe"), "process-other");
+    assert_eq!(numbers.label("p0.exe"), "process-1");
 }

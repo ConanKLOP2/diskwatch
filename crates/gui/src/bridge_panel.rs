@@ -28,6 +28,15 @@ pub const CACHE_TTL: Duration = Duration::from_secs(1);
 pub trait BridgeSource: Send + Sync {
     fn snapshot_readonly(&self, window: u64) -> Snapshot;
     fn alerts_now(&self) -> Vec<Alert>;
+    /// The alerts that cleared (fakes may leave it empty).
+    fn ended_alerts(&self) -> Vec<Alert> {
+        Vec::new()
+    }
+    /// The most seconds a window asked now can really cover, `None` when there is no own
+    /// collector to ask (demo, no trace).
+    fn collected_secs(&self) -> Option<u64> {
+        None
+    }
     fn etw_state(&self) -> EtwState;
     /// Counters about events without a file name, for a trace of this process.
     fn name_diag(&self) -> Option<NameDiag> {
@@ -41,6 +50,12 @@ impl BridgeSource for Source {
     }
     fn alerts_now(&self) -> Vec<Alert> {
         Source::alerts_now(self)
+    }
+    fn ended_alerts(&self) -> Vec<Alert> {
+        Source::ended_alerts(self)
+    }
+    fn collected_secs(&self) -> Option<u64> {
+        Source::collected_secs(self)
     }
     fn etw_state(&self) -> EtwState {
         Source::etw_state(self)
@@ -127,7 +142,11 @@ impl BridgeProvider for AppProvider {
     fn report(&self, window_secs: u64) -> Report {
         // The app keeps this many seconds of rows: dividing them by a longer window would
         // understate every rate. The report says the window it really covers.
-        let window_secs = window_secs.clamp(1, HISTORY_SECS as u64);
+        let mut window_secs = window_secs.clamp(1, HISTORY_SECS as u64);
+        // Nor has it more than the time it has been collecting (D83).
+        if let Some(collected) = self.source.collected_secs() {
+            window_secs = window_secs.min(collected.max(1));
+        }
         if let Some(r) = self.fresh(window_secs) {
             return r;
         }
@@ -159,6 +178,10 @@ impl BridgeProvider for AppProvider {
 
     fn alerts(&self) -> Vec<Alert> {
         self.source.alerts_now()
+    }
+
+    fn ended_alerts(&self) -> Vec<Alert> {
+        self.source.ended_alerts()
     }
 
     fn status(&self) -> String {
@@ -437,6 +460,8 @@ mod tests {
             last_seen_ms: 0,
             cache_served: None,
             params: None,
+            top_files: Vec::new(),
+            top_files_secs: 0,
         }
     }
 
@@ -499,6 +524,7 @@ mod tests {
         etw: EtwState,
         builds: AtomicUsize,
         windows: Mutex<Vec<u64>>,
+        collected: Mutex<Option<u64>>,
         /// `(entered, release)`: the next build announces itself and waits.
         gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     }
@@ -509,6 +535,7 @@ mod tests {
                 etw,
                 builds: AtomicUsize::new(0),
                 windows: Mutex::new(Vec::new()),
+                collected: Mutex::new(None),
                 gate: Mutex::new(None),
             })
         }
@@ -527,6 +554,9 @@ mod tests {
         }
         fn alerts_now(&self) -> Vec<Alert> {
             vec![alert("a")]
+        }
+        fn collected_secs(&self) -> Option<u64> {
+            *self.collected.lock().unwrap()
         }
         fn etw_state(&self) -> EtwState {
             self.etw.clone()
@@ -572,6 +602,54 @@ mod tests {
         let alerts = BridgeSource::alerts_now(&src);
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].key, "live");
+    }
+
+    #[test]
+    fn a_report_covers_no_more_time_than_the_app_has_collected() {
+        let fake = FakeSource::new(EtwState::Running);
+        let p = AppProvider::new(fake.clone());
+        *fake.collected.lock().unwrap() = Some(10);
+        assert_eq!(p.report(300).window_secs, 10);
+        assert_eq!(*fake.windows.lock().unwrap(), [10]);
+        // a shorter window stays as asked, and more history than the app keeps changes nothing
+        assert_eq!(p.report(5).window_secs, 5);
+        *fake.collected.lock().unwrap() = Some(1_000);
+        assert_eq!(p.report(300).window_secs, HISTORY_SECS as u64);
+    }
+
+    #[test]
+    fn the_bridge_serves_the_cleared_alerts_of_the_apps_watchdog() {
+        use diskwatch_core::watch::Watchdog;
+        use diskwatch_core::{Aggregator, Config, IoEvent, IoKind};
+        let src = Source::demo(|cfg| {
+            // The app's own watchdog, shown a load that stops, on a clock of the test.
+            let mut wd = Watchdog::new(cfg);
+            let mut agg = Aggregator::new(Config::default());
+            for sec in 1000..1600u64 {
+                if sec < 1100 {
+                    agg.record(&IoEvent {
+                        ts_ms: sec * 1000,
+                        disk: 0,
+                        pid: 1,
+                        process: "a.exe".into(),
+                        file: Some(r"C:\a.bin".into()),
+                        kind: IoKind::Write,
+                        bytes: 64 * 1024 * 1024,
+                        latency_us: None,
+                        volume: None,
+                    });
+                }
+                wd.observe((sec + 1) * 1000, &agg, &crate::source::DemoLabeler, &|_| {
+                    None
+                });
+            }
+            Box::new(wd)
+        });
+        let p = AppProvider::new(Arc::new(src));
+        assert!(p.alerts().is_empty());
+        let ended = p.ended_alerts();
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0].top_files[0].path, r"C:\a.bin");
     }
 
     // --- settings -> limits ---

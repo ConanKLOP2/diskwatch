@@ -358,6 +358,12 @@ impl Live {
         }
     }
 
+    /// The most seconds a window asked at `now_ms` can really cover: the time since collection
+    /// started, within the history, and at least one second.
+    pub fn window_limit_secs(&self, now_ms: u64) -> u64 {
+        crate::reconcile::covered_secs(self.started_ms, now_ms, self.history_secs).max(1)
+    }
+
     /// Run `f` on the aggregator with the current time in milliseconds.
     pub fn with<R>(&self, f: impl FnOnce(&Aggregator, u64) -> R) -> Option<R> {
         let g = self.agg.lock().ok()?;
@@ -577,7 +583,13 @@ pub fn disk_labels() -> HashMap<u32, String> {
 
 #[cfg(test)]
 impl Live {
-    /// A view that holds `events` and collects nothing: no trace, no thread.
+    /// Pretend that collection started `secs` seconds ago.
+    pub(crate) fn started_ago(&mut self, secs: u64) {
+        self.started_ms = now_ms().saturating_sub(secs.saturating_mul(1000));
+    }
+
+    /// A view that holds `events` and collects nothing: no trace, no thread. It counts as having
+    /// collected for as long as its history, see `started_ago`.
     pub(crate) fn offline(events: Vec<IoEvent>) -> Self {
         let mut agg = Aggregator::new(Config::default());
         for ev in &events {
@@ -585,7 +597,8 @@ impl Live {
         }
         Self {
             agg: Arc::new(Mutex::new(agg)),
-            started_ms: now_ms(),
+            started_ms: now_ms()
+                .saturating_sub(Config::default().history_secs.saturating_mul(1000)),
             history_secs: Config::default().history_secs,
             phys: None,
             backend: Backend::Local {

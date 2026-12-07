@@ -1,7 +1,7 @@
 //! The MCP tools: schemas, argument validation and the data they return.
 
 use crate::{ReportSource, RpcError, ServerOptions, MAX_TOOL_OUTPUT_BYTES};
-use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::aggregate::{FileRow, ProcessRow, OTHER, UNKNOWN_FILE};
 use diskwatch_core::model::Counters;
 use diskwatch_core::reconcile::{DiskGap, Gap};
 use diskwatch_core::report::{
@@ -188,8 +188,20 @@ pub(crate) fn definitions() -> Value {
     `params.process_count` is a lower bound of the processes of that name that read it (null \
     when unknown or hidden). `watching` tells whether the watchdog is running (it needs ETW, \
     i.e. administrator rights). \
+    A `sustained_io` alert may carry `top_files`: up to 10 files (path, read_bytes, \
+    write_bytes) that process moved the most bytes in during the `top_files_secs` seconds before \
+    the alert was raised or escalated; later I/O is not in it. The list can be INCOMPLETE and is \
+    not the whole of the traffic: smaller files are left out, rows the collector folded together \
+    are lost, and `<unknown>` stands for bytes without a file name. It is missing when file names \
+    are withheld. `ended` lists alerts that have cleared since the app or server started \
+    watching, the last cleared first, at most 20, kept in memory only; they are not active and \
+    not part of `count` (`ended_truncated` true when some did not fit). The active `alerts` are \
+    served first: `ended` gets only the room they leave. When the active ones do not fit with \
+    their file lists, all their `top_files` are left out (`top_files_dropped` true) before any \
+    alert is. \
     Process names, labels and file names follow the user's privacy options; with hidden process \
-    names the text fields are generic. An empty list means nothing suspicious right now.",
+    names the text fields are generic. An empty `alerts` list means nothing suspicious right \
+    now.",
             "inputSchema": schema(json!({}), &[])
         }
     ])
@@ -833,6 +845,9 @@ const SOURCE_HIDES_FILES_NOTE: &str = "file names are withheld by the running di
 AI bridge is set to show no file names, so rows are missing or read <redacted>. This says nothing about disk activity; ask the user to \
 choose \"extension\" or \"full\" file names in that panel.";
 
+/// Said by `get_alerts` when the running app withholds file names.
+const SOURCE_HIDES_ALERT_FILES_NOTE: &str = "the running diskwatch app withholds file names: its AI bridge is set to show none, so alerts carry no file and no top_files.";
+
 /// Said when a volume was asked for, its tables are empty and the disk's are not: the source
 /// (for example the GUI bridge) fills only the disk tables.
 const NO_VOLUME_TABLES_NOTE: &str = "per-volume tables are not available from this source";
@@ -1245,6 +1260,25 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
         };
         m.insert("params".into(), alert_params_json(&shown));
     }
+    // Additive: the files taken with the alert, under the same path rule as `file`.
+    if let (false, Some(m)) = (a.top_files.is_empty(), v.as_object_mut()) {
+        let files: Vec<Value> = a
+            .top_files
+            .iter()
+            .map(|f| {
+                // The fixed words for unnamed or folded bytes name no file.
+                let fixed = f.path == UNKNOWN_FILE || f.path == OTHER;
+                let path = if fixed || options.allow_full_paths {
+                    f.path.clone()
+                } else {
+                    guard_extension_path(&extension_path(&f.path))
+                };
+                json!({"path": path, "read_bytes": f.read_bytes, "write_bytes": f.write_bytes})
+            })
+            .collect();
+        m.insert("top_files".into(), Value::Array(files));
+        m.insert("top_files_secs".into(), json!(a.top_files_secs));
+    }
     // Additive (D49): present only when known; numbers and a fixed word, never a name.
     if let (Some(c), Some(m)) = (&a.cache_served, v.as_object_mut()) {
         m.insert(
@@ -1259,21 +1293,80 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
     v
 }
 
+/// How many items from the head of a list fit in `room` bytes, and the bytes they take.
+fn fitting(items: &[Value], room: usize) -> (usize, usize) {
+    let mut used = 0usize;
+    let mut count = 0usize;
+    for item in items {
+        let next = used.saturating_add(item.to_string().len().saturating_add(1));
+        if next > room {
+            break;
+        }
+        used = next;
+        count = count.saturating_add(1);
+    }
+    (count, used)
+}
+
+/// Take the file lists out of alert items. True when there was any.
+fn drop_top_files(items: &mut [Value]) -> bool {
+    let mut any = false;
+    for m in items.iter_mut().filter_map(Value::as_object_mut) {
+        any |= m.remove("top_files").is_some();
+        m.remove("top_files_secs");
+    }
+    any
+}
+
 fn get_alerts(src: &dyn ReportSource, options: &ServerOptions) -> Value {
     let alerts = src.alerts();
     // The watchdog is fed by ETW, so it runs exactly when ETW does.
     let watching = src.report(DEFAULT_WINDOW_SECS).etw_available;
     let mut aliases = Aliases::default();
-    let items: Vec<Value> = alerts
+    let mut items: Vec<Value> = alerts
         .iter()
         .map(|a| alert_json(a, options, &mut aliases))
         .collect();
+    let ended = src.ended_alerts();
     let mut m = Map::new();
     m.insert("count".into(), json!(items.len()));
     m.insert("watching".into(), json!(watching));
     if !watching {
         m.insert("note".into(), json!(ETW_NOTE));
+    } else if src.source_path_ceiling() == Some(PathDetail::None) {
+        m.insert("note".into(), json!(SOURCE_HIDES_ALERT_FILES_NOTE));
     }
+    // The room for the two lists: everything else, with every flag that may be added, is taken
+    // off first. The active alerts are served from it before any cleared one.
+    let mut shell = m.clone();
+    for flag in ["truncated", "ended_truncated", "top_files_dropped"] {
+        shell.insert(flag.into(), Value::Bool(false));
+    }
+    shell.insert("ended".into(), Value::Array(Vec::new()));
+    shell.insert("alerts".into(), Value::Array(Vec::new()));
+    let free = MAX_TOOL_OUTPUT_BYTES
+        .saturating_sub(Value::Object(shell).to_string().len().saturating_add(1));
+    // The file lists are extra detail: they go before any active alert does, as on the bridge.
+    if fitting(&items, free).0 < items.len() && drop_top_files(&mut items) {
+        m.insert("top_files_dropped".into(), Value::Bool(true));
+    }
+    // The cleared alerts get what the active ones leave, at most half of the answer.
+    let mut room = free
+        .saturating_sub(fitting(&items, free).1)
+        .min(MAX_TOOL_OUTPUT_BYTES / 2);
+    let mut cleared = Vec::new();
+    for a in &ended {
+        let item = alert_json(a, options, &mut aliases);
+        let Some(left) = room.checked_sub(item.to_string().len().saturating_add(1)) else {
+            break;
+        };
+        room = left;
+        cleared.push(item);
+    }
+    if cleared.len() < ended.len() {
+        m.insert("ended_truncated".into(), Value::Bool(true));
+    }
+    m.insert("ended".into(), Value::Array(cleared));
     m.insert("alerts".into(), Value::Array(items));
     finish(m, "alerts", MAX_TOOL_OUTPUT_BYTES)
 }

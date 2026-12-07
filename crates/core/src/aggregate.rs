@@ -105,6 +105,13 @@ impl Aggregator {
         }
     }
 
+    /// How many of the seconds up to and including `sec` the history can still hold: all of it
+    /// unless something newer than `sec` has arrived, which pushes the oldest ones out.
+    pub fn kept_secs_at(&self, sec: u64) -> u64 {
+        let newer = self.latest_sec.saturating_sub(sec);
+        self.cfg.history_secs.max(1).saturating_sub(newer)
+    }
+
     /// Record an event. Events older than the oldest kept second are counted in `late_dropped`.
     pub fn record(&mut self, ev: &IoEvent) {
         self.record_counters(&DeltaRow::from(ev));
