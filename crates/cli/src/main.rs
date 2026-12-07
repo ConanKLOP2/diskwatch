@@ -1000,7 +1000,7 @@ fn unnamed_processes_line(rows: &[diskwatch_etw::decode::UnnamedProcess]) -> Str
             let size = |b: u64| diskwatch_core::fmt::human_bytes(b as f64);
             let k = &r.kinds;
             format!(
-                "{} {} ({} events; writes {}, paging {}, no flags {}, no file key {}, key named before {}, key named after {}, key deleted {}, thread of another process {}, thread unknown {})",
+                "{} {} ({} events; writes {}, paging {}, no flags {}, no file key {}, key named before {}, key named after {}, key deleted {}, key got a name delete later (upper bound) {}, thread of another process {}, thread unknown {})",
                 r.process,
                 size(r.bytes),
                 r.events,
@@ -1011,6 +1011,7 @@ fn unnamed_processes_line(rows: &[diskwatch_etw::decode::UnnamedProcess]) -> Str
                 size(k.key_named_before),
                 size(k.key_named_after),
                 size(k.key_deleted),
+                size(k.key_named_by_delete),
                 size(k.other_thread),
                 size(k.unknown_thread),
             )
@@ -1027,12 +1028,14 @@ fn name_diag_line(d: diskwatch_etw::session::NameDiag) -> String {
         code => format!("failed ({code})"),
     };
     format!(
-        "[names: {} unnamed ({} events after the name table first dropped names)  name table drops: {}  names in the first 5 s: {}  rundown request: {rundown}  system rundown: {}]\n",
+        "[names: {} unnamed ({} events after the name table first dropped names)  name table drops: {}  names in the first 5 s: {}  rundown request: {rundown}  system rundown: {}  rundown lists: {}  names added by rundown: {}]\n",
         diskwatch_core::fmt::human_bytes(d.unnamed_bytes as f64),
         d.unnamed_after_clear,
         d.table_clears,
         d.startup_names,
         d.system,
+        d.rundown_lists,
+        d.rundown_names_added,
     )
 }
 
@@ -1636,8 +1639,10 @@ mod tests {
         s.decode.unnamed_bytes = 2048;
         s.decode.unnamed_after_clear = 1;
         s.decode.startup_names = 40;
+        s.decode.rundown_lists = 3;
+        s.decode.rundown_names_added = 50;
         assert!(stats_line(Some(&s)).ends_with(
-            "[names: 2.0 KB unnamed (1 events after the name table first dropped names)  name table drops: 2  names in the first 5 s: 40  rundown request: accepted  system rundown: off]\n"
+            "[names: 2.0 KB unnamed (1 events after the name table first dropped names)  name table drops: 2  names in the first 5 s: 40  rundown request: accepted  system rundown: off  rundown lists: 3  names added by rundown: 50]\n"
         ));
         s.rundown = Some(87);
         assert!(stats_line(Some(&s)).contains("rundown request: failed (87)  system"));
@@ -1654,12 +1659,13 @@ mod tests {
                 key_named_before: 5,
                 key_named_after: 6,
                 key_deleted: 7,
+                key_named_by_delete: 10,
                 other_thread: 8,
                 unknown_thread: 9,
             },
         };
         s.unnamed_processes = vec![row("a.exe", 3, 2048), row("b.exe", 1, 10)];
-        let parts = "writes 1 B, paging 2 B, no flags 3 B, no file key 4 B, key named before 5 B, key named after 6 B, key deleted 7 B, thread of another process 8 B, thread unknown 9 B";
+        let parts = "writes 1 B, paging 2 B, no flags 3 B, no file key 4 B, key named before 5 B, key named after 6 B, key deleted 7 B, key got a name delete later (upper bound) 10 B, thread of another process 8 B, thread unknown 9 B";
         assert!(stats_line(Some(&s)).ends_with(&format!(
             "[unnamed by process: a.exe 2.0 KB (3 events; {parts}); b.exe 10 B (1 events; {parts})]\n"
         )));

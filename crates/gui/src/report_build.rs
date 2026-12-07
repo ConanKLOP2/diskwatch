@@ -380,6 +380,8 @@ mod tests {
             startup_names: 5,
             rundown: 6,
             system: diskwatch_etw::rundown::SystemRundown::Done(7),
+            rundown_lists: 8,
+            rundown_names_added: 9,
         };
         let mut s = snap(EtwState::Running, HashMap::new());
         assert!(!basis_for(Lang::En, 5, &s).text.contains("Names:"));

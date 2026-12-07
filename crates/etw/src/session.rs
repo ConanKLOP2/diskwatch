@@ -141,6 +141,9 @@ pub struct NameDiag {
     pub startup_names: u64,
     pub rundown: u32,
     pub system: SystemRundown,
+    /// Lists the system rundown handed over so far, and names they really added.
+    pub rundown_lists: u64,
+    pub rundown_names_added: u64,
 }
 
 impl CollectorStats {
@@ -153,6 +156,8 @@ impl CollectorStats {
             startup_names: self.decode.startup_names,
             rundown,
             system: self.system_rundown,
+            rundown_lists: self.decode.rundown_lists,
+            rundown_names_added: self.decode.rundown_names_added,
         })
     }
 
@@ -1109,6 +1114,8 @@ mod tests {
         s.decode.unnamed_after_clear = 2;
         s.decode.startup_names = 9;
         s.system_rundown = SystemRundown::Done(11);
+        s.decode.rundown_lists = 12;
+        s.decode.rundown_names_added = 13;
         assert_eq!(
             s.name_diag(),
             Some(NameDiag {
@@ -1118,6 +1125,8 @@ mod tests {
                 startup_names: 9,
                 rundown: 5,
                 system: SystemRundown::Done(11),
+                rundown_lists: 12,
+                rundown_names_added: 13,
             })
         );
         let c = fake_collector("diskwatch-test-diag", Arc::default());
