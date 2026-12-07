@@ -841,11 +841,11 @@ fn history_alerts(members: &[&HistoryEntry]) -> Vec<Alert> {
         .collect()
 }
 
-fn history_start(members: &[&HistoryEntry]) -> u64 {
+pub(crate) fn history_start(members: &[&HistoryEntry]) -> u64 {
     members.iter().map(|e| e.started_ms).min().unwrap_or(0)
 }
 
-fn history_end(members: &[&HistoryEntry]) -> u64 {
+pub(crate) fn history_end(members: &[&HistoryEntry]) -> u64 {
     members
         .iter()
         .map(|e| e.ended_ms.unwrap_or(e.started_ms))

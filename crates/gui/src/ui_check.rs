@@ -7145,3 +7145,11 @@ fn the_single_table_panes_of_the_monitor_keep_filter_and_help_inside() {
         }
     }
 }
+
+// Tests that kill surviving mutants, one file per area (D99).
+#[path = "kill_app.rs"]
+mod kill_app;
+#[path = "kill_misc.rs"]
+mod kill_misc;
+#[path = "kill_settings.rs"]
+mod kill_settings;

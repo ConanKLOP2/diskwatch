@@ -988,7 +988,7 @@ struct LayoutUndo {
 /// The shape of a dock without screen positions: the tabs of every group in order and the split
 /// fractions (to 1 %), so two docks compare equal exactly when the user would see the same
 /// arrangement.
-fn layout_signature(dock: &DockState<Pane>, with_fractions: bool) -> Vec<String> {
+pub(crate) fn layout_signature(dock: &DockState<Pane>, with_fractions: bool) -> Vec<String> {
     dock.iter_all_nodes()
         .map(|(_, node)| match node {
             Node::Leaf(leaf) => format!("{:?}", leaf.tabs),
@@ -2405,7 +2405,7 @@ const FILTER_X_W: f32 = 18.0;
 
 /// Width of the filter box for the room left in the row: it shrinks with the panel (never
 /// clipped) and stops growing at a comfortable size.
-fn filter_width(available: f32) -> f32 {
+pub(crate) fn filter_width(available: f32) -> f32 {
     (available - 8.0).clamp(48.0, 220.0)
 }
 
@@ -2957,14 +2957,14 @@ fn byte_columns<'a>(
 }
 
 /// A header with a unit line is taller.
-fn header_height(units: ByteUnits) -> f32 {
+pub(crate) fn header_height(units: ByteUnits) -> f32 {
     match units {
         ByteUnits::Cell => HEADER_H,
         _ => HEADER_H * 1.7,
     }
 }
 
-fn response_header(lang: Lang, units: ByteUnits) -> String {
+pub(crate) fn response_header(lang: Lang, units: ByteUnits) -> String {
     let label = t(lang, Text::ColResponse);
     match units {
         ByteUnits::Cell => label.to_string(),
@@ -3016,7 +3016,7 @@ const SLIVER_BELOW: f32 = 200.0;
 
 /// Where the two header rows of a disk panel go, by its width.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum HeaderPlace {
+pub(crate) enum HeaderPlace {
     /// Both above the scrolled body.
     Above,
     SecondRowInBody,
@@ -3024,7 +3024,7 @@ enum HeaderPlace {
 }
 
 impl HeaderPlace {
-    fn of(width: f32) -> Self {
+    pub(crate) fn of(width: f32) -> Self {
         if width < SLIVER_BELOW {
             Self::Sliver
         } else if width < RECONCILE_IN_BODY_BELOW {
@@ -3507,7 +3507,7 @@ fn status_line(
 }
 
 /// The longest drive-letter text of any disk, by which `status_line` plans its rows.
-fn widest_label(disks: &[DiskInfo]) -> &str {
+pub(crate) fn widest_label(disks: &[DiskInfo]) -> &str {
     disks
         .iter()
         .map(|d| d.label.as_str())
@@ -3733,7 +3733,7 @@ const STORAGE_ACTION_MIN: f32 = 60.0;
 /// Starting widths of the nine data columns (Disk .. Total). They fit the header and a typical
 /// value (`465.7 GB`, `62.5 MB/s`) so the table needs no sideways scrolling in a ~860 px pane;
 /// the Vietnamese "Mức hoạt động (%)" header needs the wide Active column.
-fn storage_widths(lang: Lang) -> [f32; 9] {
+pub(crate) fn storage_widths(lang: Lang) -> [f32; 9] {
     let active = match lang {
         Lang::Vi => 125.0,
         Lang::En => 76.0,
