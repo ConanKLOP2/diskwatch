@@ -38,15 +38,24 @@ const NARROW: (f32, f32) = (520.0, 670.0);
 /// its own fresh `RenderState` (renderer and textures) on top of them, so creating a harness
 /// creates no device: many harnesses in one process (and several test threads) stay well
 /// inside the limits of the software adapter.
+///
+/// The instance has Direct3D 12 only (WARP is always there). Every harness enumerates the
+/// adapters of the shared instance, and the OpenGL backend takes a per-instance lock there that
+/// panics after 1 s ("Could not lock adapter context") when many test threads wait for it.
 fn shared_wgpu() -> eframe::egui_wgpu::WgpuSetup {
-    use eframe::egui_wgpu::{wgpu, WgpuSetupExisting};
+    use eframe::egui_wgpu::{wgpu, WgpuSetup, WgpuSetupExisting};
     static SHARED: std::sync::OnceLock<WgpuSetupExisting> = std::sync::OnceLock::new();
     SHARED
         .get_or_init(|| {
-            let first =
-                egui_kittest::wgpu::create_render_state(egui_kittest::wgpu::default_wgpu_setup());
+            let mut setup = egui_kittest::wgpu::default_wgpu_setup();
+            let WgpuSetup::CreateNew(new) = &mut setup else {
+                unreachable!("the default test setup creates its own instance")
+            };
+            new.instance_descriptor.backends = wgpu::Backends::DX12;
+            let instance = wgpu::Instance::new(&new.instance_descriptor);
+            let first = egui_kittest::wgpu::create_render_state(setup);
             WgpuSetupExisting {
-                instance: wgpu::Instance::default(),
+                instance,
                 adapter: first.adapter.clone(),
                 device: first.device.clone(),
                 queue: first.queue.clone(),
@@ -54,6 +63,16 @@ fn shared_wgpu() -> eframe::egui_wgpu::WgpuSetup {
         })
         .clone()
         .into()
+}
+
+#[test]
+fn the_test_renderer_never_loads_opengl() {
+    use eframe::egui_wgpu::{wgpu, WgpuSetup};
+    let WgpuSetup::Existing(s) = shared_wgpu() else {
+        panic!("the shared setup")
+    };
+    assert_eq!(s.instance.enumerate_adapters(wgpu::Backends::GL).len(), 0);
+    assert_eq!(s.adapter.get_info().backend, wgpu::Backend::Dx12);
 }
 
 fn harness_for(app: App, (w, h): (f32, f32)) -> H {
@@ -3472,12 +3491,39 @@ fn copied_during(h: &mut H, frames: usize) -> Vec<String> {
     copied
 }
 
+/// Where `row_color` samples a row.
+fn row_sample(label: egui::Rect) -> (u32, u32) {
+    // just after the text: the bar that marks the selected row stands before it (D64)
+    ((label.right() + 3.0) as u32, label.center().y as u32)
+}
+
 /// What the panel paints just after the name of a row (where only the row background shows).
 fn row_color(h: &mut H, label: egui::Rect) -> [u8; 4] {
     let img = h.render().expect("render");
-    // just after the text: the bar that marks the selected row stands before it (D64)
-    let (x, y) = ((label.right() + 3.0) as u32, label.center().y as u32);
+    let (x, y) = row_sample(label);
     img.get_pixel(x, y).0
+}
+
+/// The adapter that renders the tests.
+fn adapter_note() -> String {
+    let eframe::egui_wgpu::WgpuSetup::Existing(s) = shared_wgpu() else {
+        return "unknown adapter".into();
+    };
+    let i = s.adapter.get_info();
+    format!(
+        "adapter {:?} ({:?}), driver {:?} {:?}",
+        i.name, i.backend, i.driver, i.driver_info
+    )
+}
+
+/// What a failed row colour check says, so it can be diagnosed on the machine where it fails:
+/// the colour read and where, the colour it was compared with and the renderer.
+fn pixel_note(label: egui::Rect, read: [u8; 4], compared: [u8; 4]) -> String {
+    format!(
+        "read {read:?} at {:?}, compared with {compared:?}, {}",
+        row_sample(label),
+        adapter_note()
+    )
 }
 
 fn near(a: [u8; 4], c: egui::Color32) -> bool {
@@ -3521,13 +3567,20 @@ fn the_selected_row_is_painted_stronger_than_the_zebra_stripes() {
     let mut h = disk0(Lang::En);
     let label = proc_label(&h, "chrome.exe");
     let before = row_color(&mut h, label);
-    assert!(!near(before, selection_fill(&h)));
+    let fill = selection_fill(&h);
+    assert!(
+        !near(before, fill),
+        "no selection yet: {}",
+        pixel_note(label, before, fill.to_array())
+    );
     click_proc(&mut h, "chrome.exe");
     let label = proc_label(&h, "chrome.exe");
     let after = row_color(&mut h, label);
+    let fill = selection_fill(&h);
     assert!(
-        near(after, selection_fill(&h)),
-        "the selected row has the selection colour: {after:?}"
+        near(after, fill),
+        "the selected row has the selection colour: {}",
+        pixel_note(label, after, fill.to_array())
     );
 }
 
@@ -3545,7 +3598,12 @@ fn the_highlight_follows_the_row_when_the_table_is_resorted_or_refreshed() {
     assert_ne!(y0, label.top(), "the sort moved the row");
     assert_eq!(sel(&h, 0), id0, "the identity is kept");
     let c = row_color(&mut h, label);
-    assert!(near(c, selection_fill(&h)), "the moved row is the lit one");
+    let fill = selection_fill(&h);
+    assert!(
+        near(c, fill),
+        "the moved row is the lit one: {}",
+        pixel_note(label, c, fill.to_array())
+    );
     // another sort order and a minute of refreshes
     panel0(&mut h).proc_sort = Sort {
         col: ProcCol::Pid,
@@ -3555,7 +3613,12 @@ fn the_highlight_follows_the_row_when_the_table_is_resorted_or_refreshed() {
     let label = proc_label(&h, "chrome.exe");
     let c = row_color(&mut h, label);
     assert_eq!(sel(&h, 0), id0);
-    assert!(near(c, selection_fill(&h)));
+    let fill = selection_fill(&h);
+    assert!(
+        near(c, fill),
+        "lit after the refreshes: {}",
+        pixel_note(label, c, fill.to_array())
+    );
 }
 
 #[test]
@@ -3572,7 +3635,12 @@ fn a_selected_row_that_is_not_in_view_is_kept_with_a_hint_and_comes_back() {
     assert_eq!(count_label(&h, "Selected row not in view"), 0);
     let label = proc_label(&h, "chrome.exe");
     let c = row_color(&mut h, label);
-    assert!(near(c, selection_fill(&h)), "lit again");
+    let fill = selection_fill(&h);
+    assert!(
+        near(c, fill),
+        "lit again: {}",
+        pixel_note(label, c, fill.to_array())
+    );
 }
 
 #[test]
@@ -3586,7 +3654,12 @@ fn the_selection_belongs_to_the_disk_and_survives_moving_the_panel() {
     assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
     let label = proc_label(&h, "chrome.exe");
     let c = row_color(&mut h, label);
-    assert!(near(c, selection_fill(&h)));
+    let fill = selection_fill(&h);
+    assert!(
+        near(c, fill),
+        "lit after the move: {}",
+        pixel_note(label, c, fill.to_array())
+    );
     assert_eq!(sel(&h, 1), None, "another disk has its own selection");
 }
 
@@ -3612,14 +3685,27 @@ fn selecting_a_process_softly_lights_its_files_and_the_reverse() {
         row_color(&mut h, c),
         row_color(&mut h, d),
     ];
-    assert!(near(now[0], selection_fill(&h)));
-    assert_ne!(now[1], base[1], "the file of the process is tinted");
-    assert!(
-        !near(now[1], selection_fill(&h)),
-        "softer than the selected row"
+    let fill = selection_fill(&h);
+    let f = fill.to_array();
+    assert!(near(now[0], fill), "{}", pixel_note(a, now[0], f));
+    assert_ne!(
+        now[1],
+        base[1],
+        "the file of the process is tinted: {}",
+        pixel_note(b, now[1], base[1])
     );
-    assert_eq!(now[2], base[2], "another process's file is untouched");
-    assert_eq!(now[3], base[3]);
+    assert!(
+        !near(now[1], fill),
+        "softer than the selected row: {}",
+        pixel_note(b, now[1], f)
+    );
+    assert_eq!(
+        now[2],
+        base[2],
+        "another process's file is untouched: {}",
+        pixel_note(c, now[2], base[2])
+    );
+    assert_eq!(now[3], base[3], "{}", pixel_note(d, now[3], base[3]));
     // a file: the process row is tinted, the file itself is the strongest
     click_file(&mut h, "data_3");
     let (a, b) = (proc_label(&h, "chrome.exe"), file_label(&h, "data_3"));
@@ -3629,10 +3715,15 @@ fn selecting_a_process_softly_lights_its_files_and_the_reverse() {
         row_color(&mut h, b),
         row_color(&mut h, c),
     ];
-    assert_ne!(now[0], base[0], "the process of the file is tinted");
-    assert!(!near(now[0], selection_fill(&h)));
-    assert!(near(now[1], selection_fill(&h)));
-    assert_eq!(now[2], base[3]);
+    assert_ne!(
+        now[0],
+        base[0],
+        "the process of the file is tinted: {}",
+        pixel_note(a, now[0], base[0])
+    );
+    assert!(!near(now[0], fill), "{}", pixel_note(a, now[0], f));
+    assert!(near(now[1], fill), "{}", pixel_note(b, now[1], f));
+    assert_eq!(now[2], base[3], "{}", pixel_note(c, now[2], base[3]));
 }
 
 /// Every node id of the accessibility tree.
@@ -4473,12 +4564,23 @@ fn rects_of_filter(h: &H) -> egui::Rect {
         .expect("the filter box")
 }
 
-/// True when the render has a pixel of `color` in the 6 px wide strip left of `label`.
-fn bar_before(h: &mut H, label: egui::Rect, color: egui::Color32) -> bool {
+/// True when the render has a pixel of `color` in the strip up to 40 px left of `label`, with
+/// what was read for the message of a failed check.
+fn bar_before(h: &mut H, label: egui::Rect, color: egui::Color32) -> (bool, String) {
     let img = h.render().expect("render");
     let y = label.center().y as u32;
-    ((label.left() as u32).saturating_sub(40)..=label.left() as u32)
-        .any(|x| near(img.get_pixel(x, y).0, color))
+    let (from, to) = (
+        (label.left() as u32).saturating_sub(40),
+        label.left() as u32,
+    );
+    let read: Vec<[u8; 4]> = (from..=to).map(|x| img.get_pixel(x, y).0).collect();
+    let found = read.iter().any(|p| near(*p, color));
+    let note = format!(
+        "bar colour {:?}, read at x {from}..={to}, y {y}: {read:?}, {}",
+        color.to_array(),
+        adapter_note()
+    );
+    (found, note)
 }
 
 #[test]
@@ -4494,33 +4596,32 @@ fn the_selected_row_has_a_solid_bar_and_the_related_rows_only_the_soft_tint() {
         let accent = crate::theme::Palette::of(dark).accent;
         let chrome_row = proc_label(&h, "chrome.exe");
         let file_row = file_label(&h, "data_3");
-        assert!(
-            !bar_before(&mut h, chrome_row, accent),
-            "dark={dark}: no bar before a click"
-        );
+        let (found, note) = bar_before(&mut h, chrome_row, accent);
+        assert!(!found, "dark={dark}: no bar before a click: {note}");
         click_proc(&mut h, "chrome.exe");
         let chrome_row = proc_label(&h, "chrome.exe");
         let file_row2 = file_label(&h, "data_3");
         assert_eq!(file_row, file_row2, "rows did not move");
+        let (found, note) = bar_before(&mut h, chrome_row, accent);
         assert!(
-            bar_before(&mut h, chrome_row, accent),
-            "dark={dark}: the selected process row has the accent bar"
+            found,
+            "dark={dark}: the selected process row has the accent bar: {note}"
         );
+        let (found, note) = bar_before(&mut h, file_row2, accent);
         assert!(
-            !bar_before(&mut h, file_row2, accent),
-            "dark={dark}: its file row (related) has the tint but no bar"
+            !found,
+            "dark={dark}: its file row (related) has the tint but no bar: {note}"
         );
         // the other way round
         click_file(&mut h, "data_3");
         let file_row3 = file_label(&h, "data_3");
-        assert!(
-            bar_before(&mut h, file_row3, accent),
-            "dark={dark}: the file row has the bar"
-        );
+        let (found, note) = bar_before(&mut h, file_row3, accent);
+        assert!(found, "dark={dark}: the file row has the bar: {note}");
         let chrome_row = proc_label(&h, "chrome.exe");
+        let (found, note) = bar_before(&mut h, chrome_row, accent);
         assert!(
-            !bar_before(&mut h, chrome_row, accent),
-            "dark={dark}: the process of a selected file is only tinted"
+            !found,
+            "dark={dark}: the process of a selected file is only tinted: {note}"
         );
     }
 }
@@ -7030,7 +7131,8 @@ fn visible_process_rows(h: &H, lang: Lang) -> usize {
         column.x_range(),
         handles[0].bottom()..=handles[1].top().min(bottom),
     );
-    h.query_all_by_label_contains("build-worker-")
+    // a narrow panel cuts the middle of a name; the end stays
+    h.query_all_by_label_contains(".exe")
         .filter_map(|n| rect_of(&n))
         .filter(|r| area.contains_rect(*r))
         .count()
@@ -7279,6 +7381,186 @@ fn the_single_table_panes_of_the_monitor_keep_filter_and_help_inside() {
                     );
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// the Storage table as wide as its content, the hidden-columns cue on one line
+// ---------------------------------------------------------------------------------------------
+
+/// The body of the dock leaf that holds `pane`.
+fn pane_rect(h: &H, pane: Pane) -> egui::Rect {
+    let dock = &h.state().dock;
+    let (surface, node, _) = dock.find_tab(&pane).expect("the pane is open");
+    match &dock[surface][node] {
+        Node::Leaf(leaf) => leaf.viewport,
+        _ => panic!("{pane:?} is not in a leaf"),
+    }
+}
+
+/// What the dock leaves around the body of a tab.
+const TAB_MARGIN: f32 = 4.0;
+
+#[test]
+fn the_window_buttons_of_the_storage_table_are_inside_its_pane() {
+    for size in [BIG, MID] {
+        for lang in Lang::ALL {
+            for place in [Crowded::Tabs, Crowded::SideBySide, Crowded::Monitor] {
+                // the Storage pane of the monitor is about two thirds of the window: at 950 the
+                // table scrolls sideways there
+                if place == Crowded::Monitor && size == MID {
+                    continue;
+                }
+                let h = crowded(lang, size, place);
+                let what = format!("{lang:?} {size:?} {place:?}");
+                let pane = pane_rect(&h, Pane::Storage);
+                // the text buttons: the disk headers below have an icon with the same name
+                let buttons: Vec<egui::Rect> = [Text::OpenWindow, Text::OpenWindowShort]
+                    .into_iter()
+                    .flat_map(|k| label_rects(&h, t(lang, k)))
+                    .filter(|r| r.size() != egui::vec2(OPEN_ICON_W, OPEN_ICON_H))
+                    .collect();
+                assert_eq!(buttons.len(), h.state().snap.disks.len(), "{what}");
+                for r in buttons {
+                    assert!(
+                        r.left() >= pane.left()
+                            && r.right() <= pane.right() - TAB_MARGIN - BAR + 0.5,
+                        "{what}: the button {r:?} is cut by the pane {pane:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A text the last frame painted.
+#[derive(Debug)]
+struct Painted {
+    /// The whole text, also when only a part of it is shown.
+    text: String,
+    /// Where its glyphs are.
+    rect: egui::Rect,
+    clip: egui::Rect,
+    /// Cut short with an ellipsis for want of room.
+    cut: bool,
+}
+
+/// Every text the last frame painted. (The accessibility rectangle of a label is its cell, so it
+/// cannot show a text that does not fit.)
+fn painted(h: &H) -> Vec<Painted> {
+    fn walk(s: &egui::Shape, clip: egui::Rect, v: &mut Vec<Painted>) {
+        match s {
+            egui::Shape::Text(t) if !t.galley.text().is_empty() => v.push(Painted {
+                text: t.galley.text().to_string(),
+                rect: t.galley.mesh_bounds.translate(t.pos.to_vec2()),
+                clip,
+                cut: t.galley.elided,
+            }),
+            egui::Shape::Vec(inner) => inner.iter().for_each(|x| walk(x, clip, v)),
+            _ => {}
+        }
+    }
+    let mut v = Vec::new();
+    h.output()
+        .shapes
+        .iter()
+        .for_each(|c| walk(&c.shape, c.clip_rect, &mut v));
+    v
+}
+
+#[test]
+fn the_storage_columns_grow_for_very_large_numbers_and_tags_without_overlapping() {
+    // wide enough for the grown table: only its own columns could cut or cover a text
+    let wide = (2200.0, 700.0);
+    for lang in Lang::ALL {
+        let mut h = crowded(lang, wide, Crowded::Tabs);
+        let app = h.state_mut();
+        app.dock = DockState::new(vec![Pane::Storage]);
+        for d in &mut app.snap.disks {
+            d.read_bps = 9.0e30;
+            d.write_bps = 9.0e30;
+            d.queue = 1.0e24;
+            d.latency_ms = 1.0e24;
+            d.active_percent = Some(100.0);
+            d.space = Some((u64::MAX, u64::MAX));
+            for v in &mut d.volumes {
+                v.read_bps = 9.0e30;
+                v.write_bps = 9.0e30;
+                v.space = Some((u64::MAX, u64::MAX));
+                v.note.kind = diskwatch_core::VolumeKind::Removable;
+            }
+        }
+        h.run_steps(8);
+        let pane = pane_rect(&h, Pane::Storage);
+        let cells: Vec<Painted> = painted(&h)
+            .into_iter()
+            .filter(|c| pane.contains(c.rect.center()))
+            .collect();
+        // the queue and response of every disk row, twenty digits and more
+        let huge = cells
+            .iter()
+            .filter(|c| c.text.starts_with("999999999999999"))
+            .count();
+        assert_eq!(
+            huge,
+            2 * h.state().snap.disks.len(),
+            "{lang:?}: the large numbers are not there: {cells:?}"
+        );
+        for (i, a) in cells.iter().enumerate() {
+            assert!(
+                !a.cut && a.clip.expand(0.5).contains_rect(a.rect),
+                "{lang:?}: the column cuts {a:?}"
+            );
+            for b in &cells[i + 1..] {
+                assert!(
+                    !a.rect.shrink(0.5).intersects(b.rect.shrink(0.5)),
+                    "{lang:?}: {a:?} over {b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_hidden_columns_cue_is_one_line_with_the_whole_sentence_on_hover() {
+    for lang in Lang::ALL {
+        let mut h = crowded(lang, MID, Crowded::SideBySide);
+        let column = column_of(&h, lang, 0);
+        let cue = format!("\u{2026} {}", t(lang, Text::ColumnsHidden));
+        let small = egui::TextStyle::Small.resolve(&h.ctx.style());
+        let line = h.ctx.fonts(|f| f.row_height(&small));
+        let found: Vec<egui::Rect> = label_rects(&h, &cue)
+            .into_iter()
+            .filter(|r| column.x_range().contains(r.left()))
+            .collect();
+        assert!(!found.is_empty(), "{lang:?}: no cue");
+        for r in &found {
+            assert!(r.height() < 1.5 * line, "{lang:?}: {r:?}, a line is {line}");
+            assert!(
+                r.right() <= column.right() + 0.5,
+                "{lang:?}: {r:?} {column:?}"
+            );
+        }
+        let whole = h.ctx.fonts(|f| {
+            f.layout_no_wrap(cue.clone(), small.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+        });
+        // with the cue on two lines the Vietnamese panel showed two rows
+        let rows = visible_process_rows(&h, lang);
+        assert!(
+            rows >= 3,
+            "{lang:?}: {rows} process rows side by side at {MID:?}"
+        );
+        // cut short on one line, the whole sentence is its tooltip
+        if whole > found[0].width() + 0.5 {
+            let painted = |h: &H| painted_texts(h).iter().filter(|x| **x == cue).count();
+            let before = painted(&h);
+            let at = found[0].left_center() + egui::vec2(8.0, 0.0);
+            h.input_mut().events.push(egui::Event::PointerMoved(at));
+            h.run_steps(8);
+            assert_eq!(painted(&h), before + 1, "{lang:?}: no tooltip");
         }
     }
 }
