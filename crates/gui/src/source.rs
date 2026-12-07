@@ -508,6 +508,8 @@ pub(crate) struct PdhShared {
     volumes: BTreeMap<u32, Vec<String>>,
     /// Latest `LogicalDisk` samples (one per drive letter); empty when the counters are missing.
     vol_latest: Vec<diskwatch_pdh::VolumeSample>,
+    /// Graph ring per drive letter (`C:`), like `hist` per disk.
+    vol_hist: BTreeMap<String, VecDeque<(f64, f64)>>,
     /// Free and total bytes per drive letter (`C:`), from the space thread.
     vol_space: BTreeMap<String, Option<(u64, u64)>>,
     /// Kind and span per drive letter (D70), from the volume map; refreshed by the space thread.
@@ -1276,13 +1278,21 @@ impl Source {
             .iter()
             .map(|s| {
                 let (older, history) = g.hist.get(&s.disk).map(split_history).unwrap_or_default();
+                let mut volumes = crate::volumes::infos(
+                    owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
+                    &g.vol_latest,
+                    &g.vol_space,
+                    &g.vol_notes,
+                );
+                for v in &mut volumes {
+                    v.graph = g
+                        .vol_hist
+                        .get(&v.letter)
+                        .map(split_history)
+                        .unwrap_or_default();
+                }
                 DiskInfo {
-                    volumes: crate::volumes::infos(
-                        owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
-                        &g.vol_latest,
-                        &g.vol_space,
-                        &g.vol_notes,
-                    ),
+                    volumes,
                     disk: s.disk,
                     label: if s.volumes.is_empty() {
                         self.labels.get(&s.disk).cloned().unwrap_or_default()
@@ -1318,7 +1328,7 @@ impl Drop for Source {
     }
 }
 
-fn empty(etw: EtwState) -> Snapshot {
+pub(crate) fn empty(etw: EtwState) -> Snapshot {
     Snapshot {
         disks: Vec::new(),
         tables: HashMap::new(),
@@ -1344,20 +1354,29 @@ fn all_tables(
 ) -> HashMap<u32, DiskTables> {
     disks
         .iter()
-        .map(|d| (d.disk, disk_tables(agg, d.disk, now, window)))
+        .map(|d| {
+            let letters: Vec<&str> = d.volumes.iter().map(|v| v.letter.as_str()).collect();
+            (d.disk, disk_tables(agg, d.disk, now, window, &letters))
+        })
         .collect()
 }
 
 /// Most rows a table of a disk holds.
 pub(crate) const TABLE_ROWS: usize = 500;
 
-fn disk_tables(agg: &Aggregator, disk: u32, now: u64, window: u64) -> DiskTables {
+fn disk_tables(agg: &Aggregator, disk: u32, now: u64, window: u64, letters: &[&str]) -> DiskTables {
     let none = Filter::default();
     let procs = agg.top_processes(disk, now, window, SortBy::Bytes, usize::MAX, &none);
     let files = agg.top_files(disk, now, window, SortBy::Bytes, usize::MAX, &none);
     let running = ActiveKeys::of_disk(agg, disk, now, &none);
     let mut tables = cut_tables(procs, files, &running);
-    let volumes = agg.volumes_of_disk(disk);
+    // the drive letters the disk has, and any other volume it was seen to serve
+    let mut volumes = agg.volumes_of_disk(disk);
+    for l in letters {
+        if !volumes.iter().any(|v| v.eq_ignore_ascii_case(l)) {
+            volumes.push((*l).into());
+        }
+    }
     if volumes.len() > 1 {
         tables.volumes = volumes
             .into_iter()
@@ -1409,7 +1428,7 @@ fn push_history(ring: &mut VecDeque<(f64, f64)>, rates: (f64, f64)) {
 }
 
 /// Per-second `(read, write)` rates, oldest first.
-type Rates = Vec<(f64, f64)>;
+pub(crate) type Rates = Vec<(f64, f64)>;
 
 /// A graph ring as `(older, history)`: the newest `HISTORY_SECS` samples are the history, what
 /// came before them is only for the longer time ranges.
@@ -1484,6 +1503,14 @@ impl PdhShared {
         match result {
             Ok(rows) => {
                 if !rows.is_empty() || !warming_up {
+                    for r in &rows {
+                        push_history(
+                            self.vol_hist
+                                .entry(r.volume.to_ascii_uppercase())
+                                .or_default(),
+                            (r.read_bytes_per_sec, r.write_bytes_per_sec),
+                        );
+                    }
                     self.vol_latest = rows;
                 }
                 true
@@ -1502,6 +1529,7 @@ impl PdhShared {
         self.space.clear();
         self.volumes.clear();
         self.vol_latest.clear();
+        self.vol_hist.clear();
         self.vol_space.clear();
     }
 }
@@ -2930,7 +2958,7 @@ mod tests {
             put(&mut agg, 70, pid, 1_000_000);
         }
         put(&mut agg, 100, 9_999, 1);
-        let t = disk_tables(&agg, 0, 100_500, 60);
+        let t = disk_tables(&agg, 0, 100_500, 60, &[]);
         assert_eq!((t.procs.len(), t.files.len()), (TABLE_ROWS, TABLE_ROWS));
         // the stopped `<other>` ranks first, the running row below the cut
         assert!(t.procs.iter().any(|r| &*r.process == OTHER));
@@ -2949,7 +2977,7 @@ mod tests {
         for pid in 1..=heavy {
             put(&mut agg, 100, pid, 10);
         }
-        let t = disk_tables(&agg, 0, 100_500, 60);
+        let t = disk_tables(&agg, 0, 100_500, 60, &[]);
         assert_eq!(
             (t.active_procs.len(), t.active_files.len()),
             (TABLE_ROWS, TABLE_ROWS)

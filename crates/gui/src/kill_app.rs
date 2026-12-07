@@ -784,7 +784,8 @@ fn kill_the_tabs_carry_their_titles() {
         "Findings tab"
     );
     // a disk whose tab is not in front shows its title nowhere else
-    let second = h.state().snap.disks[1].clone();
+    let second = h.state().volume_disks[0].clone();
+    assert_eq!(second.label, "D:");
     let title = disk_title(Lang::En, second.disk, &second.label);
     assert!(all.iter().any(|(s, ..)| *s == title), "{title:?}");
 }

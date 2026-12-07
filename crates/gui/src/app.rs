@@ -46,6 +46,7 @@ use crate::view_opts::{
     active_switch, compact_count, cumulative_switch, empty_message, switches, totals_note,
     view_tables, ViewChoice,
 };
+use crate::volume_tabs;
 use diskwatch::live::{HelperPlan, Link as HelperLink};
 use diskwatch::render::human_bytes;
 use diskwatch_core::alert_log::{self, AlertLog};
@@ -324,6 +325,8 @@ pub(crate) struct PanelState {
     reset_totals: bool,
     /// The volume of this disk the tables are narrowed to (D100); `None` = the whole disk.
     volume: Option<Arc<str>>,
+    /// This panel is one drive letter (D103): the totals are per disk, so it offers none.
+    pub(crate) volume_panel: bool,
 }
 
 impl PanelState {
@@ -351,6 +354,7 @@ impl Default for PanelState {
             filter_id: None,
             filter_touched: 0,
             volume: None,
+            volume_panel: false,
             sizes: SectionHeights::default(),
             shown: [
                 resize::GRAPH_DEFAULT,
@@ -386,6 +390,8 @@ pub struct App {
     hint_dismissed: bool,
     window: u64,
     panels: HashMap<u32, PanelState>,
+    /// The drive letters shown as panels of their own (D103), from the shown snapshot.
+    volume_disks: Vec<DiskInfo>,
     /// Disks shown in an operating-system window of their own.
     detached: Vec<u32>,
     /// Draw only the windows of the detached disks (headless checks).
@@ -599,6 +605,7 @@ impl App {
             hint_dismissed: false,
             window,
             panels: HashMap::new(),
+            volume_disks: Vec::new(),
             detached,
             #[cfg(test)]
             window_only: false,
@@ -665,6 +672,7 @@ impl App {
                 self.bridge.block();
                 if !self.paused {
                     self.snap = self.source.snapshot(self.window);
+                    self.volume_disks = volume_tabs::split(&mut self.snap);
                 }
             }
             // already starting or running
@@ -773,7 +781,12 @@ impl App {
             let seen = self.views_seen.entry(*d).or_insert(self.view_pref);
             if p.view != *seen {
                 *seen = p.view;
+                // a volume panel has no totals; that says nothing about what the user wants
+                let cumulative = self.view_pref.cumulative;
                 self.view_pref = p.view;
+                if p.volume_panel {
+                    self.view_pref.cumulative = cumulative;
+                }
                 ctx.request_repaint();
             }
             let reset = std::mem::take(&mut p.reset_totals);
@@ -878,7 +891,7 @@ impl App {
     /// Lay the dock out as the given preset and remember it for Restore layout. The expanded
     /// Findings group is gone with the old dock, so the Expand button starts over.
     fn apply_preset(&mut self, kind: Preset) {
-        let disks = self.disk_ids();
+        let disks = volume_tabs::panel_ids(&self.snap.disks);
         // A layout the user arranged (panels closed, moved, resized) is about to be replaced:
         // keep it for a few seconds so one click brings it back.
         let customised = is_customised(&self.dock, self.current_preset, &disks, self.was_narrow);
@@ -1070,6 +1083,7 @@ struct Viewer<'a> {
     ai: &'a mut AiState,
     bridge: &'a mut BridgeState,
     panels: &'a mut HashMap<u32, PanelState>,
+    volume_disks: &'a [DiskInfo],
     lang: Lang,
     window: u64,
     /// One graph scale for every disk.
@@ -1086,7 +1100,8 @@ struct Viewer<'a> {
 
 impl Viewer<'_> {
     fn disk(&self, d: u32) -> Option<&DiskInfo> {
-        self.snap.disks.iter().find(|x| x.disk == d)
+        let mut all = self.snap.disks.iter().chain(self.volume_disks);
+        all.find(|x| x.disk == d)
     }
 }
 
@@ -1274,6 +1289,7 @@ impl TabViewer for Viewer<'_> {
         let tables = self.snap.tables.get(&d);
         let peers = peer_peak(&self.snap.disks, self.panels, d, self.same_scale);
         let st = self.panels.entry(d).or_default();
+        st.volume_panel = volume_tabs::parts(d).is_some();
         let mut env = RowEnv {
             alert_actions: &mut *self.alert_actions,
             reveal: self.reveal,
@@ -1392,7 +1408,7 @@ impl TabViewer for Viewer<'_> {
                 }
             }
         });
-        for d in &self.snap.disks {
+        for d in self.snap.disks.iter().chain(self.volume_disks) {
             ui.separator();
             ui.label(disk_title(self.lang, d.disk, &d.label));
             let kinds = [
@@ -1451,6 +1467,7 @@ impl eframe::App for App {
             }
         }
         self.snap = next_snapshot(self.paused, Some(shown), fresh);
+        self.volume_disks = volume_tabs::split(&mut self.snap);
         if !self.paused {
             self.snap_ms = now_ms();
         }
@@ -1473,7 +1490,7 @@ impl eframe::App for App {
             self.applied_appearance = Some(self.appearance);
         }
         // every disk's panel starts with the section heights and view the user last chose
-        for d in &self.snap.disks {
+        for d in self.snap.disks.iter().chain(&self.volume_disks) {
             self.panels
                 .entry(d.disk)
                 .or_insert_with(|| PanelState::with_prefs(self.size_pref, self.view_pref));
@@ -1506,7 +1523,7 @@ impl eframe::App for App {
         // Fill the dock with the starting preset as soon as the disks are known.
         if self.preset.is_some() && !self.snap.disks.is_empty() {
             if let Some(p) = self.preset.take() {
-                self.dock = preset(p, &self.disk_ids());
+                self.dock = preset(p, &volume_tabs::panel_ids(&self.snap.disks));
             }
         }
 
@@ -1692,6 +1709,7 @@ impl eframe::App for App {
                 ai: &mut self.ai,
                 bridge: &mut self.bridge,
                 panels: &mut self.panels,
+                volume_disks: &self.volume_disks,
                 lang: self.lang,
                 window: self.window,
                 same_scale: self.same_scale,
@@ -1884,7 +1902,8 @@ impl App {
         let reveal = self.reveal;
         let units = self.units;
         for d in self.detached.clone() {
-            let Some(disk) = self.snap.disks.iter().find(|x| x.disk == d).cloned() else {
+            let mut all = self.snap.disks.iter().chain(&self.volume_disks);
+            let Some(disk) = all.find(|x| x.disk == d).cloned() else {
                 continue;
             };
             let snap = &self.snap;
@@ -1909,6 +1928,7 @@ impl App {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let peers = peer_peak(&snap.disks, panels, d, same_scale);
                         let st = panels.entry(d).or_default();
+                        st.volume_panel = volume_tabs::parts(d).is_some();
                         disk_panel(
                             ui,
                             lang,
@@ -2012,7 +2032,7 @@ impl App {
                 let differs = is_customised(
                     &self.dock,
                     self.current_preset,
-                    &self.disk_ids(),
+                    &volume_tabs::panel_ids(&self.snap.disks),
                     self.was_narrow,
                 );
                 let mut label = RichText::new(t(self.lang, Text::RestoreLayout));
@@ -2680,6 +2700,25 @@ fn show_on_disk(
             focus_or_add(dock, pane);
             return Some(pane);
         }
+    }
+    let volumes: Vec<(Pane, u32)> = dock
+        .iter_all_tabs()
+        .filter_map(|(_, p)| match *p {
+            Pane::Disk(u) | Pane::Processes(u) => volume_tabs::parts(u)
+                .filter(|(on, _)| *on == disk)
+                .map(|_| (*p, u)),
+            _ => None,
+        })
+        .collect();
+    if let Some(&(first, _)) = volumes.first() {
+        let filter = diskwatch_core::filter::quote_word(process);
+        for &(_, u) in &volumes {
+            let st = panels.entry(u).or_default();
+            st.filter = filter.clone();
+            st.rows.show_filter = Some(filter.clone());
+        }
+        focus_or_add(dock, first);
+        return Some(first);
     }
     if detached.contains(&disk) {
         return None;
@@ -3359,6 +3398,12 @@ fn procs_heading(
                         filter_edit(ui, lang, st, id, width);
                     }
                     2 => active_switch(ui, lang, &mut st.view),
+                    _ if st.volume_panel => {
+                        st.view.cumulative = false;
+                        ui.add_enabled_ui(false, |ui| cumulative_switch(ui, lang, &mut st.view))
+                            .response
+                            .on_disabled_hover_text(t(lang, Text::VolumeCumulativeTip));
+                    }
                     _ => cumulative_switch(ui, lang, &mut st.view),
                 }
             }
@@ -3684,7 +3729,7 @@ fn volume_choice(ui: &mut Ui, lang: Lang, all: &DiskTables, st: &mut PanelState)
             {
                 st.volume = None;
             }
-            for (name, _) in &all.volumes {
+            for (name, _) in all.volumes.iter().filter(|(n, _)| n.ends_with(':')) {
                 let on = st.volume.as_ref() == Some(name);
                 if ui.selectable_label(on, &**name).clicked() {
                     st.volume = Some(Arc::clone(name));
@@ -4548,6 +4593,7 @@ mod tests {
         spans: u32,
     ) -> crate::volumes::VolumeInfo {
         crate::volumes::VolumeInfo {
+            graph: Default::default(),
             letter: letter.into(),
             read_bps: 0.0,
             write_bps: 0.0,

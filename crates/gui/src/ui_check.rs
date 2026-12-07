@@ -16,6 +16,7 @@ use crate::alert_ux::UndoKind;
 use crate::graph_zoom::Span;
 use crate::row_ui;
 use crate::source::AlertEngine;
+use crate::volume_tabs::panel_ids;
 use diskwatch_core::cache::{CacheClass, CacheEvidence};
 use diskwatch_core::watch::{AlertParams, FileFacts, ProcessLabeler, Watchdog};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -675,7 +676,8 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 57] = [
+const SCENES: [&str; 58] = [
+    "volume-panels",
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -752,6 +754,7 @@ fn save_scene(name: &str, lang: Lang, size: (f32, f32), path: &std::path::Path) 
 fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
     match name {
         "storage-banner" => alerted(lang, size, Preset::Tabs),
+        "volume-panels" => demo(lang, size, Preset::SideBySide),
         "cache-badge" => {
             let mut h = cache_badge(lang, size);
             scroll_findings(&mut h, size, 360.0);
@@ -1226,10 +1229,16 @@ fn show_on_disk_sets_the_filter_and_focuses_the_disk_tab() {
             .snap
             .alerts
             .iter()
-            .any(|a| a.disk == disk && a.process == filter),
+            .any(|a| a.disk == physical(disk) && a.process == filter),
         "the filter is the process of an alert of that disk"
     );
-    assert!(is_active(&h.state().dock, Pane::Disk(disk)));
+    // a disk shown by drive letter gets the filter on each, and one of them comes forward
+    assert!(h
+        .state()
+        .panels
+        .iter()
+        .filter(|(_, p)| !p.filter.is_empty())
+        .any(|(d, _)| is_active(&h.state().dock, Pane::Disk(*d))));
 }
 
 #[test]
@@ -1279,6 +1288,11 @@ fn restore_layout_brings_back_the_closed_panels() {
         Pane::Disk(1),
         Pane::Disk(2),
     ] {
+        let pane = if pane == Pane::Disk(1) {
+            Pane::Disk(d_panel())
+        } else {
+            pane
+        };
         assert!(h.state().dock.find_tab(&pane).is_some(), "{pane:?} is back");
     }
     assert_eq!(h.state().current_preset, Preset::Tabs);
@@ -1307,7 +1321,7 @@ fn close_findings_and_replace_layout(h: &mut H, lang: Lang) {
 #[test]
 fn closing_a_panel_makes_restore_layout_stand_out_and_it_brings_the_panel_back() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
-    let disks = h.state().disk_ids();
+    let disks = panel_ids(&h.state().snap.disks);
     assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks, false));
     let tab = h.state().dock.find_tab(&Pane::Findings).expect("Findings");
     h.state_mut().dock.remove_tab(tab);
@@ -5035,7 +5049,7 @@ fn a_narrow_window_gives_the_focused_group_most_of_the_room() {
     );
     assert!(share_of(&h.state().dock, Pane::Findings) < 0.3);
     // the program's own resizing is not "customised": Restore layout stays quiet
-    let disks = h.state().disk_ids();
+    let disks = panel_ids(&h.state().snap.disks);
     assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks, true));
     // a wide window is left alone
     let mut w = alerted(Lang::En, BIG, Preset::Tabs);
@@ -5091,13 +5105,14 @@ fn show_on_disk_says_which_filter_it_set_and_clear_filter_undoes_it() {
             .state()
             .panels
             .iter()
-            .find(|(_, p)| !p.filter.is_empty())
+            .find(|(d, p)| !p.filter.is_empty() && is_active(&h.state().dock, Pane::Disk(**d)))
             .map(|(d, p)| (*d, p.filter.clone()))
-            .expect("one disk got a filter");
+            .expect("the panel in front got a filter");
         let note = crate::alerts::fill(t(lang, Text::ShowFilterNote), &[&filter]);
         assert!(count_label(&h, &note) >= 1, "{lang:?}: the filter is named");
         assert!(
-            crate::alerts::show_on_disk_label(lang, disk).contains(&disk.to_string()),
+            crate::alerts::show_on_disk_label(lang, physical(disk))
+                .contains(&physical(disk).to_string()),
             "{lang:?}: the button names the disk"
         );
         // Clear filter empties the box and the strip goes
@@ -5703,6 +5718,26 @@ fn filter_by_a_name_with_spaces_or_an_equals_sign_is_quoted_so_it_matches_as_tex
 
 fn view_of(h: &H, disk: u32) -> ViewChoice {
     h.state().panels[&disk].view
+}
+
+/// The panel of D:, which the demo keeps on one disk with E:.
+fn d_panel() -> u32 {
+    crate::volume_tabs::id(1, "D:").expect("D:")
+}
+
+/// The layout with one panel per physical disk (a panel the "+" menu still offers), for the
+/// checks of that panel's geometry.
+fn by_disk(h: &mut H, kind: Preset) {
+    let disks = h.state().disk_ids();
+    h.state_mut().dock = preset(kind, &disks);
+    // a narrow window gives the group in focus its room again for the new layout
+    h.state_mut().was_narrow = false;
+    h.run_steps(3);
+}
+
+/// The physical disk of a panel number.
+fn physical(panel: u32) -> u32 {
+    crate::volume_tabs::parts(panel).map_or(panel, |(disk, _)| disk)
 }
 
 fn graph_rect(h: &H, lang: Lang, disk: u32) -> egui::Rect {
@@ -6369,6 +6404,7 @@ fn crowded(lang: Lang, size: (f32, f32), place: Crowded) -> H {
         _ => Preset::Tabs,
     };
     let mut h = demo(lang, size, preset);
+    by_disk(&mut h, preset);
     crowd(&mut h, place);
     h
 }
@@ -7254,3 +7290,34 @@ mod kill_app;
 mod kill_misc;
 #[path = "kill_settings.rs"]
 mod kill_settings;
+
+#[test]
+fn drive_letters_of_one_disk_get_panels_of_their_own_side_by_side() {
+    for lang in Lang::ALL {
+        let h = demo(lang, BIG, Preset::SideBySide);
+        let (d, e) = (d_panel(), crate::volume_tabs::id(1, "E:").expect("E:"));
+        for pane in [Pane::Disk(0), Pane::Disk(d), Pane::Disk(e), Pane::Disk(2)] {
+            assert!(h.state().dock.find_tab(&pane).is_some(), "{pane:?}");
+        }
+        assert!(h.state().dock.find_tab(&Pane::Disk(1)).is_none());
+        // both are on screen at once, each with its own graph, left to right
+        let (left, right) = (graph_rect(&h, lang, d), graph_rect(&h, lang, e));
+        assert!(left.right() <= right.left(), "{lang:?}: {left:?} {right:?}");
+        for panel in [d, e] {
+            let title = disk_title(lang, panel, "");
+            assert!(count_label(&h, &title) >= 1, "{lang:?}: {title:?}");
+        }
+        assert!(disk_title(lang, d, "").starts_with("D:"));
+        // the tables of each panel hold only what the whole disk lists for that letter
+        let whole = &h.state().snap.tables[&1];
+        for (panel, letter) in [(d, "D:"), (e, "E:")] {
+            let own = &h.state().snap.tables[&panel].files;
+            assert!(!own.is_empty(), "{letter}");
+            assert!(
+                own.iter().all(|f| f.path.starts_with(letter)),
+                "{letter}: another volume's file"
+            );
+            assert!(own.len() < whole.files.len(), "{letter}");
+        }
+    }
+}
