@@ -22,6 +22,8 @@ pub struct VolumeInfo {
     pub space: Option<(u64, u64)>,
     /// Kind and span from the volume map (D70); the default when it could not say.
     pub note: VolumeNote,
+    /// `(older, history)` rates of this volume for the graph of its own panel (D103).
+    pub graph: (crate::source::Rates, crate::source::Rates),
 }
 
 /// The volume rows of one disk: its drive letters (as PDH lists them) in the same order, each
@@ -48,6 +50,7 @@ pub fn infos(
                 latency_ms: s.and_then(|s| s.sec_per_transfer).map(|x| x * 1000.0),
                 space: space.get(&letter).copied().flatten(),
                 note: notes.get(&letter).copied().unwrap_or_default(),
+                graph: Default::default(),
                 letter,
             }
         })
@@ -74,6 +77,13 @@ pub fn from_aggregator(agg: &Aggregator, disk: u32, now_ms: u64) -> Vec<VolumeIn
                 latency_ms: None,
                 space: None,
                 note: VolumeNote::default(),
+                graph: (
+                    Vec::new(),
+                    agg.volume_history(v, now_ms, crate::source::HISTORY_SECS as u64)
+                        .iter()
+                        .map(|(_, c)| (c.read_bytes as f64, c.write_bytes as f64))
+                        .collect(),
+                ),
             }
         })
         .collect()
@@ -278,6 +288,7 @@ mod tests {
             latency_ms: None,
             space: None,
             note: n,
+            graph: Default::default(),
         };
         let tagged = |vols: &[VolumeInfo]| disk_row_tag(Lang::En, vols);
         assert_eq!(tagged(&[]), None);
@@ -335,6 +346,7 @@ mod tests {
             latency_ms: None,
             space: None,
             note: VolumeNote::default(),
+            graph: Default::default(),
         };
         assert!(!show_rows(&[]));
         assert!(!show_rows(&[v("C:")]));

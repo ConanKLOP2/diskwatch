@@ -339,6 +339,7 @@ mod tests {
                     kind: diskwatch_core::VolumeKind::Removable,
                     spans: 2,
                 },
+                graph: Default::default(),
             },
             crate::volumes::VolumeInfo {
                 letter: "D:".into(),
@@ -348,6 +349,7 @@ mod tests {
                 latency_ms: Some(3.0),
                 space: None,
                 note: diskwatch_core::VolumeNote::default(),
+                graph: Default::default(),
             },
         ];
         let mut snap = snap(EtwState::Running, HashMap::new());

@@ -36,6 +36,7 @@ mod states;
 mod theme;
 mod units;
 mod view_opts;
+mod volume_tabs;
 mod volumes;
 
 const USAGE: &str = "usage: diskwatch-gui [--demo] [--tabs|--monitor] [--open-window N] \

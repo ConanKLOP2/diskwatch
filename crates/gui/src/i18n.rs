@@ -886,6 +886,10 @@ impl Text {
 
 /// `Disk 1  D:` in the chosen language (the label part is omitted when empty).
 pub fn disk_title(lang: Lang, disk: u32, label: &str) -> String {
+    // a volume panel is called by its drive letter, with the disk it lives on (D103)
+    if let Some((on, letter)) = crate::volume_tabs::parts(disk) {
+        return format!("{letter}:  ({} {on})", t(lang, Text::ColDisk));
+    }
     format!("{} {disk}  {label}", t(lang, Text::ColDisk))
         .trim_end()
         .to_string()
