@@ -7603,3 +7603,42 @@ fn drive_letters_of_one_disk_get_panels_of_their_own_side_by_side() {
         }
     }
 }
+
+#[test]
+fn a_volume_panel_adds_up_totals_of_its_own_drive_letter() {
+    let mut h = demo(Lang::En, BIG, Preset::SideBySide);
+    let (d, e) = (d_panel(), crate::volume_tabs::id(1, "E:").expect("E:"));
+    for panel in [d, e] {
+        h.state_mut()
+            .panels
+            .get_mut(&panel)
+            .expect("panel")
+            .view
+            .cumulative = true;
+    }
+    pass_time(&mut h, 30);
+    for (panel, letter) in [(d, "D:"), (e, "E:")] {
+        let totals = h.state().snap.tables[&panel].totals.clone();
+        let totals = totals.unwrap_or_else(|| panic!("{letter}: no totals"));
+        assert!(totals.secs > 0 && !totals.files.is_empty(), "{letter}");
+        assert!(
+            totals.files.iter().all(|f| f.path.starts_with(letter)),
+            "{letter}: another volume's file"
+        );
+    }
+    // frozen: the totals stay on the panel
+    h.state_mut().paused = true;
+    h.run_steps(3);
+    assert!(h.state().snap.tables[&d].totals.is_some());
+    // switching one off drops only that one
+    h.state_mut().paused = false;
+    h.state_mut()
+        .panels
+        .get_mut(&d)
+        .expect("panel")
+        .view
+        .cumulative = false;
+    h.run_steps(3);
+    assert!(h.state().snap.tables[&d].totals.is_none());
+    assert!(h.state().snap.tables[&e].totals.is_some());
+}

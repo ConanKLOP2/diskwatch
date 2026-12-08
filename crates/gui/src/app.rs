@@ -330,8 +330,6 @@ pub(crate) struct PanelState {
     reset_totals: bool,
     /// The volume of this disk the tables are narrowed to (D100); `None` = the whole disk.
     volume: Option<Arc<str>>,
-    /// This panel is one drive letter (D103): the totals are per disk, so it offers none.
-    pub(crate) volume_panel: bool,
 }
 
 impl PanelState {
@@ -359,7 +357,6 @@ impl Default for PanelState {
             filter_id: None,
             filter_touched: 0,
             volume: None,
-            volume_panel: false,
             sizes: SectionHeights::default(),
             shown: [
                 resize::GRAPH_DEFAULT,
@@ -786,12 +783,7 @@ impl App {
             let seen = self.views_seen.entry(*d).or_insert(self.view_pref);
             if p.view != *seen {
                 *seen = p.view;
-                // a volume panel has no totals; that says nothing about what the user wants
-                let cumulative = self.view_pref.cumulative;
                 self.view_pref = p.view;
-                if p.volume_panel {
-                    self.view_pref.cumulative = cumulative;
-                }
                 ctx.request_repaint();
             }
             let reset = std::mem::take(&mut p.reset_totals);
@@ -802,6 +794,9 @@ impl App {
             }
             if reset || !p.view.cumulative {
                 if let Some(tb) = self.snap.tables.get_mut(d) {
+                    tb.totals = None;
+                }
+                if let Some(tb) = volume_tabs::rows_mut(&mut self.snap.tables, *d) {
                     tb.totals = None;
                 }
             }
@@ -1294,7 +1289,6 @@ impl TabViewer for Viewer<'_> {
         let tables = self.snap.tables.get(&d);
         let peers = peer_peak(&self.snap.disks, self.panels, d, self.same_scale);
         let st = self.panels.entry(d).or_default();
-        st.volume_panel = volume_tabs::parts(d).is_some();
         let mut env = RowEnv {
             alert_actions: &mut *self.alert_actions,
             reveal: self.reveal,
@@ -1468,6 +1462,17 @@ impl eframe::App for App {
             for (d, tb) in &mut shown.tables {
                 if tb.totals.is_none() {
                     tb.totals = fresh.tables.get(d).and_then(|f| f.totals.clone());
+                }
+                // and those of the volumes, which their own panels are copied from
+                for (name, rows) in &mut tb.volumes {
+                    if rows.totals.is_none() {
+                        let new = fresh.tables.get(d).and_then(|f| {
+                            f.volumes.iter().find(|(n, _)| n == name)?.1.totals.clone()
+                        });
+                        if new.is_some() {
+                            Arc::make_mut(rows).totals = new;
+                        }
+                    }
                 }
             }
         }
@@ -1933,7 +1938,6 @@ impl App {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let peers = peer_peak(&snap.disks, panels, d, same_scale);
                         let st = panels.entry(d).or_default();
-                        st.volume_panel = volume_tabs::parts(d).is_some();
                         disk_panel(
                             ui,
                             lang,
@@ -3406,12 +3410,6 @@ fn procs_heading(
                         filter_edit(ui, lang, st, id, width);
                     }
                     2 => active_switch(ui, lang, &mut st.view),
-                    _ if st.volume_panel => {
-                        st.view.cumulative = false;
-                        ui.add_enabled_ui(false, |ui| cumulative_switch(ui, lang, &mut st.view))
-                            .response
-                            .on_disabled_hover_text(t(lang, Text::VolumeCumulativeTip));
-                    }
                     _ => cumulative_switch(ui, lang, &mut st.view),
                 }
             }

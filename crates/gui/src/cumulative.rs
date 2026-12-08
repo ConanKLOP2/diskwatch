@@ -21,6 +21,11 @@ const MAX_HISTORY_SECS: u64 = 3600;
 /// Rows handed to the tables (the largest by bytes), as many as the window tables hold.
 pub const SHOWN_ROWS: usize = 500;
 
+/// The drive letter (`C:`) when `panel` is a volume panel, else it is a disk number.
+fn letter(panel: u32) -> Option<String> {
+    crate::volume_tabs::parts(panel).map(|(_, l)| format!("{l}:"))
+}
+
 /// Every entry of a table, the largest by bytes first, ties by key.
 fn ranked<K: Clone + Eq + Hash + Ord>(table: &Capped<K>) -> Vec<(K, Counters)> {
     let mut v: Vec<(K, Counters)> = table.iter().map(|(k, c)| (k.clone(), *c)).collect();
@@ -43,17 +48,28 @@ impl Sums {
         }
     }
 
-    /// Add the seconds `from..=to` of a disk.
+    /// Add the seconds `from..=to` of a disk, or of one volume (a panel number of D103).
     fn add(&mut self, agg: &Aggregator, disk: u32, from: u64, to: u64) {
         let Some(secs) = to.checked_sub(from).map(|d| d.saturating_add(1)) else {
             return;
         };
         let end_ms = to.saturating_mul(1000);
         let all = Filter::default();
-        for r in agg.top_processes(disk, end_ms, secs, SortBy::Bytes, usize::MAX, &all) {
+        let by = SortBy::Bytes;
+        let (procs, files) = match letter(disk) {
+            Some(v) => (
+                agg.top_processes_volume(&v, end_ms, secs, by, usize::MAX, &all),
+                agg.top_files_volume(&v, end_ms, secs, by, usize::MAX, &all),
+            ),
+            None => (
+                agg.top_processes(disk, end_ms, secs, by, usize::MAX, &all),
+                agg.top_files(disk, end_ms, secs, by, usize::MAX, &all),
+            ),
+        };
+        for r in procs {
             self.procs.add((r.pid, r.process), &r.counters);
         }
-        for r in agg.top_files(disk, end_ms, secs, SortBy::Bytes, usize::MAX, &all) {
+        for r in files {
             self.files.add((r.path, r.pid, r.process), &r.counters);
         }
     }
@@ -143,8 +159,11 @@ impl DiskTotals {
         let (since, mut next) = match self.mark {
             Mark::Fresh => {
                 // the first second of the kept history that has any I/O
-                let first = agg
-                    .history(disk, now_ms, history_secs)
+                let history = match letter(disk) {
+                    Some(v) => agg.volume_history(&v, now_ms, history_secs),
+                    None => agg.history(disk, now_ms, history_secs),
+                };
+                let first = history
                     .into_iter()
                     .find(|(_, c)| c.ops() > 0)
                     .map_or(now, |(s, _)| s);
@@ -194,7 +213,10 @@ impl DiskTotals {
             })
             .collect();
         // "Active only" picks from every total kept, before the cut to `SHOWN_ROWS`
-        let running = ActiveKeys::of_disk(agg, disk, now_ms, &Filter::default());
+        let running = match letter(disk) {
+            Some(v) => ActiveKeys::of_volume(agg, &v, now_ms, &Filter::default()),
+            None => ActiveKeys::of_disk(agg, disk, now_ms, &Filter::default()),
+        };
         let active_procs = active_processes(procs.clone(), &running.procs, SHOWN_ROWS);
         let active_files = active_files(files.clone(), &running.files, SHOWN_ROWS);
         procs.truncate(SHOWN_ROWS);
