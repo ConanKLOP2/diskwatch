@@ -53,9 +53,18 @@ Not verified on an elevated run; the commands are in D109.
 - That `HighResResponseTime` gives plausible response times, and that `ByteOffset` still splits two
   volumes of one disk.
 - That the name rundown still brings names while the disk session runs, also on its reseed.
-- The case of no free system logger on a real machine (only simulated), and a disk session that
-  somebody else stops while diskwatch runs (only the silent notice would tell).
+- The case of no free system logger on a real machine (only simulated).
+- A disk session stopped by somebody else (`logman stop <name> -ets`): that its reading thread
+  returns, so the notice and the PDH fallback appear.
+- That the 2 s a disk transfer waits for its name is enough under load (a file session that lags
+  more than that gives rows without a name), and that the timestamps of the two sessions compare.
+- Closing the console window of `top`: that both sessions are gone.
 - The silent notice on a real screen, and its thresholds against real counters.
+
+Known limits, not planned:
+- One disk that delivers no event while another does is not noticed (the counters of all disks
+  are judged against one last event).
+- With exactly one free system logger the disk session takes it and the name rundown gets none.
 
 ## Install and sessions
 - Not verified on a live elevated machine (D105): start the GUI as administrator, rename its exe
