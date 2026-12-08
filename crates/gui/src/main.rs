@@ -56,14 +56,14 @@ fn parse_profile_arg(args: &[String]) -> Result<Option<ProfileChoice>, ()> {
         .ok_or(())
 }
 
-/// `--disk-io`: opt in to the Kernel-Disk provider (D67); absent means off.
+/// `--disk-io`: opt in to the disk events (D67, D109); absent means off.
 fn parse_disk_io_arg(args: &[String]) -> bool {
     args.iter().any(|a| a == "--disk-io")
 }
 
 /// `--connect-collector` (D75): run without tracing here and get the data from the elevated
 /// helper, started at once with the Windows prompt. It makes no sense with `--demo` (no real
-/// data) or `--disk-io` (the helper has no Kernel-Disk events): that is an error.
+/// data) or `--disk-io` (the helper has no disk events): that is an error.
 fn parse_connect_arg(args: &[String]) -> Result<bool, ()> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let connect = has("--connect-collector");
@@ -176,7 +176,7 @@ fn main() -> eframe::Result {
         profile: profile_flag.is_some(),
         preset: preset_flag.is_some(),
     };
-    // `--disk-io` (off by default): also trace Kernel-Disk events, so the disk bytes of the
+    // `--disk-io` (off by default): also trace the disk events, so the disk bytes of the
     // reconcile line are measured instead of sampled (Administrator only, D67).
     let Ok(connect) = parse_connect_arg(&args) else {
         eprintln!("{USAGE}");

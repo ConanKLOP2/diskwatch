@@ -3,7 +3,7 @@
 
 use crate::clock::now_ms;
 use crate::cumulative::{DiskTotals, TotalRows};
-use crate::level::{Level, LevelStatus};
+use crate::level::{disk_notice, DiskNotice, Level, LevelStatus};
 use diskwatch::export::{self, ExportFormat};
 use diskwatch::live::{disk_labels, HelperPlan, Link, Live, LiveOptions};
 use diskwatch_core::activity::{active_files, active_processes};
@@ -12,12 +12,14 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::delta::SETTLE_SECS;
 use diskwatch_core::profile::Profile;
+use diskwatch_core::reconcile::DiskTraffic;
 use diskwatch_core::watch::{
     Alert, ChangeMemo, FileFacts, FileStat, FileTimes, ProcessLabeler, WatchConfig, Watchdog,
 };
 use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, KindTally, SortBy, VolumeNotes};
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
+use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
 use diskwatch_etw::volumes::is_fixed_drive;
 use diskwatch_pdh::Sampler;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -527,6 +529,18 @@ pub(crate) struct PdhShared {
     /// Kind and span per drive letter (D70), from the volume map; refreshed by the space thread.
     vol_notes: VolumeNotes,
     error: Option<String>,
+    /// Traffic of all disks, to notice a silent disk level (D109).
+    traffic: DiskTraffic,
+}
+
+impl PdhShared {
+    fn log_traffic(&mut self, now_ms: u64, rows: &[diskwatch_pdh::DiskSample]) {
+        self.traffic.push(
+            now_ms,
+            rows.iter()
+                .map(|r| (r.read_bytes_per_sec, r.write_bytes_per_sec)),
+        );
+    }
 }
 
 /// The aggregator config of the live source: it keeps the same seconds the PDH history does.
@@ -561,7 +575,7 @@ fn history_export_options(now_ms: u64, include_paths: bool) -> export::ExportOpt
 /// What the live source collects beyond the default (D67). Everything is off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SourceOptions {
-    /// Also trace Kernel-Disk events so the physical bytes are measured, not sampled.
+    /// Also trace the disk events (D109) so the physical bytes are measured, not sampled.
     pub disk_io: bool,
     /// Keep what reaches the physical disk (D100): the default level of the GUI.
     pub physical_level: bool,
@@ -570,11 +584,15 @@ pub struct SourceOptions {
     pub helper_only: bool,
 }
 
-/// The level a source starts at: the one its options ask for, when it has a collector of its own.
+/// The level a source starts at: the one its options ask for, when it has a collector of its own
+/// that could start the disk trace.
 fn level_at_start(mode: &Mode, options: SourceOptions) -> Arc<Mutex<LevelState>> {
-    let level = match mode {
-        Mode::Real(live) if live.is_ok() && options.physical_level => Level::Disk,
-        _ => Level::File,
+    let (active, unavailable) = match mode {
+        Mode::Real(live) => match live.as_ref() {
+            Ok(l) => started_at(options.physical_level, l.disk_status()),
+            Err(_) => (Level::File, None),
+        },
+        Mode::Demo(_) => (Level::File, None),
     };
     Arc::new(Mutex::new(LevelState {
         wanted: if options.physical_level {
@@ -582,9 +600,20 @@ fn level_at_start(mode: &Mode, options: SourceOptions) -> Arc<Mutex<LevelState>>
         } else {
             Level::File
         },
-        active: level,
+        active,
+        unavailable,
         ..LevelState::default()
     }))
+}
+
+/// The level of a collector that was asked for the disk level (`want_disk`) and whose disk trace
+/// stands at `disk`, and why it is not the one asked for.
+fn started_at(want_disk: bool, disk: DiskStatus) -> (Level, Option<DiskUnavailable>) {
+    match disk {
+        _ if !want_disk => (Level::File, None),
+        DiskStatus::Unavailable(why) => (Level::File, Some(why)),
+        _ => (Level::Disk, None),
+    }
 }
 
 /// Start a collector for the level that is wanted and swap it in; repeat while the wish changed
@@ -608,6 +637,20 @@ fn restart_for_level(
         );
         match started {
             Ok(live) => {
+                // No disk trace for the disk level: the running collector stays (the new one
+                // is dropped, which stops its sessions), and the reason is shown.
+                if let (_, Some(why)) = started_at(want == Level::Disk, live.disk_status()) {
+                    drop(live);
+                    if let Ok(mut s) = state.lock() {
+                        if s.wanted == want {
+                            s.restarting = false;
+                            s.failed = true;
+                            s.unavailable = Some(why);
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 // Before the swap: a tick must not read the new rows as old ones.
                 restarted.store(now_ms(), Ordering::Relaxed);
                 let old = {
@@ -672,6 +715,8 @@ struct LevelState {
     active: Level,
     restarting: bool,
     failed: bool,
+    /// Why the disk trace could not be started, until the level is chosen again.
+    unavailable: Option<DiskUnavailable>,
 }
 
 pub struct Source {
@@ -686,6 +731,9 @@ pub struct Source {
     mode: Arc<RwLock<Mode>>,
     options: SourceOptions,
     level: Arc<Mutex<LevelState>>,
+    /// Tests: since when the demo's disk trace has delivered nothing.
+    #[cfg(test)]
+    demo_quiet_since: Mutex<Option<u64>>,
     /// The connection to the elevated helper (D75), once the user asked for it. Only ever set
     /// when this process has no collector of its own. Shared, so no reader holds the lock while
     /// it looks at the data.
@@ -738,6 +786,48 @@ impl Source {
         }
     }
 
+    /// What to say above the tables about the disk level (D109).
+    pub fn disk_notice(&self) -> Option<DiskNotice> {
+        let unavailable = self.level.lock().ok()?.unavailable;
+        let quiet_since = match &*self.mode() {
+            #[cfg(test)]
+            Mode::Demo(_) => *self.demo_quiet_since.lock().ok()?,
+            #[cfg(not(test))]
+            Mode::Demo(_) => None,
+            Mode::Real(live) => match live.as_ref().as_ref().map(Live::disk_status) {
+                Ok(DiskStatus::Running(a)) => Some(a.quiet_since_ms()),
+                _ => None,
+            },
+        };
+        let missing = quiet_since.is_some_and(|since| {
+            self.pdh
+                .lock()
+                .is_ok_and(|p| p.traffic.events_missing(now_ms(), since))
+        });
+        disk_notice(self.level_status(), unavailable, missing)
+    }
+
+    /// Tests: a demo whose disk trace has been quiet since `since_ms`.
+    #[cfg(test)]
+    pub(crate) fn set_disk_quiet_since(&self, since_ms: u64) {
+        *self.demo_quiet_since.lock().unwrap() = Some(since_ms);
+    }
+
+    /// Tests: one second of counter traffic on one disk, now.
+    #[cfg(test)]
+    pub(crate) fn add_disk_traffic(&self, bytes_per_sec: f64) {
+        let mut p = self.pdh.lock().unwrap();
+        p.traffic.push(now_ms(), [(0.0, bytes_per_sec)]);
+    }
+
+    /// Tests: a demo whose disk trace could not be started.
+    #[cfg(test)]
+    pub(crate) fn set_disk_unavailable(&self, why: DiskUnavailable) {
+        let mut st = self.level.lock().unwrap();
+        st.active = Level::File;
+        st.unavailable = Some(why);
+    }
+
     /// Count at this level from now on, for every disk (D100). The demo only remembers it. With
     /// a collector of this process, a different level starts a new trace in the background: the
     /// tables keep the old level until it runs, and the history starts again.
@@ -747,6 +837,7 @@ impl Source {
         };
         st.wanted = level;
         st.failed = false;
+        st.unavailable = None;
         let has_physical = match &*self.mode() {
             Mode::Demo(_) => {
                 st.active = level;
@@ -817,6 +908,8 @@ impl Source {
             options,
             level,
             helper: Mutex::default(),
+            #[cfg(test)]
+            demo_quiet_since: Mutex::default(),
             watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
             restarted: Arc::default(),
             sizes,
@@ -838,6 +931,8 @@ impl Source {
             options: SourceOptions::default(),
             level: Arc::default(),
             helper: Mutex::default(),
+            #[cfg(test)]
+            demo_quiet_since: Mutex::default(),
             watch: Mutex::new(make(demo_watch_config())),
             restarted: Arc::default(),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
@@ -878,6 +973,8 @@ impl Source {
             options: SourceOptions::default(),
             level: Arc::default(),
             helper: Mutex::default(),
+            #[cfg(test)]
+            demo_quiet_since: Mutex::default(),
             watch: Mutex::new(make(WatchConfig::default())),
             restarted: Arc::default(),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
@@ -1621,6 +1718,7 @@ pub(crate) fn pdh_loop(
                             }
                         }
                         if let Ok(mut g) = shared.lock() {
+                            g.log_traffic(now_ms(), &rows);
                             for r in &rows {
                                 push_history(
                                     g.hist.entry(r.disk).or_default(),
@@ -1947,6 +2045,41 @@ impl Default for Demo {
 mod tests {
     use super::*;
     use diskwatch_core::aggregate::OTHER;
+
+    #[test]
+    fn a_collector_without_its_disk_trace_starts_at_the_file_level_and_says_why() {
+        let gone = DiskStatus::Unavailable(DiskUnavailable::NoFreeLogger);
+        assert_eq!(
+            started_at(true, gone),
+            (Level::File, Some(DiskUnavailable::NoFreeLogger))
+        );
+        assert_eq!(started_at(false, gone), (Level::File, None));
+        let running = DiskStatus::Running(diskwatch_etw::session::DiskActivity {
+            started_ms: 1,
+            last_event_ms: None,
+            events: 0,
+            lost: None,
+        });
+        assert_eq!(started_at(true, running), (Level::Disk, None));
+        assert_eq!(started_at(false, DiskStatus::Off), (Level::File, None));
+    }
+
+    #[test]
+    fn the_counter_samples_of_all_disks_are_logged_for_the_silence_check() {
+        let mut p = PdhShared::default();
+        let row = |disk, read, write| diskwatch_pdh::DiskSample {
+            disk,
+            volumes: Vec::new(),
+            read_bytes_per_sec: read,
+            write_bytes_per_sec: write,
+            queue_length: 0.0,
+            sec_per_transfer: 0.0,
+            active_percent: None,
+        };
+        let half = (diskwatch_core::reconcile::SILENT_MIN_BYTES / 2) as f64;
+        p.log_traffic(20_000, &[row(0, half, 0.0), row(1, 0.0, half)]);
+        assert!(p.traffic.events_missing(30_000, 0));
+    }
 
     #[test]
     fn the_volume_notes_are_rebuilt_on_the_first_round_and_then_every_n() {

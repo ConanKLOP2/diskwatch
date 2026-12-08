@@ -24,7 +24,7 @@ use crate::layout::{
     findings_tab_title, fit_middle, needs_short_label, table_layout, toolbar_rows, Density,
     TableLayout, FILE_FIXED, PROC_FIXED, RESP_W,
 };
-use crate::level::Level;
+use crate::level::{DiskNotice, Level};
 use crate::model::{
     file_row_tsv, file_table_tsv, filter_files, filter_processes, next_snapshot, process_row_tsv,
     process_table_tsv, sort_files, sort_processes, FileCol, ProcCol, Sort,
@@ -1398,6 +1398,20 @@ impl TabViewer for Viewer<'_> {
     }
 }
 
+/// The text of a disk level notice.
+pub(crate) fn disk_notice_text(notice: DiskNotice) -> Text {
+    match notice {
+        DiskNotice::Silent => Text::DiskSilentNotice,
+        DiskNotice::NoFreeLogger => Text::DiskNoLoggerNotice,
+        DiskNotice::Failed => Text::DiskFailedNotice,
+    }
+}
+
+fn disk_notice_ui(ui: &mut Ui, lang: Lang, notice: DiskNotice) {
+    let text = RichText::new(t(lang, disk_notice_text(notice))).color(pal(ui).warn);
+    ui.add(egui::Label::new(text).wrap());
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // read before anything is drawn: Esc closes a popup while it is
@@ -1549,6 +1563,11 @@ impl eframe::App for App {
             egui::TopBottomPanel::top("alert_undo").show(ctx, |ui| {
                 undo_pressed = undo_strip_ui(ui, self.lang, u);
             });
+        }
+        // A disk level that delivers nothing is said above the tables, not left empty (D109).
+        if let Some(notice) = self.source.disk_notice() {
+            egui::TopBottomPanel::top("disk_notice")
+                .show(ctx, |ui| disk_notice_ui(ui, self.lang, notice));
         }
         if let Some(note) = relaunch_note(ctx, now_ms()) {
             egui::TopBottomPanel::top("relaunch_note").show(ctx, |ui| {
@@ -1881,6 +1900,7 @@ impl App {
         let mut win_actions: Vec<AlertAction> = Vec::new();
         let reveal = self.reveal;
         let units = self.units;
+        let notice = self.source.disk_notice();
         for d in self.detached.clone() {
             let mut all = self.snap.disks.iter().chain(&self.volume_disks);
             let Some(disk) = all.find(|x| x.disk == d).cloned() else {
@@ -1904,6 +1924,10 @@ impl App {
                     let popup_was_open = egui::Popup::is_any_open(ctx);
                     if !popup_was_open {
                         row_ui::handle_keys(ctx, panels, &snap.tables, Some(d), &[]);
+                    }
+                    if let Some(notice) = notice {
+                        egui::TopBottomPanel::top("disk_notice")
+                            .show(ctx, |ui| disk_notice_ui(ui, lang, notice));
                     }
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let peers = peer_peak(&snap.disks, panels, d, same_scale);

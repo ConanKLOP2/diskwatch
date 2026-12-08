@@ -109,7 +109,7 @@ pub(crate) fn definitions() -> Value {
     read, write and total: gap_bytes = physical - file (negative: the cache or a different \
     window; positive: metadata, paging or other callers), gap_percent (of file_bytes, null when \
     there are none) and not_attributable_bytes (physical bytes no file event explains). `source` \
-    says where physical_bytes came from: `diskio` (measured, Kernel-Disk events, opt-in) or \
+    says where physical_bytes came from: `diskio` (measured, kernel disk events, opt-in) or \
     `pdh` (sampled once a second); with `diskio`, no_file_bytes counts disk transfers that name \
     no file. Numbers only.",
             "inputSchema": schema(json!({"window_secs": window_prop("the rates")}), &[])

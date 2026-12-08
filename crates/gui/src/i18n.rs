@@ -332,6 +332,9 @@ pub enum Text {
     LevelDiskTip,
     LevelRestarting,
     LevelFailed,
+    DiskSilentNotice,
+    DiskNoLoggerNotice,
+    DiskFailedNotice,
     LevelUnavailable,
     NoteLevel,
     VolumeLabel,
@@ -477,7 +480,7 @@ pub enum Text {
 }
 
 impl Text {
-    pub const ALL: [Text; 413] = [
+    pub const ALL: [Text; 416] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -749,6 +752,9 @@ impl Text {
         Text::LevelDiskTip,
         Text::LevelRestarting,
         Text::LevelFailed,
+        Text::DiskSilentNotice,
+        Text::DiskNoLoggerNotice,
+        Text::DiskFailedNotice,
         Text::LevelUnavailable,
         Text::NoteLevel,
         Text::VolumeLabel,
@@ -1033,7 +1039,7 @@ pub fn reconcile_parts(
     use diskwatch_core::reconcile::PhysicalSource;
     let total = g.total();
     let source = match g.source {
-        PhysicalSource::DiskIo => "Kernel-Disk",
+        PhysicalSource::DiskIo => "DiskIo",
         PhysicalSource::Pdh => "PDH",
     };
     let percent = total
@@ -1355,6 +1361,9 @@ fn en(k: Text) -> &'static str {
         LevelDiskTip => "Only I/O that really reaches the disk. Cache writes that the system flushes to the disk usually show under System. A few rows may have no file name. Change it in Settings > Display.",
         LevelRestarting => "Switching the measurement; the history starts again...",
         LevelFailed => "The measurement could not be switched (see the error log); the running one stays.",
+        DiskSilentNotice => "No disk events are arriving although the disks are busy, so the process and file tables are empty or out of date. Switch Settings > Display > Measure to Files.",
+        DiskNoLoggerNotice => "The physical disk level is not available: other tracing tools use every Windows system logger. The tables count Files. Close such a tool, then restart diskwatch.",
+        DiskFailedNotice => "The physical disk level could not be started (see the error log). The tables count Files.",
         LevelUnavailable => "Needs a trace of this program (Administrator); the elevated helper only gives file level.",
         NoteLevel => "Physical disk counts only I/O that reaches the disk, by process; a few rows may have no file name, and cache writes flushed later usually show under System. Files counts every file operation with its name, reads answered by the cache included. Switching restarts the trace and the history. Alerts and Export history stay at file level.",
         ShowTips => "Show tips",
@@ -1425,13 +1434,13 @@ fn en(k: Text) -> &'static str {
         ReconDisk => "Disk",
         ReconGap => "Gap",
         ReconSystem => "System / not attributable",
-        ReconSrcDiskIo => "measured (Kernel-Disk)",
+        ReconSrcDiskIo => "measured (disk events)",
         ReconSrcPdh => "sampled (PDH)",
         ReconNoFile => "disk transfers without a file",
         ReconSystemShort => "System",
         ReconNoFileShort => "No file",
         MoreActions => "More actions",
-        ReconTip => "Files: bytes the file system was asked to move (ETW), including reads answered from the OS cache. Disk: bytes the physical disk moved, measured from Kernel-Disk events or sampled from performance counters (the source is in brackets). Gap = disk - files: negative means the cache answered or the numbers do not line up; positive means the disk did more than any file event explains (metadata, paging, other callers) and is shown as System / not attributable.",
+        ReconTip => "Files: bytes the file system was asked to move (ETW), including reads answered from the OS cache. Disk: bytes the physical disk moved, measured from disk events or sampled from performance counters (the source is in brackets). Gap = disk - files: negative means the cache answered or the numbers do not line up; positive means the disk did more than any file event explains (metadata, paging, other callers) and is shown as System / not attributable.",
         SecExport => "Export",
         ExportFormatLabel => "Format",
         ExportPathsLabel => "Include file paths",
@@ -1774,6 +1783,9 @@ fn vi(k: Text) -> &'static str {
         LevelDiskTip => "Chỉ I/O thật sự chạm ổ cứng. Phần ghi từ bộ nhớ đệm xuống ổ do hệ thống làm thường hiện dưới System. Một số ít dòng có thể không có tên tệp. Đổi trong Cài đặt > Hiển thị.",
         LevelRestarting => "Đang chuyển mức đo; lịch sử bắt đầu lại...",
         LevelFailed => "Không đổi được mức đo (xem nhật ký lỗi); mức đang chạy vẫn giữ.",
+        DiskSilentNotice => "Ổ cứng đang bận nhưng không nhận được sự kiện đĩa nào, nên bảng tiến trình và bảng tệp bị trống hoặc đã cũ. Hãy chuyển Cài đặt > Hiển thị > Mức đo sang Tệp.",
+        DiskNoLoggerNotice => "Không dùng được mức ổ cứng: các công cụ theo dõi khác đang chiếm hết system logger của Windows. Các bảng đang đếm theo Tệp. Hãy đóng công cụ đó rồi mở lại diskwatch.",
+        DiskFailedNotice => "Không khởi động được mức ổ cứng (xem nhật ký lỗi). Các bảng đang đếm theo Tệp.",
         LevelUnavailable => "Cần việc theo dõi của chính chương trình này (quyền Administrator); trình hỗ trợ nâng quyền chỉ cho mức tệp.",
         NoteLevel => "Ổ cứng chỉ đếm I/O chạm ổ, theo tiến trình; một số ít dòng có thể không có tên tệp, và phần ghi từ bộ nhớ đệm xuống ổ thường hiện dưới System. Tệp đếm mọi thao tác trên tệp kèm tên, kể cả lần đọc bộ nhớ đệm trả lời. Đổi mức đo khởi động lại việc theo dõi và lịch sử. Cảnh báo và Xuất lịch sử vẫn ở mức tệp.",
         ShowTips => "Hiện gợi ý",
@@ -1844,13 +1856,13 @@ fn vi(k: Text) -> &'static str {
         ReconDisk => "Đĩa",
         ReconGap => "Chênh lệch",
         ReconSystem => "Hệ thống / không gán được cho tệp",
-        ReconSrcDiskIo => "đo trực tiếp (Kernel-Disk)",
+        ReconSrcDiskIo => "đo trực tiếp (sự kiện đĩa)",
         ReconSrcPdh => "lấy mẫu (PDH)",
         ReconNoFile => "lượt truyền đĩa không gắn với tệp",
         ReconSystemShort => "Hệ thống",
         ReconNoFileShort => "Không tệp",
         MoreActions => "Thao tác khác",
-        ReconTip => "Tệp: số byte hệ thống tệp được yêu cầu di chuyển (ETW), gồm cả phần đọc được bộ nhớ đệm của hệ điều hành trả lời. Đĩa: số byte đĩa vật lý thực sự di chuyển, đo từ sự kiện Kernel-Disk hoặc lấy mẫu từ bộ đếm hiệu năng (nguồn ghi trong ngoặc). Chênh lệch = đĩa - tệp: số âm nghĩa là bộ nhớ đệm đã trả lời hoặc hai số liệu không khớp thời điểm; số dương nghĩa là đĩa làm nhiều hơn mọi sự kiện tệp giải thích được (siêu dữ liệu, phân trang, bên gọi khác) và được hiện là Hệ thống / không gán được cho tệp.",
+        ReconTip => "Tệp: số byte hệ thống tệp được yêu cầu di chuyển (ETW), gồm cả phần đọc được bộ nhớ đệm của hệ điều hành trả lời. Đĩa: số byte đĩa vật lý thực sự di chuyển, đo từ sự kiện đĩa hoặc lấy mẫu từ bộ đếm hiệu năng (nguồn ghi trong ngoặc). Chênh lệch = đĩa - tệp: số âm nghĩa là bộ nhớ đệm đã trả lời hoặc hai số liệu không khớp thời điểm; số dương nghĩa là đĩa làm nhiều hơn mọi sự kiện tệp giải thích được (siêu dữ liệu, phân trang, bên gọi khác) và được hiện là Hệ thống / không gán được cho tệp.",
         SecExport => "Xuất dữ liệu",
         ExportFormatLabel => "Định dạng",
         ExportPathsLabel => "Kèm đường dẫn tệp",
@@ -2193,6 +2205,9 @@ fn zh(k: Text) -> &'static str {
         LevelDiskTip => "只统计真正到达磁盘的 I/O。系统之后从缓存写入磁盘的数据通常显示在 System 下。少数行可能没有文件名。可在 设置 > 显示 中更改。",
         LevelRestarting => "正在切换统计层级；历史记录将重新开始……",
         LevelFailed => "无法切换统计层级（见错误日志）；仍使用当前层级。",
+        DiskSilentNotice => "磁盘正忙，但没有收到任何磁盘事件，因此进程表和文件表为空或已过时。请在 设置 > 显示 > 统计层级 中改为“文件”。",
+        DiskNoLoggerNotice => "无法使用物理磁盘层级：其他跟踪工具占用了 Windows 的全部系统记录器。表格按“文件”统计。请关闭该工具，然后重新启动 diskwatch。",
+        DiskFailedNotice => "无法启动物理磁盘层级（见错误日志）。表格按“文件”统计。",
         LevelUnavailable => "需要本程序自己的跟踪（管理员）；提权助手只提供文件层级。",
         NoteLevel => "物理磁盘只统计到达磁盘的 I/O，按进程；少数行可能没有文件名，缓存之后写出的数据通常显示在 System 下。文件层级统计每个文件操作并带名称，包括缓存应答的读取。切换会重启跟踪和历史记录。警报和导出历史仍为文件层级。",
         ShowTips => "显示提示",
@@ -2263,13 +2278,13 @@ fn zh(k: Text) -> &'static str {
         ReconDisk => "磁盘",
         ReconGap => "差额",
         ReconSystem => "系统 / 无法归属",
-        ReconSrcDiskIo => "实测 (Kernel-Disk)",
+        ReconSrcDiskIo => "实测 (磁盘事件)",
         ReconSrcPdh => "采样 (PDH)",
         ReconNoFile => "未关联文件的磁盘传输",
         ReconSystemShort => "系统",
         ReconNoFileShort => "无文件",
         MoreActions => "更多操作",
-        ReconTip => "文件：文件系统被要求传输的字节数 (ETW)，包括由操作系统缓存满足的读取。磁盘：物理磁盘实际传输的字节数，来自 Kernel-Disk 事件的实测值或性能计数器的采样值（来源在括号中）。差额 = 磁盘 - 文件：负数表示缓存已响应或两组数据的时间不对齐；正数表示磁盘的工作量超出任何文件事件所能解释的范围（元数据、分页、其他调用方），显示为 系统 / 无法归属。",
+        ReconTip => "文件：文件系统被要求传输的字节数 (ETW)，包括由操作系统缓存满足的读取。磁盘：物理磁盘实际传输的字节数，来自磁盘事件的实测值或性能计数器的采样值（来源在括号中）。差额 = 磁盘 - 文件：负数表示缓存已响应或两组数据的时间不对齐；正数表示磁盘的工作量超出任何文件事件所能解释的范围（元数据、分页、其他调用方），显示为 系统 / 无法归属。",
         SecExport => "导出",
         ExportFormatLabel => "格式",
         ExportPathsLabel => "包含文件路径",
@@ -2614,6 +2629,9 @@ fn ja(k: Text) -> &'static str {
         LevelDiskTip => "実際にディスクへ届いた I/O のみです。システムが後でキャッシュから書き出す分は通常 System に表示されます。一部の行はファイル名が付かないことがあります。設定 > 表示で変更できます。",
         LevelRestarting => "計測レベルを切り替え中です。履歴は最初からになります...",
         LevelFailed => "計測レベルを切り替えられませんでした（エラーログを参照）。現在のレベルを使い続けます。",
+        DiskSilentNotice => "ディスクは使用中なのにディスク イベントが届かないため、プロセスとファイルの表は空か古いままです。設定 > 表示 > 計測レベル を「ファイル」に切り替えてください。",
+        DiskNoLoggerNotice => "物理ディスク レベルは使えません。ほかのトレース ツールが Windows のシステム ロガーをすべて使っています。表は「ファイル」で数えています。そのツールを終了してから diskwatch を再起動してください。",
+        DiskFailedNotice => "物理ディスク レベルを開始できませんでした（エラーログを参照）。表は「ファイル」で数えています。",
         LevelUnavailable => "このプログラム自身のトレース（管理者）が必要です。昇格ヘルパーはファイルレベルのみです。",
         NoteLevel => "物理ディスクはディスクに届いた I/O のみをプロセス別に集計します。一部の行はファイル名が付かないことがあり、後でキャッシュから書き出される分は通常 System に表示されます。ファイルはキャッシュが応答した読み取りを含む全てのファイル操作を名前付きで集計します。切り替えるとトレースと履歴が再開されます。アラートと履歴のエクスポートはファイルレベルのままです。",
         ShowTips => "ヒントを表示",
@@ -2684,13 +2702,13 @@ fn ja(k: Text) -> &'static str {
         ReconDisk => "ディスク",
         ReconGap => "差分",
         ReconSystem => "システム / 帰属不可",
-        ReconSrcDiskIo => "実測 (Kernel-Disk)",
+        ReconSrcDiskIo => "実測 (ディスク イベント)",
         ReconSrcPdh => "サンプリング (PDH)",
         ReconNoFile => "ファイルに紐づかないディスク転送",
         ReconSystemShort => "システム",
         ReconNoFileShort => "ファイルなし",
         MoreActions => "その他の操作",
-        ReconTip => "ファイル：ファイル システムが転送を求められたバイト数 (ETW)。OS キャッシュが応答した読み取りを含みます。ディスク：物理ディスクが実際に転送したバイト数で、Kernel-Disk イベントの実測値またはパフォーマンス カウンターのサンプル値です（括弧内が取得元）。差分 = ディスク - ファイル：負の値はキャッシュが応答したか、2 つの数値の時間が揃っていないことを示します。正の値はファイル イベントでは説明できない分（メタデータ、ページング、他の呼び出し元）で、システム / 帰属不可 として表示されます。",
+        ReconTip => "ファイル：ファイル システムが転送を求められたバイト数 (ETW)。OS キャッシュが応答した読み取りを含みます。ディスク：物理ディスクが実際に転送したバイト数で、ディスク イベントの実測値またはパフォーマンス カウンターのサンプル値です（括弧内が取得元）。差分 = ディスク - ファイル：負の値はキャッシュが応答したか、2 つの数値の時間が揃っていないことを示します。正の値はファイル イベントでは説明できない分（メタデータ、ページング、他の呼び出し元）で、システム / 帰属不可 として表示されます。",
         SecExport => "エクスポート",
         ExportFormatLabel => "形式",
         ExportPathsLabel => "ファイル パスを含める",
@@ -3009,7 +3027,7 @@ mod tests {
         let mut g = a_gap(PhysicalSource::DiskIo);
         g.no_file_bytes = Some(2048);
         let s = reconcile_summary(Lang::En, &g);
-        assert!(s.contains("[measured (Kernel-Disk), 30 s]"), "{s}");
+        assert!(s.contains("[measured (disk events), 30 s]"), "{s}");
         assert!(
             s.ends_with("   disk transfers without a file: 2.0 KB"),
             "{s}"

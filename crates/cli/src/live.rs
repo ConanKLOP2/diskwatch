@@ -6,7 +6,7 @@ use crate::export::{self, ExportFormat, ExportOptions};
 use diskwatch_core::delta::SETTLE_SECS;
 use diskwatch_core::reconcile::{DiskGap, PhysicalHistory};
 use diskwatch_core::{Aggregator, Config, DeltaRow, IoEvent, VolumeNotes};
-use diskwatch_etw::session::{Collector, CollectorOptions, CollectorStats, Error};
+use diskwatch_etw::session::{Collector, CollectorOptions, CollectorStats, DiskStatus, Error};
 use diskwatch_etw::volumes::build_volume_map;
 use diskwatch_ipc::collector::proto::{Fault, LaunchArgs};
 use diskwatch_ipc::collector::wire::{PollData, WireStats};
@@ -40,7 +40,7 @@ fn refresh_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
 /// What a live session collects beyond the default (D67). Everything is off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LiveOptions {
-    /// Also trace Kernel-Disk events: the measured physical bytes for the reconcile view.
+    /// Also trace the disk events (D109): the measured physical bytes for the reconcile view.
     pub disk_io: bool,
     /// Also keep what reaches the physical disk as events of its own, in a second aggregator
     /// (`Live::with_physical`, D100). Implies `disk_io`.
@@ -228,6 +228,8 @@ impl Live {
             phys_channel.as_ref().map(|(tx, _)| tx.clone()),
         )?;
         let history_secs = cfg.history_secs;
+        // No disk trace, no physical level: the file level then runs as if it was not asked for.
+        let phys_channel = phys_level_runs(phys_channel, collector.disk_status());
         let phys = phys_channel
             .is_some()
             .then(|| Arc::new(Mutex::new(Aggregator::new(cfg.clone()))));
@@ -417,7 +419,17 @@ impl Live {
         })
     }
 
-    /// The Kernel-Disk history, when started with `LiveOptions::disk_io`.
+    /// Where the disk events of this process's trace stand; `Off` through a helper.
+    pub fn disk_status(&self) -> DiskStatus {
+        match &self.backend {
+            Backend::Local { collector, .. } => collector
+                .as_deref()
+                .map_or(DiskStatus::Off, Collector::disk_status),
+            Backend::Helper(_) => DiskStatus::Off,
+        }
+    }
+
+    /// The disk event history, when started with `LiveOptions::disk_io`.
     pub fn physical(&self) -> Option<Arc<Mutex<PhysicalHistory>>> {
         match &self.backend {
             Backend::Local { collector, .. } => collector.as_deref().and_then(Collector::physical),
@@ -480,6 +492,11 @@ impl Drop for Live {
             }
         }
     }
+}
+
+/// `channel` of the physical level, dropped when the disk events cannot be collected.
+fn phys_level_runs<T>(channel: Option<T>, disk: DiskStatus) -> Option<T> {
+    channel.filter(|_| !matches!(disk, DiskStatus::Unavailable(_)))
 }
 
 /// Move the physical events into their aggregator until `stop` is set or nothing can arrive.
@@ -614,6 +631,15 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_physical_level_is_dropped_when_there_are_no_disk_events() {
+        use diskwatch_etw::session::DiskUnavailable;
+        let gone = DiskStatus::Unavailable(DiskUnavailable::Failed);
+        assert_eq!(phys_level_runs(Some(1), gone), None);
+        assert_eq!(phys_level_runs(Some(1), DiskStatus::Off), Some(1));
+        assert_eq!(phys_level_runs(None::<u8>, DiskStatus::Off), None);
+    }
 
     #[test]
     fn a_refresh_that_is_not_due_is_never_started() {

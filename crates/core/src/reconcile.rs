@@ -2,7 +2,7 @@
 //!
 //! The ETW Kernel-File provider reports I/O at the FILE SYSTEM level: it includes reads answered
 //! from the OS cache and does not include metadata, paging or journal traffic the system does on
-//! its own. What the DISK really did is measured either by the optional Kernel-Disk (DiskIo)
+//! its own. What the DISK really did is measured either by the optional disk (DiskIo)
 //! events (`PhysicalHistory`, administrator only, opt-in) or, without them, by the PDH
 //! `PhysicalDisk` byte rates. This module puts the two side by side over the same window and
 //! says which source the physical number came from, so a front end never claims more than it
@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, VecDeque};
 /// Where the physical byte count came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhysicalSource {
-    /// Measured: Microsoft-Windows-Kernel-Disk events (opt-in).
+    /// Measured: the kernel disk events (opt-in).
     DiskIo,
     /// Sampled: PDH `PhysicalDisk` read and write bytes per second, one sample a second.
     Pdh,
@@ -91,7 +91,7 @@ pub struct DiskGap {
     pub source: PhysicalSource,
     pub read: Gap,
     pub write: Gap,
-    /// Physical bytes whose Kernel-Disk event carried no file object (metadata, paging, flushes).
+    /// Physical bytes whose disk event carried no file object (metadata, paging, flushes).
     /// Measured, so only present with `PhysicalSource::DiskIo`.
     pub no_file_bytes: Option<u64>,
 }
@@ -114,7 +114,7 @@ impl DiskGap {
     }
 }
 
-/// Physical bytes of a window from Kernel-Disk events.
+/// Physical bytes of a window from the disk events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysWindow {
     pub read: u64,
@@ -137,7 +137,7 @@ struct Bucket {
     no_file: u64,
 }
 
-/// Rolling per-second record of the bytes the Kernel-Disk provider reported, per disk.
+/// Rolling per-second record of the bytes the disk events reported, per disk.
 ///
 /// An idle second produces no event, so a missing bucket means zero bytes, but only while the
 /// provider is known to work: until the first event of ANY disk arrived the history answers
@@ -267,6 +267,60 @@ fn to_bytes(rate: f64) -> u64 {
     }
 }
 
+/// How long the disk trace must have delivered nothing before it can be called silent (D109).
+pub const SILENT_AFTER_MS: u64 = 15_000;
+/// Traffic this close to the last event (or the start) or to now says nothing: events reach the
+/// consumer a second or two after the transfer, and the counters are sampled once a second.
+pub const SILENT_LAG_MS: u64 = 3_000;
+/// Bytes the counters must have seen, without one event, to call the disk trace silent.
+pub const SILENT_MIN_BYTES: u64 = 4 * 1024 * 1024;
+/// Most traffic samples kept: five minutes of one a second.
+const TRAFFIC_CAP: usize = 300;
+
+/// Whether disk events are missing: none since `quiet_since_ms` (the last event, or the start of
+/// the trace) for `SILENT_AFTER_MS`, while the performance counters saw at least
+/// `SILENT_MIN_BYTES` in between. `traffic` holds `(time_ms, bytes of that second)`. An idle
+/// disk, a trace that just started and a delivery that works are all `false`.
+pub fn disk_events_missing(
+    now_ms: u64,
+    quiet_since_ms: u64,
+    traffic: impl IntoIterator<Item = (u64, u64)>,
+) -> bool {
+    if now_ms.saturating_sub(quiet_since_ms) < SILENT_AFTER_MS {
+        return false;
+    }
+    let from = quiet_since_ms.saturating_add(SILENT_LAG_MS);
+    let to = now_ms.saturating_sub(SILENT_LAG_MS);
+    traffic
+        .into_iter()
+        .filter(|(at, _)| (from..=to).contains(at))
+        .fold(0u64, |sum, (_, bytes)| sum.saturating_add(bytes))
+        >= SILENT_MIN_BYTES
+}
+
+/// The recent physical traffic of all disks together, from the performance counters, one entry a
+/// sample.
+#[derive(Debug, Clone, Default)]
+pub struct DiskTraffic(VecDeque<(u64, u64)>);
+
+impl DiskTraffic {
+    /// Add one sample: the `(read, write)` bytes per second of each disk, taken at `at_ms`.
+    pub fn push(&mut self, at_ms: u64, rates: impl IntoIterator<Item = (f64, f64)>) {
+        let bytes = rates.into_iter().fold(0u64, |sum, (r, w)| {
+            sum.saturating_add(to_bytes(r)).saturating_add(to_bytes(w))
+        });
+        if self.0.len() >= TRAFFIC_CAP {
+            self.0.pop_front();
+        }
+        self.0.push_back((at_ms, bytes));
+    }
+
+    /// `disk_events_missing` over the samples kept.
+    pub fn events_missing(&self, now_ms: u64, quiet_since_ms: u64) -> bool {
+        disk_events_missing(now_ms, quiet_since_ms, self.0.iter().copied())
+    }
+}
+
 /// The last millisecond of the last whole second before `now_ms` (0 inside the first second).
 fn last_complete_second_end(now_ms: u64) -> u64 {
     (now_ms / 1000).saturating_mul(1000).saturating_sub(1)
@@ -362,6 +416,67 @@ mod tests {
     use crate::aggregate::Config;
     use crate::model::IoEvent;
     use std::sync::Arc;
+
+    /// Samples of `bytes` once a second from `from_s` to `to_s` seconds.
+    fn busy(from_s: u64, to_s: u64, bytes: u64) -> Vec<(u64, u64)> {
+        (from_s..=to_s).map(|s| (s * 1000, bytes)).collect()
+    }
+
+    #[test]
+    fn a_busy_disk_without_events_is_silent_only_after_the_quiet_time() {
+        let t = busy(0, 100, 1 << 20);
+        let since = 10_000;
+        let at = since + SILENT_AFTER_MS;
+        assert!(!disk_events_missing(at - 1, since, t.clone()));
+        assert!(disk_events_missing(at, since, t.clone()));
+        // an event now: quiet starts again
+        assert!(!disk_events_missing(at, at - 500, t.clone()));
+        // a clock that reads earlier than the last event
+        assert!(!disk_events_missing(5_000, since, t));
+    }
+
+    #[test]
+    fn an_idle_disk_is_never_silent() {
+        assert!(!disk_events_missing(1_000_000, 0, Vec::new()));
+        assert!(!disk_events_missing(1_000_000, 0, busy(0, 1000, 0)));
+        // a trickle below the threshold, however long the quiet
+        let trickle = vec![(500_000, SILENT_MIN_BYTES - 1)];
+        assert!(!disk_events_missing(1_000_000, 0, trickle));
+        let enough = vec![(500_000, SILENT_MIN_BYTES - 1), (501_000, 1)];
+        assert!(disk_events_missing(1_000_000, 0, enough));
+    }
+
+    #[test]
+    fn traffic_right_after_the_last_event_or_just_now_does_not_count() {
+        let (since, now) = (100_000, 200_000);
+        let one = |at| vec![(at, SILENT_MIN_BYTES)];
+        // before the last event, or within the lag after it: its own events explain it
+        for at in [0, since, since + SILENT_LAG_MS - 1] {
+            assert!(!disk_events_missing(now, since, one(at)), "{at}");
+        }
+        // so recent that its events may still be on the way
+        assert!(!disk_events_missing(
+            now,
+            since,
+            one(now - SILENT_LAG_MS + 1)
+        ));
+        for at in [since + SILENT_LAG_MS, now - SILENT_LAG_MS] {
+            assert!(disk_events_missing(now, since, one(at)), "{at}");
+        }
+    }
+
+    #[test]
+    fn the_traffic_log_sums_all_disks_ignores_nonsense_and_stays_bounded() {
+        let mut t = DiskTraffic::default();
+        let half = (SILENT_MIN_BYTES / 4) as f64;
+        t.push(20_000, [(half, half), (half, half), (f64::NAN, -1.0)]);
+        assert!(t.events_missing(30_000, 0));
+        for s in 0..TRAFFIC_CAP as u64 {
+            t.push(21_000 + s, [(0.0, 0.0)]);
+        }
+        assert_eq!(t.0.len(), TRAFFIC_CAP);
+        assert!(!t.events_missing(30_000, 0), "the old sample left the log");
+    }
 
     const T0: u64 = 1_000_000_000; // an arbitrary start (ms)
 

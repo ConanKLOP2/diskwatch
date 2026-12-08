@@ -207,7 +207,7 @@ pub fn reconcile_line(g: &diskwatch_core::reconcile::DiskGap) -> String {
     use diskwatch_core::reconcile::PhysicalSource;
     let t = g.total();
     let source = match g.source {
-        PhysicalSource::DiskIo => "measured: Kernel-Disk events",
+        PhysicalSource::DiskIo => "measured: disk events",
         PhysicalSource::Pdh => "sampled: PDH counters, once a second",
     };
     let percent = t.gap_percent.map_or_else(
@@ -555,7 +555,7 @@ mod tests {
             "reconcile (last 60s, disk bytes sampled: PDH counters, once a second): files 1.0 MB, disk 256.0 KB, gap -768.0 KB (-75%), System / not attributable 0 B"
         );
         let l = reconcile_line(&gap(PhysicalSource::DiskIo, 1_000, 4_000));
-        assert!(l.contains("measured: Kernel-Disk events"), "{l}");
+        assert!(l.contains("measured: disk events"), "{l}");
         assert!(l.contains("gap +2.9 KB (+300%)"), "{l}");
         assert!(l.contains("System / not attributable 2.9 KB"), "{l}");
         assert!(!l.contains("without a file"), "{l}");
