@@ -289,6 +289,8 @@ pub(crate) mod tests {
             last_seen_ms: 120_000,
             cache_served: None,
             params: Some(params),
+            top_files: Vec::new(),
+            top_files_secs: 0,
         }
     }
 
@@ -324,6 +326,8 @@ pub(crate) mod tests {
             last_seen_ms: 120_000,
             cache_served: None,
             params: Some(params),
+            top_files: Vec::new(),
+            top_files_secs: 0,
         }
     }
 

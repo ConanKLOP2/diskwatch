@@ -9,7 +9,7 @@ use diskwatch_core::reconcile::{DiskGap, Gap, PhysicalSource};
 use diskwatch_core::report::{
     DiskReport, Finding, FindingParams, Report, Severity, SlowKind, SpikeKind, VolumeReport,
 };
-use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
+use diskwatch_core::watch::{Alert, AlertFile, AlertParams, SuggestionKind, MAX_ALERT_FILES};
 use diskwatch_core::{VolumeKind, VolumeNote};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -229,6 +229,14 @@ pub fn params_to_json(p: &AlertParams) -> Value {
     Value::Object(m)
 }
 
+fn alert_file_to_json(f: &AlertFile) -> Value {
+    serde_json::json!({
+        "path": f.path,
+        "read_bytes": f.read_bytes,
+        "write_bytes": f.write_bytes,
+    })
+}
+
 /// `Alert`s -> a JSON array.
 pub fn alerts_to_json(a: &[Alert]) -> Value {
     Value::Array(
@@ -271,6 +279,14 @@ pub fn alerts_to_json(a: &[Alert]) -> Value {
                 // Additive (D56): absent when unknown, so older readers see the same JSON.
                 if let Some(p) = &x.params {
                     m.insert("params".into(), params_to_json(p));
+                }
+                // Additive: absent when there are none, so older readers see the same JSON.
+                if !x.top_files.is_empty() {
+                    m.insert(
+                        "top_files".into(),
+                        Value::Array(x.top_files.iter().map(alert_file_to_json).collect()),
+                    );
+                    m.insert("top_files_secs".into(), Value::from(x.top_files_secs));
                 }
                 Value::Object(m)
             })
@@ -665,8 +681,28 @@ fn params_from(o: &Obj) -> Result<Option<AlertParams>, String> {
     }
 }
 
+/// The optional files of an alert and their window; absent or null (an older server) is none.
+fn alert_files_from(o: &Obj) -> Result<(Vec<AlertFile>, u64), String> {
+    if matches!(o.get("top_files"), None | Some(Value::Null)) {
+        return Ok((Vec::new(), 0));
+    }
+    let files = get_arr(o, "top_files", MAX_ALERT_FILES)?
+        .iter()
+        .map(|v| {
+            let f = obj(v, "alert file")?;
+            Ok(AlertFile {
+                path: get_str(f, "path")?.to_string(),
+                read_bytes: get_u64(f, "read_bytes")?,
+                write_bytes: get_u64(f, "write_bytes")?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((files, get_u64(o, "top_files_secs")?))
+}
+
 fn alert_from(v: &Value) -> Result<Alert, String> {
     let o = obj(v, "alert")?;
+    let (top_files, top_files_secs) = alert_files_from(o)?;
     Ok(Alert {
         key: get_str(o, "key")?.to_string(),
         severity: severity_from(get_str(o, "severity")?)?,
@@ -683,6 +719,8 @@ fn alert_from(v: &Value) -> Result<Alert, String> {
         last_seen_ms: get_u64(o, "last_seen_ms")?,
         cache_served: cache_from(o)?,
         params: params_from(o)?,
+        top_files,
+        top_files_secs,
     })
 }
 

@@ -83,23 +83,28 @@ fn font_files() -> &'static [(&'static str, Vec<u8>)] {
     })
 }
 
+/// egui's fonts with `files` in front. The bytes are lent, not copied: egui clones an owned
+/// font again for its parser, which kept three copies of some 33 MB of fonts in memory.
+fn font_definitions(files: &'static [(&'static str, Vec<u8>)]) -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    for (order, (name, bytes)) in files.iter().enumerate() {
+        fonts
+            .font_data
+            .insert((*name).into(), egui::FontData::from_static(bytes).into());
+        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            list.insert(order, (*name).into());
+        }
+    }
+    fonts
+}
+
 /// Size of the small text (tags, badges, notes). egui's 9 pt is too small for Vietnamese: the
 /// stacked accents run together.
 const SMALL_TEXT: f32 = 11.5;
 
 /// Use Segoe UI when present: egui's built-in font lacks some Vietnamese letters.
 pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    for (order, (name, bytes)) in font_files().iter().enumerate() {
-        fonts.font_data.insert(
-            (*name).into(),
-            egui::FontData::from_owned(bytes.clone()).into(),
-        );
-        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            list.insert(order, (*name).into());
-        }
-    }
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(font_definitions(font_files()));
     ctx.all_styles_mut(|style| {
         style.visuals.text_alpha_from_coverage = TEXT_COVERAGE;
         style.spacing.scroll = crate::theme::scroll_style();
@@ -2793,7 +2798,10 @@ fn storage_table(
         for width in widths {
             // `auto`: as wide as the widest cell of any row, never under the starting width.
             // A fixed width would let a long cell push only the rest of ITS row to the right.
-            table = table.column(Column::auto().at_least(width));
+            // The starting width is also the suggestion: a right-aligned number fills whatever
+            // it is offered, so with `Column::auto()` (which offers 100 points) the seven number
+            // columns never shrank to their widths and the button was cut at 950.
+            table = table.column(Column::auto_with_initial_suggestion(width).at_least(width));
         }
         table
             .column(Column::remainder().at_least(STORAGE_ACTION_MIN))
@@ -4027,11 +4035,12 @@ fn row_hover(
 /// A one-line cue above a table that hides columns because the panel is narrow.
 fn columns_cue(ui: &mut Ui, lang: Lang, density: Density) {
     if density != Density::Full {
-        ui.label(
-            RichText::new(format!("\u{2026} {}", t(lang, Text::ColumnsHidden)))
-                .small()
-                .color(guidance_color(ui)),
-        );
+        let text = RichText::new(format!("\u{2026} {}", t(lang, Text::ColumnsHidden)))
+            .small()
+            .color(guidance_color(ui));
+        // one line, so that a narrow panel keeps its height for rows; a cut sentence shows
+        // whole on hover
+        ui.add(egui::Label::new(text).truncate());
     }
 }
 
@@ -5647,5 +5656,26 @@ ms"
         assert_eq!(graph_pane_height(206.0), 200.0);
         assert_eq!(graph_pane_height(10.0), 60.0);
         assert_eq!(graph_pane_height(5_000.0), 600.0);
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use eframe::egui;
+
+    #[test]
+    fn the_font_files_are_lent_to_egui_in_order_not_copied() {
+        let files = super::font_files();
+        let fonts = super::font_definitions(files);
+        let list = &fonts.families[&egui::FontFamily::Proportional];
+        for (order, (name, bytes)) in files.iter().enumerate() {
+            assert_eq!(list[order], *name);
+            match &fonts.font_data[*name].font {
+                std::borrow::Cow::Borrowed(lent) => {
+                    assert!(std::ptr::eq(lent.as_ptr(), bytes.as_ptr()), "{name}");
+                }
+                std::borrow::Cow::Owned(_) => panic!("{name} was copied"),
+            }
+        }
     }
 }

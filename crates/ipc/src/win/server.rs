@@ -7,7 +7,8 @@ use super::io::{
     connect, new_event, raw, set_event, wait_event, write_all, IoEnd, LineReader, ReadErr,
 };
 use super::sec::PipeSecurity;
-use crate::proto::{error_line, respond};
+use crate::limit::ProcessNumbers;
+use crate::proto::{error_line, respond_numbered};
 use crate::{BridgeLimits, BridgeProvider, ServerConfig};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -111,6 +112,8 @@ struct Shared {
     conns: AtomicUsize,
     provider: Arc<dyn BridgeProvider>,
     limits: Arc<Mutex<BridgeLimits>>,
+    /// The stand-ins for hidden process names, the same for every connection.
+    numbers: Mutex<ProcessNumbers>,
     cfg: ServerConfig,
     name: Vec<u16>,
     sec: PipeSecurity,
@@ -150,6 +153,7 @@ impl ServerInner {
             conns: AtomicUsize::new(0),
             provider,
             limits,
+            numbers: Mutex::default(),
             cfg,
             name,
             sec,
@@ -294,7 +298,7 @@ fn serve(sh: &Shared, pipe: &OwnedHandle) -> End {
     loop {
         match reader.read_line(pipe, MAX_REQUEST_BYTES, sh.cfg.idle_timeout, Some(&sh.stop)) {
             Ok(line) => {
-                let resp = respond(&line, &*sh.provider, &sh.limits);
+                let resp = respond_numbered(&line, &*sh.provider, &sh.limits, &sh.numbers);
                 let deadline = Instant::now() + sh.cfg.write_timeout;
                 if write_all(pipe, &resp, Some(&sh.stop), deadline).is_err() {
                     return End::Reuse;

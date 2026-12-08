@@ -1892,7 +1892,8 @@ fn kill_the_row_bar_the_section_heights_the_header_cells_and_the_open_button() {
             last = Some(full);
         }
     }
-    assert_eq!(out, vec![(400, false), (1038, true)]);
+    // the table is as wide as its content, so the full label fits from about 800
+    assert_eq!(out, vec![(400, false), (798, true)]);
 }
 
 #[test]
@@ -2456,5 +2457,24 @@ fn kill_scrolling_to_a_row_finds_the_row_by_pid_and_name_not_by_one_of_them() {
     assert!(
         painted_texts(&h).iter().any(|s| s.contains("f55.bin")),
         "and to that file"
+    );
+}
+
+#[test]
+fn kill_ignore_chosen_in_a_disk_window_reaches_the_watchdog() {
+    let mut h = crowded(Lang::En, BIG, Crowded::Window);
+    let image = "build-worker-01.exe";
+    assert!(h.state().source.ignored_processes().is_empty());
+    assert!(h.state().undo.is_none());
+    click_proc(&mut h, image);
+    press_with(&mut h, egui::Key::F10, shift());
+    h.run_steps(2);
+    let at = rect_named(&h, &crate::alerts::ignore_label(Lang::En, image)).center();
+    left_click(&mut h, at);
+    h.run_steps(2);
+    assert_eq!(h.state().source.ignored_processes(), [image]);
+    assert!(
+        h.state().undo.is_some(),
+        "the window action offers Undo too"
     );
 }

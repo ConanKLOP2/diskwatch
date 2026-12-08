@@ -247,6 +247,8 @@ mod tests {
             last_seen_ms: 1_700_000_000_000,
             cache_served: None,
             params: None,
+            top_files: Vec::new(),
+            top_files_secs: 0,
         }
     }
 
@@ -400,6 +402,22 @@ mod tests {
             format_line(&a, false),
             "{\"ts_ms\":5,\"severity\":\"critical\",\"code\":\"sustained_io\",\"disk\":3,\"process\":\"a.exe\",\"pid\":7,\"title\":\"T\",\"detail\":\"D\"}\n"
         );
+    }
+
+    #[test]
+    fn the_log_never_records_the_files_taken_with_an_alert() {
+        let mut a = alert("sustained_io", None);
+        a.top_files = vec![crate::watch::AlertFile {
+            path: r"C:\Users\me\hidden-name.bin".into(),
+            read_bytes: 1,
+            write_bytes: 2,
+        }];
+        a.top_files_secs = 120;
+        for include_files in [false, true] {
+            let line = format_line(&a, include_files);
+            assert!(!line.contains("hidden-name"), "{line}");
+            assert!(!line.contains("top_files"), "{line}");
+        }
     }
 
     #[test]

@@ -89,6 +89,10 @@ impl Default for BridgeLimits {
 pub trait BridgeProvider: Send + Sync {
     fn report(&self, window_secs: u64) -> Report;
     fn alerts(&self) -> Vec<Alert>;
+    /// Alerts that cleared (see `Watchdog::ended_alerts`).
+    fn ended_alerts(&self) -> Vec<Alert> {
+        Vec::new()
+    }
     /// Short human text, e.g. "ETW running".
     fn status(&self) -> String;
 }
@@ -254,9 +258,19 @@ impl BridgeClient {
 
     /// The active alerts, already limited to the server's ceiling.
     pub fn alerts(&mut self) -> Result<Vec<Alert>, BridgeError> {
+        self.alert_list("{\"op\":\"alerts\"}")
+    }
+
+    /// The alerts that cleared, limited like `alerts`. An app that predates this answers
+    /// `BridgeError::Server` and the connection stays usable.
+    pub fn ended_alerts(&mut self) -> Result<Vec<Alert>, BridgeError> {
+        self.alert_list("{\"op\":\"ended_alerts\"}")
+    }
+
+    fn alert_list(&mut self, request: &str) -> Result<Vec<Alert>, BridgeError> {
         #[cfg(windows)]
         {
-            let resp = self.inner.call("{\"op\":\"alerts\"}")?;
+            let resp = self.inner.call(request)?;
             alerts_from_json(
                 resp.get("data")
                     .ok_or_else(|| BridgeError::Io("missing field data".into()))?,
@@ -265,6 +279,7 @@ impl BridgeClient {
         }
         #[cfg(not(windows))]
         {
+            let _ = request;
             Err(BridgeError::Io("the bridge needs Windows".into()))
         }
     }

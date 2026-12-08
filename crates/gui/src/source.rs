@@ -21,7 +21,7 @@ use diskwatch_etw::session::Error as EtwError;
 use diskwatch_etw::volumes::is_fixed_drive;
 use diskwatch_pdh::Sampler;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
@@ -143,7 +143,13 @@ pub trait AlertEngine {
         let size = |p: &str| file_facts(p).len;
         self.observe_with_disk_reads(now_ms, agg, labeler, &size, disk_reads);
     }
+    /// The rows start over at `now_ms` (fakes may leave it a no-op).
+    fn source_restarted(&mut self, _now_ms: u64) {}
     fn alerts(&self) -> Vec<Alert>;
+    /// The alerts that cleared (fakes may leave it empty).
+    fn ended_alerts(&self) -> Vec<Alert> {
+        Vec::new()
+    }
     fn take_new(&mut self) -> Vec<Alert>;
     fn dismiss(&mut self, key: &str, now_ms: u64);
     /// Undo `dismiss` (fakes may leave it a no-op).
@@ -169,6 +175,9 @@ pub trait AlertEngine {
 impl AlertEngine for Watchdog {
     fn set_settle_secs(&mut self, secs: u64) {
         Watchdog::set_settle_secs(self, secs);
+    }
+    fn source_restarted(&mut self, now_ms: u64) {
+        Watchdog::source_restarted(self, now_ms);
     }
     fn set_config(&mut self, cfg: WatchConfig) {
         Watchdog::set_config(self, cfg);
@@ -204,6 +213,9 @@ impl AlertEngine for Watchdog {
     }
     fn alerts(&self) -> Vec<Alert> {
         Watchdog::alerts(self)
+    }
+    fn ended_alerts(&self) -> Vec<Alert> {
+        Watchdog::ended_alerts(self)
     }
     fn take_new(&mut self) -> Vec<Alert> {
         Watchdog::take_new(self)
@@ -582,6 +594,7 @@ fn restart_for_level(
     mode: &RwLock<Mode>,
     state: &Mutex<LevelState>,
     totals: &Mutex<BTreeMap<u32, DiskTotals>>,
+    restarted: &AtomicU64,
     options: SourceOptions,
 ) {
     loop {
@@ -595,6 +608,8 @@ fn restart_for_level(
         );
         match started {
             Ok(live) => {
+                // Before the swap: a tick must not read the new rows as old ones.
+                restarted.store(now_ms(), Ordering::Relaxed);
                 let old = {
                     let mut g = mode
                         .write()
@@ -676,6 +691,8 @@ pub struct Source {
     /// it looks at the data.
     helper: Mutex<Option<Arc<Live>>>,
     watch: Mutex<Box<dyn AlertEngine + Send>>,
+    /// When a new collector took over the rows, not yet told to the watchdog; 0 otherwise.
+    restarted: Arc<AtomicU64>,
     sizes: Arc<Mutex<SizeBook>>,
     labeler: Box<dyn ProcessLabeler + Send + Sync>,
     /// The disks whose totals the user switched on (D73). Empty by default.
@@ -746,13 +763,14 @@ impl Source {
         }
         st.restarting = true;
         drop(st);
+        let restarted = Arc::clone(&self.restarted);
         let (mode, state, totals, options) = (
             Arc::clone(&self.mode),
             Arc::clone(&self.level),
             Arc::clone(&self.totals),
             self.options,
         );
-        std::thread::spawn(move || restart_for_level(&mode, &state, &totals, options));
+        std::thread::spawn(move || restart_for_level(&mode, &state, &totals, &restarted, options));
     }
 
     #[cfg(test)]
@@ -800,6 +818,7 @@ impl Source {
             level,
             helper: Mutex::default(),
             watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
+            restarted: Arc::default(),
             sizes,
             labeler: Box::new(ServiceLabeler::new()),
             totals: Arc::default(),
@@ -820,6 +839,7 @@ impl Source {
             level: Arc::default(),
             helper: Mutex::default(),
             watch: Mutex::new(make(demo_watch_config())),
+            restarted: Arc::default(),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
             totals: Arc::default(),
@@ -859,6 +879,7 @@ impl Source {
             level: Arc::default(),
             helper: Mutex::default(),
             watch: Mutex::new(make(WatchConfig::default())),
+            restarted: Arc::default(),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
             totals: Arc::default(),
@@ -900,6 +921,23 @@ impl Source {
     /// The active alerts right now, without consuming anything.
     pub fn alerts_now(&self) -> Vec<Alert> {
         self.watch.lock().map(|w| w.alerts()).unwrap_or_default()
+    }
+
+    /// The alerts that cleared, without consuming anything.
+    pub fn ended_alerts(&self) -> Vec<Alert> {
+        self.watch
+            .lock()
+            .map(|w| w.ended_alerts())
+            .unwrap_or_default()
+    }
+
+    /// The most seconds a window asked now can cover in this process's own trace; `None` for
+    /// the demo and without a trace.
+    pub fn collected_secs(&self) -> Option<u64> {
+        match &*self.mode() {
+            Mode::Real(live) => Some(live.as_ref().as_ref().ok()?.window_limit_secs(now_ms())),
+            Mode::Demo(_) => None,
+        }
     }
 
     /// What the collector is doing, without taking a snapshot.
@@ -951,6 +989,7 @@ impl Source {
         // second only once. This process has no data of its own, so the delay stays.
         if let Ok(mut wd) = self.watch.lock() {
             wd.set_settle_secs(SETTLE_SECS);
+            wd.source_restarted(now_ms());
         }
         if let Ok(mut totals) = self.totals.lock() {
             totals.values_mut().for_each(DiskTotals::reset);
@@ -1201,6 +1240,10 @@ impl Source {
         let Ok(mut wd) = self.watch.lock() else {
             return (Vec::new(), Vec::new());
         };
+        let since = self.restarted.swap(0, Ordering::Relaxed);
+        if since != 0 {
+            wd.source_restarted(since);
+        }
         // Cache-only: never touches the disk here (the aggregator lock is held by the caller).
         let sizes = &self.sizes;
         let facts = |p: &str| {
@@ -2471,6 +2514,8 @@ mod tests {
             last_seen_ms: 0,
             cache_served: None,
             params: None,
+            top_files: Vec::new(),
+            top_files_secs: 0,
         }
     }
 

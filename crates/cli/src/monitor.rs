@@ -489,6 +489,13 @@ impl LiveSource {
         s
     }
 
+    /// `over` an offline view whose watchdog has seen one alert come and go.
+    pub(crate) fn with_a_cleared_alert() -> Self {
+        let s = Self::over(Live::offline(Vec::new()));
+        tests::clear_one(&mut s.watchdog.lock().unwrap());
+        s
+    }
+
     /// One tick of what the watch thread does.
     pub(crate) fn tick(&self) {
         if let Ok(l) = &self.live {
@@ -514,7 +521,11 @@ impl Drop for LiveSource {
 impl ReportSource for LiveSource {
     fn report(&self, window_secs: u64) -> Report {
         self.wait_for_first_sample();
-        let window_secs = window_secs.max(1);
+        // The window the rows really cover (D83): rates are divided by it.
+        let mut window_secs = window_secs.max(1);
+        if let Ok(l) = &self.live {
+            window_secs = window_secs.min(l.window_limit_secs(crate::live::now_ms()));
+        }
         let tables = |disk: u32| -> (Vec<ProcessRow>, Vec<FileRow>) {
             match &self.live {
                 Ok(l) => l
@@ -623,6 +634,13 @@ impl ReportSource for LiveSource {
 
     fn alerts(&self) -> Vec<Alert> {
         self.watchdog.lock().map(|w| w.alerts()).unwrap_or_default()
+    }
+
+    fn ended_alerts(&self) -> Vec<Alert> {
+        self.watchdog
+            .lock()
+            .map(|w| w.ended_alerts())
+            .unwrap_or_default()
     }
 
     fn status(&self) -> String {
@@ -877,6 +895,27 @@ mod tests {
     }
 
     #[test]
+    fn the_source_hands_out_the_cleared_alerts_of_its_watchdog() {
+        let source = LiveSource::over(Live::offline(Vec::new()));
+        clear_one(&mut source.watchdog.lock().unwrap());
+        assert!(source.alerts().is_empty());
+        assert_eq!(source.ended_alerts().len(), 1);
+    }
+
+    /// Let `a.exe` write for two minutes and then be quiet until its alert clears.
+    pub(crate) fn clear_one(wd: &mut Watchdog) {
+        let mut agg = Aggregator::new(Config::default());
+        for ev in busy_minutes() {
+            agg.record(&ev);
+        }
+        let now = crate::live::now_ms();
+        for sec in 0..600u64 {
+            let at = now - 120_000 + sec * 1000;
+            wd.observe_with_disk_reads(at, &agg, &NoLabel, &|_| None, &|_, _| None);
+        }
+    }
+
+    #[test]
     fn the_status_says_whether_tracing_runs_or_why_not() {
         let mut source = LiveSource::over(Live::offline(Vec::new()));
         assert_eq!(
@@ -896,6 +935,34 @@ mod tests {
         let report = source.report(5);
         assert_eq!(report.disks.len(), 1);
         assert!((report.disks[0].latency_ms - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_report_covers_no_more_time_than_has_been_collected() {
+        let mut live = Live::offline(busy_minutes());
+        live.started_ago(100);
+        let source = LiveSource::over(live);
+        let sample = DiskSample::new(3, Vec::new());
+        store_disk_samples(&mut source.state.lock().unwrap(), vec![sample]);
+        let report = source.report(300);
+        assert!(
+            (100..=101).contains(&report.window_secs),
+            "{}",
+            report.window_secs
+        );
+        // the rate of the table is over that time too: 50 MiB/s, not a third of it
+        let row = &report.disks[0].top_processes[0];
+        let rate = row.counters.write_bytes / report.window_secs;
+        assert!(rate > 40 * 1024 * 1024, "{row:?}");
+        // a shorter window than what was collected stays as asked
+        assert_eq!(source.report(30).window_secs, 30);
+    }
+
+    #[test]
+    fn a_report_right_after_the_start_covers_one_second() {
+        let mut live = Live::offline(Vec::new());
+        live.started_ago(0);
+        assert_eq!(LiveSource::over(live).report(300).window_secs, 1);
     }
 
     #[test]
