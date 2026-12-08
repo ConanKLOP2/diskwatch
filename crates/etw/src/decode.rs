@@ -439,9 +439,12 @@ impl Decoder {
     /// size and the service time are the provider's own; the process is whoever issued it; the
     /// file is named through the file key (what the rundown of open files lists, and what the
     /// provider's `FileObject` field holds), else through a file object opened in the trace.
+    /// `ticks` is the time of the transfer on the clock of `feed`: a file deleted since then
+    /// still gives its name.
     pub fn physical_event(
         &mut self,
         ts_ms: u64,
+        ticks: i64,
         e: &DiskIoEvent,
         pid: u32,
         process: Arc<str>,
@@ -451,7 +454,8 @@ impl Decoder {
                 // the field matches the file key (what the rundown lists); a file object is
                 // tried second
                 self.names
-                    .lookup(0, e.file_object)
+                    .deleted_after(e.file_object, ticks)
+                    .or_else(|| self.names.lookup(0, e.file_object))
                     .or_else(|| self.names.lookup(e.file_object, 0))
             })
             .flatten();
@@ -504,7 +508,7 @@ impl Decoder {
                 let _ = self.delete_waits.take(file_key);
             }
             RawEvent::NameDelete { file_key } => {
-                self.names.delete_key(file_key);
+                self.names.delete_key_at(file_key, ticks);
                 self.late.forget(file_key);
                 self.count_deleted_names(file_key);
             }
@@ -731,7 +735,7 @@ mod tests {
             name: r"\Device\HarddiskVolume3\a.txt".into(),
         };
         d.feed(0, 0, create, who, &mut out);
-        let e = d.physical_event(5_000, &disk_event(77), 42, Arc::from("p.exe"));
+        let e = d.physical_event(5_000, 0, &disk_event(77), 42, Arc::from("p.exe"));
         assert_eq!(
             (e.ts_ms, e.disk, e.pid, e.bytes, e.kind, e.latency_us),
             (5_000, 1, 42, 8192, IoKind::Write, Some(300))
@@ -742,7 +746,7 @@ mod tests {
         // an unknown object, and no object at all, give an event without a name; the offset
         // still says which volume it was
         for object in [78, 0] {
-            let e = d.physical_event(5_000, &disk_event(object), 42, Arc::from("p.exe"));
+            let e = d.physical_event(5_000, 0, &disk_event(object), 42, Arc::from("p.exe"));
             assert_eq!((e.file, e.volume, e.bytes), (None, None, 8192));
         }
         let mut v = VolumeMap::new();
@@ -750,12 +754,32 @@ mod tests {
         v.insert_letter(r"DeviceHarddiskVolume3", "D:");
         v.insert_spans(r"DeviceHarddiskVolume3", &[(1, 100, 1_000)]);
         let mut placed = Decoder::new(v, 100, HZ);
-        let e = placed.physical_event(5_000, &disk_event(0), 42, Arc::from("p.exe"));
+        let e = placed.physical_event(5_000, 0, &disk_event(0), 42, Arc::from("p.exe"));
         assert_eq!(e.volume.as_deref(), Some("D:"));
         // a name listed by file key (a rundown, a file opened before the trace) is used
         name(&mut d, 5, r"\Device\HarddiskVolume3\b.txt");
-        let e = d.physical_event(5_000, &disk_event(5), 42, Arc::from("p.exe"));
+        let e = d.physical_event(5_000, 0, &disk_event(5), 42, Arc::from("p.exe"));
         assert_eq!(e.file.as_deref(), Some(r"\Device\HarddiskVolume3\b.txt"));
+    }
+
+    #[test]
+    fn a_disk_transfer_made_before_its_file_was_deleted_keeps_the_name() {
+        let mut d = dec();
+        let mut out = Vec::new();
+        name(&mut d, 5, r"\Device\HarddiskVolume3\temp.bin");
+        d.feed(
+            0,
+            1_000,
+            RawEvent::NameDelete { file_key: 5 },
+            who,
+            &mut out,
+        );
+        // the transfer was made at 900 and is named only now
+        let e = d.physical_event(5_000, 900, &disk_event(5), 42, Arc::from("p.exe"));
+        assert_eq!(e.file.as_deref(), Some(r"\Device\HarddiskVolume3\temp.bin"));
+        // one made after the deletion is not that file any more
+        let e = d.physical_event(5_000, 1_001, &disk_event(5), 42, Arc::from("p.exe"));
+        assert_eq!(e.file, None);
     }
 
     #[test]

@@ -534,12 +534,22 @@ pub(crate) struct PdhShared {
 }
 
 impl PdhShared {
-    fn log_traffic(&mut self, now_ms: u64, rows: &[diskwatch_pdh::DiskSample]) {
+    /// Take one non-empty sample of the disks, read at `now_ms`.
+    fn apply_sample(&mut self, now_ms: u64, rows: Vec<diskwatch_pdh::DiskSample>) {
         self.traffic.push(
             now_ms,
             rows.iter()
                 .map(|r| (r.read_bytes_per_sec, r.write_bytes_per_sec)),
         );
+        for r in &rows {
+            push_history(
+                self.hist.entry(r.disk).or_default(),
+                (r.read_bytes_per_sec, r.write_bytes_per_sec),
+            );
+            self.volumes.insert(r.disk, r.volumes.clone());
+        }
+        self.latest = rows;
+        self.error = None;
     }
 }
 
@@ -586,15 +596,12 @@ pub struct SourceOptions {
 
 /// The level a source starts at: the one its options ask for, when it has a collector of its own
 /// that could start the disk trace.
-fn level_at_start(mode: &Mode, options: SourceOptions) -> Arc<Mutex<LevelState>> {
-    let (active, unavailable) = match mode {
-        Mode::Real(live) => match live.as_ref() {
-            Ok(l) => started_at(options.physical_level, l.disk_status()),
-            Err(_) => (Level::File, None),
-        },
-        Mode::Demo(_) => (Level::File, None),
-    };
-    Arc::new(Mutex::new(LevelState {
+/// `disk` is where the collector's disk events stand; `None` without a collector.
+fn level_at_start(disk: Option<DiskStatus>, options: SourceOptions) -> LevelState {
+    let (active, unavailable) = disk.map_or((Level::File, None), |disk| {
+        started_at(options.physical_level, disk)
+    });
+    LevelState {
         wanted: if options.physical_level {
             Level::Disk
         } else {
@@ -603,7 +610,7 @@ fn level_at_start(mode: &Mode, options: SourceOptions) -> Arc<Mutex<LevelState>>
         active,
         unavailable,
         ..LevelState::default()
-    }))
+    }
 }
 
 /// The level of a collector that was asked for the disk level (`want_disk`) and whose disk trace
@@ -614,6 +621,23 @@ fn started_at(want_disk: bool, disk: DiskStatus) -> (Level, Option<DiskUnavailab
         DiskStatus::Unavailable(why) => (Level::File, Some(why)),
         _ => (Level::Disk, None),
     }
+}
+
+/// Whether the collector that started for the level `want` replaces the running one, which
+/// counts at `running`. One without the disk trace it was started for does not: `Some(true)` says
+/// to try again for what is wanted meanwhile, `Some(false)` to leave things as they are.
+fn refused(state: &mut LevelState, want: Level, running: Level, disk: DiskStatus) -> Option<bool> {
+    let (_, why) = started_at(want == Level::Disk, disk);
+    let why = why?;
+    if state.wanted == want {
+        state.failed = true;
+        state.unavailable = Some(why);
+    } else if state.wanted != running {
+        return Some(true);
+    }
+    // the running collector is what stays
+    state.restarting = false;
+    Some(false)
 }
 
 /// Start a collector for the level that is wanted and swap it in; repeat while the wish changed
@@ -639,17 +663,24 @@ fn restart_for_level(
             Ok(live) => {
                 // No disk trace for the disk level: the running collector stays (the new one
                 // is dropped, which stops its sessions), and the reason is shown.
-                if let (_, Some(why)) = started_at(want == Level::Disk, live.disk_status()) {
-                    drop(live);
-                    if let Ok(mut s) = state.lock() {
-                        if s.wanted == want {
-                            s.restarting = false;
-                            s.failed = true;
-                            s.unavailable = Some(why);
-                            return;
-                        }
+                let running = match &*mode
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    Mode::Real(l) if l.as_ref().as_ref().is_ok_and(Live::has_physical) => {
+                        Level::Disk
                     }
-                    continue;
+                    _ => Level::File,
+                };
+                let disk = live.disk_status();
+                let again = state
+                    .lock()
+                    .ok()
+                    .and_then(|mut s| refused(&mut s, want, running, disk));
+                match again {
+                    Some(true) => continue,
+                    Some(false) => return,
+                    None => {}
                 }
                 // Before the swap: a tick must not read the new rows as old ones.
                 restarted.store(now_ms(), Ordering::Relaxed);
@@ -731,9 +762,9 @@ pub struct Source {
     mode: Arc<RwLock<Mode>>,
     options: SourceOptions,
     level: Arc<Mutex<LevelState>>,
-    /// Tests: since when the demo's disk trace has delivered nothing.
+    /// Tests: where the demo's disk trace stands, and whether it was started with `--disk-io`.
     #[cfg(test)]
-    demo_quiet_since: Mutex<Option<u64>>,
+    demo_disk: Mutex<(DiskStatus, bool)>,
     /// The connection to the elevated helper (D75), once the user asked for it. Only ever set
     /// when this process has no collector of its own. Shared, so no reader holds the lock while
     /// it looks at the data.
@@ -789,28 +820,44 @@ impl Source {
     /// What to say above the tables about the disk level (D109).
     pub fn disk_notice(&self) -> Option<DiskNotice> {
         let unavailable = self.level.lock().ok()?.unavailable;
-        let quiet_since = match &*self.mode() {
+        // Cheap enough for every frame: no question to ETW.
+        let (disk, disk_io) = match &*self.mode() {
             #[cfg(test)]
-            Mode::Demo(_) => *self.demo_quiet_since.lock().ok()?,
+            Mode::Demo(_) => *self.demo_disk.lock().ok()?,
             #[cfg(not(test))]
-            Mode::Demo(_) => None,
-            Mode::Real(live) => match live.as_ref().as_ref().map(Live::disk_status) {
-                Ok(DiskStatus::Running(a)) => Some(a.quiet_since_ms()),
-                _ => None,
-            },
+            Mode::Demo(_) => (DiskStatus::Off, false),
+            Mode::Real(live) => {
+                let disk = live.as_ref().as_ref().map(Live::disk_status);
+                (disk.unwrap_or(DiskStatus::Off), self.options.disk_io)
+            }
         };
-        let missing = quiet_since.is_some_and(|since| {
+        disk_notice(self.level_status(), unavailable, disk, disk_io, |since| {
             self.pdh
                 .lock()
-                .is_ok_and(|p| p.traffic.events_missing(now_ms(), since))
-        });
-        disk_notice(self.level_status(), unavailable, missing)
+                .is_ok_and(|mut p| p.traffic.events_missing(now_ms(), since))
+        })
     }
 
     /// Tests: a demo whose disk trace has been quiet since `since_ms`.
     #[cfg(test)]
     pub(crate) fn set_disk_quiet_since(&self, since_ms: u64) {
-        *self.demo_quiet_since.lock().unwrap() = Some(since_ms);
+        self.set_disk_status(DiskStatus::Running(diskwatch_etw::session::DiskActivity {
+            started_ms: since_ms,
+            last_event_ms: None,
+            events: 0,
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_disk_status(&self, disk: DiskStatus) {
+        self.demo_disk.lock().unwrap().0 = disk;
+    }
+
+    /// Tests: a demo started with `--disk-io` whose disk trace could not be started.
+    #[cfg(test)]
+    pub(crate) fn set_disk_io_without_events(&self) {
+        let gone = DiskStatus::Unavailable(DiskUnavailable::NoFreeLogger);
+        *self.demo_disk.lock().unwrap() = (gone, true);
     }
 
     /// Tests: one second of counter traffic on one disk, now.
@@ -886,7 +933,13 @@ impl Source {
         let mode = Mode::Real(Box::new(local_collector(options, |o| {
             Live::start_with(live_config(), o)
         })));
-        let level = level_at_start(&mode, options);
+        let level = Arc::new(Mutex::new(level_at_start(
+            match &mode {
+                Mode::Real(live) => live.as_ref().as_ref().ok().map(Live::disk_status),
+                Mode::Demo(_) => None,
+            },
+            options,
+        )));
         let reads = Arc::new(Mutex::new(DiskReadHistory::new()));
         let (p, s, rd) = (Arc::clone(&pdh), Arc::clone(&stop), Arc::clone(&reads));
         let thread = std::thread::spawn(move || pdh_loop(p, s, rd));
@@ -909,7 +962,7 @@ impl Source {
             level,
             helper: Mutex::default(),
             #[cfg(test)]
-            demo_quiet_since: Mutex::default(),
+            demo_disk: Mutex::default(),
             watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
             restarted: Arc::default(),
             sizes,
@@ -932,7 +985,7 @@ impl Source {
             level: Arc::default(),
             helper: Mutex::default(),
             #[cfg(test)]
-            demo_quiet_since: Mutex::default(),
+            demo_disk: Mutex::default(),
             watch: Mutex::new(make(demo_watch_config())),
             restarted: Arc::default(),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
@@ -974,7 +1027,7 @@ impl Source {
             level: Arc::default(),
             helper: Mutex::default(),
             #[cfg(test)]
-            demo_quiet_since: Mutex::default(),
+            demo_disk: Mutex::default(),
             watch: Mutex::new(make(WatchConfig::default())),
             restarted: Arc::default(),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
@@ -1718,18 +1771,7 @@ pub(crate) fn pdh_loop(
                             }
                         }
                         if let Ok(mut g) = shared.lock() {
-                            g.log_traffic(now_ms(), &rows);
-                            for r in &rows {
-                                push_history(
-                                    g.hist.entry(r.disk).or_default(),
-                                    (r.read_bytes_per_sec, r.write_bytes_per_sec),
-                                );
-                            }
-                            for r in &rows {
-                                g.volumes.insert(r.disk, r.volumes.clone());
-                            }
-                            g.latest = rows;
-                            g.error = None;
+                            g.apply_sample(now_ms(), rows);
                         }
                     }
                 }
@@ -2058,10 +2100,57 @@ mod tests {
             started_ms: 1,
             last_event_ms: None,
             events: 0,
-            lost: None,
         });
         assert_eq!(started_at(true, running), (Level::Disk, None));
         assert_eq!(started_at(false, DiskStatus::Off), (Level::File, None));
+    }
+
+    #[test]
+    fn a_source_starts_at_the_level_its_collector_can_deliver() {
+        let asked = SourceOptions {
+            physical_level: true,
+            ..SourceOptions::default()
+        };
+        let gone = DiskStatus::Unavailable(DiskUnavailable::Failed);
+        let s = level_at_start(Some(gone), asked);
+        assert_eq!(
+            (s.wanted, s.active, s.unavailable),
+            (Level::Disk, Level::File, Some(DiskUnavailable::Failed))
+        );
+        let s = level_at_start(Some(DiskStatus::Off), asked);
+        assert_eq!((s.active, s.unavailable), (Level::Disk, None));
+        let s = level_at_start(None, asked);
+        assert_eq!((s.active, s.unavailable), (Level::File, None));
+    }
+
+    #[test]
+    fn a_collector_without_its_disk_trace_does_not_replace_the_running_one() {
+        let gone = DiskStatus::Unavailable(DiskUnavailable::NoFreeLogger);
+        let asking = |wanted| LevelState {
+            wanted,
+            restarting: true,
+            ..LevelState::default()
+        };
+        // still wanted: stays, and says why
+        let mut s = asking(Level::Disk);
+        assert_eq!(refused(&mut s, Level::Disk, Level::File, gone), Some(false));
+        assert!(!s.restarting && s.failed);
+        assert_eq!(s.unavailable, Some(DiskUnavailable::NoFreeLogger));
+        // the user went back meanwhile: the running one is what is wanted, nothing to start
+        let mut s = asking(Level::File);
+        assert_eq!(refused(&mut s, Level::Disk, Level::File, gone), Some(false));
+        assert!(!s.restarting && !s.failed && s.unavailable.is_none());
+        // wanted something the running one does not give: go on
+        let mut s = asking(Level::File);
+        assert_eq!(refused(&mut s, Level::Disk, Level::Disk, gone), Some(true));
+        assert!(s.restarting);
+        // a collector with what it was asked for takes over
+        let mut s = asking(Level::Disk);
+        assert_eq!(
+            refused(&mut s, Level::Disk, Level::File, DiskStatus::Off),
+            None
+        );
+        assert_eq!(refused(&mut s, Level::File, Level::Disk, gone), None);
     }
 
     #[test]
@@ -2077,8 +2166,9 @@ mod tests {
             active_percent: None,
         };
         let half = (diskwatch_core::reconcile::SILENT_MIN_BYTES / 2) as f64;
-        p.log_traffic(20_000, &[row(0, half, 0.0), row(1, 0.0, half)]);
+        p.apply_sample(20_000, vec![row(0, half, 0.0), row(1, 0.0, half)]);
         assert!(p.traffic.events_missing(30_000, 0));
+        assert_eq!(p.latest.len(), 2);
     }
 
     #[test]

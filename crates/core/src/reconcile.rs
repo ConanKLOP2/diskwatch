@@ -301,7 +301,11 @@ pub fn disk_events_missing(
 /// The recent physical traffic of all disks together, from the performance counters, one entry a
 /// sample.
 #[derive(Debug, Clone, Default)]
-pub struct DiskTraffic(VecDeque<(u64, u64)>);
+pub struct DiskTraffic {
+    samples: VecDeque<(u64, u64)>,
+    /// The `quiet_since_ms` that was already found silent.
+    silent_since: Option<u64>,
+}
 
 impl DiskTraffic {
     /// Add one sample: the `(read, write)` bytes per second of each disk, taken at `at_ms`.
@@ -309,15 +313,24 @@ impl DiskTraffic {
         let bytes = rates.into_iter().fold(0u64, |sum, (r, w)| {
             sum.saturating_add(to_bytes(r)).saturating_add(to_bytes(w))
         });
-        if self.0.len() >= TRAFFIC_CAP {
-            self.0.pop_front();
+        if self.samples.len() >= TRAFFIC_CAP {
+            self.samples.pop_front();
         }
-        self.0.push_back((at_ms, bytes));
+        self.samples.push_back((at_ms, bytes));
     }
 
-    /// `disk_events_missing` over the samples kept.
-    pub fn events_missing(&self, now_ms: u64, quiet_since_ms: u64) -> bool {
-        disk_events_missing(now_ms, quiet_since_ms, self.0.iter().copied())
+    /// `disk_events_missing` over the samples kept. Once true it stays true until an event
+    /// arrives (a new `quiet_since_ms`): a disk that calmed down must not take the warning away
+    /// when the busy samples leave the log.
+    pub fn events_missing(&mut self, now_ms: u64, quiet_since_ms: u64) -> bool {
+        if self.silent_since == Some(quiet_since_ms) {
+            return true;
+        }
+        let missing = disk_events_missing(now_ms, quiet_since_ms, self.samples.iter().copied());
+        if missing {
+            self.silent_since = Some(quiet_since_ms);
+        }
+        missing
     }
 }
 
@@ -470,12 +483,26 @@ mod tests {
         let mut t = DiskTraffic::default();
         let half = (SILENT_MIN_BYTES / 4) as f64;
         t.push(20_000, [(half, half), (half, half), (f64::NAN, -1.0)]);
-        assert!(t.events_missing(30_000, 0));
+        assert!(t.clone().events_missing(30_000, 0));
         for s in 0..TRAFFIC_CAP as u64 {
             t.push(21_000 + s, [(0.0, 0.0)]);
         }
-        assert_eq!(t.0.len(), TRAFFIC_CAP);
+        assert_eq!(t.samples.len(), TRAFFIC_CAP);
         assert!(!t.events_missing(30_000, 0), "the old sample left the log");
+    }
+
+    #[test]
+    fn a_silence_once_found_is_kept_until_an_event_arrives() {
+        let mut t = DiskTraffic::default();
+        t.push(20_000, [(SILENT_MIN_BYTES as f64, 0.0)]);
+        assert!(t.events_missing(30_000, 0));
+        // the disk calms down and the busy sample leaves the log
+        for s in 0..TRAFFIC_CAP as u64 {
+            t.push(31_000 + s * 1000, [(0.0, 0.0)]);
+        }
+        assert!(t.events_missing(1_000_000, 0), "still nothing arrived");
+        // an event (or a new trace): judged afresh
+        assert!(!t.events_missing(1_000_000, 900_000));
     }
 
     const T0: u64 = 1_000_000_000; // an arbitrary start (ms)

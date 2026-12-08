@@ -13,6 +13,8 @@ use ferrisetw::provider::Provider;
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::{KernelTrace, TraceError, TraceProperties, TraceTrait};
 use ferrisetw::{EventRecord, GUID};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Ends a running trace; the error is ETW's, as text.
 pub(crate) type EndTrace = Box<dyn FnOnce() -> Result<(), String> + Send + Sync>;
@@ -40,6 +42,8 @@ pub(crate) struct DiskTrace {
     name: String,
     end: Option<EndTrace>,
     stop_fn: StopFn,
+    /// Set by the processing thread when no event can arrive any more.
+    ended: Arc<AtomicBool>,
 }
 
 impl DiskTrace {
@@ -49,13 +53,15 @@ impl DiskTrace {
     pub(crate) fn start(
         name: String,
         stop_fn: StopFn,
-        begin: impl FnOnce(&str) -> Result<EndTrace, TraceError>,
+        begin: impl FnOnce(&str, Arc<AtomicBool>) -> Result<EndTrace, TraceError>,
     ) -> Result<Self, Failure> {
-        match begin(&name) {
+        let ended = Arc::new(AtomicBool::new(false));
+        match begin(&name, Arc::clone(&ended)) {
             Ok(end) => Ok(Self {
                 name,
                 end: Some(end),
                 stop_fn,
+                ended,
             }),
             Err(e) => {
                 stop_fn(&name);
@@ -67,6 +73,11 @@ impl DiskTrace {
 
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether the trace stopped delivering on its own. Costs one atomic read.
+    pub(crate) fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
     }
 }
 
@@ -82,9 +93,11 @@ impl Drop for DiskTrace {
 }
 
 /// Start the real system logger session `name` and process it on a thread of its own, handing
-/// every `DiskIo` record to `on_record`.
+/// every `DiskIo` record to `on_record`. `ended` is set when that thread is done: ETW returns
+/// from it once the session is stopped, by anyone.
 pub(crate) fn begin_kernel(
     name: &str,
+    ended: Arc<AtomicBool>,
     mut on_record: impl FnMut(&EventRecord) + Send + Sync + 'static,
 ) -> Result<EndTrace, TraceError> {
     let kernel = KernelProvider::new(GUID::from(DISK_IO_GUID), EVENT_TRACE_FLAG_DISK_IO);
@@ -98,6 +111,7 @@ pub(crate) fn begin_kernel(
         .start()?;
     std::thread::spawn(move || {
         let _ = KernelTrace::process_from_handle(handle);
+        ended.store(true, Ordering::SeqCst);
     });
     Ok(Box::new(move || trace.stop().map_err(|e| format!("{e:?}"))))
 }
@@ -107,7 +121,7 @@ mod tests {
     use super::*;
     use crate::sessions::{is_owned_session, next_session_name};
     use ferrisetw::native::EvntraceNativeError;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     type Log = Arc<Mutex<Vec<String>>>;
 
@@ -121,7 +135,7 @@ mod tests {
         let log = Log::default();
         let name = next_session_name();
         let ended = Arc::clone(&log);
-        let Ok(trace) = DiskTrace::start(name.clone(), stop_into(&log), move |n| {
+        let Ok(trace) = DiskTrace::start(name.clone(), stop_into(&log), move |n, _| {
             let n = n.to_string();
             Ok(Box::new(move || {
                 ended.lock().unwrap().push(format!("end {n}"));
@@ -146,7 +160,7 @@ mod tests {
         for (code, busy) in [(1450, true), (5, false)] {
             let log = Log::default();
             let name = next_session_name();
-            let got = DiskTrace::start(name.clone(), stop_into(&log), |_| {
+            let got = DiskTrace::start(name.clone(), stop_into(&log), |_, _| {
                 Err(TraceError::EtwNativeError(EvntraceNativeError::IoError(
                     std::io::Error::from_raw_os_error(code),
                 )))

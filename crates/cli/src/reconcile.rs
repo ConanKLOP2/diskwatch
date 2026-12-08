@@ -77,15 +77,7 @@ impl PdhRecorder {
             let mut due = std::time::Instant::now();
             while !s.load(Ordering::Relaxed) {
                 if let Ok(rows) = sampler.sample() {
-                    if !rows.is_empty() {
-                        if let Ok(mut t) = log.lock() {
-                            t.push(
-                                diskwatch_core::clock::now_ms(),
-                                rows.iter()
-                                    .map(|r| (r.read_bytes_per_sec, r.write_bytes_per_sec)),
-                            );
-                        }
-                    }
+                    log_traffic(&log, diskwatch_core::clock::now_ms(), &rows);
                     if let Ok(mut g) = h.lock() {
                         for r in &rows {
                             push_sample(
@@ -119,12 +111,28 @@ impl PdhRecorder {
         }
     }
 
+    /// A recorder that samples nothing: tests give it the samples with `feed`.
+    #[doc(hidden)]
+    pub fn offline() -> Self {
+        Self {
+            traffic: Default::default(),
+            hist: std::sync::Arc::new(Mutex::new(RateHistory::new())),
+            stop: Default::default(),
+            thread: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn feed(&self, at_ms: u64, rows: &[diskwatch_pdh::DiskSample]) {
+        log_traffic(&self.traffic, at_ms, rows);
+    }
+
     /// Whether the counters saw traffic that the disk trace, quiet since `quiet_since_ms`,
     /// should have reported (D109).
     pub fn events_missing(&self, now_ms: u64, quiet_since_ms: u64) -> bool {
         self.traffic
             .lock()
-            .is_ok_and(|t| t.events_missing(now_ms, quiet_since_ms))
+            .is_ok_and(|mut t| t.events_missing(now_ms, quiet_since_ms))
     }
 
     /// The rate history of `disk`, oldest first.
@@ -144,6 +152,21 @@ impl Drop for PdhRecorder {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// Keep one counter sample for the silence check; an empty one says nothing about the disks.
+#[cfg(windows)]
+fn log_traffic(log: &Mutex<DiskTraffic>, at_ms: u64, rows: &[diskwatch_pdh::DiskSample]) {
+    if rows.is_empty() {
+        return;
+    }
+    if let Ok(mut t) = log.lock() {
+        t.push(
+            at_ms,
+            rows.iter()
+                .map(|r| (r.read_bytes_per_sec, r.write_bytes_per_sec)),
+        );
     }
 }
 
@@ -263,6 +286,26 @@ mod tests {
         // a cap of zero keeps nothing
         push_sample(&mut h, 2, 1.0, 1.0, 0);
         assert!(h[&2].is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_recorder_judges_the_silence_by_the_samples_it_took() {
+        let rec = PdhRecorder::offline();
+        let half = (diskwatch_core::reconcile::SILENT_MIN_BYTES / 2) as f64;
+        rec.feed(20_000, &[]);
+        assert!(!rec.events_missing(40_000, 0));
+        let row = |disk, read, write| diskwatch_pdh::DiskSample {
+            disk,
+            volumes: Vec::new(),
+            read_bytes_per_sec: read,
+            write_bytes_per_sec: write,
+            queue_length: 0.0,
+            sec_per_transfer: 0.0,
+            active_percent: None,
+        };
+        rec.feed(20_000, &[row(0, half, 0.0), row(1, 0.0, half)]);
+        assert!(rec.events_missing(40_000, 0));
     }
 
     #[test]

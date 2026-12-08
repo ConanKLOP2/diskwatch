@@ -679,10 +679,11 @@ fn disks_reconcile(disks: &[u32], window: u64, disk_io: bool) -> i32 {
     print!("{}", diskwatch::render::reconcile_block(&gaps));
     print!(
         "{}",
-        disk_lines(
+        disk_footer(
             Level::File,
             live.disk_status(),
-            false,
+            live.disk_events_lost(),
+            Some(&rec),
             diskwatch::live::now_ms()
         )
     );
@@ -703,6 +704,7 @@ fn install_ctrlc() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     let f = Arc::clone(&flag);
     // On Ctrl+C the loops end normally, so the ETW session is stopped by `Drop`.
     let _ = ctrlc::set_handler(move || f.store(true, Ordering::SeqCst));
+    stop_traces_on_console_end();
     flag
 }
 
@@ -791,9 +793,8 @@ fn top(
             return 1;
         }
     }
-    // The PDH sampler runs for the gap line, and to notice a silent disk level (D109).
-    let recorder = (reconcile.reconcile || level == Level::Disk)
-        .then(diskwatch::reconcile::PdhRecorder::start);
+    let recorder =
+        needs_pdh(reconcile.reconcile, level).then(diskwatch::reconcile::PdhRecorder::start);
     let labels = disk_labels();
     let wait = || sleep_unless_stopped(interval, &stop);
     refresh_loop(iterations, &stop, wait, || {
@@ -833,19 +834,14 @@ fn top(
         }
         .unwrap_or_default();
         let stats = live.stats();
-        let status = live.disk_status();
-        let now = diskwatch::live::now_ms();
-        let missing = match status {
-            diskwatch_etw::session::DiskStatus::Running(a) => recorder
-                .as_ref()
-                .is_some_and(|r| r.events_missing(now, a.quiet_since_ms())),
-            _ => false,
-        };
-        println!(
-            "{text}{}{}",
-            stats_line(stats.as_ref()),
-            disk_lines(level, status, missing, now)
+        let disk = disk_footer(
+            level,
+            live.disk_status(),
+            live.disk_events_lost(),
+            recorder.as_ref(),
+            diskwatch::live::now_ms(),
         );
+        println!("{text}{}{disk}", stats_line(stats.as_ref()));
     });
     0
 }
@@ -883,17 +879,35 @@ fn disk_refusal(
     }
 }
 
-/// What the disk trace delivered, and a warning when the disk level is silent (D109). Empty
-/// without a disk trace.
+/// The PDH sampler runs for the gap line, and to notice a silent disk level (D109).
 #[cfg(windows)]
-fn disk_lines(
+fn needs_pdh(reconcile: bool, level: Level) -> bool {
+    reconcile || level == Level::Disk
+}
+
+/// What the disk trace delivered, and a warning when it is silent or gone (D109). `counters` are
+/// the performance counters the silence is judged by. Empty without a disk trace.
+#[cfg(windows)]
+fn disk_footer(
     level: Level,
     status: diskwatch_etw::session::DiskStatus,
-    missing: bool,
+    lost: Option<u64>,
+    counters: Option<&diskwatch::reconcile::PdhRecorder>,
     now_ms: u64,
 ) -> String {
-    let diskwatch_etw::session::DiskStatus::Running(a) = status else {
-        return String::new();
+    use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
+    let a = match status {
+        DiskStatus::Running(a) => a,
+        // The other reasons were said before the first refresh.
+        DiskStatus::Unavailable(why @ DiskUnavailable::Stopped) => {
+            let next = if level == Level::Disk {
+                "The tables of the disk level are out of date. Use --level file."
+            } else {
+                "The disk bytes are sampled from the performance counters."
+            };
+            return format!("WARNING: {why}. {next}\n");
+        }
+        _ => return String::new(),
     };
     let last = a.last_event_ms.map_or("never".to_string(), |t| {
         format!("{} s ago", now_ms.saturating_sub(t) / 1000)
@@ -901,17 +915,55 @@ fn disk_lines(
     let mut out = format!(
         "[disk events: {}  last: {last}  lost in the disk session: {}]\n",
         a.events,
-        a.lost.map_or("?".to_string(), |v| v.to_string())
+        lost.map_or("?".to_string(), |v| v.to_string())
     );
-    if missing && level == Level::Disk {
+    if counters.is_some_and(|c| c.events_missing(now_ms, a.quiet_since_ms())) {
         let quiet = now_ms.saturating_sub(a.quiet_since_ms()) / 1000;
+        let next = if level == Level::Disk {
+            "the tables of the disk level are empty or out of date. Use --level file."
+        } else {
+            "do not trust disk bytes that are said to be measured."
+        };
         out.push_str(&format!(
             "WARNING: the disks are busy (performance counters) but no disk event has arrived \
-             for {quiet} s, so the tables of the disk level are empty or out of date. Use \
-             --level file.\n"
+             for {quiet} s, so {next}\n"
         ));
     }
     out
+}
+
+/// Whether the console is going away and the process with it, without any destructor: the window
+/// was closed, or the user logs off or shuts down.
+#[cfg(windows)]
+fn ends_the_process(kind: u32) -> bool {
+    use windows::Win32::System::Console::{
+        CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
+    [CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT].contains(&kind)
+}
+
+#[cfg(windows)]
+fn on_console_end(kind: u32, stop: impl FnOnce()) {
+    if ends_the_process(kind) {
+        stop();
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn console_end(kind: u32) -> windows::core::BOOL {
+    on_console_end(kind, diskwatch_etw::session::stop_own_sessions);
+    // Not handled here: the next handler (Ctrl+C's flag, or the default) goes on.
+    false.into()
+}
+
+/// Stop this process's trace sessions when its console is closed. Handlers run newest first, so
+/// call it after `ctrlc::set_handler`, which ends the chain.
+#[cfg(windows)]
+fn stop_traces_on_console_end() {
+    // SAFETY: a plain function that stays valid for the whole process. Failure leaves the
+    // sessions to the clean-up of the next elevated start.
+    let _ =
+        unsafe { windows::Win32::System::Console::SetConsoleCtrlHandler(Some(console_end), true) };
 }
 
 /// The running totals of `--cumulative` and the observer that feeds them (a no-op without).
@@ -988,6 +1040,7 @@ fn run_command(count: usize, command: &[std::ffi::OsString]) -> i32 {
     let _ = ctrlc::set_handler(move || {
         pressed.fetch_add(1, Ordering::SeqCst);
     });
+    stop_traces_on_console_end();
     let session = Arc::new(Mutex::new(Session::new(std::process::id(), now_ms())));
     let job: Arc<OnceLock<JobWatch>> = Arc::new(OnceLock::new());
     let (s, j) = (Arc::clone(&session), Arc::clone(&job));
@@ -1528,6 +1581,7 @@ fn mcp(
 ) -> i32 {
     use diskwatch::bridge_source::ChainSource;
     use diskwatch_mcp::{serve, ServerOptions};
+    stop_traces_on_console_end();
     // stdout carries only protocol messages; anything human goes to stderr.
     let profile = resolve_profile_live(choice);
     eprintln!(
@@ -2008,17 +2062,36 @@ mod tests {
         assert!(disk_refusal(Level::Disk, false, DiskStatus::Off).is_none());
     }
 
+    /// Counters that saw 10 MB in one second at 20 s.
+    #[cfg(windows)]
+    fn busy_counters() -> diskwatch::reconcile::PdhRecorder {
+        let rec = diskwatch::reconcile::PdhRecorder::offline();
+        rec.feed(
+            20_000,
+            &[diskwatch_pdh::DiskSample {
+                disk: 0,
+                volumes: Vec::new(),
+                read_bytes_per_sec: 0.0,
+                write_bytes_per_sec: 10_000_000.0,
+                queue_length: 0.0,
+                sec_per_transfer: 0.0,
+                active_percent: None,
+            }],
+        );
+        rec
+    }
+
     #[cfg(windows)]
     #[test]
-    fn the_disk_lines_count_the_events_and_warn_about_a_silent_disk_level() {
+    fn the_disk_footer_counts_the_events_and_warns_about_a_silent_disk_trace() {
         use diskwatch_etw::session::{DiskActivity, DiskStatus};
         let quiet = DiskStatus::Running(DiskActivity {
             started_ms: 1_000,
             last_event_ms: None,
             events: 0,
-            lost: Some(3),
         });
-        let text = disk_lines(Level::Disk, quiet, true, 31_000);
+        let busy = busy_counters();
+        let text = disk_footer(Level::Disk, quiet, Some(3), Some(&busy), 31_000);
         assert!(
             text.starts_with("[disk events: 0  last: never  lost in the disk session: 3]\n"),
             "{text}"
@@ -2026,19 +2099,58 @@ mod tests {
         assert!(text.contains("WARNING"), "{text}");
         assert!(text.contains("for 30 s"), "{text}");
         assert!(text.contains("--level file"), "{text}");
-        assert!(!disk_lines(Level::Disk, quiet, false, 31_000).contains("WARNING"));
-        assert!(!disk_lines(Level::File, quiet, true, 31_000).contains("WARNING"));
+        // the file level with --disk-io: its measured bytes are wrong
+        let text = disk_footer(Level::File, quiet, None, Some(&busy_counters()), 31_000);
+        assert!(text.contains("do not trust"), "{text}");
+        // idle counters, and none at all
+        let idle = diskwatch::reconcile::PdhRecorder::offline();
+        for counters in [Some(&idle), None] {
+            let text = disk_footer(Level::Disk, quiet, None, counters, 31_000);
+            assert!(!text.contains("WARNING"), "{text}");
+        }
         let live = DiskStatus::Running(DiskActivity {
             started_ms: 1_000,
             last_event_ms: Some(29_000),
             events: 7,
-            lost: None,
         });
         assert_eq!(
-            disk_lines(Level::File, live, false, 31_000),
+            disk_footer(Level::File, live, None, Some(&busy_counters()), 31_000),
             "[disk events: 7  last: 2 s ago  lost in the disk session: ?]\n"
         );
-        assert_eq!(disk_lines(Level::Disk, DiskStatus::Off, true, 1), "");
+        assert_eq!(disk_footer(Level::Disk, DiskStatus::Off, None, None, 1), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_disk_footer_says_when_the_disk_trace_ended() {
+        use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
+        let ended = DiskStatus::Unavailable(DiskUnavailable::Stopped);
+        let text = disk_footer(Level::Disk, ended, None, None, 1);
+        assert!(text.starts_with("WARNING"), "{text}");
+        assert!(text.contains("--level file"), "{text}");
+        let text = disk_footer(Level::File, ended, None, None, 1);
+        assert!(text.contains("sampled"), "{text}");
+        let never = DiskStatus::Unavailable(DiskUnavailable::Failed);
+        assert_eq!(disk_footer(Level::File, never, None, None, 1), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_counters_run_for_the_gap_line_and_for_the_disk_level() {
+        assert!(needs_pdh(true, Level::File));
+        assert!(needs_pdh(false, Level::Disk));
+        assert!(!needs_pdh(false, Level::File));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_traces_are_stopped_when_the_console_ends_the_process_only() {
+        // Ctrl+C 0, Ctrl+Break 1, close 2, logoff 5, shutdown 6
+        for (kind, ends) in [(0, false), (1, false), (2, true), (5, true), (6, true)] {
+            let mut stopped = false;
+            on_console_end(kind, || stopped = true);
+            assert_eq!(stopped, ends, "{kind}");
+        }
     }
 
     #[test]

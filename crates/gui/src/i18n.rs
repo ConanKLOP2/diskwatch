@@ -335,6 +335,8 @@ pub enum Text {
     DiskSilentNotice,
     DiskNoLoggerNotice,
     DiskFailedNotice,
+    DiskStoppedNotice,
+    DiskSampledNotice,
     LevelUnavailable,
     NoteLevel,
     VolumeLabel,
@@ -480,7 +482,7 @@ pub enum Text {
 }
 
 impl Text {
-    pub const ALL: [Text; 416] = [
+    pub const ALL: [Text; 418] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -755,6 +757,8 @@ impl Text {
         Text::DiskSilentNotice,
         Text::DiskNoLoggerNotice,
         Text::DiskFailedNotice,
+        Text::DiskStoppedNotice,
+        Text::DiskSampledNotice,
         Text::LevelUnavailable,
         Text::NoteLevel,
         Text::VolumeLabel,
@@ -1364,6 +1368,8 @@ fn en(k: Text) -> &'static str {
         DiskSilentNotice => "No disk events are arriving although the disks are busy, so the process and file tables are empty or out of date. Switch Settings > Display > Measure to Files.",
         DiskNoLoggerNotice => "The physical disk level is not available: other tracing tools use every Windows system logger. The tables count Files. Close such a tool, then restart diskwatch.",
         DiskFailedNotice => "The physical disk level could not be started (see the error log). The tables count Files.",
+        DiskStoppedNotice => "The disk events stopped (another tool may have ended the trace), so the process and file tables are out of date. Switch Settings > Display > Measure to Files; switching back starts a new trace.",
+        DiskSampledNotice => "No disk events although --disk-io was asked for (see the error log). The disk figures are sampled from the performance counters.",
         LevelUnavailable => "Needs a trace of this program (Administrator); the elevated helper only gives file level.",
         NoteLevel => "Physical disk counts only I/O that reaches the disk, by process; a few rows may have no file name, and cache writes flushed later usually show under System. Files counts every file operation with its name, reads answered by the cache included. Switching restarts the trace and the history. Alerts and Export history stay at file level.",
         ShowTips => "Show tips",
@@ -1786,6 +1792,8 @@ fn vi(k: Text) -> &'static str {
         DiskSilentNotice => "Ổ cứng đang bận nhưng không nhận được sự kiện đĩa nào, nên bảng tiến trình và bảng tệp bị trống hoặc đã cũ. Hãy chuyển Cài đặt > Hiển thị > Mức đo sang Tệp.",
         DiskNoLoggerNotice => "Không dùng được mức ổ cứng: các công cụ theo dõi khác đang chiếm hết system logger của Windows. Các bảng đang đếm theo Tệp. Hãy đóng công cụ đó rồi mở lại diskwatch.",
         DiskFailedNotice => "Không khởi động được mức ổ cứng (xem nhật ký lỗi). Các bảng đang đếm theo Tệp.",
+        DiskStoppedNotice => "Sự kiện đĩa đã ngừng (có thể công cụ khác đã dừng phiên theo dõi), nên bảng tiến trình và bảng tệp đã cũ. Hãy chuyển Cài đặt > Hiển thị > Mức đo sang Tệp; chuyển lại sẽ mở phiên theo dõi mới.",
+        DiskSampledNotice => "Không có sự kiện đĩa dù đã dùng --disk-io (xem nhật ký lỗi). Số liệu ổ đĩa được lấy mẫu từ bộ đếm hiệu năng.",
         LevelUnavailable => "Cần việc theo dõi của chính chương trình này (quyền Administrator); trình hỗ trợ nâng quyền chỉ cho mức tệp.",
         NoteLevel => "Ổ cứng chỉ đếm I/O chạm ổ, theo tiến trình; một số ít dòng có thể không có tên tệp, và phần ghi từ bộ nhớ đệm xuống ổ thường hiện dưới System. Tệp đếm mọi thao tác trên tệp kèm tên, kể cả lần đọc bộ nhớ đệm trả lời. Đổi mức đo khởi động lại việc theo dõi và lịch sử. Cảnh báo và Xuất lịch sử vẫn ở mức tệp.",
         ShowTips => "Hiện gợi ý",
@@ -2208,6 +2216,8 @@ fn zh(k: Text) -> &'static str {
         DiskSilentNotice => "磁盘正忙，但没有收到任何磁盘事件，因此进程表和文件表为空或已过时。请在 设置 > 显示 > 统计层级 中改为“文件”。",
         DiskNoLoggerNotice => "无法使用物理磁盘层级：其他跟踪工具占用了 Windows 的全部系统记录器。表格按“文件”统计。请关闭该工具，然后重新启动 diskwatch。",
         DiskFailedNotice => "无法启动物理磁盘层级（见错误日志）。表格按“文件”统计。",
+        DiskStoppedNotice => "磁盘事件已停止（可能被其他工具结束了跟踪），因此进程表和文件表已过时。请在 设置 > 显示 > 统计层级 中改为“文件”；再切换回来会启动新的跟踪。",
+        DiskSampledNotice => "虽然使用了 --disk-io，但没有磁盘事件（见错误日志）。磁盘数值取自性能计数器的采样。",
         LevelUnavailable => "需要本程序自己的跟踪（管理员）；提权助手只提供文件层级。",
         NoteLevel => "物理磁盘只统计到达磁盘的 I/O，按进程；少数行可能没有文件名，缓存之后写出的数据通常显示在 System 下。文件层级统计每个文件操作并带名称，包括缓存应答的读取。切换会重启跟踪和历史记录。警报和导出历史仍为文件层级。",
         ShowTips => "显示提示",
@@ -2632,6 +2642,8 @@ fn ja(k: Text) -> &'static str {
         DiskSilentNotice => "ディスクは使用中なのにディスク イベントが届かないため、プロセスとファイルの表は空か古いままです。設定 > 表示 > 計測レベル を「ファイル」に切り替えてください。",
         DiskNoLoggerNotice => "物理ディスク レベルは使えません。ほかのトレース ツールが Windows のシステム ロガーをすべて使っています。表は「ファイル」で数えています。そのツールを終了してから diskwatch を再起動してください。",
         DiskFailedNotice => "物理ディスク レベルを開始できませんでした（エラーログを参照）。表は「ファイル」で数えています。",
+        DiskStoppedNotice => "ディスク イベントが停止しました（ほかのツールがトレースを終了した可能性があります）。プロセスとファイルの表は古いままです。設定 > 表示 > 計測レベル を「ファイル」に切り替えてください。戻すと新しいトレースが始まります。",
+        DiskSampledNotice => "--disk-io を指定しましたがディスク イベントがありません（エラーログを参照）。ディスクの数値はパフォーマンス カウンターのサンプルです。",
         LevelUnavailable => "このプログラム自身のトレース（管理者）が必要です。昇格ヘルパーはファイルレベルのみです。",
         NoteLevel => "物理ディスクはディスクに届いた I/O のみをプロセス別に集計します。一部の行はファイル名が付かないことがあり、後でキャッシュから書き出される分は通常 System に表示されます。ファイルはキャッシュが応答した読み取りを含む全てのファイル操作を名前付きで集計します。切り替えるとトレースと履歴が再開されます。アラートと履歴のエクスポートはファイルレベルのままです。",
         ShowTips => "ヒントを表示",

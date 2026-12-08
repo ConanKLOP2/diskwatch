@@ -1404,6 +1404,8 @@ pub(crate) fn disk_notice_text(notice: DiskNotice) -> Text {
         DiskNotice::Silent => Text::DiskSilentNotice,
         DiskNotice::NoFreeLogger => Text::DiskNoLoggerNotice,
         DiskNotice::Failed => Text::DiskFailedNotice,
+        DiskNotice::Stopped => Text::DiskStoppedNotice,
+        DiskNotice::Sampled => Text::DiskSampledNotice,
     }
 }
 

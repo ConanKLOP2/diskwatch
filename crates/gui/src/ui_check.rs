@@ -702,7 +702,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 61] = [
+const SCENES: [&str; 63] = [
     "cjk-names",
     "volume-panels",
     "storage-banner",
@@ -764,6 +764,8 @@ const SCENES: [&str; 61] = [
     "alerts-reread-grouped",
     "disk-silent",
     "disk-no-logger",
+    "disk-stopped",
+    "disk-sampled",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -804,6 +806,19 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             h.state()
                 .source
                 .set_disk_unavailable(diskwatch_etw::session::DiskUnavailable::NoFreeLogger);
+            h.run_steps(3);
+            h
+        }
+        "disk-stopped" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            h.state().source.set_disk_status(disk_gone());
+            h.run_steps(3);
+            h
+        }
+        "disk-sampled" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            h.state().source.set_disk_io_without_events();
+            h.state_mut().level = crate::level::Level::File;
             h.run_steps(3);
             h
         }
@@ -1890,6 +1905,27 @@ fn a_silent_disk_level_is_said_above_the_tables_and_only_then() {
             h.state_mut().level = Level::File;
             h.run_steps(3);
             assert_eq!(count_contains(&h, notice), 0, "the file level");
+        }
+    }
+}
+
+fn disk_gone() -> diskwatch_etw::session::DiskStatus {
+    use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
+    DiskStatus::Unavailable(DiskUnavailable::Stopped)
+}
+
+/// D109: a disk trace that ended, and `--disk-io` without its events, are said above the tables.
+#[test]
+fn an_ended_disk_trace_and_sampled_disk_bytes_are_said_above_the_tables() {
+    for lang in Lang::ALL {
+        for size in [BIG, MID] {
+            for (name, key) in [
+                ("disk-stopped", Text::DiskStoppedNotice),
+                ("disk-sampled", Text::DiskSampledNotice),
+            ] {
+                let h = scene(name, lang, size);
+                assert_notice_above_the_tables(&h, lang, size, key);
+            }
         }
     }
 }

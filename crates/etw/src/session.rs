@@ -9,7 +9,9 @@ use crate::decode::{
     DecodeStats, Decoder, RawEvent, UnnamedProcess, EVENT_CREATE, EVENT_NAME_CREATE,
     EVENT_NAME_DELETE, EVENT_OP_END, EVENT_READ, EVENT_WRITE,
 };
-use crate::diskio::{decode_disk_io, record_disk_io, OPCODE_DISK_READ, OPCODE_DISK_WRITE};
+use crate::diskio::{
+    decode_disk_io, record_disk_io, DiskIoEvent, OPCODE_DISK_READ, OPCODE_DISK_WRITE,
+};
 use crate::disktrace::{begin_kernel, DiskTrace, EndTrace, StopFn};
 use crate::elevation::is_elevated;
 use crate::rundown::{Failure, SystemRundown};
@@ -24,7 +26,7 @@ use ferrisetw::provider::Provider;
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::{stop_trace_by_name, TraceProperties, TraceTrait, UserTrace};
 use ferrisetw::EventRecord;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -106,6 +108,8 @@ struct Shared {
     disk_tx: Option<SyncSender<IoEvent>>,
     /// Thread id to the pid that owns it, with the time it was asked (ms).
     threads: Mutex<HashMap<u32, (Option<u32>, u64)>>,
+    /// Disk transfers waiting for their file's name (D109), oldest first.
+    held: Mutex<VecDeque<Held>>,
     /// Disk transfers decoded so far, and when the last one arrived (ms, 0 = never).
     disk_events: AtomicU64,
     disk_last_ms: AtomicU64,
@@ -186,6 +190,8 @@ pub enum DiskUnavailable {
     NoFreeLogger,
     /// The system logger session could not be started (see the error log).
     Failed,
+    /// The disk trace ran and then ended: another tool stopped it, or reading it failed.
+    Stopped,
 }
 
 impl std::fmt::Display for DiskUnavailable {
@@ -196,6 +202,9 @@ impl std::fmt::Display for DiskUnavailable {
             }
             DiskUnavailable::Failed => {
                 "the system logger session could not be started (see the error log)"
+            }
+            DiskUnavailable::Stopped => {
+                "the disk trace ended while diskwatch ran (another tool may have stopped it)"
             }
         })
     }
@@ -208,8 +217,6 @@ pub struct DiskActivity {
     pub last_event_ms: Option<u64>,
     /// Reads and writes decoded.
     pub events: u64,
-    /// Events the kernel dropped in the disk session; `None` if unavailable.
-    pub lost: Option<u64>,
 }
 
 impl DiskActivity {
@@ -242,9 +249,11 @@ pub struct Collector {
     rundown: u32,
     /// Collects and seeds the names of open files (D81); joined on stop, so its session never
     /// outlives the collector.
-    seeder: Option<Seeder>,
+    seeder: Option<Worker>,
     /// The disk events' own session (D109); stopped on drop.
     disk: Option<DiskTrace>,
+    /// Names the held disk transfers when their time has come; joined on stop.
+    namer: Option<Worker>,
     disk_failure: Option<DiskUnavailable>,
     disk_started_ms: u64,
 }
@@ -312,6 +321,7 @@ impl Collector {
                 .then(|| Arc::new(Mutex::new(PhysicalHistory::new(now_ms())))),
             disk_tx: disk_tx.filter(|_| options.disk_io),
             threads: Mutex::default(),
+            held: Mutex::default(),
             disk_events: AtomicU64::new(0),
             disk_last_ms: AtomicU64::new(0),
         });
@@ -346,8 +356,8 @@ impl Collector {
                 disk_outcome(DiskTrace::start(
                     next_session_name(),
                     Box::new(real_stop),
-                    move |session| {
-                        begin_kernel(session, move |rec| {
+                    move |session, ended| {
+                        begin_kernel(session, ended, move |rec| {
                             on_disk_record(&disk_shared, &history, rec, hz)
                         })
                     },
@@ -355,6 +365,8 @@ impl Collector {
             }
             None => (None, None),
         };
+        let namer = (disk.is_some() && shared.disk_tx.is_some())
+            .then(|| spawn_namer(Arc::clone(&shared), NAME_POLL));
         // Best effort (D15): ask the provider to replay the names of open files. It delivers very
         // few; the system logger rundown below (D81) is what names most of them.
         let rundown = request_rundown(&name, &query_session);
@@ -366,6 +378,7 @@ impl Collector {
         let end: EndTrace = Box::new(move || trace.stop().map_err(|e| format!("{e:?}")));
         Ok(Self {
             disk,
+            namer,
             disk_failure,
             disk_started_ms,
             rundown,
@@ -389,6 +402,13 @@ impl Collector {
     #[must_use]
     pub fn seed_names(&self, names: Vec<(u64, String)>) -> bool {
         seed(&self.shared, names)
+    }
+
+    fn join_namer(&mut self) {
+        if let Some(namer) = self.namer.take() {
+            drop(namer.stop);
+            let _ = namer.thread.join();
+        }
     }
 
     fn join_seeder(&mut self) {
@@ -443,16 +463,22 @@ impl Collector {
         if self.shared.physical.is_none() {
             return DiskStatus::Off;
         }
+        if self.disk.as_ref().is_some_and(DiskTrace::ended) {
+            return DiskStatus::Unavailable(DiskUnavailable::Stopped);
+        }
         let last = self.shared.disk_last_ms.load(Ordering::Relaxed);
         DiskStatus::Running(DiskActivity {
             started_ms: self.disk_started_ms,
             last_event_ms: (last != 0).then_some(last),
             events: self.shared.disk_events.load(Ordering::Relaxed),
-            lost: self
-                .disk
-                .as_ref()
-                .and_then(|d| query_events_lost(d.name(), &query_session)),
         })
+    }
+
+    /// Events the kernel dropped in the disk session; `None` without one or when ETW does not
+    /// say. Asks ETW, unlike `disk_status`, which a front end may call every frame.
+    pub fn disk_events_lost(&self) -> Option<u64> {
+        let disk = self.disk.as_ref()?;
+        query_events_lost(disk.name(), &query_session)
     }
 
     /// False once no event can arrive any more: the thread processing the trace ended, or the
@@ -468,7 +494,8 @@ impl Collector {
     /// The per-disk physical bytes, when started with `CollectorOptions::disk_io` and the disk
     /// trace runs.
     pub fn physical(&self) -> Option<Arc<Mutex<PhysicalHistory>>> {
-        if self.disk_failure.is_some() {
+        // A disk trace that is gone must not read as a disk that did nothing.
+        if matches!(self.disk_status(), DiskStatus::Unavailable(_)) {
             return None;
         }
         self.shared.physical.as_ref().map(Arc::clone)
@@ -483,6 +510,7 @@ impl Collector {
     /// file one.
     pub fn stop(mut self) -> Result<(), Error> {
         self.disk = None;
+        self.join_namer();
         self.join_seeder();
         let res = match self.trace.take() {
             Some(end) => end().map_err(Error::Trace),
@@ -499,6 +527,7 @@ impl Drop for Collector {
     fn drop(&mut self) {
         // First: joining the seeder can take seconds, and the disk session must not wait.
         self.disk = None;
+        self.join_namer();
         self.join_seeder();
         if let Some(end) = self.trace.take() {
             // `UserTrace` also stops on drop; this makes it explicit and survives a double stop.
@@ -541,8 +570,8 @@ impl Default for Reseed {
     }
 }
 
-/// The thread that seeds names; dropping `stop` ends it.
-struct Seeder {
+/// A thread of the collector (the seeder, the namer); dropping `stop` ends it.
+struct Worker {
     stop: Sender<()>,
     thread: JoinHandle<()>,
 }
@@ -554,7 +583,7 @@ fn spawn_seeder(
     shared: Arc<Shared>,
     timing: Reseed,
     mut collect: impl FnMut() -> Result<Vec<(u64, String)>, Failure> + Send + 'static,
-) -> Seeder {
+) -> Worker {
     set_system_rundown(&shared, SystemRundown::Running);
     let (stop, stopped) = channel::<()>();
     let thread = std::thread::spawn(move || loop {
@@ -573,7 +602,7 @@ fn spawn_seeder(
             }
         }
     });
-    Seeder { stop, thread }
+    Worker { stop, thread }
 }
 
 fn name_evictions(shared: &Shared) -> u64 {
@@ -786,14 +815,76 @@ const THREAD_OWNER_TTL_MS: u64 = 5_000;
 /// Thread ids remembered; the table starts over when it is full.
 const THREAD_OWNER_CAP: usize = 4096;
 
-/// Callback part of the physical level (D100): turn a Read or Write into an event of the process
-/// that issued it. The thread that issued the I/O is asked first, since the process of the event
-/// header is often the one that happened to be running; the header's is the fallback. A classic
-/// header may name no process at all (`NO_PID`), which is shown as `<unknown>`.
-fn on_physical_io(shared: &Shared, rec: &EventRecord, ticks_per_sec: u64) {
+/// How long a disk transfer waits before its file is named (D109). The names come from the other
+/// session, which is flushed on a timer of its own (1 s), so they may arrive after the transfer.
+const NAME_HOLD_MS: u64 = 2_000;
+/// How often the namer looks for transfers that waited long enough.
+const NAME_POLL: Duration = Duration::from_millis(200);
+/// Most transfers held; beyond it the oldest is named at once.
+const HELD_CAP: usize = 100_000;
+
+/// A disk transfer whose process is known and whose file is not looked up yet.
+struct Held {
+    event: DiskIoEvent,
+    /// The record's timestamp, on the clock the file events carry too.
+    ticks: i64,
+    at_ms: u64,
+    pid: u32,
+    process: Arc<str>,
+}
+
+/// Name and send the transfers that have waited `NAME_HOLD_MS` at `now`.
+fn release_held(shared: &Shared, now: u64) {
     let Some(tx) = &shared.disk_tx else {
         return;
     };
+    loop {
+        let next = {
+            let Ok(mut held) = shared.held.lock() else {
+                return;
+            };
+            let due = held.len() > HELD_CAP
+                || held
+                    .front()
+                    .is_some_and(|h| now.saturating_sub(h.at_ms) >= NAME_HOLD_MS);
+            if !due {
+                return;
+            }
+            held.pop_front()
+        };
+        let Some(h) = next else {
+            return;
+        };
+        let ev = match shared.decoder.lock() {
+            Ok(mut d) => d.physical_event(h.at_ms, h.ticks, &h.event, h.pid, h.process),
+            Err(_) => return,
+        };
+        if tx.try_send(ev).is_err() {
+            shared.backpressure.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Release the held transfers every `poll` until the worker is stopped.
+fn spawn_namer(shared: Arc<Shared>, poll: Duration) -> Worker {
+    let (stop, stopped) = channel::<()>();
+    let thread = std::thread::spawn(move || {
+        while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(poll) {
+            release_held(&shared, now_ms());
+        }
+    });
+    Worker { stop, thread }
+}
+
+/// Callback part of the physical level (D100): turn a Read or Write into an event of the process
+/// that issued it. The thread that issued the I/O is asked first, since the process of the event
+/// header is often the one that happened to be running; the header's is the fallback. A classic
+/// header may name no process at all (`NO_PID`), which is shown as `<unknown>`. The process is
+/// asked at once (its thread may be gone later); the file is named by `release_held`.
+fn on_physical_io(shared: &Shared, rec: &EventRecord, ticks_per_sec: u64) {
+    if shared.disk_tx.is_none() {
+        return;
+    }
     let (payload, ptr_size) = payload_of(rec);
     let Some(e) = decode_disk_io(rec.opcode(), ptr_size, payload, ticks_per_sec) else {
         return;
@@ -806,13 +897,17 @@ fn on_physical_io(shared: &Shared, rec: &EventRecord, ticks_per_sec: u64) {
         .and_then(|t| owner_of_thread(shared, t, now_ms(), thread_owner))
         .unwrap_or_else(|| rec.process_id());
     let process = process_name(shared, pid);
-    let ev = match shared.decoder.lock() {
-        Ok(mut d) => d.physical_event(now_ms(), &e, pid, process),
-        Err(_) => return,
-    };
-    if tx.try_send(ev).is_err() {
-        shared.backpressure.fetch_add(1, Ordering::Relaxed);
+    let now = now_ms();
+    if let Ok(mut held) = shared.held.lock() {
+        held.push_back(Held {
+            event: e,
+            ticks: rec.raw_timestamp(),
+            at_ms: now,
+            pid,
+            process,
+        });
     }
+    release_held(shared, now);
 }
 
 /// `owner(tid)`, remembered for `THREAD_OWNER_TTL_MS`.
@@ -1043,10 +1138,12 @@ mod tests {
                 physical: None,
                 disk_tx: None,
                 threads: Mutex::default(),
+                held: Mutex::default(),
                 disk_events: AtomicU64::new(0),
                 disk_last_ms: AtomicU64::new(0),
             }),
             disk: None,
+            namer: None,
             disk_failure: None,
             disk_started_ms: 0,
             name: name.to_string(),
@@ -1593,7 +1690,6 @@ mod tests {
             started_ms: 5,
             last_event_ms: None,
             events: 0,
-            lost: None,
         };
         assert_eq!(c.disk_status(), DiskStatus::Running(silent));
         assert_eq!(silent.quiet_since_ms(), 5);
@@ -1640,7 +1736,7 @@ mod tests {
             c.disk = DiskTrace::start(
                 "diskwatch-test-disk".to_string(),
                 Box::new(move |n| stops.lock().unwrap().push(n.to_string())),
-                |_| Ok(Box::new(|| Ok(()))),
+                |_, _| Ok(Box::new(|| Ok(()))),
             )
             .ok();
             // both sessions' losses are what the collector lost
@@ -1655,6 +1751,80 @@ mod tests {
             assert!(got.contains(&"diskwatch-test-disk".to_string()), "{got:?}");
             assert!(got.contains(&"diskwatch-test-both".to_string()), "{got:?}");
         }
+    }
+
+    #[test]
+    fn a_disk_transfer_takes_the_name_that_arrives_after_it() {
+        let (mut shared, _file_rx) = file_shared(1);
+        let (tx, rx) = sync_channel(4);
+        shared.disk_tx = Some(tx);
+        let mut pl = disk_payload(3, 4096);
+        pl[24..32].copy_from_slice(&5u64.to_le_bytes()); // FileObject
+        on_physical_io(&shared, as_event(&disk_record(11, &pl)), 10_000_000);
+        // the other session delivers the name only now
+        let name = r"\Device\HarddiskVolume3\late.bin".to_string();
+        assert!(shared
+            .decoder
+            .lock()
+            .unwrap()
+            .seed_names(vec![(5, name.clone())]));
+        let arrived = now_ms();
+        release_held(&shared, arrived.saturating_add(NAME_HOLD_MS));
+        let got = rx.try_recv().expect("released");
+        assert_eq!(got.file.as_deref(), Some(name.as_str()));
+        assert!(
+            got.ts_ms <= arrived,
+            "the time of its arrival, not of naming"
+        );
+    }
+
+    #[test]
+    fn the_namer_releases_what_waited_and_ends_when_stopped() {
+        let (mut shared, _file_rx) = file_shared(1);
+        let (tx, rx) = sync_channel(4);
+        shared.disk_tx = Some(tx);
+        shared.held.lock().unwrap().push_back(Held {
+            event: decode_disk_io(10, 8, &disk_payload(0, 512), 1).unwrap(),
+            ticks: 0,
+            at_ms: 0,
+            pid: 1,
+            process: Arc::from("p.exe"),
+        });
+        let namer = spawn_namer(Arc::new(shared), Duration::from_millis(1));
+        let got = rx.recv_timeout(Duration::from_secs(30)).expect("released");
+        assert_eq!(got.bytes, 512);
+        drop(namer.stop);
+        namer.thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_disk_trace_that_ended_is_not_a_disk_that_did_nothing() {
+        let mut c = fake_collector("diskwatch-test-ended", Arc::default());
+        let (mut shared, _rx) = file_shared(1);
+        shared.physical = Some(Arc::new(Mutex::new(PhysicalHistory::new(0))));
+        c.shared = Arc::new(shared);
+        use std::sync::atomic::AtomicBool;
+        let flag: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
+        let kept = Arc::clone(&flag);
+        c.disk = DiskTrace::start(
+            "diskwatch-test-ended-disk".to_string(),
+            Box::new(|_| {}),
+            move |_, ended| {
+                *kept.lock().unwrap() = Some(ended);
+                Ok(Box::new(|| Ok(())))
+            },
+        )
+        .ok();
+        assert!(matches!(c.disk_status(), DiskStatus::Running(_)));
+        assert!(c.physical().is_some());
+        let ended = flag.lock().unwrap().clone().unwrap();
+        ended.store(true, Ordering::SeqCst);
+        assert_eq!(
+            c.disk_status(),
+            DiskStatus::Unavailable(DiskUnavailable::Stopped)
+        );
+        assert!(c.physical().is_none());
+        assert!(!DiskUnavailable::Stopped.to_string().is_empty());
     }
 
     #[test]
@@ -1700,6 +1870,9 @@ mod tests {
         on_physical_io(&shared, as_event(&disk_record(12, &pl)), 10_000_000);
         let empty = disk_payload(3, 0);
         on_physical_io(&shared, as_event(&disk_record(10, &empty)), 10_000_000);
+        // nothing leaves before its names had time to arrive
+        assert_eq!(rx.try_iter().count(), 0);
+        release_held(&shared, now_ms().saturating_add(NAME_HOLD_MS));
         let got: Vec<_> = rx.try_iter().collect();
         let seen: Vec<_> = got.iter().map(|e| (e.disk, e.bytes, e.kind)).collect();
         assert_eq!(seen, [(3, 4096, IoKind::Read), (3, 4096, IoKind::Write)]);
@@ -1711,6 +1884,7 @@ mod tests {
         for _ in 0..3 {
             on_physical_io(&shared, as_event(&disk_record(10, &pl)), 10_000_000);
         }
+        release_held(&shared, now_ms().saturating_add(NAME_HOLD_MS));
         assert_eq!(shared.backpressure.load(Ordering::Relaxed), 2);
     }
 
@@ -1740,6 +1914,7 @@ mod tests {
             physical: Some(Arc::clone(&h)),
             disk_tx: None,
             threads: Mutex::default(),
+            held: Mutex::default(),
             disk_events: AtomicU64::new(0),
             disk_last_ms: AtomicU64::new(0),
         });
@@ -1903,6 +2078,7 @@ mod tests {
             physical: None,
             disk_tx: None,
             threads: Mutex::default(),
+            held: Mutex::default(),
             disk_events: AtomicU64::new(0),
             disk_last_ms: AtomicU64::new(0),
         };

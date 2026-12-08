@@ -229,10 +229,8 @@ impl Live {
         )?;
         let history_secs = cfg.history_secs;
         // No disk trace, no physical level: the file level then runs as if it was not asked for.
-        let phys_channel = phys_level_runs(phys_channel, collector.disk_status());
-        let phys = phys_channel
-            .is_some()
-            .then(|| Arc::new(Mutex::new(Aggregator::new(cfg.clone()))));
+        let phys_parts = physical_parts(phys_channel, collector.disk_status(), &cfg);
+        let phys = phys_parts.as_ref().map(|(_, agg)| Arc::clone(agg));
         let agg = Arc::new(Mutex::new(Aggregator::new(cfg)));
         let stop = Arc::new(AtomicBool::new(false));
         let (a, s) = (Arc::clone(&agg), Arc::clone(&stop));
@@ -265,7 +263,7 @@ impl Live {
             );
         });
         // The physical level has its own worker: its events never wait for the file events.
-        let phys_worker = phys_channel.zip(phys.clone()).map(|((tx, rx), agg)| {
+        let phys_worker = phys_parts.map(|((tx, rx), agg)| {
             drop(tx);
             let s = Arc::clone(&stop);
             std::thread::spawn(move || drain_physical(&rx, &s, &agg, phys_observer))
@@ -429,6 +427,16 @@ impl Live {
         }
     }
 
+    /// Events the kernel dropped in the disk session; asks ETW.
+    pub fn disk_events_lost(&self) -> Option<u64> {
+        match &self.backend {
+            Backend::Local { collector, .. } => {
+                collector.as_deref().and_then(Collector::disk_events_lost)
+            }
+            Backend::Helper(_) => None,
+        }
+    }
+
     /// The disk event history, when started with `LiveOptions::disk_io`.
     pub fn physical(&self) -> Option<Arc<Mutex<PhysicalHistory>>> {
         match &self.backend {
@@ -494,9 +502,15 @@ impl Drop for Live {
     }
 }
 
-/// `channel` of the physical level, dropped when the disk events cannot be collected.
-fn phys_level_runs<T>(channel: Option<T>, disk: DiskStatus) -> Option<T> {
-    channel.filter(|_| !matches!(disk, DiskStatus::Unavailable(_)))
+/// The channel and the aggregator of the physical level: none when it was not asked for or the
+/// disk events cannot be collected.
+fn physical_parts<T>(
+    channel: Option<T>,
+    disk: DiskStatus,
+    cfg: &Config,
+) -> Option<(T, Arc<Mutex<Aggregator>>)> {
+    let channel = channel.filter(|_| !matches!(disk, DiskStatus::Unavailable(_)))?;
+    Some((channel, Arc::new(Mutex::new(Aggregator::new(cfg.clone())))))
 }
 
 /// Move the physical events into their aggregator until `stop` is set or nothing can arrive.
@@ -635,10 +649,12 @@ mod tests {
     #[test]
     fn the_physical_level_is_dropped_when_there_are_no_disk_events() {
         use diskwatch_etw::session::DiskUnavailable;
+        let cfg = Config::default();
         let gone = DiskStatus::Unavailable(DiskUnavailable::Failed);
-        assert_eq!(phys_level_runs(Some(1), gone), None);
-        assert_eq!(phys_level_runs(Some(1), DiskStatus::Off), Some(1));
-        assert_eq!(phys_level_runs(None::<u8>, DiskStatus::Off), None);
+        let runs = |c: Option<u8>, disk| physical_parts(c, disk, &cfg).map(|(c, _)| c);
+        assert_eq!(runs(Some(1), gone), None);
+        assert_eq!(runs(Some(1), DiskStatus::Off), Some(1));
+        assert_eq!(runs(None, DiskStatus::Off), None);
     }
 
     #[test]
