@@ -143,6 +143,8 @@ fn a_character_that_needs_a_file_loads_it_for_the_next_frame() {
 #[test]
 fn installing_again_keeps_what_was_loaded() {
     let ctx = context(stand_in());
+    // the second pass has the font
+    show(&ctx, "ệ");
     show(&ctx, "ệ");
     install_from(&ctx, state(&ctx).map(|s| lock(&s).library).expect("state"));
     show(&ctx, "plain");
@@ -265,9 +267,13 @@ fn a_character_no_file_has_is_looked_for_once() {
 
 #[test]
 fn invisible_characters_in_a_name_read_nothing() {
-    let library = real();
+    // without Segoe UI, which has glyphs for most of them
+    let library = library("no-segoe", CJK.map(|(_, path)| path));
     let ctx = context(library);
-    show(&ctx, "a\u{202E}b\u{200B}c\u{FEFF}d\u{2009}e\tf\ng");
+    show(
+        &ctx,
+        "a\u{202E}b\u{200B}c\u{FEFF}d\u{2009}e\u{2066}f\u{2063}\u{206A}\tg\nh",
+    );
     assert_eq!(reads(library), [0, 0, 0]);
 }
 
