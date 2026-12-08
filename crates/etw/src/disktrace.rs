@@ -1,0 +1,171 @@
+//! The long-lived kernel system logger session that delivers the `DiskIo` events (D109).
+//!
+//! It is a second trace session next to the Kernel-File one, named like it (D105), so the clean-up
+//! of dead owners and `stop_own_sessions` cover it without knowing about it. Windows runs at most
+//! eight system loggers at once; a start that finds them all taken is told apart from other errors.
+//! The name rundown (D81) uses a system logger of its own, under another name, for half a second.
+
+use crate::diskio::{DISK_IO_GUID, EVENT_TRACE_FLAG_DISK_IO};
+use crate::rundown::{start_failure, Failure};
+use crate::sessions::release_session_name;
+use ferrisetw::provider::kernel_providers::KernelProvider;
+use ferrisetw::provider::Provider;
+use ferrisetw::schema_locator::SchemaLocator;
+use ferrisetw::trace::{KernelTrace, TraceError, TraceProperties, TraceTrait};
+use ferrisetw::{EventRecord, GUID};
+
+/// Ends a running trace; the error is ETW's, as text.
+pub(crate) type EndTrace = Box<dyn FnOnce() -> Result<(), String> + Send + Sync>;
+/// Stops a session by name (`stop_trace_by_name`; a fake in tests).
+pub(crate) type StopFn = Box<dyn Fn(&str) + Send + Sync>;
+
+/// ETW buffer size in KB: a disk event is under 100 bytes, so one holds hundreds of them.
+const BUFFER_KIB: u32 = 64;
+/// Buffers kept allocated from the start (0.5 MB of non-paged pool).
+const MIN_BUFFERS: u32 = 8;
+/// Upper bound under load (4 MB).
+const MAX_BUFFERS: u32 = 64;
+
+fn properties() -> TraceProperties {
+    TraceProperties {
+        buffer_size: BUFFER_KIB,
+        min_buffer: MIN_BUFFERS,
+        max_buffer: MAX_BUFFERS,
+        ..TraceProperties::default()
+    }
+}
+
+/// A running disk trace. Dropping it stops the session and forgets its name.
+pub(crate) struct DiskTrace {
+    name: String,
+    end: Option<EndTrace>,
+    stop_fn: StopFn,
+}
+
+impl DiskTrace {
+    /// Run `begin` for the session `name` (taken with `next_session_name`). When it fails the
+    /// session is stopped by name all the same (ferrisetw leaves it running when only opening it
+    /// for reading failed) and the name is released.
+    pub(crate) fn start(
+        name: String,
+        stop_fn: StopFn,
+        begin: impl FnOnce(&str) -> Result<EndTrace, TraceError>,
+    ) -> Result<Self, Failure> {
+        match begin(&name) {
+            Ok(end) => Ok(Self {
+                name,
+                end: Some(end),
+                stop_fn,
+            }),
+            Err(e) => {
+                stop_fn(&name);
+                release_session_name(&name);
+                Err(start_failure(&e))
+            }
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for DiskTrace {
+    fn drop(&mut self) {
+        if let Some(end) = self.end.take() {
+            let _ = end();
+        }
+        // By name too: the stop by handle is skipped when closing the consumer failed.
+        (self.stop_fn)(&self.name);
+        release_session_name(&self.name);
+    }
+}
+
+/// Start the real system logger session `name` and process it on a thread of its own, handing
+/// every `DiskIo` record to `on_record`.
+pub(crate) fn begin_kernel(
+    name: &str,
+    mut on_record: impl FnMut(&EventRecord) + Send + Sync + 'static,
+) -> Result<EndTrace, TraceError> {
+    let kernel = KernelProvider::new(GUID::from(DISK_IO_GUID), EVENT_TRACE_FLAG_DISK_IO);
+    let provider = Provider::kernel(&kernel)
+        .add_callback(move |rec: &EventRecord, _: &SchemaLocator| on_record(rec))
+        .build();
+    let (trace, handle) = KernelTrace::new()
+        .named(name.to_string())
+        .set_trace_properties(properties())
+        .enable(provider)
+        .start()?;
+    std::thread::spawn(move || {
+        let _ = KernelTrace::process_from_handle(handle);
+    });
+    Ok(Box::new(move || trace.stop().map_err(|e| format!("{e:?}"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions::{is_owned_session, next_session_name};
+    use ferrisetw::native::EvntraceNativeError;
+    use std::sync::{Arc, Mutex};
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    fn stop_into(log: &Log) -> StopFn {
+        let log = Arc::clone(log);
+        Box::new(move |n| log.lock().unwrap().push(format!("stop {n}")))
+    }
+
+    #[test]
+    fn dropping_a_disk_trace_ends_it_stops_its_name_and_releases_it() {
+        let log = Log::default();
+        let name = next_session_name();
+        let ended = Arc::clone(&log);
+        let Ok(trace) = DiskTrace::start(name.clone(), stop_into(&log), move |n| {
+            let n = n.to_string();
+            Ok(Box::new(move || {
+                ended.lock().unwrap().push(format!("end {n}"));
+                Err("refused".to_string())
+            }))
+        }) else {
+            panic!("not started");
+        };
+        assert_eq!(trace.name(), name);
+        assert!(is_owned_session(&name), "the clean-up leaves it alone");
+        assert!(log.lock().unwrap().is_empty());
+        drop(trace);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [format!("end {name}"), format!("stop {name}")]
+        );
+        assert!(!is_owned_session(&name));
+    }
+
+    #[test]
+    fn a_failed_start_stops_the_name_releases_it_and_says_why() {
+        for (code, busy) in [(1450, true), (5, false)] {
+            let log = Log::default();
+            let name = next_session_name();
+            let got = DiskTrace::start(name.clone(), stop_into(&log), |_| {
+                Err(TraceError::EtwNativeError(EvntraceNativeError::IoError(
+                    std::io::Error::from_raw_os_error(code),
+                )))
+            });
+            match got {
+                Err(Failure::NoFreeLogger) => assert!(busy),
+                Err(Failure::Error(_)) => assert!(!busy),
+                Ok(_) => panic!("started"),
+            }
+            assert_eq!(*log.lock().unwrap(), [format!("stop {name}")]);
+            assert!(!is_owned_session(&name));
+        }
+    }
+
+    #[test]
+    fn the_buffers_are_bounded_and_the_session_stays_real_time() {
+        let (p, d) = (properties(), TraceProperties::default());
+        assert_eq!((p.buffer_size, p.min_buffer, p.max_buffer), (64, 8, 64));
+        assert_eq!(p.log_file_mode.bits(), d.log_file_mode.bits());
+        assert_eq!(p.flush_timer, d.flush_timer);
+    }
+}

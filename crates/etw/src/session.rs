@@ -1,17 +1,16 @@
 //! ETW session for `Microsoft-Windows-Kernel-File` (administrator only).
 //!
 //! Each `Collector` owns a session named `diskwatch-kernel-file-<pid>-<n>-<created>` (see `sessions`), so
-//! several collectors and processes coexist. Stale sessions of dead owners (left by a crash) are
-//! stopped before starting, and the session is stopped when `Collector` is dropped.
+//! several collectors and processes coexist. With `disk_io` it also owns a system logger session
+//! named the same way for the disk events (`disktrace`, D109). Stale sessions of dead owners
+//! (left by a crash) are stopped before starting, and both are stopped when `Collector` is dropped.
 
 use crate::decode::{
     DecodeStats, Decoder, RawEvent, UnnamedProcess, EVENT_CREATE, EVENT_NAME_CREATE,
     EVENT_NAME_DELETE, EVENT_OP_END, EVENT_READ, EVENT_WRITE,
 };
-use crate::diskio::{
-    decode_disk_io, record_disk_io, EVENT_DISK_READ, EVENT_DISK_WRITE, KERNEL_DISK_GUID,
-    KERNEL_DISK_KEYWORDS,
-};
+use crate::diskio::{decode_disk_io, record_disk_io, OPCODE_DISK_READ, OPCODE_DISK_WRITE};
+use crate::disktrace::{begin_kernel, DiskTrace, EndTrace, StopFn};
 use crate::elevation::is_elevated;
 use crate::rundown::{Failure, SystemRundown};
 use crate::sessions::{
@@ -101,20 +100,24 @@ struct Shared {
     /// Events dropped because the consumer was too slow (channel full).
     backpressure: AtomicU64,
     system_rundown: Mutex<SystemRundown>,
-    /// Bytes per disk from the Kernel-Disk provider; `Some` only when the user opted in (D67).
+    /// Bytes per disk from the `DiskIo` events; `Some` only when the user opted in (D67).
     physical: Option<Arc<Mutex<PhysicalHistory>>>,
     /// Where the physical I/O goes as events, when the user asked for the disk level (D100).
     disk_tx: Option<SyncSender<IoEvent>>,
     /// Thread id to the pid that owns it, with the time it was asked (ms).
     threads: Mutex<HashMap<u32, (Option<u32>, u64)>>,
+    /// Disk transfers decoded so far, and when the last one arrived (ms, 0 = never).
+    disk_events: AtomicU64,
+    disk_last_ms: AtomicU64,
 }
 
 /// What the collector traces beyond the default. Every field is off by default, so the default
 /// session is exactly the Kernel-File one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CollectorOptions {
-    /// Also enable `Microsoft-Windows-Kernel-Disk` and count the bytes that reach each physical
-    /// disk (`Collector::physical`). Administrator only, like the rest of the session.
+    /// Also trace the kernel's disk events (a system logger session, D109) and count the bytes
+    /// that reach each physical disk (`Collector::physical`). Administrator only, like the rest.
+    /// When it cannot be started the file trace runs all the same, see `disk_status`.
     pub disk_io: bool,
 }
 
@@ -176,9 +179,55 @@ impl CollectorStats {
     }
 }
 
-/// Ends the running trace; the error is ETW's, as text. Dropping it unused ends the trace too
-/// (`UserTrace` stops on drop).
-type EndTrace = Box<dyn FnOnce() -> Result<(), String> + Send + Sync>;
+/// Why the disk events asked for are not collected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskUnavailable {
+    /// Windows runs only a few system loggers at once and all are taken.
+    NoFreeLogger,
+    /// The system logger session could not be started (see the error log).
+    Failed,
+}
+
+impl std::fmt::Display for DiskUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DiskUnavailable::NoFreeLogger => {
+                "every Windows system logger is in use by other tracing tools"
+            }
+            DiskUnavailable::Failed => {
+                "the system logger session could not be started (see the error log)"
+            }
+        })
+    }
+}
+
+/// What the disk trace has delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskActivity {
+    pub started_ms: u64,
+    pub last_event_ms: Option<u64>,
+    /// Reads and writes decoded.
+    pub events: u64,
+    /// Events the kernel dropped in the disk session; `None` if unavailable.
+    pub lost: Option<u64>,
+}
+
+impl DiskActivity {
+    /// Since when no disk event has arrived: the last one, or the start.
+    pub fn quiet_since_ms(&self) -> u64 {
+        self.last_event_ms.unwrap_or(self.started_ms)
+    }
+}
+
+/// Where the disk events of one collector stand.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiskStatus {
+    /// Not asked for, or not a trace of this process.
+    #[default]
+    Off,
+    Running(DiskActivity),
+    Unavailable(DiskUnavailable),
+}
 
 pub struct Collector {
     trace: Option<EndTrace>,
@@ -194,6 +243,10 @@ pub struct Collector {
     /// Collects and seeds the names of open files (D81); joined on stop, so its session never
     /// outlives the collector.
     seeder: Option<Seeder>,
+    /// The disk events' own session (D109); stopped on drop.
+    disk: Option<DiskTrace>,
+    disk_failure: Option<DiskUnavailable>,
+    disk_started_ms: u64,
 }
 
 /// Lets another thread replace the collector's volume map while it runs.
@@ -213,8 +266,6 @@ impl VolumeHandle {
     }
 }
 
-type StopFn = Box<dyn Fn(&str) + Send + Sync>;
-
 fn real_stop(name: &str) {
     let _ = stop_trace_by_name(name);
 }
@@ -225,8 +276,8 @@ impl Collector {
         Self::start_with(volumes, tx, CollectorOptions::default())
     }
 
-    /// `start` with options. With `disk_io` the same session also enables the Kernel-Disk
-    /// provider; it is stopped and deleted with the session like the file provider.
+    /// `start` with options. With `disk_io` a system logger session for the disk events starts
+    /// too (D109); it is stopped with the collector. Its failure does not fail the start.
     pub fn start_with(
         volumes: VolumeMap,
         tx: SyncSender<IoEvent>,
@@ -261,6 +312,8 @@ impl Collector {
                 .then(|| Arc::new(Mutex::new(PhysicalHistory::new(now_ms())))),
             disk_tx: disk_tx.filter(|_| options.disk_io),
             threads: Mutex::default(),
+            disk_events: AtomicU64::new(0),
+            disk_last_ms: AtomicU64::new(0),
         });
         let cb_shared = Arc::clone(&shared);
         let provider = Provider::by_guid(KERNEL_FILE_GUID)
@@ -269,29 +322,39 @@ impl Collector {
                 on_event(&cb_shared, rec, loc)
             })
             .build();
-        let mut session = UserTrace::new()
+        let session = UserTrace::new()
             .named(name.clone())
             .set_trace_properties(trace_properties())
             .enable(provider);
-        if let Some(history) = shared.physical.as_ref().map(Arc::clone) {
-            let hz = qpc_frequency();
-            let disk_shared = Arc::clone(&shared);
-            let disk = Provider::by_guid(KERNEL_DISK_GUID)
-                .any(KERNEL_DISK_KEYWORDS)
-                .add_callback(move |rec: &EventRecord, _: &SchemaLocator| {
-                    on_disk_event(&history, rec, hz);
-                    on_physical_io(&disk_shared, rec, hz);
-                })
-                .build();
-            session = session.enable(disk);
-        }
         // What `start_and_process` does, but the thread is kept so `is_alive` can watch it.
-        let (trace, handle) = session
-            .start()
-            .map_err(|e| Error::Trace(format!("{e:?}")))?;
+        let (trace, handle) = session.start().map_err(|e| {
+            // ferrisetw leaves the session running when a later step of the start failed.
+            real_stop(&name);
+            release_session_name(&name);
+            Error::Trace(format!("{e:?}"))
+        })?;
         let processing = std::thread::spawn(move || {
             let _ = UserTrace::process_from_handle(handle);
         });
+        // Before the rundown, whose system logger lives half a second: the long-lived one gets
+        // a free slot first.
+        let disk_started_ms = now_ms();
+        let (disk, disk_failure) = match shared.physical.as_ref().map(Arc::clone) {
+            Some(history) => {
+                let hz = qpc_frequency();
+                let disk_shared = Arc::clone(&shared);
+                disk_outcome(DiskTrace::start(
+                    next_session_name(),
+                    Box::new(real_stop),
+                    move |session| {
+                        begin_kernel(session, move |rec| {
+                            on_disk_record(&disk_shared, &history, rec, hz)
+                        })
+                    },
+                ))
+            }
+            None => (None, None),
+        };
         // Best effort (D15): ask the provider to replay the names of open files. It delivers very
         // few; the system logger rundown below (D81) is what names most of them.
         let rundown = request_rundown(&name, &query_session);
@@ -302,6 +365,9 @@ impl Collector {
         });
         let end: EndTrace = Box::new(move || trace.stop().map_err(|e| format!("{e:?}")));
         Ok(Self {
+            disk,
+            disk_failure,
+            disk_started_ms,
             rundown,
             seeder,
             trace: Some(end),
@@ -348,7 +414,7 @@ impl Collector {
             unnamed_processes,
             name_evictions,
             backpressure_drops: self.shared.backpressure.load(Ordering::Relaxed),
-            etw_lost: query_events_lost(&self.name, &query_session),
+            etw_lost: self.lost_by_etw(&query_session),
             volume_notes,
             rundown: Some(self.rundown),
             system_rundown: self
@@ -357,6 +423,36 @@ impl Collector {
                 .lock()
                 .map_or(SystemRundown::Failed, |s| *s),
         }
+    }
+
+    /// What the kernel dropped in the file session and in the disk session together.
+    fn lost_by_etw(&self, query: &dyn Fn(&str) -> Option<(u64, u64)>) -> Option<u64> {
+        let file = query_events_lost(&self.name, query)?;
+        let disk = self
+            .disk
+            .as_ref()
+            .and_then(|d| query_events_lost(d.name(), query));
+        Some(file.saturating_add(disk.unwrap_or(0)))
+    }
+
+    /// Whether the disk events are collected, and what has arrived.
+    pub fn disk_status(&self) -> DiskStatus {
+        if let Some(why) = self.disk_failure {
+            return DiskStatus::Unavailable(why);
+        }
+        if self.shared.physical.is_none() {
+            return DiskStatus::Off;
+        }
+        let last = self.shared.disk_last_ms.load(Ordering::Relaxed);
+        DiskStatus::Running(DiskActivity {
+            started_ms: self.disk_started_ms,
+            last_event_ms: (last != 0).then_some(last),
+            events: self.shared.disk_events.load(Ordering::Relaxed),
+            lost: self
+                .disk
+                .as_ref()
+                .and_then(|d| query_events_lost(d.name(), &query_session)),
+        })
     }
 
     /// False once no event can arrive any more: the thread processing the trace ended, or the
@@ -369,8 +465,12 @@ impl Collector {
         self.processing.as_ref().is_some_and(|t| !t.is_finished()) && query(&self.name).is_some()
     }
 
-    /// The per-disk physical bytes, when started with `CollectorOptions::disk_io`.
+    /// The per-disk physical bytes, when started with `CollectorOptions::disk_io` and the disk
+    /// trace runs.
     pub fn physical(&self) -> Option<Arc<Mutex<PhysicalHistory>>> {
+        if self.disk_failure.is_some() {
+            return None;
+        }
         self.shared.physical.as_ref().map(Arc::clone)
     }
 
@@ -379,8 +479,10 @@ impl Collector {
         VolumeHandle(Arc::clone(&self.shared))
     }
 
-    /// Stop the session now (also done on drop). Returns an error if ETW refuses.
+    /// Stop the sessions now (also done on drop). Returns an error if ETW refuses to stop the
+    /// file one.
     pub fn stop(mut self) -> Result<(), Error> {
+        self.disk = None;
         self.join_seeder();
         let res = match self.trace.take() {
             Some(end) => end().map_err(Error::Trace),
@@ -395,6 +497,8 @@ impl Collector {
 
 impl Drop for Collector {
     fn drop(&mut self) {
+        // First: joining the seeder can take seconds, and the disk session must not wait.
+        self.disk = None;
         self.join_seeder();
         if let Some(end) = self.trace.take() {
             // `UserTrace` also stops on drop; this makes it explicit and survives a double stop.
@@ -633,31 +737,65 @@ fn payload_of(rec: &EventRecord) -> (&[u8], usize) {
     (bytes, ptr_size)
 }
 
-/// Callback of the Kernel-Disk provider (opt-in): count DiskRead and DiskWrite events.
-fn on_disk_event(history: &Mutex<PhysicalHistory>, rec: &EventRecord, ticks_per_sec: u64) {
-    let id = rec.event_id();
-    if id != EVENT_DISK_READ && id != EVENT_DISK_WRITE {
-        return;
+/// What `DiskTrace::start` gave, split into the trace and why there is none (logged).
+fn disk_outcome(
+    started: Result<DiskTrace, Failure>,
+) -> (Option<DiskTrace>, Option<DiskUnavailable>) {
+    match started {
+        Ok(trace) => (Some(trace), None),
+        Err(e) => {
+            diskwatch_core::error_log::log_error("etw-disk", &e.to_string());
+            let why = match e {
+                Failure::NoFreeLogger => DiskUnavailable::NoFreeLogger,
+                Failure::Error(_) => DiskUnavailable::Failed,
+            };
+            (None, Some(why))
+        }
     }
-    let (payload, ptr_size) = payload_of(rec);
-    record_disk_io(history, id, ptr_size, payload, ticks_per_sec, now_ms());
 }
 
+/// Callback of the disk trace: count a Read or Write, then pass it on as an event (D100).
+fn on_disk_record(
+    shared: &Shared,
+    history: &Mutex<PhysicalHistory>,
+    rec: &EventRecord,
+    ticks_per_sec: u64,
+) {
+    if on_disk_event(history, rec, ticks_per_sec) {
+        shared.disk_events.fetch_add(1, Ordering::Relaxed);
+        shared.disk_last_ms.store(now_ms(), Ordering::Relaxed);
+        on_physical_io(shared, rec, ticks_per_sec);
+    }
+}
+
+/// Count a Read or Write in `history`; false for any other record.
+fn on_disk_event(history: &Mutex<PhysicalHistory>, rec: &EventRecord, ticks_per_sec: u64) -> bool {
+    // Classic events: the opcode names them, not the event id.
+    let opcode = rec.opcode();
+    if opcode != OPCODE_DISK_READ && opcode != OPCODE_DISK_WRITE {
+        return false;
+    }
+    let (payload, ptr_size) = payload_of(rec);
+    record_disk_io(history, opcode, ptr_size, payload, ticks_per_sec, now_ms())
+}
+
+/// The process id a classic event header carries when it names no process.
+const NO_PID: u32 = u32::MAX;
 /// How long the owner of a thread id is believed (ms): ids are reused.
 const THREAD_OWNER_TTL_MS: u64 = 5_000;
 /// Thread ids remembered; the table starts over when it is full.
 const THREAD_OWNER_CAP: usize = 4096;
 
-/// Callback part of the physical level (D100): turn a DiskRead or DiskWrite into an event of the
-/// process that issued it. The thread that issued the I/O is asked first, since the process of
-/// the event header is often the one that happened to be running; the header's is the fallback.
+/// Callback part of the physical level (D100): turn a Read or Write into an event of the process
+/// that issued it. The thread that issued the I/O is asked first, since the process of the event
+/// header is often the one that happened to be running; the header's is the fallback. A classic
+/// header may name no process at all (`NO_PID`), which is shown as `<unknown>`.
 fn on_physical_io(shared: &Shared, rec: &EventRecord, ticks_per_sec: u64) {
     let Some(tx) = &shared.disk_tx else {
         return;
     };
-    let id = rec.event_id();
     let (payload, ptr_size) = payload_of(rec);
-    let Some(e) = decode_disk_io(id, ptr_size, payload, ticks_per_sec) else {
+    let Some(e) = decode_disk_io(rec.opcode(), ptr_size, payload, ticks_per_sec) else {
         return;
     };
     if e.bytes == 0 {
@@ -793,6 +931,7 @@ fn image_name(pid: u32) -> Option<String> {
     match pid {
         0 => return Some("Idle".into()),
         4 => return Some("System".into()),
+        NO_PID => return Some("<unknown>".into()),
         _ => {}
     }
     process_image(pid).ok().flatten()
@@ -904,7 +1043,12 @@ mod tests {
                 physical: None,
                 disk_tx: None,
                 threads: Mutex::default(),
+                disk_events: AtomicU64::new(0),
+                disk_last_ms: AtomicU64::new(0),
             }),
+            disk: None,
+            disk_failure: None,
+            disk_started_ms: 0,
             name: name.to_string(),
             stop_fn: Box::new(move |n| log.lock().unwrap().push(n.to_string())),
             processing: None,
@@ -1397,7 +1541,16 @@ mod tests {
         assert_eq!(payload_of(as_event(&null)).1, 8);
     }
 
-    /// A DiskRead/DiskWrite payload for disk `d` and `size` bytes with a file object.
+    /// A classic record: the type is in the opcode, and the header names no process.
+    fn disk_record(opcode: u8, data: &[u8]) -> EVENT_RECORD {
+        let mut r = raw_record(0, 0, data, u16::try_from(data.len()).unwrap());
+        r.EventHeader.EventDescriptor.Opcode = opcode;
+        r.EventHeader.EventDescriptor.Version = 3;
+        r.EventHeader.ProcessId = NO_PID;
+        r
+    }
+
+    /// A Read/Write payload for disk `d` and `size` bytes with a file object.
     fn disk_payload(d: u32, size: u32) -> Vec<u8> {
         let mut p = vec![0u8; 24 + 16 + 4];
         p[0..4].copy_from_slice(&d.to_le_bytes());
@@ -1407,31 +1560,101 @@ mod tests {
     }
 
     #[test]
-    fn disk_events_are_counted_by_disk_and_direction_and_others_are_ignored() {
+    fn disk_events_are_told_apart_by_opcode_and_counted_by_disk_and_direction() {
         let h = Mutex::new(PhysicalHistory::new(0));
         let pl = disk_payload(3, 4096);
-        let len = u16::try_from(pl.len()).unwrap();
-        on_disk_event(
-            &h,
-            as_event(&raw_record(EVENT_DISK_READ, 0, &pl, len)),
-            10_000_000,
-        );
-        on_disk_event(
-            &h,
-            as_event(&raw_record(EVENT_DISK_WRITE, 0, &pl, len)),
-            10_000_000,
-        );
-        on_disk_event(
-            &h,
-            as_event(&raw_record(EVENT_DISK_WRITE, 0, &pl, len)),
-            10_000_000,
-        );
-        // other ids carry the same payload shape but are not DiskRead / DiskWrite
-        for id in [0u16, 9, 12, 14, 15] {
-            on_disk_event(&h, as_event(&raw_record(id, 0, &pl, len)), 10_000_000);
+        let hz = 10_000_000;
+        assert!(on_disk_event(&h, as_event(&disk_record(10, &pl)), hz));
+        assert!(on_disk_event(&h, as_event(&disk_record(11, &pl)), hz));
+        assert!(on_disk_event(&h, as_event(&disk_record(11, &pl)), hz));
+        // flush and "init" events are not transfers
+        for opcode in [0u8, 12, 13, 14, 15] {
+            assert!(!on_disk_event(&h, as_event(&disk_record(opcode, &pl)), hz));
+        }
+        // an event id of 10 or 11 means nothing: only the opcode does
+        for id in [10u16, 11] {
+            let r = raw_record(id, 0, &pl, u16::try_from(pl.len()).unwrap());
+            assert!(!on_disk_event(&h, as_event(&r), hz));
         }
         let w = h.lock().unwrap().window(3, now_ms(), 3).unwrap();
         assert_eq!((w.read, w.write, w.no_file), (4096, 8192, 0));
+    }
+
+    #[test]
+    fn the_disk_status_follows_the_records_of_the_disk_trace() {
+        let mut c = fake_collector("diskwatch-test-disk-status", Arc::default());
+        assert_eq!(c.disk_status(), DiskStatus::Off);
+        let history = Arc::new(Mutex::new(PhysicalHistory::new(0)));
+        let (mut shared, _rx) = file_shared(1);
+        shared.physical = Some(Arc::clone(&history));
+        c.shared = Arc::new(shared);
+        c.disk_started_ms = 5;
+        let silent = DiskActivity {
+            started_ms: 5,
+            last_event_ms: None,
+            events: 0,
+            lost: None,
+        };
+        assert_eq!(c.disk_status(), DiskStatus::Running(silent));
+        assert_eq!(silent.quiet_since_ms(), 5);
+        let pl = disk_payload(0, 512);
+        // a flush is not a transfer: still silent
+        on_disk_record(&c.shared, &history, as_event(&disk_record(14, &pl)), 1);
+        assert_eq!(c.disk_status(), DiskStatus::Running(silent));
+        let before = now_ms();
+        on_disk_record(&c.shared, &history, as_event(&disk_record(10, &pl)), 1);
+        let DiskStatus::Running(a) = c.disk_status() else {
+            panic!("{:?}", c.disk_status());
+        };
+        assert_eq!(a.events, 1);
+        assert!(a.last_event_ms.unwrap() >= before);
+        assert_eq!(a.quiet_since_ms(), a.last_event_ms.unwrap());
+    }
+
+    #[test]
+    fn a_disk_trace_that_did_not_start_leaves_no_disk_level_and_says_why() {
+        for (failure, why) in [
+            (Failure::NoFreeLogger, DiskUnavailable::NoFreeLogger),
+            (Failure::Error(Error::NotElevated), DiskUnavailable::Failed),
+        ] {
+            let (trace, got) = disk_outcome(Err(failure));
+            assert!(trace.is_none());
+            assert_eq!(got, Some(why));
+            let mut c = fake_collector("diskwatch-test-no-disk", Arc::default());
+            let (mut shared, _rx) = file_shared(1);
+            shared.physical = Some(Arc::new(Mutex::new(PhysicalHistory::new(0))));
+            c.shared = Arc::new(shared);
+            c.disk_failure = got;
+            assert_eq!(c.disk_status(), DiskStatus::Unavailable(why));
+            assert!(c.physical().is_none());
+            assert!(!why.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn stopping_or_dropping_a_collector_stops_its_disk_session() {
+        for stop in [true, false] {
+            let log: Arc<Mutex<Vec<String>>> = Arc::default();
+            let mut c = fake_collector("diskwatch-test-both", Arc::clone(&log));
+            let stops = Arc::clone(&log);
+            c.disk = DiskTrace::start(
+                "diskwatch-test-disk".to_string(),
+                Box::new(move |n| stops.lock().unwrap().push(n.to_string())),
+                |_| Ok(Box::new(|| Ok(()))),
+            )
+            .ok();
+            // both sessions' losses are what the collector lost
+            let lost = |n: &str| Some((1, if n == "diskwatch-test-disk" { 4 } else { 3 }));
+            assert_eq!(c.lost_by_etw(&lost), Some(7));
+            if stop {
+                c.stop().unwrap();
+            } else {
+                drop(c);
+            }
+            let got = log.lock().unwrap().clone();
+            assert!(got.contains(&"diskwatch-test-disk".to_string()), "{got:?}");
+            assert!(got.contains(&"diskwatch-test-both".to_string()), "{got:?}");
+        }
     }
 
     #[test]
@@ -1466,46 +1689,27 @@ mod tests {
     #[test]
     fn physical_io_becomes_an_event_only_when_asked_for() {
         let pl = disk_payload(3, 4096);
-        let len = u16::try_from(pl.len()).unwrap();
         let (mut shared, _rx) = file_shared(1);
         // no channel: nothing is built
-        on_physical_io(
-            &shared,
-            as_event(&raw_record(EVENT_DISK_READ, 0, &pl, len)),
-            10_000_000,
-        );
+        on_physical_io(&shared, as_event(&disk_record(10, &pl)), 10_000_000);
         let (tx, rx) = sync_channel(4);
         shared.disk_tx = Some(tx);
-        on_physical_io(
-            &shared,
-            as_event(&raw_record(EVENT_DISK_READ, 0, &pl, len)),
-            10_000_000,
-        );
-        on_physical_io(
-            &shared,
-            as_event(&raw_record(EVENT_DISK_WRITE, 0, &pl, len)),
-            10_000_000,
-        );
+        on_physical_io(&shared, as_event(&disk_record(10, &pl)), 10_000_000);
+        on_physical_io(&shared, as_event(&disk_record(11, &pl)), 10_000_000);
         // other event ids and empty transfers give nothing
-        on_physical_io(&shared, as_event(&raw_record(12, 0, &pl, len)), 10_000_000);
+        on_physical_io(&shared, as_event(&disk_record(12, &pl)), 10_000_000);
         let empty = disk_payload(3, 0);
-        on_physical_io(
-            &shared,
-            as_event(&raw_record(EVENT_DISK_READ, 0, &empty, len)),
-            10_000_000,
-        );
+        on_physical_io(&shared, as_event(&disk_record(10, &empty)), 10_000_000);
         let got: Vec<_> = rx.try_iter().collect();
         let seen: Vec<_> = got.iter().map(|e| (e.disk, e.bytes, e.kind)).collect();
         assert_eq!(seen, [(3, 4096, IoKind::Read), (3, 4096, IoKind::Write)]);
+        // no thread to ask and a header that names no process: said so, not a made-up one
+        assert_eq!((got[0].pid, &*got[0].process), (NO_PID, "<unknown>"));
         // a full channel is counted, not waited for
         let (tx, _rx) = sync_channel(1);
         shared.disk_tx = Some(tx);
         for _ in 0..3 {
-            on_physical_io(
-                &shared,
-                as_event(&raw_record(EVENT_DISK_READ, 0, &pl, len)),
-                10_000_000,
-            );
+            on_physical_io(&shared, as_event(&disk_record(10, &pl)), 10_000_000);
         }
         assert_eq!(shared.backpressure.load(Ordering::Relaxed), 2);
     }
@@ -1536,6 +1740,8 @@ mod tests {
             physical: Some(Arc::clone(&h)),
             disk_tx: None,
             threads: Mutex::default(),
+            disk_events: AtomicU64::new(0),
+            disk_last_ms: AtomicU64::new(0),
         });
         assert!(Arc::ptr_eq(&c.physical().expect("handle"), &h));
     }
@@ -1697,6 +1903,8 @@ mod tests {
             physical: None,
             disk_tx: None,
             threads: Mutex::default(),
+            disk_events: AtomicU64::new(0),
+            disk_last_ms: AtomicU64::new(0),
         };
         (shared, rx)
     }

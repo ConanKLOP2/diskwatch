@@ -1,8 +1,11 @@
 //! ETW collector (M3). Pure decoding lives in `decode`, `diskio` and `names`; the Windows glue
-//! lives in `volumes`, `elevation`, `services`, `session`, `sessions` and `rundown`.
+//! lives in `volumes`, `elevation`, `services`, `session`, `sessions`, `disktrace` and
+//! `rundown`.
 
 pub mod decode;
 pub mod diskio;
+#[cfg(windows)]
+mod disktrace;
 pub mod names;
 #[cfg(windows)]
 pub mod rundown;
