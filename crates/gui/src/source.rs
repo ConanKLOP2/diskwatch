@@ -1070,7 +1070,11 @@ impl Source {
             return;
         };
         for (disk, t) in totals.iter_mut() {
-            if let Some(tb) = tables.get_mut(disk) {
+            let slot = match crate::volume_tabs::parts(*disk) {
+                Some(_) => crate::volume_tabs::rows_mut(tables, *disk),
+                None => tables.get_mut(disk),
+            };
+            if let Some(tb) = slot {
                 let mut rows = t.advance(agg, *disk, now, HISTORY_SECS as u64);
                 rows.late_ops = t.late_since_start(helper_late);
                 tb.totals = Some(Arc::new(rows));

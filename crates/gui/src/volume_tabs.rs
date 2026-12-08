@@ -5,6 +5,7 @@
 //! with the top bit set, made of the disk number and the letter, so that panels, their state and
 //! their windows need no second key.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::source::{DiskInfo, DiskTables, Snapshot};
@@ -38,6 +39,18 @@ pub fn panel_ids(disks: &[DiskInfo]) -> Vec<u32> {
         }
     }
     out
+}
+
+/// The rows of the volume `panel` inside the tables of its disk, which `split` copies from.
+pub fn rows_mut(tables: &mut HashMap<u32, DiskTables>, panel: u32) -> Option<&mut DiskTables> {
+    let (disk, letter) = parts(panel)?;
+    let name = format!("{letter}:");
+    tables
+        .get_mut(&disk)?
+        .volumes
+        .iter_mut()
+        .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+        .map(|(_, rows)| Arc::make_mut(rows))
 }
 
 /// What a volume panel shows: the numbers of each volume as if it were a disk, and its rows put
