@@ -850,7 +850,11 @@ pub(crate) fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut Sh
     let lang = *m.lang;
     caption(ui, p, t(lang, Text::SecDisplay));
     card(ui, p, |ui| {
-        let langs: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_string()).collect();
+        let cjk = crate::fonts::cjk_loaded(ui.ctx());
+        let langs: Vec<String> = Lang::ALL
+            .iter()
+            .map(|l| l.picker_name(cjk).to_string())
+            .collect();
         let sel = Lang::ALL.iter().position(|l| *l == lang).unwrap_or(0);
         if let Some(i) = segmented_row(ui, p, "lang", t(lang, Text::Language), &langs, sel) {
             *m.lang = Lang::ALL[i];

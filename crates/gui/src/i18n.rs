@@ -24,6 +24,17 @@ impl Lang {
         }
     }
 
+    /// The name in the language selector. Without a Chinese / Japanese font (`cjk_loaded`) those
+    /// two are named in English: their own names would load the fonts for everybody who opens
+    /// Settings (D108).
+    pub fn picker_name(self, cjk_loaded: bool) -> &'static str {
+        match self {
+            Lang::Zh if !cjk_loaded => "Chinese",
+            Lang::Ja if !cjk_loaded => "Japanese",
+            _ => self.name(),
+        }
+    }
+
     /// The language code sent to the AI model: `en`, `vi`, `zh` or `ja`.
     pub fn code(self) -> &'static str {
         match self {
@@ -466,7 +477,6 @@ pub enum Text {
 }
 
 impl Text {
-    #[cfg(test)]
     pub const ALL: [Text; 413] = [
         Text::ModeTabs,
         Text::ModeSide,

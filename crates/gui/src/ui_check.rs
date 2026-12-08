@@ -80,9 +80,16 @@ fn harness_for(app: App, (w, h): (f32, f32)) -> H {
         .with_size(egui::vec2(w, h))
         .wgpu_setup(shared_wgpu())
         .build_eframe(move |cc| {
+            // as `main` does
             install_fonts(&cc.egui_ctx);
+            app.preload_fonts(&cc.egui_ctx);
             app
         })
+}
+
+/// How the language selector names `lang` right now (D108).
+fn picker_name(h: &H, lang: Lang) -> &'static str {
+    lang.picker_name(crate::fonts::cjk_loaded(&h.ctx))
 }
 
 /// The test clock back at its fixed epoch: every scene starts at the same instant, whatever
@@ -695,7 +702,8 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 58] = [
+const SCENES: [&str; 59] = [
+    "cjk-names",
     "volume-panels",
     "storage-banner",
     "findings-cards",
@@ -773,6 +781,13 @@ fn save_scene(name: &str, lang: Lang, size: (f32, f32), path: &std::path::Path) 
 fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
     match name {
         "storage-banner" => alerted(lang, size, Preset::Tabs),
+        "cjk-names" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            by_disk(&mut h, Preset::Tabs);
+            cjk_rows(&mut h);
+            h.run_steps(8);
+            h
+        }
         "volume-panels" => demo(lang, size, Preset::SideBySide),
         "cache-badge" => {
             let mut h = cache_badge(lang, size);
@@ -2462,7 +2477,8 @@ fn the_language_segmented_control_switches_every_text() {
         "the sheet follows"
     );
     for lang in [Lang::Zh, Lang::Ja, Lang::En] {
-        click_exact(&mut h, lang.name());
+        let name = picker_name(&h, lang);
+        click_exact(&mut h, name);
         assert_eq!(h.state().lang, lang);
         assert_eq!(count_label(&h, t(lang, Text::RestoreLayout)), 1);
     }
@@ -2597,7 +2613,8 @@ fn remember_off_writes_nothing_and_on_writes_and_off_deletes() {
     assert_eq!(saved.window, Some(30));
 
     // a later change is written after the debounce, not before
-    click_exact(&mut h, Lang::Ja.name());
+    let name = picker_name(&h, Lang::Ja);
+    click_exact(&mut h, name);
     let Loaded::Present(early) = Store::in_dir(dir.clone()).load() else {
         panic!("file missing")
     };
@@ -2762,7 +2779,8 @@ fn command_line_flags_win_over_the_file_and_the_file_keeps_its_own_value() {
     assert_eq!(now.preset, Some(Preset::Monitor));
     // once the user picks a language in the sheet, that is what is remembered
     open_settings(&mut h, Lang::Ja);
-    click_exact(&mut h, Lang::Zh.name());
+    let name = picker_name(&h, Lang::Zh);
+    click_exact(&mut h, name);
     pass_time(&mut h, 5);
     let Loaded::Present(now) = store.load() else {
         panic!("file missing")
@@ -2961,7 +2979,10 @@ fn focused_label(h: &H) -> Option<String> {
 
 /// Every label a control of the Settings sheet can have (the focus never leaves this set).
 fn sheet_control_labels(lang: Lang) -> Vec<String> {
-    let mut v: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_string()).collect();
+    let mut v: Vec<String> = Lang::ALL
+        .iter()
+        .flat_map(|l| [l.name(), l.picker_name(false)].map(String::from))
+        .collect();
     for k in [
         Text::AppearanceSystem,
         Text::AppearanceLight,
@@ -3153,7 +3174,7 @@ fn every_control_of_the_sheet_has_a_hit_area_of_44_px() {
             .to_string(),
         ]
         .into_iter()
-        .chain(Lang::ALL.iter().map(|l| l.name().to_string()))
+        .chain(Lang::ALL.iter().map(|l| picker_name(&h, *l).to_string()))
         .chain(
             [
                 Text::AppearanceSystem,
@@ -7641,4 +7662,157 @@ fn a_volume_panel_adds_up_totals_of_its_own_drive_letter() {
     h.run_steps(3);
     assert!(h.state().snap.tables[&d].totals.is_none());
     assert!(h.state().snap.tables[&e].totals.is_some());
+}
+
+// ---------------------------------------------------------------------------------------------
+// D108: the Chinese and Japanese fonts are loaded when something painted needs them
+// ---------------------------------------------------------------------------------------------
+
+/// Freeze the demo with Chinese and Japanese process, file and folder names on every disk.
+fn cjk_rows(h: &mut H) {
+    use diskwatch_core::aggregate::{FileRow, ProcessRow};
+    let app = h.state_mut();
+    app.paused = true;
+    for tb in app.snap.tables.values_mut() {
+        let names = ["备份工具.exe", "ドキュメント同期.exe", "chrome.exe"];
+        let paths = [
+            r"C:\Users\sample\文档\年度报告（最终版）.docx",
+            r"C:\Users\sample\ドキュメント\テスト_ﾊﾝｶｸ_ＡＢＣ.xlsx",
+            r"C:\Users\sample\写真\旅行【京都】。png",
+        ];
+        let counters = |i: usize| diskwatch_core::Counters {
+            read_bytes: 9_000_000 - i as u64 * 1_000_000,
+            write_bytes: 3_000_000,
+            read_ops: 80,
+            write_ops: 50,
+            latency_us_sum: 1_900,
+            latency_ops: 1,
+        };
+        tb.procs = (0..names.len())
+            .map(|i| ProcessRow {
+                pid: 51_000 + i as u32,
+                process: names[i].into(),
+                counters: counters(i),
+            })
+            .collect();
+        tb.files = (0..paths.len())
+            .map(|i| FileRow {
+                path: paths[i].into(),
+                pid: 51_000 + i as u32,
+                process: names[i].into(),
+                counters: counters(i),
+            })
+            .collect();
+    }
+}
+
+fn cjk_on_this_machine() -> bool {
+    std::path::Path::new(r"C:\Windows\Fonts\msyh.ttc").is_file()
+}
+
+fn has_glyph(h: &H, c: char) -> bool {
+    h.ctx
+        .fonts(|f| f.has_glyph(&egui::FontId::proportional(14.0), c))
+}
+
+/// Everything the app writes by itself in English and Vietnamese, symbols included, is shown by
+/// Segoe UI and egui's own fonts, and the CJK fonts stay unread.
+#[test]
+fn no_english_or_vietnamese_scene_needs_a_cjk_font() {
+    for name in SCENES {
+        if name == "idle-disk" || name == "cjk-names" {
+            continue;
+        }
+        for lang in [Lang::En, Lang::Vi] {
+            let h = scene(name, lang, BIG);
+            let beyond = crate::fonts::beyond_latin(&h.ctx);
+            assert!(beyond.is_empty(), "{name} {lang:?}: {beyond:?}");
+            assert!(!crate::fonts::cjk_loaded(&h.ctx), "{name} {lang:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cjk_name_in_any_layout_loads_the_fonts_for_the_next_frame() {
+    if !cjk_on_this_machine() {
+        return;
+    }
+    for (preset, window) in [
+        (Preset::Tabs, false),
+        (Preset::SideBySide, false),
+        (Preset::Monitor, false),
+        (Preset::Tabs, true),
+    ] {
+        let mut h = demo(Lang::En, BIG, preset);
+        by_disk(&mut h, preset);
+        if window {
+            h.state_mut().detached = vec![0];
+            h.state_mut().window_only = true;
+            h.run_steps(3);
+        }
+        assert!(!crate::fonts::cjk_loaded(&h.ctx), "{preset:?} {window}");
+        cjk_rows(&mut h);
+        h.step();
+        assert!(crate::fonts::cjk_loaded(&h.ctx), "{preset:?} {window}");
+        h.step();
+        for c in "备份ドキュ报告（ﾊＡ【。".chars() {
+            assert!(has_glyph(&h, c), "{preset:?} {window}: {c}");
+        }
+    }
+}
+
+#[test]
+fn chinese_typed_into_the_filter_loads_the_fonts() {
+    if !cjk_on_this_machine() {
+        return;
+    }
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    h.input_mut().events.push(egui::Event::Key {
+        key: egui::Key::F,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    });
+    h.run_steps(2);
+    assert!(!crate::fonts::cjk_loaded(&h.ctx));
+    h.input_mut().events.push(egui::Event::Text("报".into()));
+    h.run_steps(2);
+    assert!(crate::fonts::cjk_loaded(&h.ctx));
+    assert!(has_glyph(&h, '报'));
+}
+
+/// Opening Settings must not load the fonts for the sake of two names in the language selector.
+#[test]
+fn the_language_selector_shows_no_boxes_and_loads_no_font() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    assert_eq!(count_label(&h, "Chinese"), 1);
+    assert_eq!(count_label(&h, "Japanese"), 1);
+    assert!(!crate::fonts::cjk_loaded(&h.ctx));
+    if !cjk_on_this_machine() {
+        return;
+    }
+    click_exact(&mut h, "Chinese");
+    h.run_steps(2);
+    assert_eq!(h.state().lang, Lang::Zh);
+    assert!(crate::fonts::cjk_loaded(&h.ctx));
+    assert_eq!(count_label(&h, "中文"), 1, "its own name from now on");
+    assert_eq!(count_label(&h, "日本語"), 1);
+}
+
+/// `--lang zh` / `ja`, or a remembered one: the very first frame has the fonts.
+#[test]
+fn a_chinese_or_japanese_start_has_the_fonts_before_the_first_frame() {
+    if !cjk_on_this_machine() {
+        return;
+    }
+    for lang in [Lang::Zh, Lang::Ja] {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        demo_app(lang, Preset::Tabs).preload_fonts(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!(crate::fonts::cjk_loaded(&ctx), "{lang:?}");
+    }
 }
