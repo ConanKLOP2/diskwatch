@@ -62,49 +62,14 @@ use std::time::Duration;
 
 pub(crate) const WINDOWS: [u64; 4] = [5, 10, 30, 60];
 
-/// Font files that exist on this machine, read once per process: `(name, bytes)` in priority
-/// order. The real app installs its fonts once at start-up; the UI checks (D53) build one app per
-/// test, and re-reading the same 20 MB of font files hundreds of times is slow and shows up in
-/// diskwatch itself as "keeps re-reading YuGothM.ttc".
-fn font_files() -> &'static [(&'static str, Vec<u8>)] {
-    static FILES: std::sync::OnceLock<Vec<(&'static str, Vec<u8>)>> = std::sync::OnceLock::new();
-    FILES.get_or_init(|| {
-        // Latin/Vietnamese first, then CJK fallbacks (only the files that exist are used).
-        let candidates = [
-            ("segoe", r"C:\Windows\Fonts\segoeui.ttf"),
-            ("cjk-sc", r"C:\Windows\Fonts\msyh.ttc"),
-            ("cjk-jp", r"C:\Windows\Fonts\YuGothM.ttc"),
-            ("cjk-jp2", r"C:\Windows\Fonts\meiryo.ttc"),
-        ];
-        candidates
-            .into_iter()
-            .filter_map(|(name, path)| Some((name, std::fs::read(path).ok()?)))
-            .collect()
-    })
-}
-
-/// egui's fonts with `files` in front. The bytes are lent, not copied: egui clones an owned
-/// font again for its parser, which kept three copies of some 33 MB of fonts in memory.
-fn font_definitions(files: &'static [(&'static str, Vec<u8>)]) -> egui::FontDefinitions {
-    let mut fonts = egui::FontDefinitions::default();
-    for (order, (name, bytes)) in files.iter().enumerate() {
-        fonts
-            .font_data
-            .insert((*name).into(), egui::FontData::from_static(bytes).into());
-        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            list.insert(order, (*name).into());
-        }
-    }
-    fonts
-}
-
 /// Size of the small text (tags, badges, notes). egui's 9 pt is too small for Vietnamese: the
 /// stacked accents run together.
 const SMALL_TEXT: f32 = 11.5;
 
-/// Use Segoe UI when present: egui's built-in font lacks some Vietnamese letters.
+/// Use Segoe UI when present: egui's built-in font lacks some Vietnamese letters. The Chinese and
+/// Japanese fonts are loaded when something painted needs them (D108).
 pub fn install_fonts(ctx: &egui::Context) {
-    ctx.set_fonts(font_definitions(font_files()));
+    crate::fonts::install(ctx);
     ctx.all_styles_mut(|style| {
         style.visuals.text_alpha_from_coverage = TEXT_COVERAGE;
         style.spacing.scroll = crate::theme::scroll_style();
@@ -655,6 +620,11 @@ impl App {
             open_folder: open_in_explorer,
             reveal: row_ui::reveal_in_explorer,
         }
+    }
+
+    /// Load the fonts the language of the interface needs before the first frame (D108).
+    pub fn preload_fonts(&self, ctx: &egui::Context) {
+        crate::fonts::preload(ctx, Text::ALL.iter().map(|&k| t(self.lang, k)));
     }
 
     /// How the elevated helper is started (D75).
@@ -5654,26 +5624,5 @@ ms"
         assert_eq!(graph_pane_height(206.0), 200.0);
         assert_eq!(graph_pane_height(10.0), 60.0);
         assert_eq!(graph_pane_height(5_000.0), 600.0);
-    }
-}
-
-#[cfg(test)]
-mod font_tests {
-    use eframe::egui;
-
-    #[test]
-    fn the_font_files_are_lent_to_egui_in_order_not_copied() {
-        let files = super::font_files();
-        let fonts = super::font_definitions(files);
-        let list = &fonts.families[&egui::FontFamily::Proportional];
-        for (order, (name, bytes)) in files.iter().enumerate() {
-            assert_eq!(list[order], *name);
-            match &fonts.font_data[*name].font {
-                std::borrow::Cow::Borrowed(lent) => {
-                    assert!(std::ptr::eq(lent.as_ptr(), bytes.as_ptr()), "{name}");
-                }
-                std::borrow::Cow::Owned(_) => panic!("{name} was copied"),
-            }
-        }
     }
 }

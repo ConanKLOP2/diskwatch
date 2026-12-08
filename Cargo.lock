@@ -1104,6 +1104,7 @@ dependencies = [
 name = "diskwatch-gui"
 version = "0.2.0"
 dependencies = [
+ "ab_glyph",
  "diskwatch",
  "diskwatch-ai",
  "diskwatch-core",

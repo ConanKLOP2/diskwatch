@@ -1426,7 +1426,8 @@ fn name_of_appearance(lang: Lang, a: Appearance) -> &'static str {
 #[test]
 fn kill_the_sheet_marks_the_current_language_appearance_and_unit() {
     let strong = egui::Visuals::dark().strong_text_color();
-    let lang_names: Vec<&str> = Lang::ALL.iter().map(|l| l.name()).collect();
+    // no font is installed here, so no CJK font is loaded either (D108)
+    let lang_names: Vec<&str> = Lang::ALL.iter().map(|l| l.picker_name(false)).collect();
     for (li, lang) in Lang::ALL.into_iter().enumerate() {
         for (ai, look) in Appearance::ALL.into_iter().enumerate() {
             let ui_idx = (li + ai) % 3;

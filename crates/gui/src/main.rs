@@ -19,6 +19,7 @@ mod export_ui;
 mod finding_text;
 mod findings;
 mod findings_keep;
+mod fonts;
 mod graph_zoom;
 mod i18n;
 mod layout;
@@ -203,6 +204,8 @@ fn main() -> eframe::Result {
             .with_settings(settings::Store::default_dir(), given)
             // The only place that can raise the helper's prompt.
             .with_helper(Box::new(diskwatch::live::HelperPlan::elevated));
+            // after the settings file: it can choose the language
+            app.preload_fonts(&cc.egui_ctx);
             if connect {
                 app.start_helper(&cc.egui_ctx);
             }

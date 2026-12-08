@@ -19,6 +19,8 @@ diskwatch-core = { version = "0.2.0", path = "../core" }
 diskwatch-etw = { version = "0.2.0", path = "../etw" }
 diskwatch-ipc = { path = "../ipc" }
 diskwatch-pdh = { version = "0.2.0", path = "../pdh" }
+# already built for egui: used to ask a font file which characters it has (D108)
+ab_glyph = "0.2"
 eframe = "0.32"
 serde_json = "1"
 egui_dock = "0.17"
