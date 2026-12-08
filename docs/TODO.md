@@ -43,6 +43,20 @@ Things known but not done. Remove a line when the change that settles it lands; 
 - Not checked on a real machine: `get_alerts` through the bridge after a real burst, showing `ended`
   with `top_files` (D106).
 
+## Disk events from the system logger (D109)
+Not verified on an elevated run; the commands are in D109.
+- That the events arrive at all through diskwatch's own session on the machine where the
+  Kernel-Disk provider went silent, and with what numbers against PDH. The cause of that silence is
+  unknown.
+- The share of disk-level rows without a file name, and of rows under `<unknown>` or `pid N` (a
+  classic event header may name no process; the issuing thread may be gone when asked).
+- That `HighResResponseTime` gives plausible response times, and that `ByteOffset` still splits two
+  volumes of one disk.
+- That the name rundown still brings names while the disk session runs, also on its reseed.
+- The case of no free system logger on a real machine (only simulated), and a disk session that
+  somebody else stops while diskwatch runs (only the silent notice would tell).
+- The silent notice on a real screen, and its thresholds against real counters.
+
 ## Install and sessions
 - Not verified on a live elevated machine (D105): start the GUI as administrator, rename its exe
   while it runs, start a new copy; `logman query -ets` must show both sessions, and none after both
