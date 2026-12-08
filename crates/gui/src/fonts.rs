@@ -30,14 +30,17 @@ impl Coverage {
 
     /// Add the characters of the first face of `bytes` (the face egui uses). A file that cannot
     /// be parsed adds nothing and gives `false`.
+    ///
+    /// Every code point is asked for, as egui does. `codepoint_ids` is shorter and wrong: it
+    /// lists one character per glyph, and many characters share a glyph.
     fn add(&mut self, bytes: &[u8]) -> bool {
         use ab_glyph::Font as _;
         let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(bytes, 0) else {
             return false;
         };
-        for (glyph, c) in font.codepoint_ids() {
-            let c = u32::from(c);
-            if glyph.0 != 0 && c < Self::LIMIT {
+        for c in (0..Self::LIMIT).filter_map(char::from_u32) {
+            if font.glyph_id(c).0 != 0 {
+                let c = u32::from(c);
                 self.0[(c / 64) as usize] |= 1 << (c % 64);
             }
         }
@@ -50,6 +53,48 @@ impl Coverage {
             .get((c / 64) as usize)
             .is_some_and(|word| word & (1 << (c % 64)) != 0)
     }
+}
+
+/// The fonts that are always there: Segoe UI and egui's own. Their bytes stay in memory, so each
+/// character is simply asked for and no table is built.
+struct Base {
+    segoe: Option<ab_glyph::FontRef<'static>>,
+    builtin: Vec<ab_glyph::FontRef<'static>>,
+}
+
+impl Base {
+    fn new(segoe: Option<&'static [u8]>) -> Self {
+        let parse = |bytes| ab_glyph::FontRef::try_from_slice_and_index(bytes, 0).ok();
+        let definitions = egui::FontDefinitions::default();
+        let chain = definitions.families.get(&egui::FontFamily::Proportional);
+        let builtin = chain
+            .into_iter()
+            .flatten()
+            .filter_map(|name| match definitions.font_data.get(name)?.font {
+                std::borrow::Cow::Borrowed(bytes) => parse(bytes),
+                std::borrow::Cow::Owned(_) => None,
+            })
+            .collect();
+        Self {
+            segoe: segoe.and_then(parse),
+            builtin,
+        }
+    }
+
+    fn has(&self, c: char) -> bool {
+        use ab_glyph::Font as _;
+        let in_font = |font: &ab_glyph::FontRef<'static>| font.glyph_id(c).0 != 0;
+        self.segoe.as_ref().is_some_and(in_font)
+            || (!ignored_in_builtin(c) && self.builtin.iter().any(in_font))
+    }
+}
+
+/// Characters egui never draws from its own fonts (`epaint`'s `FontImpl::ignore_character`).
+fn ignored_in_builtin(c: char) -> bool {
+    matches!(
+        c,
+        '\u{534D}' | '\u{5350}' | '\u{E0FF}' | '\u{EFFD}' | '\u{F0FF}' | '\u{F200}'
+    )
 }
 
 /// One CJK file. Learning which characters it has needs one read; the bytes stay in memory only
@@ -115,7 +160,7 @@ pub(crate) struct Library {
     segoe_path: PathBuf,
     segoe: OnceLock<Option<Vec<u8>>>,
     /// What Segoe UI and egui's own fonts can show: these characters need no CJK file.
-    base: OnceLock<Coverage>,
+    base: OnceLock<Base>,
     cjk: [CjkFile; 3],
 }
 
@@ -136,21 +181,8 @@ impl Library {
             .as_deref()
     }
 
-    fn base(&'static self) -> &'static Coverage {
-        self.base.get_or_init(|| {
-            let mut coverage = Coverage::empty();
-            if let Some(bytes) = self.segoe() {
-                coverage.add(bytes);
-            }
-            let builtin = egui::FontDefinitions::default();
-            let chain = builtin.families.get(&egui::FontFamily::Proportional);
-            for name in chain.into_iter().flatten() {
-                if let Some(data) = builtin.font_data.get(name) {
-                    coverage.add(&data.font);
-                }
-            }
-            coverage
-        })
+    fn base(&'static self) -> &'static Base {
+        self.base.get_or_init(|| Base::new(self.segoe()))
     }
 
     /// The CJK file `c` needs, as an index into `cjk`. `None`: the fonts at hand show it, or no

@@ -75,7 +75,7 @@ fn applied(ctx: &egui::Context) -> u8 {
 }
 
 /// Symbols the app draws itself, and every Vietnamese letter with a mark.
-const CHROME: &str = "·×–—“”•…→←▲▼●°µ✔◻\
+const CHROME: &str = "·×–—‐“”•…→←▲▼●°µ✔◻\
     àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ\
     ÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬĐÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴ";
 
@@ -356,4 +356,111 @@ fn the_font_files_are_lent_to_egui_in_order_not_copied() {
     }
     // Latin monospace text keeps its own font
     assert_eq!(fonts.families[&FontFamily::Monospace][0], "Hack");
+}
+
+/// egui finds a glyph with `glyph_id`: the table must say the same for every character, also for
+/// the ones that share their glyph with another (`codepoint_ids` lists only one of those).
+#[test]
+fn the_coverage_of_a_file_is_what_egui_finds_in_it() {
+    use ab_glyph::Font as _;
+    for path in std::iter::once(SEGOE.1).chain(CJK.map(|(_, path)| path)) {
+        let Ok(bytes) = std::fs::read(path) else {
+            eprintln!("skipped: {path} is not on this machine");
+            continue;
+        };
+        let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, 0).expect("a font");
+        let mut coverage = Coverage::empty();
+        assert!(coverage.add(&bytes));
+        let wrong: Vec<char> = (0..Coverage::LIMIT)
+            .filter_map(char::from_u32)
+            .filter(|&c| coverage.has(c) != (font.glyph_id(c).0 != 0))
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{path}: {} wrong, first {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(8)]
+        );
+    }
+}
+
+/// Each name alone on a screen of its own must be readable in the second frame.
+fn each_name_gets_its_glyphs(library: &'static Library, names: &[&str]) {
+    let boxes: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| {
+            let ctx = context(library);
+            show(&ctx, name);
+            show(&ctx, name);
+            !name.chars().all(|c| has(&ctx, FontFamily::Proportional, c))
+        })
+        .collect();
+    assert!(boxes.is_empty(), "stayed boxes: {boxes:?}");
+}
+
+/// U+F993 and U+FA5E are compatibility forms that share the glyph of the ordinary character.
+#[test]
+fn a_character_that_shares_its_glyph_loads_the_file() {
+    if !exists(0) {
+        return;
+    }
+    each_name_gets_its_glyphs(real(), &["\u{F993}", "\u{FA5E}"]);
+}
+
+/// Without `msyh.ttc` the Japanese file serves these. Many of them share their glyph there.
+#[test]
+fn without_the_first_file_the_next_one_serves_common_names() {
+    if !exists(1) {
+        return;
+    }
+    let library = library(SEGOE.1, ["no-msyh", CJK[1].1, CJK[2].1]);
+    each_name_gets_its_glyphs(
+        library,
+        &["日.txt", "大人", "一", "－～", "〈文〉", "\u{3000}"],
+    );
+}
+
+/// egui does not draw these from its own fonts (`FontImpl::ignore_character`), so having them
+/// there must not keep a file that can show them from being loaded.
+#[test]
+fn a_character_egui_ignores_in_its_own_fonts_still_asks_a_file() {
+    use ab_glyph::Font as _;
+    let library = real();
+    let segoe = library
+        .segoe()
+        .and_then(|b| ab_glyph::FontRef::try_from_slice(b).ok());
+    for c in [
+        '\u{534D}', '\u{5350}', '\u{E0FF}', '\u{EFFD}', '\u{F0FF}', '\u{F200}',
+    ] {
+        if segoe.as_ref().is_some_and(|f| f.glyph_id(c).0 != 0) {
+            continue;
+        }
+        let file = library.cjk.iter().position(|f| f.has(c));
+        assert_eq!(library.needed_for(c), file, "{c:?}");
+    }
+}
+
+/// What counts as "no file needed" is exactly what egui draws with the start-up fonts.
+#[test]
+fn the_base_fonts_are_judged_as_egui_draws_them() {
+    let library = real();
+    let ctx = context(library);
+    show(&ctx, "plain");
+    let font = FontId::proportional(6.0);
+    // egui's `has_glyph` calls its own replacement mark, and what looks like it, missing
+    let replacement = ['\u{25FB}', '?'];
+    let wrong: Vec<char> = ctx.fonts(|fonts| {
+        (0..Coverage::LIMIT)
+            .filter_map(char::from_u32)
+            .filter(|&c| !c.is_control() && !invisible(c) && !replacement.contains(&c))
+            .filter(|&c| library.base().has(c) != fonts.has_glyph(&font, c))
+            .collect()
+    });
+    assert!(
+        wrong.is_empty(),
+        "{} wrong, first {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(8)]
+    );
 }
