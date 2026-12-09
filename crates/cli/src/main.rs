@@ -642,19 +642,32 @@ fn disks(reconcile: ReconcileOpt, window: u64) -> i32 {
     0
 }
 
+/// What a command collects: the disk events when asked for, and the second set of rows only for
+/// the disk level.
+#[cfg(windows)]
+fn live_options(disk_io: bool, level: Level) -> diskwatch::live::LiveOptions {
+    diskwatch::live::LiveOptions {
+        disk_io,
+        physical_level: level == Level::Disk,
+    }
+}
+
+/// The line comparing file and disk bytes: asked for, and only beside file-level rows.
+#[cfg(windows)]
+fn shows_gap(reconcile: bool, level: Level) -> bool {
+    reconcile && level == Level::File
+}
+
 /// `disks --reconcile`: collect for `window` seconds, then print one line per disk comparing the
 /// file-level bytes with the physical ones. Needs ETW, i.e. an elevated terminal.
 #[cfg(windows)]
 fn disks_reconcile(disks: &[u32], window: u64, disk_io: bool) -> i32 {
-    use diskwatch::live::{Live, LiveOptions};
+    use diskwatch::live::Live;
     use diskwatch::reconcile::PdhRecorder;
     let stop = install_ctrlc();
     let live = match Live::start_with(
         diskwatch::reconcile::window_config(window),
-        LiveOptions {
-            disk_io,
-            ..LiveOptions::default()
-        },
+        live_options(disk_io, Level::File),
     ) {
         Ok(l) => l,
         Err(e) => {
@@ -767,17 +780,13 @@ fn top(
     active_only: bool,
     cumulative: bool,
 ) -> i32 {
-    use diskwatch::live::LiveOptions;
     use diskwatch::live::{disk_labels, Live};
     let stop = install_ctrlc();
     // Totals since the start are only collected when asked for.
     let (totals, observer) = totals_observer(cumulative);
     let live = match Live::start_observed(
         Config::default(),
-        LiveOptions {
-            disk_io: reconcile.disk_io,
-            physical_level: level == Level::Disk,
-        },
+        live_options(reconcile.disk_io, level),
         observer,
     ) {
         Ok(l) => l,
@@ -820,7 +829,7 @@ fn top(
                     filter: &filter,
                     gap: recorder
                         .as_ref()
-                        .filter(|_| reconcile.reconcile && level == Level::File)
+                        .filter(|_| shows_gap(reconcile.reconcile, level))
                         .map(|_| &gap_of as &dyn Fn(u32) -> _),
                     active_only,
                     cumulative: running.as_deref(),
@@ -1590,10 +1599,7 @@ fn mcp(
         choice.name()
     );
     let source =
-        ChainSource::new(!no_bridge, profile).with_live_options(diskwatch::live::LiveOptions {
-            disk_io,
-            ..Default::default()
-        });
+        ChainSource::new(!no_bridge, profile).with_live_options(live_options(disk_io, Level::File));
     eprintln!(
         "diskwatch mcp: {}",
         diskwatch_mcp::ReportSource::status(&source)
@@ -1618,6 +1624,26 @@ fn mcp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_gap_line_goes_with_file_level_rows_only() {
+        assert!(shows_gap(true, Level::File));
+        assert!(!shows_gap(true, Level::Disk));
+        assert!(!shows_gap(false, Level::File));
+        assert!(!shows_gap(false, Level::Disk));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_options_follow_the_switch_and_the_level() {
+        for disk_io in [false, true] {
+            for (level, physical) in [(Level::File, false), (Level::Disk, true)] {
+                let o = live_options(disk_io, level);
+                assert_eq!((o.disk_io, o.physical_level), (disk_io, physical));
+            }
+        }
+    }
     use diskwatch_core::profile::Profile;
     #[cfg(windows)]
     use std::sync::atomic::{AtomicBool, Ordering};

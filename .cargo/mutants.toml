@@ -250,4 +250,8 @@ exclude_re = [
   'bridge_panel\.rs:\d+:\d+: .* in AppProvider::(fresh|last_good)$',
   'bridge_panel\.rs:\d+:\d+: replace AppProvider::(fresh|last_good) ',
   'bridge_panel\.rs:\d+:\d+: replace <impl BridgeProvider for AppProvider>::report ',
+
+  # insert_spans(): `len > 0` -> `>=` keeps an empty span [start, start), which `volume_at`
+  # (start <= offset < end) can never match.
+  'volume\.rs:\d+:\d+: replace > with >= in VolumeMap::insert_spans',
 ]

@@ -2068,6 +2068,12 @@ mod tests {
             owner_of_thread(&shared, 1_000 + tid, late, owner(Some(1)));
         }
         assert!(shared.threads.lock().unwrap().len() <= THREAD_OWNER_CAP);
+        // while there is room, what was learned stays learned
+        let before = asked.get();
+        for tid in [1, 2, 1, 2] {
+            owner_of_thread(&shared, tid, late, owner(Some(1)));
+        }
+        assert_eq!(asked.get(), before + 2);
     }
 
     // ---- who issued a transfer (D112) ----
