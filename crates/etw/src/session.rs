@@ -50,9 +50,11 @@ use windows::Win32::System::Threading::{
 };
 
 const KERNEL_FILE_GUID: u128 = 0xedd08927_9cc4_4e65_b970_c2560fb5c289;
-/// Keywords: FILENAME 0x10 | OP_END 0x40 | CREATE 0x80 | READ 0x100 | WRITE 0x200.
+/// Keywords: OP_END 0x40 | CREATE 0x80 | READ 0x100 | WRITE 0x200.
 /// OP_END gives the end of each operation, whose distance from the start is the response time.
-const KEYWORDS: u64 = 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+/// FILENAME (0x10) is left out (D121): on Windows build 26300 the kernel wrote none of its
+/// events and counted every one as lost, which was the whole lost-event figure.
+const KEYWORDS: u64 = 0x40 | 0x80 | 0x100 | 0x200;
 const NAME_TABLE_CAP: usize = 200_000;
 const PROCESS_CACHE_CAP: usize = 8192;
 /// A resolved name is trusted this long; a reused pid is corrected after at most this.
@@ -2480,9 +2482,11 @@ mod tests {
     }
 
     #[test]
-    fn keywords_are_the_five_of_the_events_we_decode() {
-        // FILENAME, OP_END, CREATE, READ, WRITE of the provider manifest.
-        assert_eq!(KEYWORDS, 0x3D0);
+    fn keywords_are_the_four_of_the_events_we_decode_and_not_the_name_events() {
+        // OP_END, CREATE, READ, WRITE of the provider manifest.
+        assert_eq!(KEYWORDS, 0x3C0);
+        // FILENAME only produced lost events (D121)
+        assert_eq!(KEYWORDS & 0x10, 0);
     }
 
     #[test]
