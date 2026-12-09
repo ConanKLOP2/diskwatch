@@ -700,7 +700,7 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
             _ => return,
         },
         EVENT_NAME_DELETE => match ptr("FileKey") {
-            // the name the file had when it went away (D121); the event may lack it
+            // the name the file had when it went away (D122); the event may lack it
             Some(file_key) => RawEvent::NameDelete {
                 file_key,
                 name: p.try_parse::<String>("FileName").ok(),

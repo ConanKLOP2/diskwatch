@@ -104,7 +104,7 @@ pub enum RawEvent {
     },
     NameDelete {
         file_key: u64,
-        /// The name the file had when it was deleted, when the event carries it (D121).
+        /// The name the file had when it was deleted, when the event carries it (D122).
         name: Option<String>,
     },
     Create {
@@ -143,7 +143,7 @@ pub struct DecodeStats {
     /// The `unnamed` events seen after a name table first dropped old names for being full
     /// (D80, D87).
     pub unnamed_after_clear: u64,
-    /// Unnamed bytes later given to the file whose `NameDelete` carried the name (D121).
+    /// Unnamed bytes later given to the file whose `NameDelete` carried the name (D122).
     pub credited_by_delete: u64,
     /// File-key names received in the first `STARTUP_MS` of the trace: close to zero means the
     /// Kernel-File rundown (D15) of already open files delivered nothing (D80).
@@ -474,7 +474,7 @@ impl Decoder {
     }
 
     /// The name of `file_key` was deleted: count the unnamed operations that were waiting and,
-    /// when the event carries the name, give them to that file (D121).
+    /// when the event carries the name, give them to that file (D122).
     fn count_deleted_names(&mut self, file_key: u64, name: Option<&str>, out: &mut Vec<IoEvent>) {
         for w in self.delete_waits.take(file_key) {
             if let Some(t) = self.unnamed_by.get_mut(&w.process) {

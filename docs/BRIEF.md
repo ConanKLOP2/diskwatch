@@ -27,7 +27,7 @@ Cargo workspace: `core` (aggregation: ring buffers, per-disk/process/file counte
 - Record decisions in `docs/DECISIONS.md` (D1, D2, ...).
 - Collecting file names reveals what the user does: keep data in memory by default, write nothing to disk unless asked, never send anything over the network.
 - Do not leave a trace session alive after the tool exits; always stop and delete the ETW session on exit, and clean stale sessions at start.
-- No GitHub repository exists yet: propose a name and ask the user before creating or pushing anything.
+- The repository exists (https://github.com/ConanKLOP2/diskwatch); work goes through pull requests (AGENTS.md); never push secrets or real paths.
 
 ## Milestones
 M0 design doc, workspace skeleton and CI (windows-latest: fmt, clippy, test). M1 `core` aggregation with tests. M2 PDH per-disk totals. M3 ETW collector (admin, with a clear error when not elevated) and the file-to-disk mapping. M4 CLI `top` and `export`. M5 TUI with a tab per disk. M6 packaging.
