@@ -17,7 +17,7 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 
 ## Rules
 - `cargo fmt --all` before every commit; `cargo clippy --workspace --all-targets -- -D warnings` must pass; `cargo test --workspace --exclude diskwatch-gui --no-fail-fast` (the GUI tests run only when the user asks, see below).
-- **No UI tests unless the user asks** (the user, 2026-12-09): do not run `cargo test -p diskwatch-gui`, `ui_check`, screenshots or GUI mutation testing on this machine on your own. CI runs the GUI tests on every PR; if it is red, fix it (running just the failing test locally is fine). Say in the PR that the GUI tests were left to CI. Still write the UI tests a change needs; `clippy --all-targets` compiles them.
+- **No UI tests unless the user asks** (the user, 2026-12-09): do not run `cargo test -p diskwatch-gui`, `ui_check`, screenshots or GUI mutation testing on this machine on your own. CI runs the GUI tests on every PR except `ui_check`, which is slow and only runs in the release workflow (D118); if CI is red, fix it (running just the failing test locally is fine). Say in the PR that the GUI tests were left to CI. Still write the UI tests a change needs; `clippy --all-targets` compiles them.
 - Untrusted numbers (event sizes, lengths, counters) use `checked_*` / `saturating_*` / `try_from`, never a bare `+ - *` or `as`.
 - Every `unsafe` block has a `// SAFETY:` comment; keep `unsafe` small and at the Windows boundary: `etw`, `pdh`, `ipc` (pipes and their security) and the few Win32 calls of `cli` and `gui`. `core`, `mcp` and `ai` have none.
 - Every new behaviour is an option the user chooses; defaults keep the safe behaviour.
@@ -56,12 +56,12 @@ This is the machine the user is working on. Memory and disk are shared with thei
 
 ## UI checks without taking over the machine
 The GUI is checked headless by `crates/gui/src/ui_check.rs` (D53): the real `App` runs in `egui_kittest` on the demo source with an injected clock, driven by synthetic egui input, rendered by a software wgpu adapter. No window is ever shown.
-- E2E checks (several minutes in a debug build; run by CI, locally only when the user asks): `cargo test -p diskwatch-gui ui_check`
+- E2E checks (several minutes in a debug build; run by the release workflow, locally only when the user asks, not by the CI of a PR): `cargo test -p diskwatch-gui ui_check`
 - Screenshots (PNG of every scene in en/vi/zh/ja at 1296x839, 950x670 and 760x700; the `-520` scenes once at 520x670): `DW_SHOTS_DIR=<folder> cargo test -p diskwatch-gui ui_check::shots -- --ignored` (PowerShell: `$env:DW_SHOTS_DIR='C:\MyProjects\dw-uiux-shots\headless'` first). The test is `#[ignore]` unless asked; `DW_SHOTS_FILTER=<text>` keeps only the files whose name contains the text. Output goes OUTSIDE the repo (for example `<repo>\..\<repo>-shots\headless`); never commit the PNGs.
 - To look at a picture, open the PNG with the Read tool. To add a scene or a check, extend `SCENES` / `scene()` and the tests in `ui_check.rs`; use `crate::clock::advance` for time, never `sleep`.
 
 ## UI review rules
-The user follows the GUI on a real screen; a label that exists in the widget tree is not proof that it can be seen. These steps apply when the user asks for a UI check; otherwise write the checks of 1-4 with the change, leave running them to CI, skip 5, and say in the report that nothing was looked at.
+The user follows the GUI on a real screen; a label that exists in the widget tree is not proof that it can be seen. These steps apply when the user asks for a UI check; otherwise write the checks of 1-4 with the change, leave running them to the release workflow, skip 5, and say in the report that nothing was looked at.
 1. Every display mode (tabs, side by side, monitor, a disk in its own window) has a scene or check in `ui_check.rs`.
 2. Check several widths, including a middle one (about 950x670) and a narrow one, not only 1296x839 and 760x700.
 3. Check geometry: buttons, text and columns lie inside the visible area and not under a scroll bar. Finding a label by name is not enough.
