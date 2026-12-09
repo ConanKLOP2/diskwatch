@@ -21,7 +21,7 @@ Cargo workspace: `core` (aggregation: ring buffers, per-disk/process/file counte
 ## Working rules (copy the conventions from C:\MyProjects\mydm\AGENTS.md; read-only there)
 - Create `AGENTS.md` and `CLAUDE.md` (CLAUDE.md points to AGENTS.md; "answer the user in Vietnamese") at the start.
 - Default `rustfmt` (`cargo fmt --all` before every commit), `cargo clippy --workspace --all-targets -- -D warnings`.
-- One branch and one PR per group of changes; merge automatically when CI is green on the exact head (`gh pr merge N --merge --match-head-commit <sha>`).
+- One branch and one PR per group of changes; merge automatically when CI is green on the exact head (`gh pr merge N --merge --auto --match-head-commit <sha>`, queued when the PR opens).
 - Every new behaviour is an option the user chooses; defaults keep the safe behaviour.
 - Untrusted numbers (event sizes, lengths, counters) use `checked_*`/`try_from`, never bare `+` or `as`.
 - Record decisions in `docs/DECISIONS.md` (D1, D2, ...).
