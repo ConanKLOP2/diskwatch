@@ -129,6 +129,19 @@ pub fn needs_room(pane: Pane) -> bool {
 }
 
 /// The group with most room: the first one holding a per-disk panel (disk, files or processes).
+/// The least size, in points, a panel keeps when the user drags a splitter. egui_dock's own
+/// default is 175, which kept a short panel (the Storage table) far taller than its rows; 48
+/// leaves the tab bar and about one row.
+pub(crate) const MIN_PANE_EXTENT: f32 = 48.0;
+
+/// The dock style: egui's look, with the splitters allowed to shrink a panel to
+/// [`MIN_PANE_EXTENT`].
+pub(crate) fn dock_style(egui_style: &egui::Style) -> Style {
+    let mut style = Style::from_egui(egui_style);
+    style.separator.extra = MIN_PANE_EXTENT;
+    style
+}
+
 fn roomy_leaf(dock: &DockState<Pane>) -> Option<(SurfaceIndex, NodeIndex)> {
     let find = |want: fn(&Pane) -> bool| {
         dock.iter_all_tabs()
@@ -1720,7 +1733,7 @@ impl eframe::App for App {
                 reveal: self.reveal,
             };
             DockArea::new(&mut self.dock)
-                .style(Style::from_egui(ctx.style().as_ref()))
+                .style(dock_style(ctx.style().as_ref()))
                 .show_add_buttons(true)
                 .show_add_popup(true)
                 .show(ctx, &mut viewer);
@@ -4923,6 +4936,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_splitter_may_shrink_a_panel_to_a_tab_bar_and_a_row() {
+        let style = dock_style(&egui::Style::default());
+        assert_eq!(style.separator.extra, MIN_PANE_EXTENT);
+        // egui_dock's default of 175 is what kept the Storage panel too tall
+        const { assert!(MIN_PANE_EXTENT < 100.0) };
     }
 
     #[test]
