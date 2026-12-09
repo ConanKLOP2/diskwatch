@@ -83,9 +83,11 @@ fn shared_wgpu() -> eframe::egui_wgpu::WgpuSetup {
                         return Lease(setup);
                     }
                     if pool.made < MAX_DEVICES {
+                        // the lock is held while creating: one adapter search at a time. The
+                        // count follows the device, so a failed creation leaves no slot lost.
+                        let setup = new_wgpu();
                         pool.made += 1;
-                        // the lock is held while creating: one adapter search at a time
-                        return Lease(new_wgpu());
+                        return Lease(setup);
                     }
                     pool = FREED.wait(pool).unwrap_or_else(PoisonError::into_inner);
                 }
