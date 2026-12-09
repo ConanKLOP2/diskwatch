@@ -107,7 +107,13 @@ pub struct Saved {
     pub graph_span: Option<Span>,
     pub active_only: Option<bool>,
     pub cumulative: Option<bool>,
+    /// The folder an update looks in (D114): a path the user typed, kept only with Remember
+    /// settings. Absent = the feature is off.
+    pub update_folder: Option<String>,
 }
+
+/// Longest update folder kept (a Windows path is at most about 260 characters).
+const MAX_FOLDER: usize = 400;
 
 fn height_in(v: &Value, key: &str) -> Option<f32> {
     let h = v.get(key)?.as_f64()?;
@@ -151,6 +157,10 @@ impl Saved {
         put("graph_span", self.graph_span.map(|s| json!(s.secs())));
         put("active_only", self.active_only.map(|b| json!(b)));
         put("cumulative", self.cumulative.map(|b| json!(b)));
+        put(
+            "update_folder",
+            self.update_folder.as_ref().map(|f| json!(f)),
+        );
         serde_json::to_string_pretty(&Value::Object(o)).unwrap_or_default()
     }
 
@@ -195,6 +205,9 @@ impl Saved {
                 .and_then(Span::from_secs),
             active_only: flag("active_only"),
             cumulative: flag("cumulative"),
+            update_folder: text("update_folder")
+                .filter(|f| !f.trim().is_empty() && f.len() <= MAX_FOLDER)
+                .map(str::to_string),
         }
     }
 }
@@ -417,6 +430,7 @@ mod tests {
             graph_span: Some(Span::S300),
             active_only: Some(true),
             cumulative: Some(true),
+            update_folder: Some("D:/build/release".to_string()),
         }
     }
 
@@ -587,6 +601,7 @@ mod tests {
                 "same_scale",
                 "show_tips",
                 "units",
+                "update_folder",
                 "version",
                 "window"
             ]
@@ -596,6 +611,8 @@ mod tests {
             match val {
                 Value::Bool(_) | Value::Number(_) => {}
                 Value::Array(a) => assert!(a.iter().all(Value::is_number), "{k}"),
+                // the update folder is the one value that is a path (D114)
+                Value::String(s) if k == "update_folder" => assert!(s.len() <= MAX_FOLDER),
                 Value::String(s) => assert!(s.len() <= 8, "{k}={s}"),
                 other => panic!("{k}: {other:?}"),
             }

@@ -1364,6 +1364,7 @@ fn draw_content(
     let p = lab.palette();
     let mut profile = ProfileState::new(ProfileChoice::Auto, true);
     let mut export = ExportState::default();
+    let mut update = crate::updater::Ui::default();
     let (mut same, mut tips, mut alerts, mut flash, mut log) = (true, true, true, true, true);
     lab.frame(vec![], |ui| {
         let mut level = crate::level::Level::default();
@@ -1376,6 +1377,8 @@ fn draw_content(
                 available: true,
                 ..Default::default()
             },
+            update: &mut update,
+            update_found: Default::default(),
             same_scale: &mut same,
             show_tips: &mut tips,
             alerts_on: &mut alerts,
@@ -1498,6 +1501,7 @@ struct Fields {
     appearance: Appearance,
     units: ByteUnits,
     level: crate::level::Level,
+    update: crate::updater::Ui,
     flags: [bool; 5],
     profile: ProfileState,
     export: ExportState,
@@ -1511,6 +1515,7 @@ impl Fields {
             appearance: Appearance::System,
             units: ByteUnits::Cell,
             level: crate::level::Level::default(),
+            update: crate::updater::Ui::default(),
             flags: [true; 5],
             profile: ProfileState::new(ProfileChoice::Auto, true),
             export: ExportState::default(),
@@ -1529,6 +1534,8 @@ impl Fields {
                 available: true,
                 ..Default::default()
             },
+            update: &mut self.update,
+            update_found: Default::default(),
             same_scale: same,
             show_tips: tips,
             alerts_on: alerts,
