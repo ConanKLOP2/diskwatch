@@ -8052,3 +8052,45 @@ fn a_newer_build_in_the_update_folder_is_announced_and_installing_asks_first() {
     assert_eq!(h.state().update_watch.found(), Found::Off);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_agents_request_for_the_update_opens_the_same_confirmation_once() {
+    use crate::updater::Found;
+    let dir = std::env::temp_dir().join(format!("diskwatch-ui-agent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in diskwatch::update::FILES {
+        std::fs::write(dir.join(name), b"MZ newer build").unwrap();
+    }
+    let lang = Lang::En;
+    let mut h = demo(lang, BIG, Preset::Tabs);
+    h.state_mut().update.folder = dir.to_string_lossy().into_owned();
+    let start = std::time::Instant::now();
+    while !matches!(h.state().update_watch.found(), Found::Newer(_)) {
+        h.run_steps(2);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "no update found"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!h.state().settings_open);
+    // the agent's call (what the bridge does) only makes the window ask the user
+    let answer = h.state().update_watch.handle().ask();
+    assert_eq!(answer, diskwatch_core::update_info::UpdateAnswer::Asked);
+    h.run_steps(4);
+    assert!(
+        h.state().settings_open,
+        "the question is put in front of the user"
+    );
+    assert_eq!(count_label(&h, t(lang, Text::UpdateYes)), 1);
+    // nothing was installed and the window is still there
+    assert!(h.state().update.asked_by_agent);
+    click_exact(&mut h, t(lang, Text::UpdateCancel));
+    h.run_steps(3);
+    assert!(
+        !h.state().update_watch.asked(),
+        "the request is over once the user decided"
+    );
+    assert_eq!(count_label(&h, t(lang, Text::UpdateYes)), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

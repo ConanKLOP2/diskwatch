@@ -9,6 +9,7 @@ use diskwatch_core::reconcile::{DiskGap, Gap, PhysicalSource};
 use diskwatch_core::report::{
     DiskReport, Finding, FindingParams, Report, Severity, SlowKind, SpikeKind, VolumeReport,
 };
+use diskwatch_core::update_info::UpdateInfo;
 use diskwatch_core::watch::{Alert, AlertFile, AlertParams, SuggestionKind, MAX_ALERT_FILES};
 use diskwatch_core::{VolumeKind, VolumeNote};
 use serde_json::{Map, Value};
@@ -238,6 +239,38 @@ fn alert_file_to_json(f: &AlertFile) -> Value {
 }
 
 /// `Alert`s -> a JSON array.
+/// An update status as it goes on the wire (D115): a state word, a few file names, a flag.
+pub fn update_info_to_json(info: &UpdateInfo) -> Value {
+    let info = info.clone().clamped();
+    serde_json::json!({"state": info.state, "files": info.files, "asked": info.asked})
+}
+
+/// Read an update status the other side sent; anything unexpected is an error, and the values
+/// are clamped again so that a misbehaving app cannot make the client pass on more.
+pub fn update_info_from_json(v: &Value) -> Result<UpdateInfo, String> {
+    let state = v
+        .get("state")
+        .and_then(Value::as_str)
+        .ok_or("missing field state")?
+        .to_string();
+    let files = v
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| f.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let asked = v.get("asked").and_then(Value::as_bool).unwrap_or(false);
+    Ok(UpdateInfo {
+        state,
+        files,
+        asked,
+    }
+    .clamped())
+}
+
 pub fn alerts_to_json(a: &[Alert]) -> Value {
     Value::Array(
         a.iter()

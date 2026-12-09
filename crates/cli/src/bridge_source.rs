@@ -8,6 +8,7 @@ use crate::live::LiveOptions;
 use crate::monitor::LiveSource;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::report::{PathDetail, Report};
+use diskwatch_core::update_info::{UpdateAnswer, UpdateInfo};
 use diskwatch_core::watch::Alert;
 use diskwatch_ipc::{BridgeClient, BridgeError};
 use diskwatch_mcp::ReportSource;
@@ -171,6 +172,21 @@ impl ReportSource for ChainSource {
         alert_list(self.with_bridge(|c| c.ended_alerts()), || {
             self.local().ended_alerts()
         })
+    }
+
+    fn update_info(&self) -> UpdateInfo {
+        match self.with_bridge(|c| c.update_info()) {
+            Outcome::Ok(info) => info,
+            // no app, or one that predates updates: nothing to say
+            Outcome::Server(_) | Outcome::Local => UpdateInfo::off(),
+        }
+    }
+
+    fn request_update(&self) -> UpdateAnswer {
+        match self.with_bridge(|c| c.request_update()) {
+            Outcome::Ok(answer) => answer,
+            Outcome::Server(_) | Outcome::Local => UpdateAnswer::Off,
+        }
     }
 
     fn status(&self) -> String {

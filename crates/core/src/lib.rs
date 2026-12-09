@@ -20,6 +20,7 @@ pub mod sha256;
 pub mod target;
 #[cfg(test)]
 mod test_child;
+pub mod update_info;
 pub mod volume;
 pub mod watch;
 pub mod watch_presets;

@@ -95,6 +95,8 @@ struct Cached {
 /// last good report instead of piling up work.
 pub struct AppProvider {
     source: Arc<dyn BridgeSource>,
+    /// The update watch of the window (D115); `None` in tests and where there is none.
+    update: Option<crate::updater::Handle>,
     clock: Box<dyn Fn() -> Instant + Send + Sync>,
     cache: Mutex<Option<Cached>>,
     building: Mutex<()>,
@@ -112,10 +114,17 @@ impl AppProvider {
     ) -> Self {
         Self {
             source,
+            update: None,
             clock,
             cache: Mutex::new(None),
             building: Mutex::new(()),
         }
+    }
+
+    /// Let an agent see and ask about the update of this window.
+    pub fn with_update(mut self, update: crate::updater::Handle) -> Self {
+        self.update = Some(update);
+        self
     }
 
     fn fresh(&self, window: u64) -> Option<Report> {
@@ -139,6 +148,17 @@ impl AppProvider {
 }
 
 impl BridgeProvider for AppProvider {
+    fn update_info(&self) -> Option<diskwatch_core::update_info::UpdateInfo> {
+        self.update.as_ref().map(crate::updater::Handle::info)
+    }
+
+    fn request_update(&self) -> diskwatch_core::update_info::UpdateAnswer {
+        self.update.as_ref().map_or(
+            diskwatch_core::update_info::UpdateAnswer::Off,
+            crate::updater::Handle::ask,
+        )
+    }
+
     fn report(&self, window_secs: u64) -> Report {
         // The app keeps this many seconds of rows: dividing them by a longer window would
         // understate every rate. The report says the window it really covers.
@@ -293,6 +313,16 @@ pub struct BridgeState {
     error: Option<String>,
     /// The data comes from the elevated helper (D75): nothing of it is passed on.
     blocked: bool,
+    /// The update watch an agent may look at and ask about (D115).
+    update: Option<crate::updater::Handle>,
+}
+
+impl BridgeState {
+    /// Let a running bridge show the update status and pass on a request to the user.
+    pub fn with_update(mut self, update: crate::updater::Handle) -> Self {
+        self.update = Some(update);
+        self
+    }
 }
 
 impl BridgeState {
@@ -306,6 +336,7 @@ impl BridgeState {
             server: None,
             error: None,
             blocked: false,
+            update: None,
         }
     }
 
@@ -337,8 +368,10 @@ impl BridgeState {
             return;
         }
         self.sync_limits();
-        let provider: Arc<dyn BridgeProvider> =
-            Arc::new(AppProvider::new(Arc::clone(&self.source)));
+        let provider: Arc<dyn BridgeProvider> = Arc::new(match &self.update {
+            Some(u) => AppProvider::new(Arc::clone(&self.source)).with_update(u.clone()),
+            None => AppProvider::new(Arc::clone(&self.source)),
+        });
         match (self.start)(provider, Arc::clone(&self.limits)) {
             Ok(s) => self.server = Some(s),
             Err(e) => self.error = Some(e.to_string()),

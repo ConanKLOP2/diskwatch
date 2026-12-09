@@ -216,6 +216,24 @@ pub(crate) fn definitions(options: &ServerOptions) -> Value {
     names the text fields are generic. An empty `alerts` list means nothing suspicious right \
     now.",
             "inputSchema": schema(json!({}), &[])
+        },
+        {
+            "name": "get_update",
+            "description": "Whether a newer build of diskwatch is waiting in the update folder \
+    the user chose in the app (a folder on this computer; nothing is downloaded). `state` is one \
+    of off (no update folder), checking, none (nothing newer), newer or error; `files` names the \
+    files of a newer build; `asked` is true while an earlier request waits for the user. No paths \
+    are returned. Needs the diskwatch app to be running.",
+            "inputSchema": schema(json!({}), &[])
+        },
+        {
+            "name": "request_update",
+            "description": "Asks the USER to install the newer build that waits in their update \
+    folder. This installs nothing: the app opens a confirmation and only the user pressing \
+    Install installs it, after which the app closes and starts again. `answer` is asked, \
+    already_asked (an earlier request is still waiting), nothing_newer or off (no update folder, \
+    or no app running). It does not wait for the decision: call get_update later to see.",
+            "inputSchema": schema(json!({}), &[])
         }
     ])
 }
@@ -751,6 +769,14 @@ pub(crate) fn call(
         "get_alerts" => {
             reject_unknown(args, &[])?;
             Ok(get_alerts(src, options))
+        }
+        "get_update" => {
+            reject_unknown(args, &[])?;
+            Ok(get_update(src))
+        }
+        "request_update" => {
+            reject_unknown(args, &[])?;
+            Ok(request_update(src))
         }
         _ => Err(RpcError::invalid_params(format!("unknown tool: {name}"))),
     }
@@ -1334,6 +1360,28 @@ fn drop_top_files(items: &mut [Value]) -> bool {
         m.remove("top_files_secs");
     }
     any
+}
+
+/// What `get_update` answers: words and file names only, never the folder.
+fn get_update(src: &dyn ReportSource) -> Value {
+    let info = src.update_info().clamped();
+    text_result(
+        json!({"state": info.state, "files": info.files, "asked": info.asked}).to_string(),
+        false,
+    )
+}
+
+/// What `request_update` answers. Only a request: the user decides in the app.
+fn request_update(src: &dyn ReportSource) -> Value {
+    let answer = src.request_update();
+    text_result(
+        json!({
+            "answer": answer.word(),
+            "note": "nothing was installed: the user has to press Install in the app",
+        })
+        .to_string(),
+        false,
+    )
 }
 
 fn get_alerts(src: &dyn ReportSource, options: &ServerOptions) -> Value {

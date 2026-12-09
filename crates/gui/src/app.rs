@@ -562,7 +562,9 @@ impl App {
         let window = 5;
         let level = source.level_status().wanted;
         let snap = source.snapshot(window);
-        let bridge = BridgeState::new(Arc::clone(&source) as _, real_start());
+        let update_watch = crate::updater::Watch::start(crate::updater::installed_dir());
+        let bridge = BridgeState::new(Arc::clone(&source) as _, real_start())
+            .with_update(update_watch.handle());
         Self {
             source,
             disk_io: false,
@@ -611,7 +613,7 @@ impl App {
             units: ByteUnits::default(),
             level,
             update: crate::updater::Ui::default(),
-            update_watch: crate::updater::Watch::start(crate::updater::installed_dir()),
+            update_watch,
             applied_appearance: None,
             widths: Widths::default(),
             load_widths: false,
@@ -862,6 +864,19 @@ impl App {
             self.narrow_focus = None;
         }
         self.was_narrow = narrow;
+    }
+
+    /// An agent asked for the update (D115): show the user the same confirmation, once, and when
+    /// they have decided the request is over.
+    fn follow_agent_request(&mut self) {
+        if self.update_watch.asked() && !self.update.agent_seen {
+            self.update.asked_by_agent = true;
+            self.update.agent_seen = true;
+            self.settings_open = true;
+        } else if self.update.agent_seen && !self.update.asked_by_agent {
+            self.update_watch.clear_asked();
+            self.update.agent_seen = false;
+        }
     }
 
     /// Start the installer for the build that was found, then close this window (D114).
@@ -1613,6 +1628,7 @@ impl eframe::App for App {
         // the folder of the update card, looked at by its own thread (D114)
         self.update_watch.set_folder(&self.update.folder);
         let update_found = self.update_watch.found();
+        self.follow_agent_request();
         let bline = build_line(
             self.lang,
             &self.build,
