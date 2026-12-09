@@ -44,7 +44,8 @@ pub fn decode_thread(version: u8, payload: &[u8]) -> Option<(u32, u32)> {
 pub enum At<V> {
     /// It belonged to `value`; `ended` when that one has ended since it started.
     Known { value: V, ended: bool },
-    /// Only holders that started later are known: whoever has the id now is not the one meant.
+    /// The id changed hands and who had it then cannot be told: only holders that started later
+    /// are known, or the events of a hand-over were lost. Whoever has the id now is not believed.
     Reused,
     /// Nothing is known.
     Unknown,
@@ -56,6 +57,9 @@ struct Life<V> {
     from: i64,
     to: Option<i64>,
     value: V,
+    /// Neither its end nor the start of the next holder was seen: `to` is only where the next
+    /// one was first heard of, so who had the id before that is not known.
+    lost: bool,
 }
 
 /// Bounded history of the holders of each id.
@@ -121,6 +125,7 @@ impl<V: Clone + PartialEq> Lifetimes<V> {
                 from: at,
                 to: until,
                 value,
+                lost: false,
             },
         );
         self.len = self.len.saturating_add(1);
@@ -144,6 +149,7 @@ impl<V: Clone + PartialEq> Lifetimes<V> {
             from,
             to: None,
             value,
+            lost: false,
         });
         self.len = self.len.saturating_add(1);
         self.trim(id);
@@ -163,8 +169,9 @@ impl<V: Clone + PartialEq> Lifetimes<V> {
             }
             from = prev.to.unwrap_or(at);
             if prev.to.is_none() {
-                // the holder we knew was replaced without either event
+                // the holder we knew was replaced without either event, at an unknown time
                 prev.to = Some(at);
+                prev.lost = true;
                 self.ended.insert((at, id));
             }
         }
@@ -174,6 +181,7 @@ impl<V: Clone + PartialEq> Lifetimes<V> {
                 from,
                 to: Some(at),
                 value,
+                lost: false,
             },
         );
         self.len = self.len.saturating_add(1);
@@ -191,6 +199,9 @@ impl<V: Clone + PartialEq> Lifetimes<V> {
         let Some(life) = after.checked_sub(1).and_then(|i| lives.get(i)) else {
             return At::Reused;
         };
+        if life.lost {
+            return At::Reused;
+        }
         if life.to.is_some_and(|to| at > to.saturating_add(KEEP_TICKS)) {
             return At::Unknown;
         }
@@ -198,6 +209,15 @@ impl<V: Clone + PartialEq> Lifetimes<V> {
             value: life.value.clone(),
             ended: life.to.is_some(),
         }
+    }
+
+    /// Whether the last known holder of `id` had already ended at `at`. `at` still answers with
+    /// it, but the start of a newer holder may have been lost.
+    pub fn ended_before(&self, id: u32, at: i64) -> bool {
+        self.by_id
+            .get(&id)
+            .and_then(|lives| lives.last())
+            .is_some_and(|l| l.from <= at && l.to.is_some_and(|to| to < at))
     }
 
     /// Forget what ended more than `KEEP_TICKS` before the newest event.
@@ -313,11 +333,34 @@ mod tests {
         t.end(5, 50, 2);
         assert_eq!(t.at(5, 15), known(1, true));
         assert_eq!(t.at(5, 40), known(2, true));
-        // an end of another holder than the one running replaces it
+        // an end of another holder than the one running replaces it: when the id changed hands
+        // is not known, so neither is who had it before that end
         let mut t = Lifetimes::new(16);
         t.start(5, 10, 1);
         t.end(5, 50, 2);
         assert_eq!(t.at(5, 60), known(2, true));
+        assert_eq!(t.at(5, 40), At::Reused);
+        assert_eq!(t.at(5, 11), At::Reused);
+        let mut t = Lifetimes::new(16);
+        t.running(5, 10, 1);
+        t.end(5, 50, 2);
+        assert_eq!(t.at(5, 40), At::Reused);
+    }
+
+    #[test]
+    fn only_a_time_after_the_last_known_holder_ended_leaves_room_for_a_lost_start() {
+        let mut t = Lifetimes::new(16);
+        assert!(!t.ended_before(5, 15), "nothing known");
+        t.start(5, 10, 1);
+        assert!(!t.ended_before(5, 15), "running");
+        t.end(5, 20, 1);
+        assert!(!t.ended_before(5, 15), "made while it ran");
+        assert!(!t.ended_before(5, 20));
+        assert!(t.ended_before(5, 21));
+        assert!(!t.ended_before(5, 9), "before it started");
+        // a newer holder is known: whoever has the id now came after it
+        t.start(5, 30, 2);
+        assert!(!t.ended_before(5, 25));
     }
 
     #[test]

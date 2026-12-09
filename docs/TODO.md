@@ -54,7 +54,8 @@ which is not verified on an elevated run. The commands are in D109.
   (Microsoft documents it for "the kernel session"). The design does not need it: running threads
   are asked with `OpenThread`, and an exiting one is told by its End event.
 - That `ImageFileName` of the process events is the whole file name (not cut short) and agrees with
-  the names of the file level; a name that is not UTF-8 is skipped.
+  the names of the file level. Bytes that are not UTF-8 show as U+FFFD once the process has ended
+  (which code page the kernel writes them in is not checked).
 - What the thread and process events add in CPU and buffer use, and that the disk session still
   loses no event while many threads start and stop (a build).
 - The numbers of the disk level against PDH. The cause of the Kernel-Disk provider's silence is
