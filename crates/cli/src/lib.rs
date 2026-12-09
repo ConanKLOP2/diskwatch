@@ -11,6 +11,7 @@ pub mod proctree;
 pub mod reconcile;
 pub mod render;
 pub mod run;
+pub mod update;
 pub mod volume;
 pub mod watch_config;
 
