@@ -1561,7 +1561,6 @@ impl eframe::App for App {
             self.lang,
             &self.build,
             crate::clock::started_ms(),
-            now_ms(),
             diskwatch::localtime::offset_secs,
         );
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
