@@ -11,6 +11,7 @@ use crate::alert_text::fill_n;
 use crate::findings::disk_name;
 use crate::i18n::{t, Lang, Text};
 use crate::source::DiskInfo;
+use diskwatch_core::pid_text;
 use diskwatch_core::report::{Finding, FindingParams, SlowKind, SpikeKind};
 
 /// Bytes per MB as the core text divides them.
@@ -149,7 +150,7 @@ pub fn render_detail(lang: Lang, p: &FindingParams) -> Option<String> {
                 process
                     .clone()
                     .unwrap_or_else(|| t(lang, Text::FtWhoAProcess).to_string()),
-                pid.to_string(),
+                pid_text(*pid),
                 share_percent.to_string(),
                 one(disk_bps / MIB),
                 window_secs.to_string(),
@@ -177,7 +178,7 @@ pub fn render_detail(lang: Lang, p: &FindingParams) -> Option<String> {
                 Text::FtDetSlow,
                 vec![
                     who,
-                    pid.to_string(),
+                    pid_text(*pid),
                     one(*avg_ms),
                     ops.to_string(),
                     plain(*threshold_ms),
@@ -512,5 +513,21 @@ mod tests {
         );
         // the unit explanation is one shared line under the list, not in every finding
         assert!(!d.contains("không phải tổng"), "{d}");
+    }
+
+    #[test]
+    fn an_unknown_pid_is_a_dash_in_every_language() {
+        for lang in [Lang::En, Lang::Vi, Lang::Zh, Lang::Ja] {
+            for mut p in every_params() {
+                match &mut p {
+                    FindingParams::DominantProcess { pid, .. }
+                    | FindingParams::SlowResponse { pid, .. } => *pid = diskwatch_core::NO_PID,
+                    _ => continue,
+                }
+                let f = finding(p);
+                let text = render_detail(lang, f.params.as_ref().unwrap()).unwrap();
+                assert!(!text.contains("4294967295"), "{lang:?}: {text}");
+            }
+        }
     }
 }

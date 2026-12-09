@@ -12,6 +12,7 @@ use crate::source::DiskInfo;
 use crate::theme::pal;
 use diskwatch_core::cache::{CacheClass, CacheEvidence};
 use diskwatch_core::fmt::human_bytes;
+use diskwatch_core::pid_text;
 use diskwatch_core::report::{Finding, Severity};
 use diskwatch_core::watch::Alert;
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -379,7 +380,7 @@ pub fn alert_group_text(lang: Lang, members: &[&Alert], disks: &[DiskInfo]) -> S
         "  {}: {} (PID {})\n",
         t(lang, Text::ColProcess),
         who(first),
-        first.pid
+        pid_text(first.pid)
     ));
     s.push_str(&format!(
         "  {}: {}\n",
@@ -672,7 +673,7 @@ pub fn alert_text(lang: Lang, a: &Alert, disks: &[DiskInfo]) -> String {
         "  {}: {} (PID {})\n",
         t(lang, Text::ColProcess),
         who(a),
-        a.pid
+        pid_text(a.pid)
     ));
     s.push_str(&format!(
         "  {}: {}\n",
@@ -1022,7 +1023,11 @@ fn alert_body_ui(ui: &mut Ui, lang: Lang, a: &Alert, disks: &[DiskInfo]) {
     );
     muted_wrapped(
         ui,
-        format!("PID {}  ·  {}", a.pid, disk_name(lang, Some(a.disk), disks)),
+        format!(
+            "PID {}  ·  {}",
+            pid_text(a.pid),
+            disk_name(lang, Some(a.disk), disks)
+        ),
     );
     if a.params().is_some() {
         if let Some(f) = a.file.as_deref() {
@@ -1153,7 +1158,7 @@ pub fn history_section_ui(
                             ui,
                             format!(
                                 "PID {}  ·  {}",
-                                e.alert.pid,
+                                pid_text(e.alert.pid),
                                 disk_name(lang, Some(e.alert.disk), disks)
                             ),
                         );
@@ -1338,7 +1343,7 @@ fn alert_card_ui(
                             ui,
                             format!(
                                 "PID {}  ·  {}",
-                                first.pid,
+                                pid_text(first.pid),
                                 disk_name(lang, Some(first.disk), disks)
                             ),
                         );
@@ -2637,6 +2642,16 @@ mod tests {
             assert!(!ignore_hint(lang, "chrome.exe")
                 .contains(&fill(t(lang, Text::AlertIgnoreHostNote), &["chrome.exe"])));
         }
+    }
+
+    #[test]
+    fn a_copied_alert_of_an_unknown_process_shows_a_dash() {
+        let mut a = rr("a.bin", diskwatch_core::NO_PID, Severity::Warning, 10);
+        a.detail = String::new();
+        let one = alert_text(Lang::En, &a, &[]);
+        assert!(one.contains("p.exe (PID -)"), "{one}");
+        let group = alert_group_text(Lang::En, &[&a, &a], &[]);
+        assert!(group.contains("p.exe (PID -)"), "{group}");
     }
 }
 

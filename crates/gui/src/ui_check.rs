@@ -110,6 +110,24 @@ fn demo(lang: Lang, size: (f32, f32), preset: Preset) -> H {
     h
 }
 
+#[test]
+fn the_tables_show_a_dash_for_the_pid_of_an_unknown_process() {
+    let mut h = demo(Lang::En, (1296.0, 839.0), Preset::Tabs);
+    h.state_mut().paused = true;
+    {
+        let t = h.state_mut().snap.tables.get_mut(&0).expect("disk 0");
+        for r in &mut t.procs {
+            r.pid = diskwatch_core::NO_PID;
+        }
+        for r in &mut t.files {
+            r.pid = diskwatch_core::NO_PID;
+        }
+    }
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label_contains("4294967295").count(), 0);
+    assert!(h.query_all_by_label("-").count() >= 2);
+}
+
 /// Move the injected clock forward by `secs`, one frame per 5 s so the watchdog sees every step.
 fn pass_time(h: &mut H, secs: u64) {
     for _ in 0..secs.div_ceil(5).max(1) {

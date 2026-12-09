@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::aggregate::{FileRow, ProcessRow};
+use crate::model::pid_text;
 
 /// What one disk is doing over the report window.
 #[derive(Debug, Clone, PartialEq)]
@@ -311,9 +312,10 @@ impl FindingParams {
                 disk_bps,
                 window_secs,
             } => format!(
-                "{} (pid {pid}) caused {share_percent}% of the {:.1} MB/s this disk moved over \
+                "{} (pid {}) caused {share_percent}% of the {:.1} MB/s this disk moved over \
                  the last {window_secs} seconds.",
                 process.as_deref().unwrap_or("A process"),
+                pid_text(*pid),
                 disk_bps / MIB
             ),
             Self::SlowResponse {
@@ -329,8 +331,9 @@ impl FindingParams {
                     None => format!("A {}", kind.as_str()),
                 };
                 format!(
-                    "{who} (pid {pid}) averaged {avg_ms:.1} ms per operation over {ops} \
-                     measured operations (threshold {threshold_ms} ms)."
+                    "{who} (pid {}) averaged {avg_ms:.1} ms per operation over {ops} \
+                     measured operations (threshold {threshold_ms} ms).",
+                    pid_text(*pid)
                 )
             }
             Self::DataQuality {
@@ -2823,5 +2826,29 @@ mod reconcile_tests {
             ..Thresholds::default()
         };
         assert_eq!(zero.sanitized(), Thresholds::default());
+    }
+
+    #[test]
+    fn a_finding_about_an_unknown_process_gives_a_dash_for_its_pid() {
+        let none = crate::model::NO_PID;
+        let dominant = FindingParams::DominantProcess {
+            process: Some("<unknown>".into()),
+            pid: none,
+            share_percent: 58,
+            disk_bps: 1e6,
+            window_secs: 30,
+        };
+        assert!(dominant
+            .detail()
+            .starts_with("<unknown> (pid -) caused 58%"));
+        let slow = FindingParams::SlowResponse {
+            kind: SlowKind::Process,
+            name: None,
+            pid: none,
+            avg_ms: 60.0,
+            ops: 20,
+            threshold_ms: 50.0,
+        };
+        assert!(slow.detail().starts_with("A process (pid -) averaged"));
     }
 }

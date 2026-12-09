@@ -176,7 +176,10 @@ pub fn format_line(a: &Alert, include_files: bool) -> String {
     s.push_str(",\"process\":");
     push_json_str(&mut s, &a.process);
     s.push_str(",\"pid\":");
-    s.push_str(&a.pid.to_string());
+    match crate::model::known_pid(a.pid) {
+        Some(pid) => s.push_str(&pid.to_string()),
+        None => s.push_str("null"),
+    }
     if let Some(l) = &a.label {
         s.push_str(",\"label\":");
         push_json_str(&mut s, l);
@@ -653,5 +656,14 @@ mod tests {
         run("an empty base means nowhere", &[("LOCALAPPDATA", "")]);
         run("nothing set means nowhere", &[]);
         assert!(!root.exists(), "asking for the folder creates nothing");
+    }
+
+    #[test]
+    fn an_unknown_pid_is_logged_as_null() {
+        let mut a = full_alert();
+        a.pid = crate::model::NO_PID;
+        let line = format_line(&a, false);
+        assert!(line.contains("\"pid\":null,"), "{line}");
+        assert!(!line.contains("4294967295"));
     }
 }

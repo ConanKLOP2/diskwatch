@@ -50,6 +50,7 @@ use crate::volume_tabs;
 use diskwatch::live::{HelperPlan, Link as HelperLink};
 use diskwatch::render::human_bytes;
 use diskwatch_core::alert_log::{self, AlertLog};
+use diskwatch_core::pid_text;
 use diskwatch_core::profile::ProfileChoice;
 use diskwatch_core::report::{analyze_redacted_with, analyze_with, Finding, Redaction, Thresholds};
 use diskwatch_core::watch::Alert;
@@ -4001,7 +4002,7 @@ fn row_hover(
     if let Some(p) = process {
         s.push_str(&format!("\n{}: {p}", t(lang, Text::ColProcess)));
     }
-    s.push_str(&format!("\nPID {pid}"));
+    s.push_str(&format!("\nPID {}", pid_text(pid)));
     // numbers without a unit in the cells are given in full here
     if units != ByteUnits::Cell {
         s.push_str(&format!(
@@ -4197,7 +4198,7 @@ fn process_table(
                 });
                 if show_pid {
                     row.col(|ui| {
-                        num(ui, r.pid.to_string());
+                        num(ui, pid_text(r.pid));
                     });
                 }
                 row.col(|ui| {
@@ -4384,13 +4385,13 @@ fn file_table(
                 });
                 if show_proc {
                     row.col(|ui| {
-                        let hover = format!("{} (PID {})", r.process, r.pid);
+                        let hover = format!("{} (PID {})", r.process, pid_text(r.pid));
                         ellipsized(ui, &r.process, &hover, false);
                     });
                 }
                 if show_pid {
                     row.col(|ui| {
-                        num(ui, r.pid.to_string());
+                        num(ui, pid_text(r.pid));
                     });
                 }
                 row.col(|ui| {
@@ -5603,6 +5604,15 @@ ms"
             tip.contains("Read 3.0 MB") && tip.contains("Write 0 B"),
             "{tip}"
         );
+    }
+
+    #[test]
+    fn the_tooltip_of_an_unknown_process_shows_a_dash_for_its_pid() {
+        let c = diskwatch_core::Counters::default();
+        let none = diskwatch_core::NO_PID;
+        let (d, u) = (Density::Full, ByteUnits::Cell);
+        let tip = row_hover(Lang::En, "<unknown>", None, none, &c, None, d, u);
+        assert!(tip.ends_with("PID -"), "{tip}");
     }
 
     #[test]

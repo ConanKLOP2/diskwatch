@@ -9,7 +9,7 @@ use diskwatch_core::report::{
     PathDetail, Redaction, Report, SlowKind, VolumeReport,
 };
 use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
-use diskwatch_core::Filter;
+use diskwatch_core::{known_pid, Filter};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
@@ -129,7 +129,8 @@ pub(crate) fn definitions() -> Value {
         {
             "name": "top_processes",
             "description": "The processes doing the most I/O on one disk over the window. Per \
-    row: pid, process, read_bps and write_bps (bytes per second), iops (operations per second), \
+    row: pid (null, with process `<unknown>`, when the process could not be told), process, \
+    read_bps and write_bps (bytes per second), iops (operations per second), \
     avg_latency_ms (FILE-LEVEL response time of the process's requests in milliseconds; not the \
     same as the physical disk latency_ms of list_disks, null when unmeasured). Needs ETW, i.e. \
     administrator rights; otherwise the list is empty. Process names may be replaced by \
@@ -146,7 +147,8 @@ pub(crate) fn definitions() -> Value {
         {
             "name": "top_files",
             "description": "The files with the most I/O on one disk over the window. Per row: \
-    path, process, pid, read_bps and write_bps (bytes per second), iops (operations per second), \
+    path, process, pid (null when the process could not be told), read_bps and write_bps (bytes \
+    per second), iops (operations per second), \
     avg_latency_ms (FILE-LEVEL response time in milliseconds, not the physical disk latency). Needs \
     ETW, i.e. administrator rights; otherwise empty. File names reveal what the user does, so by \
     default paths are reduced to drive and extension (`C:\\*.mkv`); `none` returns no file rows; \
@@ -506,7 +508,7 @@ fn sorted<T>(rows: &[T], sort: Sort, counters: impl Fn(&T) -> &Counters) -> Vec<
 
 fn process_json(p: &ProcessRow, window: u64) -> Value {
     let mut m = Map::new();
-    m.insert("pid".into(), json!(p.pid));
+    m.insert("pid".into(), json!(known_pid(p.pid)));
     m.insert("process".into(), json!(&*p.process));
     for (k, v) in counters_json(&p.counters, window) {
         m.insert(k.into(), v);
@@ -595,7 +597,7 @@ fn file_json(f: &FileRow, window: u64, paths: PathDetail) -> Value {
     let mut m = Map::new();
     m.insert("path".into(), json!(path));
     m.insert("process".into(), json!(&*f.process));
-    m.insert("pid".into(), json!(f.pid));
+    m.insert("pid".into(), json!(known_pid(f.pid)));
     for (k, v) in counters_json(&f.counters, window) {
         m.insert(k.into(), v);
     }
@@ -1030,7 +1032,7 @@ fn finding_params_json(p: &FindingParams) -> Value {
             share_percent,
             disk_bps,
             window_secs,
-        } => json!({"kind": p.code(), "process": process, "pid": pid,
+        } => json!({"kind": p.code(), "process": process, "pid": known_pid(*pid),
                     "share_percent": share_percent, "disk_bps": disk_bps,
                     "window_secs": window_secs}),
         FindingParams::SlowResponse {
@@ -1040,7 +1042,7 @@ fn finding_params_json(p: &FindingParams) -> Value {
             avg_ms,
             ops,
             threshold_ms,
-        } => json!({"kind": p.code(), "what": kind.as_str(), "name": name, "pid": pid,
+        } => json!({"kind": p.code(), "what": kind.as_str(), "name": name, "pid": known_pid(*pid),
                     "avg_ms": avg_ms, "ops": ops, "threshold_ms": threshold_ms}),
         FindingParams::DataQuality {
             lost,
@@ -1242,7 +1244,7 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
         "detail": detail,
         "suggestion": suggestion,
         "process": process,
-        "pid": pid,
+        "pid": known_pid(pid),
         "label": label,
         "file": file,
         "first_seen_ms": a.first_seen_ms,

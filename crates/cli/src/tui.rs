@@ -7,7 +7,7 @@ use diskwatch_core::activity::{
     active_files, active_processes, disk_is_active, ActiveKeys, ACTIVE_SECS,
 };
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
-use diskwatch_core::{Aggregator, Counters, Filter, SortBy};
+use diskwatch_core::{pid_text, Aggregator, Counters, Filter, SortBy};
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Modifier, Style};
@@ -383,7 +383,7 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
             dv.procs.iter().map(|r| {
                 let [rd, wr, ops] = cells(&r.counters);
                 Row::new(vec![
-                    Cell::from(r.pid.to_string()),
+                    Cell::from(pid_text(r.pid)),
                     Cell::from(shorten_path(&r.process, 30)),
                     Cell::from(rd),
                     Cell::from(wr),
@@ -1070,5 +1070,24 @@ mod tests {
             s,
             "NO NEW DATA: ETW tracing in the helper stopped (q quits; start again to retry)"
         );
+    }
+
+    #[test]
+    fn an_unknown_process_has_a_dash_for_its_pid() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&IoEvent {
+            volume: None,
+            latency_us: None,
+            ts_ms: 10_000,
+            disk: 0,
+            pid: diskwatch_core::NO_PID,
+            process: Arc::from("<unknown>"),
+            file: None,
+            kind: IoKind::Read,
+            bytes: 4096,
+        });
+        let screen = render(&App::default(), &a);
+        assert!(screen.contains("<unknown>"), "{screen}");
+        assert!(!screen.contains("4294967"), "{screen}");
     }
 }

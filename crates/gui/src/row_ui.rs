@@ -244,6 +244,12 @@ pub fn hide_label(lang: Lang, image: &str) -> String {
     fill(t(lang, Text::RowHide), &[image])
 }
 
+/// "Copy PID"; none for a row of no known process.
+fn copy_pid(lang: Lang, pid: u32) -> Option<Entry> {
+    diskwatch_core::known_pid(pid)
+        .map(|pid| Entry::new(t(lang, Text::RowCopyPid), Choice::Copy(pid.to_string())))
+}
+
 /// The entries of the menu of `m`, in order.
 fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
     let copy_row =
@@ -273,10 +279,7 @@ fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
             ));
             v.push(hide(&p.image));
             v.push(Entry::new(t(lang, Text::RowCopyName), Choice::Copy(p.image.clone())).rule());
-            v.push(Entry::new(
-                t(lang, Text::RowCopyPid),
-                Choice::Copy(p.pid.to_string()),
-            ));
+            v.extend(copy_pid(lang, p.pid));
             v.push(copy_row);
             v.push(copy_table);
             v.push(ignore(&p.image));
@@ -298,10 +301,7 @@ fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
                 )
                 .rule(),
             );
-            v.push(Entry::new(
-                t(lang, Text::RowCopyPid),
-                Choice::Copy(file.pid.to_string()),
-            ));
+            v.extend(copy_pid(lang, file.pid));
             v.push(Entry::new(
                 t(lang, Text::RowCopyPath),
                 Choice::Copy(file.path.clone()),
@@ -694,5 +694,12 @@ mod tests {
     fn a_menu_with_nothing_to_choose_has_no_cursor() {
         assert_eq!(step_cursor(&[], None, 1), None);
         assert_eq!(step_cursor(&[false, false], Some(0), 1), None);
+    }
+
+    #[test]
+    fn copy_pid_is_offered_only_for_a_known_process() {
+        assert!(copy_pid(Lang::En, diskwatch_core::NO_PID).is_none());
+        let entry = copy_pid(Lang::En, 12).unwrap();
+        assert!(matches!(entry.choice, Choice::Copy(ref t) if t == "12"));
     }
 }

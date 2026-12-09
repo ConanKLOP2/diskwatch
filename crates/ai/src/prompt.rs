@@ -4,7 +4,7 @@
 //! already; this module only formats what it is given and never adds data.
 
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
-use diskwatch_core::model::Counters;
+use diskwatch_core::model::{pid_text, Counters};
 use diskwatch_core::report::{DiskReport, Finding, Report};
 use std::fmt::Write as _;
 
@@ -109,7 +109,7 @@ fn process_line(p: &ProcessRow, window: u64) -> String {
     format!(
         "- {} pid={} {}",
         clean(&p.process),
-        p.pid,
+        pid_text(p.pid),
         counters_text(&p.counters, window)
     )
 }
@@ -119,7 +119,7 @@ fn file_line(f: &FileRow, window: u64) -> String {
         "- {} | {} pid={} {}",
         clean(&f.path),
         clean(&f.process),
-        f.pid,
+        pid_text(f.pid),
         counters_text(&f.counters, window)
     )
 }

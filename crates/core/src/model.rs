@@ -2,6 +2,20 @@
 
 use std::sync::Arc;
 
+/// The `pid` of I/O whose process could not be told (D109): what a classic disk event header
+/// carries then. It is no process id, so nothing prints it, matches it or counts it as one.
+pub const NO_PID: u32 = u32::MAX;
+
+/// `pid`, or `None` for `NO_PID`: what a JSON field holds (`null`).
+pub fn known_pid(pid: u32) -> Option<u32> {
+    (pid != NO_PID).then_some(pid)
+}
+
+/// `pid` as text, `-` (as every missing value) for `NO_PID`.
+pub fn pid_text(pid: u32) -> String {
+    known_pid(pid).map_or_else(|| "-".to_string(), |p| p.to_string())
+}
+
 /// Direction of an I/O.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoKind {
