@@ -64,10 +64,11 @@ const UNNAMED_PROCESSES_SHOWN: usize = 5;
 /// ETW buffer size in KB. ferrisetw's default (32 KB, system-chosen buffer counts) dropped
 /// tens of thousands of events per minute under a busy disk (a test run, a build).
 const BUFFER_KIB: u32 = 256;
-/// Buffers kept allocated from the start (4 MB of non-paged pool).
-const MIN_BUFFERS: u32 = 16;
-/// Upper bound the kernel may grow to under load (32 MB); it shrinks back when idle.
-const MAX_BUFFERS: u32 = 128;
+/// Buffers kept allocated from the start (8 MB of non-paged pool). A busy scan (Defender) fills
+/// them faster than the kernel adds more: 664k events were lost in 2 hours with 16.
+const MIN_BUFFERS: u32 = 32;
+/// Upper bound the kernel may grow to under load (64 MB); it shrinks back when idle.
+const MAX_BUFFERS: u32 = 256;
 
 /// Session properties: larger buffers than the ferrisetw default, same logging mode and flush.
 fn trace_properties() -> TraceProperties {
@@ -1771,11 +1772,11 @@ mod tests {
     fn trace_buffers_are_larger_than_the_default_and_bounded() {
         let p = trace_properties();
         let d = TraceProperties::default();
-        assert_eq!((p.buffer_size, p.min_buffer, p.max_buffer), (256, 16, 128));
+        assert_eq!((p.buffer_size, p.min_buffer, p.max_buffer), (256, 32, 256));
         assert!(p.buffer_size > d.buffer_size);
-        // At most 32 MB of non-paged pool, and the kernel accepts min <= max.
+        // At most 64 MB of non-paged pool, and the kernel accepts min <= max.
         assert!(p.min_buffer <= p.max_buffer);
-        assert!(u64::from(p.buffer_size) * u64::from(p.max_buffer) <= 32 * 1024);
+        assert!(u64::from(p.buffer_size) * u64::from(p.max_buffer) <= 64 * 1024);
         // Real-time mode and the flush interval are unchanged.
         assert_eq!(p.log_file_mode, d.log_file_mode);
         assert_eq!(p.flush_timer, d.flush_timer);
