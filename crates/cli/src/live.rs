@@ -614,6 +614,39 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diskwatch_core::{Filter, IoKind, SortBy};
+
+    #[test]
+    fn physical_events_are_recorded_and_shown_to_the_observer() {
+        let (tx, rx) = sync_channel(8);
+        for bytes in [10, 20] {
+            tx.send(IoEvent {
+                ts_ms: 5_000,
+                disk: 0,
+                pid: 1,
+                process: Arc::from("p"),
+                file: None,
+                kind: IoKind::Read,
+                bytes,
+                latency_us: None,
+                volume: None,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let agg = Mutex::new(Aggregator::new(Config::default()));
+        let (seen_tx, seen) = channel();
+        let observer: Observer = Box::new(move |e| seen_tx.send(e.bytes).unwrap());
+        // ends by itself: nothing can arrive any more
+        drain_physical(&rx, &AtomicBool::new(false), &agg, observer);
+        assert_eq!(seen.iter().collect::<Vec<_>>(), [10, 20]);
+        let rows =
+            agg.lock()
+                .unwrap()
+                .top_processes(0, 5_000, 5, SortBy::Bytes, 9, &Filter::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].counters.read_bytes, 30);
+    }
 
     #[test]
     fn a_refresh_that_is_not_due_is_never_started() {

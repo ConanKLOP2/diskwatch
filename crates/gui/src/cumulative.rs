@@ -273,6 +273,52 @@ mod tests {
         t.advance(a, 0, sec * 1000 + 500, HISTORY)
     }
 
+    fn on(a: &mut Aggregator, sec: u64, pid: u32, volume: &str, bytes: u64) {
+        a.record(&IoEvent {
+            ts_ms: sec * 1000 + 100,
+            disk: 0,
+            pid,
+            process: Arc::from(format!("p{pid}")),
+            file: Some(Arc::from(format!("{volume}file"))),
+            kind: IoKind::Read,
+            bytes,
+            latency_us: None,
+            volume: Some(Arc::from(volume)),
+        });
+    }
+
+    #[test]
+    fn a_volume_panel_adds_up_only_its_own_drive_letter() {
+        let panel = |l: &str| crate::volume_tabs::id(0, l).expect("panel");
+        let mut a = agg();
+        // D: starts first; C: ten seconds later
+        on(&mut a, 1000, 2, "D:", 5);
+        on(&mut a, 1010, 1, "C:", 70);
+        on(&mut a, 1010, 2, "D:", 1);
+        let now = 1015 * 1000 + 500;
+        let (mut c, mut d, mut whole) = Default::default();
+        let advance = |t: &mut DiskTotals, id| t.advance(&a, id, now, HISTORY);
+        let c = advance(&mut c, panel("C:"));
+        let d = advance(&mut d, panel("D:"));
+        let whole = advance(&mut whole, 0);
+        assert_eq!((bytes_of(&c, 1), bytes_of(&c, 2)), (70, 0));
+        assert_eq!((bytes_of(&d, 1), bytes_of(&d, 2)), (0, 6));
+        assert_eq!((bytes_of(&whole, 1), bytes_of(&whole, 2)), (70, 6));
+        let paths = |t: &TotalRows| {
+            t.files
+                .iter()
+                .map(|f| f.path.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&c), ["C:file"]);
+        assert_eq!(paths(&d), ["D:file"]);
+        // each span begins at the first I/O of its own volume
+        assert_eq!(c.secs + 10, d.secs);
+        // "Active only" asks the volume, not the disk: C: moved 5 s ago, D: too
+        assert!(c.active_procs.iter().all(|r| r.pid == 1));
+        assert!(d.active_procs.iter().all(|r| r.pid == 2));
+    }
+
     #[test]
     fn late_operations_count_from_the_start_of_the_span() {
         let mut t = DiskTotals::default();

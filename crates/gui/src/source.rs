@@ -2067,6 +2067,27 @@ mod tests {
     }
 
     #[test]
+    fn each_drive_letter_keeps_its_own_graph_history() {
+        let mut g = PdhShared::default();
+        let sample = |l: &str, read: f64| {
+            let mut s = diskwatch_pdh::VolumeSample::new(l.to_string());
+            s.read_bytes_per_sec = read;
+            s.write_bytes_per_sec = read * 2.0;
+            s
+        };
+        assert!(g.store_volume_samples::<()>(Ok(vec![sample("c:", 1.0), sample("D:", 3.0)]), false));
+        assert!(g.store_volume_samples::<()>(Ok(vec![sample("C:", 2.0)]), false));
+        // an empty answer and an error add nothing
+        assert!(g.store_volume_samples::<()>(Ok(vec![]), false));
+        assert!(!g.store_volume_samples(Err(()), false));
+        let of = |g: &PdhShared, l: &str| g.vol_hist[l].iter().copied().collect::<Vec<_>>();
+        assert_eq!(of(&g, "C:"), [(1.0, 2.0), (2.0, 4.0)]);
+        assert_eq!(of(&g, "D:"), [(3.0, 6.0)]);
+        g.clear_stale();
+        assert!(g.vol_hist.is_empty());
+    }
+
+    #[test]
     fn volume_samples_replace_keep_or_clear_the_last_result() {
         let mut g = PdhShared::default();
         let sample = |l: &str| diskwatch_pdh::VolumeSample::new(l.to_string());
