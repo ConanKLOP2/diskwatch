@@ -3166,6 +3166,11 @@ fn sheet_control_labels(lang: Lang) -> Vec<String> {
         Text::UnitsColumn,
         Text::LevelDisk,
         Text::LevelFile,
+        // the update card (D114): the folder box, named by its label, and its buttons
+        Text::UpdateLabel,
+        Text::UpdateInstall,
+        Text::UpdateYes,
+        Text::UpdateCancel,
         Text::SameScale,
         Text::ShowTips,
         Text::AlertsSwitch,
