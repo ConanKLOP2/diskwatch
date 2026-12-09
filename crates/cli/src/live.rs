@@ -6,7 +6,7 @@ use crate::export::{self, ExportFormat, ExportOptions};
 use diskwatch_core::delta::SETTLE_SECS;
 use diskwatch_core::reconcile::{DiskGap, PhysicalHistory};
 use diskwatch_core::{Aggregator, Config, DeltaRow, IoEvent, VolumeNotes};
-use diskwatch_etw::session::{Collector, CollectorOptions, CollectorStats, Error};
+use diskwatch_etw::session::{Collector, CollectorOptions, CollectorStats, DiskStatus, Error};
 use diskwatch_etw::volumes::build_volume_map;
 use diskwatch_ipc::collector::proto::{Fault, LaunchArgs};
 use diskwatch_ipc::collector::wire::{PollData, WireStats};
@@ -40,8 +40,19 @@ fn refresh_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
 /// What a live session collects beyond the default (D67). Everything is off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LiveOptions {
-    /// Also trace Kernel-Disk events: the measured physical bytes for the reconcile view.
+    /// Also trace the disk events (D112): the measured physical bytes for the reconcile view.
     pub disk_io: bool,
+    /// Also keep what reaches the physical disk as events of its own, in a second aggregator
+    /// (`Live::with_physical`, D100). Implies `disk_io`.
+    pub physical_level: bool,
+}
+
+/// What the trace itself has to deliver: the disk events also when only the physical level was
+/// asked for.
+fn collector_options(options: LiveOptions) -> CollectorOptions {
+    CollectorOptions {
+        disk_io: options.disk_io || options.physical_level,
+    }
 }
 
 /// A second consumer of the events, see `Live::start_observed`.
@@ -176,6 +187,8 @@ enum Backend {
         collector: Option<Box<Collector>>,
         stop: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
+        /// The thread of the physical level (D100).
+        phys_worker: Option<JoinHandle<()>>,
     },
     Helper(Helper),
 }
@@ -186,6 +199,9 @@ pub struct Live {
     /// When collection started and how much the aggregator keeps (for the reconcile window).
     started_ms: u64,
     history_secs: u64,
+    /// What reached the physical disk, by process and, where the name is known, by file; `Some`
+    /// only with `LiveOptions::physical_level`.
+    phys: Option<Arc<Mutex<Aggregator>>>,
     backend: Backend,
 }
 
@@ -200,7 +216,8 @@ impl Live {
         Self::start_observed(cfg, options, Box::new(|_| {}))
     }
 
-    /// `start_with`, plus `observer`: called once for every event, right after the aggregator
+    /// `start_with`, plus `observer`: called once for every event of the level that is shown (the
+    /// physical one when it is kept, else the file one), right after the aggregator
     /// recorded it and while it is still locked (so `with` and the observer's own data stay
     /// consistent). The observer must never call back into this `Live`.
     pub fn start_observed(
@@ -209,17 +226,25 @@ impl Live {
         mut observer: Observer,
     ) -> Result<Self, Error> {
         let (tx, rx) = sync_channel(200_000);
-        let collector = Collector::start_with(
+        let phys_channel = options.physical_level.then(|| sync_channel(200_000));
+        let collector = Collector::start_split(
             build_volume_map(),
             tx,
-            CollectorOptions {
-                disk_io: options.disk_io,
-            },
+            collector_options(options),
+            phys_channel.as_ref().map(|(tx, _)| tx.clone()),
         )?;
         let history_secs = cfg.history_secs;
+        // No disk trace, no physical level: the file level then runs as if it was not asked for.
+        let phys_parts = physical_parts(phys_channel, collector.disk_status(), &cfg);
+        let phys = phys_parts.as_ref().map(|(_, agg)| Arc::clone(agg));
         let agg = Arc::new(Mutex::new(Aggregator::new(cfg)));
         let stop = Arc::new(AtomicBool::new(false));
         let (a, s) = (Arc::clone(&agg), Arc::clone(&stop));
+        // The observer follows the level that is shown, so totals and tables agree.
+        let mut phys_observer: Observer = Box::new(|_| {});
+        if phys.is_some() {
+            std::mem::swap(&mut observer, &mut phys_observer);
+        }
         let volumes = collector.volume_handle();
         let refresh: Arc<dyn Fn() -> _ + Send + Sync> = Arc::new(build_volume_map);
         let worker = std::thread::spawn(move || {
@@ -243,14 +268,22 @@ impl Live {
                 },
             );
         });
+        // The physical level has its own worker: its events never wait for the file events.
+        let phys_worker = phys_parts.map(|((tx, rx), agg)| {
+            drop(tx);
+            let s = Arc::clone(&stop);
+            std::thread::spawn(move || drain_physical(&rx, &s, &agg, phys_observer))
+        });
         Ok(Self {
             agg,
             started_ms: now_ms(),
             history_secs,
+            phys,
             backend: Backend::Local {
                 collector: Some(Box::new(collector)),
                 stop,
                 worker: Some(worker),
+                phys_worker,
             },
         })
     }
@@ -313,6 +346,7 @@ impl Live {
             agg,
             started_ms: now_ms(),
             history_secs,
+            phys: None,
             backend: Backend::Helper(Helper {
                 stop,
                 shared,
@@ -330,10 +364,28 @@ impl Live {
         }
     }
 
+    /// The most seconds a window asked at `now_ms` can really cover: the time since collection
+    /// started, within the history, and at least one second.
+    pub fn window_limit_secs(&self, now_ms: u64) -> u64 {
+        crate::reconcile::covered_secs(self.started_ms, now_ms, self.history_secs).max(1)
+    }
+
     /// Run `f` on the aggregator with the current time in milliseconds.
     pub fn with<R>(&self, f: impl FnOnce(&Aggregator, u64) -> R) -> Option<R> {
         let g = self.agg.lock().ok()?;
         Some(f(&g, now_ms()))
+    }
+
+    /// Run `f` on the aggregator of what reached the physical disk (D100) with the current time
+    /// in milliseconds; `None` without `LiveOptions::physical_level`.
+    pub fn with_physical<R>(&self, f: impl FnOnce(&Aggregator, u64) -> R) -> Option<R> {
+        let g = self.phys.as_ref()?.lock().ok()?;
+        Some(f(&g, now_ms()))
+    }
+
+    /// True when this collector keeps the physical level.
+    pub fn has_physical(&self) -> bool {
+        self.phys.is_some()
     }
 
     pub fn stats(&self) -> Option<CollectorStats> {
@@ -371,7 +423,27 @@ impl Live {
         })
     }
 
-    /// The Kernel-Disk history, when started with `LiveOptions::disk_io`.
+    /// Where the disk events of this process's trace stand; `Off` through a helper.
+    pub fn disk_status(&self) -> DiskStatus {
+        match &self.backend {
+            Backend::Local { collector, .. } => collector
+                .as_deref()
+                .map_or(DiskStatus::Off, Collector::disk_status),
+            Backend::Helper(_) => DiskStatus::Off,
+        }
+    }
+
+    /// Events the kernel dropped in the disk session; asks ETW.
+    pub fn disk_events_lost(&self) -> Option<u64> {
+        match &self.backend {
+            Backend::Local { collector, .. } => {
+                collector.as_deref().and_then(Collector::disk_events_lost)
+            }
+            Backend::Helper(_) => None,
+        }
+    }
+
+    /// The disk event history, when started with `LiveOptions::disk_io`.
     pub fn physical(&self) -> Option<Arc<Mutex<PhysicalHistory>>> {
         match &self.backend {
             Backend::Local { collector, .. } => collector.as_deref().and_then(Collector::physical),
@@ -420,6 +492,7 @@ impl Drop for Live {
             collector,
             stop,
             worker,
+            phys_worker,
         } = &mut self.backend
         {
             let collector = collector.take();
@@ -428,6 +501,41 @@ impl Drop for Live {
                     let _ = (*c).stop();
                 }
             });
+            if let Some(w) = phys_worker.take() {
+                let _ = w.join();
+            }
+        }
+    }
+}
+
+/// The channel and the aggregator of the physical level: none when it was not asked for or the
+/// disk events cannot be collected.
+fn physical_parts<T>(
+    channel: Option<T>,
+    disk: DiskStatus,
+    cfg: &Config,
+) -> Option<(T, Arc<Mutex<Aggregator>>)> {
+    let channel = channel.filter(|_| !matches!(disk, DiskStatus::Unavailable(_)))?;
+    Some((channel, Arc::new(Mutex::new(Aggregator::new(cfg.clone())))))
+}
+
+/// Move the physical events into their aggregator until `stop` is set or nothing can arrive.
+fn drain_physical(
+    rx: &Receiver<IoEvent>,
+    stop: &AtomicBool,
+    agg: &Mutex<Aggregator>,
+    mut observer: Observer,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(ev) => {
+                if let Ok(mut g) = agg.lock() {
+                    g.record(&ev);
+                    observer(&ev);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -512,7 +620,13 @@ pub fn disk_labels() -> HashMap<u32, String> {
 
 #[cfg(test)]
 impl Live {
-    /// A view that holds `events` and collects nothing: no trace, no thread.
+    /// Pretend that collection started `secs` seconds ago.
+    pub(crate) fn started_ago(&mut self, secs: u64) {
+        self.started_ms = now_ms().saturating_sub(secs.saturating_mul(1000));
+    }
+
+    /// A view that holds `events` and collects nothing: no trace, no thread. It counts as having
+    /// collected for as long as its history, see `started_ago`.
     pub(crate) fn offline(events: Vec<IoEvent>) -> Self {
         let mut agg = Aggregator::new(Config::default());
         for ev in &events {
@@ -520,12 +634,15 @@ impl Live {
         }
         Self {
             agg: Arc::new(Mutex::new(agg)),
-            started_ms: now_ms(),
+            started_ms: now_ms()
+                .saturating_sub(Config::default().history_secs.saturating_mul(1000)),
             history_secs: Config::default().history_secs,
+            phys: None,
             backend: Backend::Local {
                 collector: None,
                 stop: Arc::default(),
                 worker: None,
+                phys_worker: None,
             },
         }
     }
@@ -534,6 +651,76 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diskwatch_core::{Filter, IoKind, SortBy};
+
+    #[test]
+    fn the_physical_level_needs_the_disk_events() {
+        for (disk_io, physical_level, traced) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let o = LiveOptions {
+                disk_io,
+                physical_level,
+            };
+            assert_eq!(collector_options(o).disk_io, traced, "{o:?}");
+        }
+    }
+
+    #[test]
+    fn the_physical_rows_are_there_only_when_they_are_kept() {
+        let mut live = Live::offline(Vec::new());
+        assert!(!live.has_physical());
+        assert_eq!(live.with_physical(|_, _| 1), None);
+        live.phys = Some(Arc::new(Mutex::new(Aggregator::new(Config::default()))));
+        assert!(live.has_physical());
+        assert_eq!(live.with_physical(|_, _| 1), Some(1));
+    }
+
+    #[test]
+    fn physical_events_are_recorded_and_shown_to_the_observer() {
+        let (tx, rx) = sync_channel(8);
+        for bytes in [10, 20] {
+            tx.send(IoEvent {
+                ts_ms: 5_000,
+                disk: 0,
+                pid: 1,
+                process: Arc::from("p"),
+                file: None,
+                kind: IoKind::Read,
+                bytes,
+                latency_us: None,
+                volume: None,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let agg = Mutex::new(Aggregator::new(Config::default()));
+        let (seen_tx, seen) = channel();
+        let observer: Observer = Box::new(move |e| seen_tx.send(e.bytes).unwrap());
+        // ends by itself: nothing can arrive any more
+        drain_physical(&rx, &AtomicBool::new(false), &agg, observer);
+        assert_eq!(seen.iter().collect::<Vec<_>>(), [10, 20]);
+        let rows =
+            agg.lock()
+                .unwrap()
+                .top_processes(0, 5_000, 5, SortBy::Bytes, 9, &Filter::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].counters.read_bytes, 30);
+    }
+
+    #[test]
+    fn the_physical_level_is_dropped_when_there_are_no_disk_events() {
+        use diskwatch_etw::session::DiskUnavailable;
+        let cfg = Config::default();
+        let gone = DiskStatus::Unavailable(DiskUnavailable::Failed);
+        let runs = |c: Option<u8>, disk| physical_parts(c, disk, &cfg).map(|(c, _)| c);
+        assert_eq!(runs(Some(1), gone), None);
+        assert_eq!(runs(Some(1), DiskStatus::Off), Some(1));
+        assert_eq!(runs(None, DiskStatus::Off), None);
+    }
 
     #[test]
     fn a_refresh_that_is_not_due_is_never_started() {

@@ -22,6 +22,7 @@ fn main() {
         let volumes = diskwatch_etw::volumes::build_volume_map;
         let plain = Collector::start(volumes(), tx_a)?;
         let seeded = Collector::start(volumes(), tx_b)?;
+        seeded.begin_rundown();
         let t = Instant::now();
         let names = diskwatch_etw::rundown::collect_file_names(diskwatch_etw::rundown::RUN)?;
         let _ = writeln!(
@@ -30,7 +31,12 @@ fn main() {
             names.len(),
             t.elapsed().as_millis()
         );
-        seeded.seed_names(names);
+        if !seeded.seed_names(names) {
+            let _ = writeln!(
+                text,
+                "refused: too many deletions meanwhile, nothing seeded"
+            );
+        }
         let before = (plain.stats(), seeded.stats());
         let end = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < end {

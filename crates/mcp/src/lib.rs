@@ -13,6 +13,7 @@ mod tests;
 
 use diskwatch_core::profile::Profile;
 use diskwatch_core::report::Report;
+use diskwatch_core::update_info::{UpdateAnswer, UpdateInfo};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
 
@@ -42,12 +43,24 @@ pub trait ReportSource {
     fn source_path_ceiling(&self) -> Option<diskwatch_core::report::PathDetail> {
         None
     }
+    /// Where an update stands in the running app (D115); off for a source that offers none.
+    fn update_info(&self) -> UpdateInfo {
+        UpdateInfo::off()
+    }
+    /// Ask the user, through the running app, to install the newer build. This never installs.
+    fn request_update(&self) -> UpdateAnswer {
+        UpdateAnswer::Off
+    }
     /// Short human text about the data source, e.g. "ETW running" or
     /// "not elevated: per-disk totals only".
     fn status(&self) -> String;
     /// Active long-term watchdog alerts (see `diskwatch_core::watch`). Sources without a
     /// watchdog have none.
     fn alerts(&self) -> Vec<diskwatch_core::watch::Alert> {
+        Vec::new()
+    }
+    /// Alerts that cleared (see `Watchdog::ended_alerts`).
+    fn ended_alerts(&self) -> Vec<diskwatch_core::watch::Alert> {
         Vec::new()
     }
 }
@@ -105,7 +118,10 @@ administrator (check get_status: etw_available); without elevation those lists a
 File-level response time is measured per request at the file system and is not the same as the \
 physical disk response time. File paths are withheld by default; the user decides what is \
 shared. get_alerts returns the long-term watchdog alerts (a process or service that keeps \
-reading or writing for minutes, or re-reads the same file); check it after find_anomalies. \
+reading or writing for minutes, or re-reads the same file), and under `ended` the ones that \
+cleared; check it after find_anomalies. get_update says whether a newer diskwatch build waits \
+in the update folder the user chose; request_update asks the USER to install it (the user must \
+press Install in the app: you cannot install anything). \
 Start with get_status, then list_disks, find_anomalies and get_alerts.";
 
 /// Per-connection state: the negotiated protocol version decides whether JSON-RPC batches are
@@ -295,7 +311,7 @@ fn dispatch(
     match method {
         "initialize" => initialize(params),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tools::definitions()})),
+        "tools/list" => Ok(json!({"tools": tools::definitions(options)})),
         "tools/call" => {
             let p = object_params(params)?;
             let name = p

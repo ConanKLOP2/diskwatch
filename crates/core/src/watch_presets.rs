@@ -475,6 +475,8 @@ fn alert(
         last_seen_ms: now_ms,
         cache_served: None,
         params: None,
+        top_files: Vec::new(),
+        top_files_secs: 0,
     }
 }
 

@@ -3,6 +3,7 @@
 
 use crate::clock::now_ms;
 use crate::cumulative::{DiskTotals, TotalRows};
+use crate::level::{disk_notice, DiskNotice, Level, LevelStatus};
 use diskwatch::export::{self, ExportFormat};
 use diskwatch::live::{disk_labels, HelperPlan, Link, Live, LiveOptions};
 use diskwatch_core::activity::{active_files, active_processes};
@@ -11,16 +12,21 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::delta::SETTLE_SECS;
 use diskwatch_core::profile::Profile;
-use diskwatch_core::watch::{Alert, ProcessLabeler, WatchConfig, Watchdog};
+use diskwatch_core::reconcile::DiskTraffic;
+use diskwatch_core::watch::{
+    Alert, ChangeMemo, FileFacts, FileStat, FileTimes, ProcessLabeler, WatchConfig, Watchdog,
+};
 use diskwatch_core::{Aggregator, Config, Filter, IoEvent, IoKind, KindTally, SortBy, VolumeNotes};
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
+use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
+use diskwatch_etw::volumes::is_fixed_drive;
 use diskwatch_pdh::Sampler;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Seconds of history kept in the aggregator, and the graph's default time range.
 pub const HISTORY_SECS: usize = 120;
@@ -75,6 +81,9 @@ pub struct DiskTables {
     pub active_files: Vec<FileRow>,
     /// "Cumulative since start" totals; `None` unless the user switched it on for this disk.
     pub totals: Option<Arc<TotalRows>>,
+    /// The same rows of each volume of this disk, when it has more than one (D100): C: and D: on
+    /// one physical disk. The nested tables have no totals and no volumes of their own.
+    pub volumes: Vec<(Arc<str>, Arc<DiskTables>)>,
 }
 
 pub struct Snapshot {
@@ -123,7 +132,26 @@ pub trait AlertEngine {
     ) {
         self.observe(now_ms, agg, labeler, file_size);
     }
+    /// `observe_with_disk_reads` with the time a file changed next to its size (D97). Fakes
+    /// without a use for it keep this default.
+    fn observe_files(
+        &mut self,
+        now_ms: u64,
+        agg: &Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_facts: &dyn Fn(&str) -> FileFacts,
+        disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+    ) {
+        let size = |p: &str| file_facts(p).len;
+        self.observe_with_disk_reads(now_ms, agg, labeler, &size, disk_reads);
+    }
+    /// The rows start over at `now_ms` (fakes may leave it a no-op).
+    fn source_restarted(&mut self, _now_ms: u64) {}
     fn alerts(&self) -> Vec<Alert>;
+    /// The alerts that cleared (fakes may leave it empty).
+    fn ended_alerts(&self) -> Vec<Alert> {
+        Vec::new()
+    }
     fn take_new(&mut self) -> Vec<Alert>;
     fn dismiss(&mut self, key: &str, now_ms: u64);
     /// Undo `dismiss` (fakes may leave it a no-op).
@@ -150,6 +178,9 @@ impl AlertEngine for Watchdog {
     fn set_settle_secs(&mut self, secs: u64) {
         Watchdog::set_settle_secs(self, secs);
     }
+    fn source_restarted(&mut self, now_ms: u64) {
+        Watchdog::source_restarted(self, now_ms);
+    }
     fn set_config(&mut self, cfg: WatchConfig) {
         Watchdog::set_config(self, cfg);
     }
@@ -172,8 +203,21 @@ impl AlertEngine for Watchdog {
     ) {
         Watchdog::observe_with_disk_reads(self, now_ms, agg, labeler, file_size, disk_reads);
     }
+    fn observe_files(
+        &mut self,
+        now_ms: u64,
+        agg: &Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_facts: &dyn Fn(&str) -> FileFacts,
+        disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+    ) {
+        Watchdog::observe_files(self, now_ms, agg, labeler, file_facts, disk_reads);
+    }
     fn alerts(&self) -> Vec<Alert> {
         Watchdog::alerts(self)
+    }
+    fn ended_alerts(&self) -> Vec<Alert> {
+        Watchdog::ended_alerts(self)
     }
     fn take_new(&mut self) -> Vec<Alert> {
         Watchdog::take_new(self)
@@ -218,10 +262,10 @@ pub fn tick_watchdog_with_reads<E: AlertEngine + ?Sized>(
     now_ms: u64,
     agg: &Aggregator,
     labeler: &dyn ProcessLabeler,
-    file_size: &dyn Fn(&str) -> Option<u64>,
+    file_facts: &dyn Fn(&str) -> FileFacts,
     disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
 ) -> (Vec<Alert>, Vec<Alert>) {
-    engine.observe_with_disk_reads(now_ms, agg, labeler, file_size, disk_reads);
+    engine.observe_files(now_ms, agg, labeler, file_facts, disk_reads);
     (engine.alerts(), engine.take_new())
 }
 
@@ -236,12 +280,25 @@ pub fn is_local_drive_path(p: &str) -> bool {
     matches!(p.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic())
 }
 
+/// How long a file's change time is trusted before it is asked again (D97).
+pub const CHANGED_TTL_MS: u64 = 30_000;
+
+#[derive(Clone, Copy)]
+struct CachedFile {
+    /// When the size was taken, in ms.
+    at: u64,
+    size: Option<u64>,
+    /// When the change time was last asked for (or queued).
+    changed_at: u64,
+    change: ChangeMemo,
+}
+
 /// Bounded, expiring cache of file sizes for the watchdog. `None` (unknown) is cached too, so a
-/// vanished file is not asked about every second. Time is passed in.
+/// vanished file is not asked about every second. Each entry also holds when the file changed,
+/// refreshed on its own, shorter clock (D97). Time is passed in.
 #[derive(Default)]
 pub struct FileSizeCache {
-    /// path -> (time inserted in ms, size)
-    map: HashMap<String, (u64, Option<u64>)>,
+    map: HashMap<String, CachedFile>,
 }
 
 impl FileSizeCache {
@@ -253,28 +310,64 @@ impl FileSizeCache {
     /// Cached answer for `path` while fresh: `Some(size)` is a known answer (the inner `None`
     /// means "unknown", cached too). `None` means not cached or expired. Never touches the disk.
     pub fn peek(&self, path: &str, now_ms: u64) -> Option<Option<u64>> {
-        let (at, size) = self.map.get(path)?;
-        (now_ms.saturating_sub(*at) < SIZE_CACHE_TTL_MS).then_some(*size)
+        let f = self.map.get(path)?;
+        (now_ms.saturating_sub(f.at) < SIZE_CACHE_TTL_MS).then_some(f.size)
+    }
+
+    /// The last known change time of `path`, however old the entry is.
+    fn changed(&self, path: &str) -> Option<u64> {
+        self.map.get(path)?.change.changed_ms()
+    }
+
+    /// True when the change time of a cached `path` should be asked again.
+    fn changed_due(&self, path: &str, now_ms: u64) -> bool {
+        self.map
+            .get(path)
+            .is_some_and(|f| now_ms.saturating_sub(f.changed_at) >= CHANGED_TTL_MS)
+    }
+
+    /// The question was queued: not due again for another `CHANGED_TTL_MS`.
+    fn mark_asked(&mut self, path: &str, now_ms: u64) {
+        if let Some(f) = self.map.get_mut(path) {
+            f.changed_at = now_ms;
+        }
+    }
+
+    /// Store the answer about the change time of a cached `path`; the size is untouched.
+    fn set_changed(&mut self, path: &str, now_ms: u64, look: Option<FileTimes>) {
+        if let Some(f) = self.map.get_mut(path) {
+            f.changed_at = now_ms;
+            f.change.note(look);
+        }
     }
 
     /// Remember `size` for `path` (bounded: expired entries go first, then the oldest).
     pub fn insert(&mut self, path: &str, now_ms: u64, size: Option<u64>) {
         if self.map.len() >= SIZE_CACHE_MAX && !self.map.contains_key(path) {
             self.map
-                .retain(|_, (at, _)| now_ms.saturating_sub(*at) < SIZE_CACHE_TTL_MS);
+                .retain(|_, f| now_ms.saturating_sub(f.at) < SIZE_CACHE_TTL_MS);
             if self.map.len() >= SIZE_CACHE_MAX {
                 // still full: drop the oldest entry (ties broken by path, deterministic)
                 let oldest = self
                     .map
                     .iter()
-                    .min_by(|a, b| a.1 .0.cmp(&b.1 .0).then_with(|| a.0.cmp(b.0)))
+                    .min_by(|a, b| a.1.at.cmp(&b.1.at).then_with(|| a.0.cmp(b.0)))
                     .map(|(k, _)| k.clone());
                 if let Some(k) = oldest {
                     self.map.remove(&k);
                 }
             }
         }
-        self.map.insert(path.to_string(), (now_ms, size));
+        let change = self.map.get(path).map(|f| f.change).unwrap_or_default();
+        self.map.insert(
+            path.to_string(),
+            CachedFile {
+                at: now_ms,
+                size,
+                changed_at: now_ms,
+                change,
+            },
+        );
     }
 }
 
@@ -287,74 +380,110 @@ pub const SIZE_PENDING_MAX: usize = 256;
 pub struct SizeBook {
     cache: FileSizeCache,
     pending: VecDeque<String>,
+    /// Paths whose size is still fresh but whose change time is due (D97).
+    pending_changed: VecDeque<String>,
 }
 
 impl SizeBook {
-    /// Non-blocking lookup. Non-local paths answer `None` and are ignored; a miss answers
-    /// `None` now and queues the path (bounded, no duplicates) for the worker.
+    /// The size part of `facts`.
+    #[cfg(test)]
     pub fn lookup(&mut self, path: &str, now_ms: u64) -> Option<u64> {
+        self.facts(path, now_ms).len
+    }
+
+    /// Non-blocking lookup. Non-local paths answer nothing and are ignored; a miss answers an
+    /// unknown size now and queues the path (bounded, no duplicates) for the worker. A change
+    /// time that is due is queued once while the old one is still served.
+    pub fn facts(&mut self, path: &str, now_ms: u64) -> FileFacts {
         if !is_local_drive_path(path) {
-            return None;
+            return FileFacts::default();
         }
-        if let Some(known) = self.cache.peek(path, now_ms) {
-            return known;
+        let changed_ms = self.cache.changed(path);
+        if let Some(len) = self.cache.peek(path, now_ms) {
+            if self.cache.changed_due(path, now_ms) && self.pending_changed.len() < SIZE_PENDING_MAX
+            {
+                self.pending_changed.push_back(path.to_string());
+                self.cache.mark_asked(path, now_ms);
+            }
+            return FileFacts { len, changed_ms };
         }
         if self.pending.len() < SIZE_PENDING_MAX && !self.pending.iter().any(|p| p == path) {
             self.pending.push_back(path.to_string());
         }
-        None
+        FileFacts {
+            len: None,
+            changed_ms,
+        }
     }
 
     /// Take the whole queue.
     fn take_pending(&mut self) -> Vec<String> {
         self.pending.drain(..).collect()
     }
+
+    /// Take the whole queue of change times.
+    fn take_pending_changed(&mut self) -> Vec<String> {
+        self.pending_changed.drain(..).collect()
+    }
 }
 
-/// Answer the queued paths. The blocking calls (`fixed`, `len`) run with NO lock held; only the
+/// Answer the queued paths. The blocking calls (`fixed`, `stat`) run with NO lock held; only the
 /// short cache insert takes the lock. Paths on drives that are not fixed local disks (network,
 /// removable, optical, RAM) are never asked about and are cached as unknown.
 pub fn resolve_pending(
     book: &Mutex<SizeBook>,
     now_ms: u64,
     fixed: &dyn Fn(&str) -> bool,
-    len: &dyn Fn(&str) -> Option<u64>,
+    stat: &dyn Fn(&str) -> FileStat,
 ) {
-    let paths = match book.lock() {
-        Ok(mut b) => b.take_pending(),
+    let (paths, due) = match book.lock() {
+        Ok(mut b) => (b.take_pending(), b.take_pending_changed()),
         Err(_) => return,
     };
+    let ask = |p: &str| {
+        if fixed(p) {
+            stat(p)
+        } else {
+            FileStat::default()
+        }
+    };
     for p in paths {
-        let size = if fixed(&p) { len(&p) } else { None };
+        let look = ask(&p);
         if let Ok(mut b) = book.lock() {
-            b.cache.insert(&p, now_ms, size);
+            b.cache.insert(&p, now_ms, look.len);
+            b.cache.set_changed(&p, now_ms, look.times);
         }
     }
-}
-
-/// True when the drive letter of `path` is a fixed local disk (`DRIVE_FIXED`).
-fn is_fixed_drive(path: &str) -> bool {
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
-    const DRIVE_FIXED: u32 = 3;
-    let Some(letter) = path.chars().next().filter(char::is_ascii_alphabetic) else {
-        return false;
-    };
-    let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
-    // SAFETY: `root` is a NUL-terminated UTF-16 string that outlives the call.
-    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
+    for p in due {
+        let look = ask(&p);
+        if let Ok(mut b) = book.lock() {
+            b.cache.set_changed(&p, now_ms, look.times);
+        }
+    }
 }
 
 /// Worker: resolve queued sizes every 200 ms, off the UI thread and outside every lock.
 fn size_loop(book: Arc<Mutex<SizeBook>>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
-        resolve_pending(&book, now_ms(), &is_fixed_drive, &fs_len);
+        resolve_pending(&book, now_ms(), &is_fixed_drive, &fs_stat);
         std::thread::sleep(Duration::from_millis(200));
     }
 }
 
-fn fs_len(path: &str) -> Option<u64> {
-    std::fs::metadata(path).ok().map(|m| m.len())
+/// The size of what is at `path`, and for a file when it changed.
+fn fs_stat(path: &str) -> FileStat {
+    let Ok(m) = std::fs::metadata(path) else {
+        return FileStat::default();
+    };
+    FileStat {
+        len: Some(m.len()),
+        times: m.is_file().then(|| FileTimes {
+            modified: m.modified().ok(),
+            created: m.created().ok(),
+            sys_now: SystemTime::now(),
+            now_ms: now_ms(),
+        }),
+    }
 }
 
 /// Watchdog thresholds of the demo: an alert appears within two minutes.
@@ -385,7 +514,7 @@ impl ProcessLabeler for DemoLabeler {
 const DEMO_SVCHOST_PID: u32 = 4360;
 
 #[derive(Default)]
-struct PdhShared {
+pub(crate) struct PdhShared {
     latest: Vec<diskwatch_pdh::DiskSample>,
     hist: BTreeMap<u32, VecDeque<(f64, f64)>>,
     space: BTreeMap<u32, Option<(u64, u64)>>,
@@ -393,11 +522,35 @@ struct PdhShared {
     volumes: BTreeMap<u32, Vec<String>>,
     /// Latest `LogicalDisk` samples (one per drive letter); empty when the counters are missing.
     vol_latest: Vec<diskwatch_pdh::VolumeSample>,
+    /// Graph ring per drive letter (`C:`), like `hist` per disk.
+    vol_hist: BTreeMap<String, VecDeque<(f64, f64)>>,
     /// Free and total bytes per drive letter (`C:`), from the space thread.
     vol_space: BTreeMap<String, Option<(u64, u64)>>,
     /// Kind and span per drive letter (D70), from the volume map; refreshed by the space thread.
     vol_notes: VolumeNotes,
     error: Option<String>,
+    /// Traffic of all disks, to notice a silent disk level (D112).
+    traffic: DiskTraffic,
+}
+
+impl PdhShared {
+    /// Take one non-empty sample of the disks, read at `now_ms`.
+    fn apply_sample(&mut self, now_ms: u64, rows: Vec<diskwatch_pdh::DiskSample>) {
+        self.traffic.push(
+            now_ms,
+            rows.iter()
+                .map(|r| (r.read_bytes_per_sec, r.write_bytes_per_sec)),
+        );
+        for r in &rows {
+            push_history(
+                self.hist.entry(r.disk).or_default(),
+                (r.read_bytes_per_sec, r.write_bytes_per_sec),
+            );
+            self.volumes.insert(r.disk, r.volumes.clone());
+        }
+        self.latest = rows;
+        self.error = None;
+    }
 }
 
 /// The aggregator config of the live source: it keeps the same seconds the PDH history does.
@@ -432,11 +585,132 @@ fn history_export_options(now_ms: u64, include_paths: bool) -> export::ExportOpt
 /// What the live source collects beyond the default (D67). Everything is off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SourceOptions {
-    /// Also trace Kernel-Disk events so the physical bytes are measured, not sampled.
+    /// Also trace the disk events (D112) so the physical bytes are measured, not sampled.
     pub disk_io: bool,
+    /// Keep what reaches the physical disk (D100): the default level of the GUI.
+    pub physical_level: bool,
     /// `--connect-collector` (D75): never trace in this process, the data is to come from the
     /// elevated helper.
     pub helper_only: bool,
+}
+
+/// The level a source starts at: the one its options ask for, when it has a collector of its own
+/// that could start the disk trace.
+/// `disk` is where the collector's disk events stand; `None` without a collector.
+fn level_at_start(disk: Option<DiskStatus>, options: SourceOptions) -> LevelState {
+    let (active, unavailable) = disk.map_or((Level::File, None), |disk| {
+        started_at(options.physical_level, disk)
+    });
+    LevelState {
+        wanted: if options.physical_level {
+            Level::Disk
+        } else {
+            Level::File
+        },
+        active,
+        unavailable,
+        ..LevelState::default()
+    }
+}
+
+/// The level of a collector that was asked for the disk level (`want_disk`) and whose disk trace
+/// stands at `disk`, and why it is not the one asked for.
+fn started_at(want_disk: bool, disk: DiskStatus) -> (Level, Option<DiskUnavailable>) {
+    match disk {
+        _ if !want_disk => (Level::File, None),
+        DiskStatus::Unavailable(why) => (Level::File, Some(why)),
+        _ => (Level::Disk, None),
+    }
+}
+
+/// Whether the collector that started for the level `want` replaces the running one, which
+/// counts at `running`. One without the disk trace it was started for does not: `Some(true)` says
+/// to try again for what is wanted meanwhile, `Some(false)` to leave things as they are.
+fn refused(state: &mut LevelState, want: Level, running: Level, disk: DiskStatus) -> Option<bool> {
+    let (_, why) = started_at(want == Level::Disk, disk);
+    let why = why?;
+    if state.wanted == want {
+        state.failed = true;
+        state.unavailable = Some(why);
+    } else if state.wanted != running {
+        return Some(true);
+    }
+    // the running collector is what stays
+    state.restarting = false;
+    Some(false)
+}
+
+/// Start a collector for the level that is wanted and swap it in; repeat while the wish changed
+/// meanwhile. The old collector is stopped after the swap, outside the lock. A failed start keeps
+/// the old one and says so.
+fn restart_for_level(
+    mode: &RwLock<Mode>,
+    state: &Mutex<LevelState>,
+    totals: &Mutex<BTreeMap<u32, DiskTotals>>,
+    restarted: &AtomicU64,
+    options: SourceOptions,
+) {
+    loop {
+        let want = state.lock().map_or(Level::File, |s| s.wanted);
+        let started = Live::start_with(
+            live_config(),
+            LiveOptions {
+                disk_io: options.disk_io,
+                physical_level: want == Level::Disk,
+            },
+        );
+        match started {
+            Ok(live) => {
+                // No disk trace for the disk level: the running collector stays (the new one
+                // is dropped, which stops its sessions), and the reason is shown.
+                let running = match &*mode
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    Mode::Real(l) if l.as_ref().as_ref().is_ok_and(Live::has_physical) => {
+                        Level::Disk
+                    }
+                    _ => Level::File,
+                };
+                let disk = live.disk_status();
+                let again = state
+                    .lock()
+                    .ok()
+                    .and_then(|mut s| refused(&mut s, want, running, disk));
+                match again {
+                    Some(true) => continue,
+                    Some(false) => return,
+                    None => {}
+                }
+                // Before the swap: a tick must not read the new rows as old ones.
+                restarted.store(now_ms(), Ordering::Relaxed);
+                let old = {
+                    let mut g = mode
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    std::mem::replace(&mut *g, Mode::Real(Box::new(Ok(live))))
+                };
+                drop(old);
+                if let Ok(mut t) = totals.lock() {
+                    t.values_mut().for_each(DiskTotals::reset);
+                }
+            }
+            Err(e) => {
+                diskwatch_core::error_log::log_error("gui-etw", &format!("level: {e}"));
+                if let Ok(mut s) = state.lock() {
+                    s.restarting = false;
+                    s.failed = true;
+                }
+                return;
+            }
+        }
+        if let Ok(mut s) = state.lock() {
+            if s.wanted == want {
+                s.restarting = false;
+                return;
+            }
+        }
+    }
 }
 
 /// This process's own collector, or why there is none. With `helper_only` nothing is started.
@@ -449,6 +723,7 @@ fn local_collector<T>(
     }
     match start(LiveOptions {
         disk_io: options.disk_io,
+        physical_level: options.physical_level,
     }) {
         Ok(l) => Ok(l),
         Err(EtwError::NotElevated) => Err(EtwState::NeedsAdmin),
@@ -464,6 +739,17 @@ enum Mode {
     Demo(Box<Mutex<Demo>>),
 }
 
+/// The level choice and what became of it (D100).
+#[derive(Debug, Default)]
+struct LevelState {
+    wanted: Level,
+    active: Level,
+    restarting: bool,
+    failed: bool,
+    /// Why the disk trace could not be started, until the level is chosen again.
+    unavailable: Option<DiskUnavailable>,
+}
+
 pub struct Source {
     pdh: Arc<Mutex<PdhShared>>,
     /// Physical read bytes per disk from the PDH thread (D49). Own lock, never held together
@@ -472,19 +758,159 @@ pub struct Source {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     labels: HashMap<u32, String>,
-    mode: Mode,
+    /// Replaced when the level changes (D100): a new collector for the new level.
+    mode: Arc<RwLock<Mode>>,
+    options: SourceOptions,
+    level: Arc<Mutex<LevelState>>,
+    /// Tests: where the demo's disk trace stands, and whether it was started with `--disk-io`.
+    #[cfg(test)]
+    demo_disk: Mutex<(DiskStatus, bool)>,
     /// The connection to the elevated helper (D75), once the user asked for it. Only ever set
     /// when this process has no collector of its own. Shared, so no reader holds the lock while
     /// it looks at the data.
     helper: Mutex<Option<Arc<Live>>>,
     watch: Mutex<Box<dyn AlertEngine + Send>>,
+    /// When a new collector took over the rows, not yet told to the watchdog; 0 otherwise.
+    restarted: Arc<AtomicU64>,
     sizes: Arc<Mutex<SizeBook>>,
     labeler: Box<dyn ProcessLabeler + Send + Sync>,
     /// The disks whose totals the user switched on (D73). Empty by default.
-    totals: Mutex<BTreeMap<u32, DiskTotals>>,
+    totals: Arc<Mutex<BTreeMap<u32, DiskTotals>>>,
 }
 
 impl Source {
+    fn mode(&self) -> RwLockReadGuard<'_, Mode> {
+        self.mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What the tables count and how the choice stands (D100).
+    pub fn level_status(&self) -> LevelStatus {
+        let st = self
+            .level
+            .lock()
+            .map_or((Level::default(), false, false, Level::default()), |s| {
+                (s.wanted, s.restarting, s.failed, s.active)
+            });
+        let (wanted, restarting, failed, shown) = st;
+        let (active, available) = match &*self.mode() {
+            Mode::Demo(_) => (shown, true),
+            Mode::Real(live) => match live.as_ref() {
+                Ok(l) => (
+                    if l.has_physical() {
+                        Level::Disk
+                    } else {
+                        Level::File
+                    },
+                    true,
+                ),
+                Err(_) => (Level::File, false),
+            },
+        };
+        LevelStatus {
+            wanted,
+            active,
+            restarting,
+            failed,
+            available,
+        }
+    }
+
+    /// What to say above the tables about the disk level (D112).
+    pub fn disk_notice(&self) -> Option<DiskNotice> {
+        let unavailable = self.level.lock().ok()?.unavailable;
+        // Cheap enough for every frame: no question to ETW.
+        let (disk, disk_io) = match &*self.mode() {
+            #[cfg(test)]
+            Mode::Demo(_) => *self.demo_disk.lock().ok()?,
+            #[cfg(not(test))]
+            Mode::Demo(_) => (DiskStatus::Off, false),
+            Mode::Real(live) => {
+                let disk = live.as_ref().as_ref().map(Live::disk_status);
+                (disk.unwrap_or(DiskStatus::Off), self.options.disk_io)
+            }
+        };
+        disk_notice(self.level_status(), unavailable, disk, disk_io, |since| {
+            self.pdh
+                .lock()
+                .is_ok_and(|mut p| p.traffic.events_missing(now_ms(), since))
+        })
+    }
+
+    /// Tests: a demo whose disk trace has been quiet since `since_ms`.
+    #[cfg(test)]
+    pub(crate) fn set_disk_quiet_since(&self, since_ms: u64) {
+        self.set_disk_status(DiskStatus::Running(diskwatch_etw::session::DiskActivity {
+            started_ms: since_ms,
+            last_event_ms: None,
+            events: 0,
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_disk_status(&self, disk: DiskStatus) {
+        self.demo_disk.lock().unwrap().0 = disk;
+    }
+
+    /// Tests: a demo started with `--disk-io` whose disk trace could not be started.
+    #[cfg(test)]
+    pub(crate) fn set_disk_io_without_events(&self) {
+        let gone = DiskStatus::Unavailable(DiskUnavailable::NoFreeLogger);
+        *self.demo_disk.lock().unwrap() = (gone, true);
+    }
+
+    /// Tests: one second of counter traffic on one disk, now.
+    #[cfg(test)]
+    pub(crate) fn add_disk_traffic(&self, bytes_per_sec: f64) {
+        let mut p = self.pdh.lock().unwrap();
+        p.traffic.push(now_ms(), [(0.0, bytes_per_sec)]);
+    }
+
+    /// Tests: a demo whose disk trace could not be started.
+    #[cfg(test)]
+    pub(crate) fn set_disk_unavailable(&self, why: DiskUnavailable) {
+        let mut st = self.level.lock().unwrap();
+        st.active = Level::File;
+        st.unavailable = Some(why);
+    }
+
+    /// Count at this level from now on, for every disk (D100). The demo only remembers it. With
+    /// a collector of this process, a different level starts a new trace in the background: the
+    /// tables keep the old level until it runs, and the history starts again.
+    pub fn set_level(&self, level: Level) {
+        let Ok(mut st) = self.level.lock() else {
+            return;
+        };
+        st.wanted = level;
+        st.failed = false;
+        st.unavailable = None;
+        let has_physical = match &*self.mode() {
+            Mode::Demo(_) => {
+                st.active = level;
+                return;
+            }
+            Mode::Real(live) => match live.as_ref() {
+                Ok(l) => l.has_physical(),
+                // no trace of this process: nothing to restart
+                Err(_) => return,
+            },
+        };
+        if has_physical == (level == Level::Disk) || st.restarting {
+            return;
+        }
+        st.restarting = true;
+        drop(st);
+        let restarted = Arc::clone(&self.restarted);
+        let (mode, state, totals, options) = (
+            Arc::clone(&self.mode),
+            Arc::clone(&self.level),
+            Arc::clone(&self.totals),
+            self.options,
+        );
+        std::thread::spawn(move || restart_for_level(&mode, &state, &totals, &restarted, options));
+    }
+
     #[cfg(test)]
     pub fn new(demo: bool) -> Self {
         Self::with_options(demo, SourceOptions::default())
@@ -507,6 +933,13 @@ impl Source {
         let mode = Mode::Real(Box::new(local_collector(options, |o| {
             Live::start_with(live_config(), o)
         })));
+        let level = Arc::new(Mutex::new(level_at_start(
+            match &mode {
+                Mode::Real(live) => live.as_ref().as_ref().ok().map(Live::disk_status),
+                Mode::Demo(_) => None,
+            },
+            options,
+        )));
         let reads = Arc::new(Mutex::new(DiskReadHistory::new()));
         let (p, s, rd) = (Arc::clone(&pdh), Arc::clone(&stop), Arc::clone(&reads));
         let thread = std::thread::spawn(move || pdh_loop(p, s, rd));
@@ -524,12 +957,17 @@ impl Source {
             stop,
             thread: Some(thread),
             labels: disk_labels(),
-            mode,
+            mode: Arc::new(RwLock::new(mode)),
+            options,
+            level,
             helper: Mutex::default(),
+            #[cfg(test)]
+            demo_disk: Mutex::default(),
             watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
+            restarted: Arc::default(),
             sizes,
             labeler: Box::new(ServiceLabeler::new()),
-            totals: Mutex::default(),
+            totals: Arc::default(),
         }
     }
 
@@ -542,12 +980,17 @@ impl Source {
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             labels: HashMap::new(),
-            mode: Mode::Demo(Box::new(Mutex::new(Demo::new()))),
+            mode: Arc::new(RwLock::new(Mode::Demo(Box::new(Mutex::new(Demo::new()))))),
+            options: SourceOptions::default(),
+            level: Arc::default(),
             helper: Mutex::default(),
+            #[cfg(test)]
+            demo_disk: Mutex::default(),
             watch: Mutex::new(make(demo_watch_config())),
+            restarted: Arc::default(),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
-            totals: Mutex::default(),
+            totals: Arc::default(),
         }
     }
 
@@ -555,6 +998,16 @@ impl Source {
     /// without Administrator rights or with a failed ETW start, with `disks` known from PDH.
     #[cfg(test)]
     pub(crate) fn fixed_state(state: EtwState, disks: Vec<diskwatch_pdh::DiskSample>) -> Self {
+        Self::fixed_state_with(state, disks, |c| Box::new(Watchdog::new(c)))
+    }
+
+    /// `fixed_state` with the engine `make` builds from the default thresholds (UI checks only).
+    #[cfg(test)]
+    pub(crate) fn fixed_state_with(
+        state: EtwState,
+        disks: Vec<diskwatch_pdh::DiskSample>,
+        make: impl FnOnce(WatchConfig) -> Box<dyn AlertEngine + Send>,
+    ) -> Self {
         let pdh = PdhShared {
             space: disks
                 .iter()
@@ -569,13 +1022,24 @@ impl Source {
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             labels: HashMap::new(),
-            mode: Mode::Real(Box::new(Err(state))),
+            mode: Arc::new(RwLock::new(Mode::Real(Box::new(Err(state))))),
+            options: SourceOptions::default(),
+            level: Arc::default(),
             helper: Mutex::default(),
-            watch: Mutex::new(Box::new(Watchdog::new(WatchConfig::default()))),
+            #[cfg(test)]
+            demo_disk: Mutex::default(),
+            watch: Mutex::new(make(WatchConfig::default())),
+            restarted: Arc::default(),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
             labeler: Box::new(DemoLabeler),
-            totals: Mutex::default(),
+            totals: Arc::default(),
         }
+    }
+
+    /// Pretend the PDH thread failed with `error` (UI checks only).
+    #[cfg(test)]
+    pub(crate) fn set_pdh_error(&self, error: &str) {
+        self.pdh.lock().unwrap().error = Some(error.to_string());
     }
 
     /// Everything the UI needs for one frame: all disks and the tables of every disk.
@@ -599,7 +1063,7 @@ impl Source {
 
     /// Apply a threshold profile to the watchdog (not in demo mode, see `profile_watch_config`).
     pub fn set_profile(&self, profile: Profile) {
-        if let Some(cfg) = profile_watch_config(matches!(self.mode, Mode::Demo(_)), profile) {
+        if let Some(cfg) = profile_watch_config(matches!(*self.mode(), Mode::Demo(_)), profile) {
             self.set_watch_config(cfg);
         }
     }
@@ -609,17 +1073,34 @@ impl Source {
         self.watch.lock().map(|w| w.alerts()).unwrap_or_default()
     }
 
+    /// The alerts that cleared, without consuming anything.
+    pub fn ended_alerts(&self) -> Vec<Alert> {
+        self.watch
+            .lock()
+            .map(|w| w.ended_alerts())
+            .unwrap_or_default()
+    }
+
+    /// The most seconds a window asked now can cover in this process's own trace; `None` for
+    /// the demo and without a trace.
+    pub fn collected_secs(&self) -> Option<u64> {
+        match &*self.mode() {
+            Mode::Real(live) => Some(live.as_ref().as_ref().ok()?.window_limit_secs(now_ms())),
+            Mode::Demo(_) => None,
+        }
+    }
+
     /// What the collector is doing, without taking a snapshot.
     /// Counters about events without a file name (D80), for a trace of this process.
     pub fn name_diag(&self) -> Option<diskwatch_etw::session::NameDiag> {
-        match &self.mode {
+        match &*self.mode() {
             Mode::Real(live) => live.as_ref().as_ref().ok()?.stats()?.name_diag(),
             Mode::Demo(_) => None,
         }
     }
 
     pub fn etw_state(&self) -> EtwState {
-        match &self.mode {
+        match &*self.mode() {
             Mode::Demo(_) => EtwState::Demo,
             Mode::Real(live) => match live.as_ref() {
                 Ok(_) => EtwState::Running,
@@ -639,7 +1120,7 @@ impl Source {
     /// there is nothing to do: this process traces itself, it is the demo, or a helper is
     /// already starting or running. After a loss a new helper starts a new history.
     pub fn connect_helper(&self, plan: HelperPlan) -> std::io::Result<bool> {
-        if !matches!(&self.mode, Mode::Real(live) if live.is_err()) {
+        if !matches!(&*self.mode(), Mode::Real(live) if live.is_err()) {
             return Ok(false);
         }
         let Ok(mut slot) = self.helper.lock() else {
@@ -658,6 +1139,7 @@ impl Source {
         // second only once. This process has no data of its own, so the delay stays.
         if let Ok(mut wd) = self.watch.lock() {
             wd.set_settle_secs(SETTLE_SECS);
+            wd.source_restarted(now_ms());
         }
         if let Ok(mut totals) = self.totals.lock() {
             totals.values_mut().for_each(DiskTotals::reset);
@@ -669,7 +1151,7 @@ impl Source {
     /// not tick the watchdog or step the demo. `None` without a collector (no Administrator
     /// rights, a failed ETW start).
     fn with_aggregator<R>(&self, f: impl FnOnce(&Aggregator, u64) -> R) -> Option<R> {
-        match &self.mode {
+        match &*self.mode() {
             Mode::Demo(d) => {
                 let d = d.lock().ok()?;
                 Some(f(&d.agg, now_ms()))
@@ -695,7 +1177,7 @@ impl Source {
             return None;
         }
         let options = |now| history_export_options(now, include_paths);
-        match &self.mode {
+        match &*self.mode() {
             Mode::Demo(_) => {
                 self.with_aggregator(|agg, now| export::render(agg, &options(now), format))
             }
@@ -738,7 +1220,11 @@ impl Source {
             return;
         };
         for (disk, t) in totals.iter_mut() {
-            if let Some(tb) = tables.get_mut(disk) {
+            let slot = match crate::volume_tabs::parts(*disk) {
+                Some(_) => crate::volume_tabs::rows_mut(tables, *disk),
+                None => tables.get_mut(disk),
+            };
+            if let Some(tb) = slot {
                 let mut rows = t.advance(agg, *disk, now, HISTORY_SECS as u64);
                 rows.late_ops = t.late_since_start(helper_late);
                 tb.totals = Some(Arc::new(rows));
@@ -754,7 +1240,7 @@ impl Source {
     /// `tick`: advance the watchdog (UI frame) or only read its active alerts (other threads).
     fn snapshot_inner(&self, window: u64, now: u64, tick: bool) -> Snapshot {
         let window = window.max(1);
-        match &self.mode {
+        match &*self.mode() {
             Mode::Demo(d) => {
                 let Ok(mut d) = d.lock() else {
                     return empty(EtwState::Demo);
@@ -837,10 +1323,22 @@ impl Source {
                 for d in &mut disks {
                     d.gap = l.gap_in(agg, n, d.disk, window, &d.history);
                 }
-                let mut tables = all_tables(agg, &disks, n, window);
-                if tick {
-                    self.add_totals(&mut tables, agg, n, helper_late);
-                }
+                // Lock order: the file aggregator, then the physical one.
+                let tables = l
+                    .with_physical(|p, pn| {
+                        let mut t = all_tables(p, &disks, pn, window);
+                        if tick {
+                            self.add_totals(&mut t, p, pn, helper_late);
+                        }
+                        t
+                    })
+                    .unwrap_or_else(|| {
+                        let mut t = all_tables(agg, &disks, n, window);
+                        if tick {
+                            self.add_totals(&mut t, agg, n, helper_late);
+                        }
+                        t
+                    });
                 (tables, a, na)
             })
             .unwrap_or_default();
@@ -896,9 +1394,18 @@ impl Source {
         let Ok(mut wd) = self.watch.lock() else {
             return (Vec::new(), Vec::new());
         };
+        let since = self.restarted.swap(0, Ordering::Relaxed);
+        if since != 0 {
+            wd.source_restarted(since);
+        }
         // Cache-only: never touches the disk here (the aggregator lock is held by the caller).
         let sizes = &self.sizes;
-        let size = |p: &str| sizes.lock().ok().and_then(|mut b| b.lookup(p, now));
+        let facts = |p: &str| {
+            sizes
+                .lock()
+                .map(|mut b| b.facts(p, now))
+                .unwrap_or_default()
+        };
         // Cache-only as well: a short lock on the PDH read history, nothing else held.
         let reads = &self.reads;
         let disk_reads =
@@ -908,7 +1415,7 @@ impl Source {
             now,
             agg,
             self.labeler.as_ref(),
-            &size,
+            &facts,
             &disk_reads,
         )
     }
@@ -968,13 +1475,21 @@ impl Source {
             .iter()
             .map(|s| {
                 let (older, history) = g.hist.get(&s.disk).map(split_history).unwrap_or_default();
+                let mut volumes = crate::volumes::infos(
+                    owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
+                    &g.vol_latest,
+                    &g.vol_space,
+                    &g.vol_notes,
+                );
+                for v in &mut volumes {
+                    v.graph = g
+                        .vol_hist
+                        .get(&v.letter)
+                        .map(split_history)
+                        .unwrap_or_default();
+                }
                 DiskInfo {
-                    volumes: crate::volumes::infos(
-                        owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
-                        &g.vol_latest,
-                        &g.vol_space,
-                        &g.vol_notes,
-                    ),
+                    volumes,
                     disk: s.disk,
                     label: if s.volumes.is_empty() {
                         self.labels.get(&s.disk).cloned().unwrap_or_default()
@@ -1010,7 +1525,7 @@ impl Drop for Source {
     }
 }
 
-fn empty(etw: EtwState) -> Snapshot {
+pub(crate) fn empty(etw: EtwState) -> Snapshot {
     Snapshot {
         disks: Vec::new(),
         tables: HashMap::new(),
@@ -1036,18 +1551,52 @@ fn all_tables(
 ) -> HashMap<u32, DiskTables> {
     disks
         .iter()
-        .map(|d| (d.disk, disk_tables(agg, d.disk, now, window)))
+        .map(|d| {
+            let letters: Vec<&str> = d.volumes.iter().map(|v| v.letter.as_str()).collect();
+            (d.disk, disk_tables(agg, d.disk, now, window, &letters))
+        })
         .collect()
 }
 
 /// Most rows a table of a disk holds.
 pub(crate) const TABLE_ROWS: usize = 500;
 
-fn disk_tables(agg: &Aggregator, disk: u32, now: u64, window: u64) -> DiskTables {
+fn disk_tables(agg: &Aggregator, disk: u32, now: u64, window: u64, letters: &[&str]) -> DiskTables {
     let none = Filter::default();
-    let mut procs = agg.top_processes(disk, now, window, SortBy::Bytes, usize::MAX, &none);
-    let mut files = agg.top_files(disk, now, window, SortBy::Bytes, usize::MAX, &none);
+    let procs = agg.top_processes(disk, now, window, SortBy::Bytes, usize::MAX, &none);
+    let files = agg.top_files(disk, now, window, SortBy::Bytes, usize::MAX, &none);
     let running = ActiveKeys::of_disk(agg, disk, now, &none);
+    let mut tables = cut_tables(procs, files, &running);
+    // the drive letters the disk has, and any other volume it was seen to serve
+    let mut volumes = agg.volumes_of_disk(disk);
+    for l in letters {
+        if !volumes.iter().any(|v| v.eq_ignore_ascii_case(l)) {
+            volumes.push((*l).into());
+        }
+    }
+    if volumes.len() > 1 {
+        tables.volumes = volumes
+            .into_iter()
+            .map(|v| {
+                let procs =
+                    agg.top_processes_volume(&v, now, window, SortBy::Bytes, usize::MAX, &none);
+                let files = agg.top_files_volume(&v, now, window, SortBy::Bytes, usize::MAX, &none);
+                let running = ActiveKeys::of_volume(agg, &v, now, &none);
+                let rows = cut_tables(procs, files, &running);
+                (v, Arc::new(rows))
+            })
+            .collect();
+    }
+    tables
+}
+
+/// The rows of a table pair as the snapshot keeps them: the active ones picked from the uncut
+/// lists, then every list cut to `TABLE_ROWS`.
+fn cut_tables(
+    mut procs: Vec<ProcessRow>,
+    mut files: Vec<FileRow>,
+    running: &ActiveKeys,
+) -> DiskTables {
     // the rule needs the uncut lists: a light row that is running now may rank below the cut
     let mut active_procs = active_processes(procs.clone(), &running.procs, TABLE_ROWS);
     let mut active_files = active_files(files.clone(), &running.files, TABLE_ROWS);
@@ -1064,6 +1613,7 @@ fn disk_tables(agg: &Aggregator, disk: u32, now: u64, window: u64) -> DiskTables
         active_procs,
         active_files,
         totals: None,
+        volumes: Vec::new(),
     }
 }
 
@@ -1075,7 +1625,7 @@ fn push_history(ring: &mut VecDeque<(f64, f64)>, rates: (f64, f64)) {
 }
 
 /// Per-second `(read, write)` rates, oldest first.
-type Rates = Vec<(f64, f64)>;
+pub(crate) type Rates = Vec<(f64, f64)>;
 
 /// A graph ring as `(older, history)`: the newest `HISTORY_SECS` samples are the history, what
 /// came before them is only for the longer time ranges.
@@ -1150,6 +1700,14 @@ impl PdhShared {
         match result {
             Ok(rows) => {
                 if !rows.is_empty() || !warming_up {
+                    for r in &rows {
+                        push_history(
+                            self.vol_hist
+                                .entry(r.volume.to_ascii_uppercase())
+                                .or_default(),
+                            (r.read_bytes_per_sec, r.write_bytes_per_sec),
+                        );
+                    }
                     self.vol_latest = rows;
                 }
                 true
@@ -1168,11 +1726,12 @@ impl PdhShared {
         self.space.clear();
         self.volumes.clear();
         self.vol_latest.clear();
+        self.vol_hist.clear();
         self.vol_space.clear();
     }
 }
 
-fn pdh_loop(
+pub(crate) fn pdh_loop(
     shared: Arc<Mutex<PdhShared>>,
     stop: Arc<AtomicBool>,
     reads: Arc<Mutex<DiskReadHistory>>,
@@ -1212,17 +1771,7 @@ fn pdh_loop(
                             }
                         }
                         if let Ok(mut g) = shared.lock() {
-                            for r in &rows {
-                                push_history(
-                                    g.hist.entry(r.disk).or_default(),
-                                    (r.read_bytes_per_sec, r.write_bytes_per_sec),
-                                );
-                            }
-                            for r in &rows {
-                                g.volumes.insert(r.disk, r.volumes.clone());
-                            }
-                            g.latest = rows;
-                            g.error = None;
+                            g.apply_sample(now_ms(), rows);
                         }
                     }
                 }
@@ -1300,7 +1849,7 @@ fn notes_due(round: u64, every: u64) -> bool {
 }
 
 /// Refresh free/total space every few seconds, OUTSIDE the shared lock: the syscall may block.
-fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
+pub(crate) fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
     const EVERY: Duration = Duration::from_secs(5);
     let mut round: u64 = 0;
     while !stop.load(Ordering::Relaxed) {
@@ -1540,6 +2089,89 @@ mod tests {
     use diskwatch_core::aggregate::OTHER;
 
     #[test]
+    fn a_collector_without_its_disk_trace_starts_at_the_file_level_and_says_why() {
+        let gone = DiskStatus::Unavailable(DiskUnavailable::NoFreeLogger);
+        assert_eq!(
+            started_at(true, gone),
+            (Level::File, Some(DiskUnavailable::NoFreeLogger))
+        );
+        assert_eq!(started_at(false, gone), (Level::File, None));
+        let running = DiskStatus::Running(diskwatch_etw::session::DiskActivity {
+            started_ms: 1,
+            last_event_ms: None,
+            events: 0,
+        });
+        assert_eq!(started_at(true, running), (Level::Disk, None));
+        assert_eq!(started_at(false, DiskStatus::Off), (Level::File, None));
+    }
+
+    #[test]
+    fn a_source_starts_at_the_level_its_collector_can_deliver() {
+        let asked = SourceOptions {
+            physical_level: true,
+            ..SourceOptions::default()
+        };
+        let gone = DiskStatus::Unavailable(DiskUnavailable::Failed);
+        let s = level_at_start(Some(gone), asked);
+        assert_eq!(
+            (s.wanted, s.active, s.unavailable),
+            (Level::Disk, Level::File, Some(DiskUnavailable::Failed))
+        );
+        let s = level_at_start(Some(DiskStatus::Off), asked);
+        assert_eq!((s.active, s.unavailable), (Level::Disk, None));
+        let s = level_at_start(None, asked);
+        assert_eq!((s.active, s.unavailable), (Level::File, None));
+    }
+
+    #[test]
+    fn a_collector_without_its_disk_trace_does_not_replace_the_running_one() {
+        let gone = DiskStatus::Unavailable(DiskUnavailable::NoFreeLogger);
+        let asking = |wanted| LevelState {
+            wanted,
+            restarting: true,
+            ..LevelState::default()
+        };
+        // still wanted: stays, and says why
+        let mut s = asking(Level::Disk);
+        assert_eq!(refused(&mut s, Level::Disk, Level::File, gone), Some(false));
+        assert!(!s.restarting && s.failed);
+        assert_eq!(s.unavailable, Some(DiskUnavailable::NoFreeLogger));
+        // the user went back meanwhile: the running one is what is wanted, nothing to start
+        let mut s = asking(Level::File);
+        assert_eq!(refused(&mut s, Level::Disk, Level::File, gone), Some(false));
+        assert!(!s.restarting && !s.failed && s.unavailable.is_none());
+        // wanted something the running one does not give: go on
+        let mut s = asking(Level::File);
+        assert_eq!(refused(&mut s, Level::Disk, Level::Disk, gone), Some(true));
+        assert!(s.restarting);
+        // a collector with what it was asked for takes over
+        let mut s = asking(Level::Disk);
+        assert_eq!(
+            refused(&mut s, Level::Disk, Level::File, DiskStatus::Off),
+            None
+        );
+        assert_eq!(refused(&mut s, Level::File, Level::Disk, gone), None);
+    }
+
+    #[test]
+    fn the_counter_samples_of_all_disks_are_logged_for_the_silence_check() {
+        let mut p = PdhShared::default();
+        let row = |disk, read, write| diskwatch_pdh::DiskSample {
+            disk,
+            volumes: Vec::new(),
+            read_bytes_per_sec: read,
+            write_bytes_per_sec: write,
+            queue_length: 0.0,
+            sec_per_transfer: 0.0,
+            active_percent: None,
+        };
+        let half = (diskwatch_core::reconcile::SILENT_MIN_BYTES / 2) as f64;
+        p.apply_sample(20_000, vec![row(0, half, 0.0), row(1, 0.0, half)]);
+        assert!(p.traffic.events_missing(30_000, 0));
+        assert_eq!(p.latest.len(), 2);
+    }
+
+    #[test]
     fn the_volume_notes_are_rebuilt_on_the_first_round_and_then_every_n() {
         assert!(notes_due(0, 6));
         assert!(!notes_due(1, 6));
@@ -1658,6 +2290,27 @@ mod tests {
     }
 
     #[test]
+    fn each_drive_letter_keeps_its_own_graph_history() {
+        let mut g = PdhShared::default();
+        let sample = |l: &str, read: f64| {
+            let mut s = diskwatch_pdh::VolumeSample::new(l.to_string());
+            s.read_bytes_per_sec = read;
+            s.write_bytes_per_sec = read * 2.0;
+            s
+        };
+        assert!(g.store_volume_samples::<()>(Ok(vec![sample("c:", 1.0), sample("D:", 3.0)]), false));
+        assert!(g.store_volume_samples::<()>(Ok(vec![sample("C:", 2.0)]), false));
+        // an empty answer and an error add nothing
+        assert!(g.store_volume_samples::<()>(Ok(vec![]), false));
+        assert!(!g.store_volume_samples(Err(()), false));
+        let of = |g: &PdhShared, l: &str| g.vol_hist[l].iter().copied().collect::<Vec<_>>();
+        assert_eq!(of(&g, "C:"), [(1.0, 2.0), (2.0, 4.0)]);
+        assert_eq!(of(&g, "D:"), [(3.0, 6.0)]);
+        g.clear_stale();
+        assert!(g.vol_hist.is_empty());
+    }
+
+    #[test]
     fn volume_samples_replace_keep_or_clear_the_last_result() {
         let mut g = PdhShared::default();
         let sample = |l: &str| diskwatch_pdh::VolumeSample::new(l.to_string());
@@ -1741,9 +2394,14 @@ mod tests {
         for disk_io in [false, true] {
             let options = SourceOptions {
                 disk_io,
+                physical_level: !disk_io,
                 helper_only: false,
             };
             assert_eq!(local_collector(options, |o| Ok(o.disk_io)), Ok(disk_io));
+            assert_eq!(
+                local_collector(options, |o| Ok(o.physical_level)),
+                Ok(!disk_io)
+            );
         }
         let fail = |e: EtwError| local_collector::<()>(SourceOptions::default(), |_| Err(e));
         assert_eq!(fail(EtwError::NotElevated), Err(EtwState::NeedsAdmin));
@@ -1860,7 +2518,7 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         resolve_pending(&book, 100, &|p| p.starts_with("C:"), &|p| {
             asked.borrow_mut().push(p.to_string());
-            (p == r"C:\a").then_some(64)
+            sized((p == r"C:\a").then_some(64))
         });
         // the network drive was never asked about
         assert_eq!(*asked.borrow(), [r"C:\a", r"C:\gone"]);
@@ -1878,9 +2536,136 @@ mod tests {
         book.lock().unwrap().lookup(r"C:\a", 0);
         resolve_pending(&book, 0, &|_| true, &|_| {
             assert!(book.try_lock().is_ok(), "lock held during a blocking call");
-            Some(1)
+            sized(Some(1))
         });
         assert_eq!(book.lock().unwrap().lookup(r"C:\a", 1), Some(1));
+    }
+
+    fn sized(len: Option<u64>) -> FileStat {
+        FileStat { len, times: None }
+    }
+
+    /// A look whose change time lands at `changed_ms` on the watchdog's clock.
+    fn looked(len: Option<u64>, changed_ms: Option<u64>) -> FileStat {
+        use std::time::UNIX_EPOCH;
+        let now_ms = 100_000_000;
+        FileStat {
+            len,
+            times: changed_ms.map(|at| FileTimes {
+                modified: Some(UNIX_EPOCH + Duration::from_millis(at)),
+                created: None,
+                sys_now: UNIX_EPOCH + Duration::from_millis(now_ms),
+                now_ms,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_change_time_is_refreshed_apart_from_the_size_and_queued_once() {
+        let book = Mutex::new(SizeBook::default());
+        let path = r"C:\f";
+        let ask = |now| book.lock().unwrap().facts(path, now);
+        let answer = |now, len, changed_ms| {
+            let stats = std::cell::Cell::new(0);
+            resolve_pending(&book, now, &|_| true, &|_| {
+                stats.set(stats.get() + 1);
+                looked(len, changed_ms)
+            });
+            stats.get()
+        };
+        assert_eq!(ask(0), FileFacts::default());
+        assert_eq!(answer(0, Some(10), Some(5)), 1);
+        let first = FileFacts {
+            len: Some(10),
+            changed_ms: Some(5),
+        };
+        assert_eq!(ask(CHANGED_TTL_MS - 1), first);
+        assert_eq!(answer(CHANGED_TTL_MS - 1, Some(99), Some(99)), 0);
+        // Due: the old values are served (never an "unknown" tick), one question is queued.
+        for t in 0..5 {
+            assert_eq!(ask(CHANGED_TTL_MS + t), first);
+        }
+        assert_eq!(answer(CHANGED_TTL_MS + 5, Some(999), Some(20_000)), 1);
+        // Only the change time moved: the size keeps its own ten minutes.
+        let second = FileFacts {
+            len: Some(10),
+            changed_ms: Some(20_000),
+        };
+        assert_eq!(ask(CHANGED_TTL_MS + 6), second);
+        // A vanished file keeps what was seen of it.
+        assert_eq!(ask(3 * CHANGED_TTL_MS), second);
+        assert_eq!(answer(3 * CHANGED_TTL_MS, None, None), 1);
+        assert_eq!(ask(3 * CHANGED_TTL_MS + 1), second);
+        // The size expires when it did before: unknown, while the change time stays.
+        let later = ask(SIZE_CACHE_TTL_MS);
+        assert_eq!((later.len, later.changed_ms), (None, Some(20_000)));
+        assert_eq!(answer(SIZE_CACHE_TTL_MS, Some(11), Some(30_000)), 1);
+        assert_eq!(ask(SIZE_CACHE_TTL_MS + 1).len, Some(11));
+    }
+
+    #[test]
+    fn the_size_worker_reads_real_files() {
+        let dir = std::env::temp_dir().join(format!("dw-gui-stat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.bin");
+        std::fs::write(&file, [0u8; 7]).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let folder = dir.to_string_lossy().into_owned();
+        let before = now_ms();
+        let book = Arc::new(Mutex::new(SizeBook::default()));
+        book.lock().unwrap().facts(&path, before);
+        book.lock().unwrap().facts(&folder, before);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (book, stop) = (Arc::clone(&book), Arc::clone(&stop));
+            std::thread::spawn(move || size_loop(book, stop))
+        };
+        let known = |p: &str| book.lock().unwrap().cache.peek(p, now_ms()).is_some();
+        let begun = std::time::Instant::now();
+        while !(known(&path) && known(&folder)) && begun.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        let after = now_ms();
+        let got = book.lock().unwrap().facts(&path, after);
+        let of_folder = book.lock().unwrap().facts(&folder, after);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.len, Some(7));
+        assert!(
+            got.changed_ms
+                .is_some_and(|at| at <= after && at + 60_000 > before),
+            "{got:?}"
+        );
+        assert_eq!(
+            of_folder.changed_ms, None,
+            "a folder has no change to report"
+        );
+        assert_eq!(fs_stat(&format!("{path}.gone")), FileStat::default());
+    }
+
+    #[test]
+    fn a_drive_that_is_not_fixed_is_not_asked_when_the_change_time_is_due() {
+        let book = Mutex::new(SizeBook::default());
+        book.lock().unwrap().facts(r"Z:\f", 0);
+        resolve_pending(&book, 0, &|_| false, &|_| panic!("asked"));
+        book.lock().unwrap().facts(r"Z:\f", CHANGED_TTL_MS);
+        resolve_pending(&book, CHANGED_TTL_MS, &|_| false, &|_| panic!("asked"));
+    }
+
+    #[test]
+    fn the_tick_hands_the_change_time_to_the_watchdog() {
+        let (src, seen) = rec_source(r"C:\f");
+        src.snapshot_at(5, 1_000);
+        resolve_pending(&src.sizes, 1_000, &|_| true, &|_| looked(Some(3), Some(77)));
+        src.snapshot_at(5, 2_000);
+        assert_eq!(
+            seen.lock().unwrap().local_facts,
+            Some(FileFacts {
+                len: Some(3),
+                changed_ms: Some(77)
+            })
+        );
     }
 
     #[test]
@@ -1977,6 +2762,8 @@ mod tests {
             last_seen_ms: 0,
             cache_served: None,
             params: None,
+            top_files: Vec::new(),
+            top_files_secs: 0,
         }
     }
 
@@ -2049,6 +2836,7 @@ mod tests {
         camsvc_label: Option<Option<String>>,
         unc_size: Option<Option<u64>>,
         local_size: Option<Option<u64>>,
+        local_facts: Option<FileFacts>,
         dismissed: Vec<(String, u64)>,
         /// Every config the engine was given by `set_config`.
         swapped: Vec<WatchConfig>,
@@ -2075,6 +2863,17 @@ mod tests {
             s.camsvc_label = Some(labeler.label(DEMO_SVCHOST_PID, "svchost.exe"));
             s.unc_size = Some(file_size(r"\\nas\share\x"));
             s.local_size = Some(file_size(&self.probe));
+        }
+        fn observe_files(
+            &mut self,
+            now_ms: u64,
+            agg: &Aggregator,
+            labeler: &dyn ProcessLabeler,
+            file_facts: &dyn Fn(&str) -> FileFacts,
+            _disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+        ) {
+            self.seen.lock().unwrap().local_facts = Some(file_facts(&self.probe));
+            self.observe(now_ms, agg, labeler, &|p| file_facts(p).len);
         }
         fn alerts(&self) -> Vec<Alert> {
             self.seen.lock().unwrap().alerts.clone()
@@ -2452,7 +3251,7 @@ mod tests {
             put(&mut agg, 70, pid, 1_000_000);
         }
         put(&mut agg, 100, 9_999, 1);
-        let t = disk_tables(&agg, 0, 100_500, 60);
+        let t = disk_tables(&agg, 0, 100_500, 60, &[]);
         assert_eq!((t.procs.len(), t.files.len()), (TABLE_ROWS, TABLE_ROWS));
         // the stopped `<other>` ranks first, the running row below the cut
         assert!(t.procs.iter().any(|r| &*r.process == OTHER));
@@ -2471,7 +3270,7 @@ mod tests {
         for pid in 1..=heavy {
             put(&mut agg, 100, pid, 10);
         }
-        let t = disk_tables(&agg, 0, 100_500, 60);
+        let t = disk_tables(&agg, 0, 100_500, 60, &[]);
         assert_eq!(
             (t.active_procs.len(), t.active_files.len()),
             (TABLE_ROWS, TABLE_ROWS)

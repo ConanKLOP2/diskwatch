@@ -7,18 +7,22 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::report::{DiskReport, Report};
-use diskwatch_core::watch::{Alert, ProcessLabeler, Watchdog};
+use diskwatch_core::watch::{
+    Alert, ChangeMemo, FileFacts, FileStat, FileTimes, ProcessLabeler, Watchdog,
+};
 use diskwatch_core::{Config, Filter, SortBy};
 use diskwatch_etw::services::ServiceLabeler;
 use diskwatch_etw::session::Error as EtwError;
+use diskwatch_etw::volumes::is_fixed_drive;
 use diskwatch_mcp::ReportSource;
 use diskwatch_pdh::{DiskSample, Sampler, VolumeSample, VolumeSampler};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Seconds of history kept per disk (also the longest `disk_history` request).
 const HISTORY_SECS: usize = 300;
@@ -30,38 +34,252 @@ const FIRST_SAMPLE_WAIT: Duration = Duration::from_secs(5);
 /// How many file sizes the watchdog's size cache keeps before it starts over.
 const SIZE_CACHE_MAX: usize = 1024;
 
-/// File sizes for the watchdog, read with `std::fs::metadata` and remembered (also when the file
-/// is missing), so a file that is read over and over is looked up once. Only paths on a local
-/// drive letter (`C:\...`) are looked at: never a UNC path, a device path or a relative path.
-pub struct SizeCache {
-    sizes: RefCell<HashMap<String, Option<u64>>>,
+/// How long a file's change time is trusted before it is asked again (D97).
+const CHANGED_TTL_MS: u64 = 30_000;
+
+/// Most paths waiting for the next batch of change times.
+const DUE_MAX: usize = 256;
+
+/// What `SizeCache` remembers of one path.
+#[derive(Clone, Copy)]
+struct Cached {
+    len: Option<u64>,
+    change: ChangeMemo,
+    /// When the change time was last asked for (or queued).
+    asked_ms: u64,
 }
+
+impl Cached {
+    fn facts(&self) -> FileFacts {
+        FileFacts {
+            len: self.len,
+            changed_ms: self.change.changed_ms(),
+        }
+    }
+}
+
+/// File sizes for the watchdog, read with `std::fs::metadata` and remembered (also when the file
+/// is missing), so the size of a file that is read over and over is taken once. The time the file
+/// changed is asked again every `CHANGED_TTL_MS` (D97): `facts` only queues that question,
+/// `refresh_changed` hands the queue to a thread of its own and a later look finds the answer, so
+/// that no tick and no shutdown waits for a drive here (D98). The first look at a path is taken
+/// by `facts` itself. Only paths on a local drive letter (`C:\...`) are looked at: never a UNC
+/// path, a device path or a relative path.
+pub struct SizeCache {
+    sizes: RefCell<HashMap<String, Cached>>,
+    refresh: RefCell<Refresh>,
+}
+
+/// The change times that are being asked again.
+struct Refresh {
+    fixed: FixedHook,
+    stat: StatHook,
+    /// Paths for the next batch: no duplicates, at most `DUE_MAX`.
+    due: Vec<String>,
+    /// Paths of the batch the worker holds that it has not answered yet.
+    asked: Vec<String>,
+    /// Started with the first batch.
+    worker: Option<Worker>,
+}
+
+impl Refresh {
+    /// Queue `path` unless it already waits for an answer; false when there is no room for it.
+    fn queue(&mut self, path: &str) -> bool {
+        if self.due.iter().chain(&self.asked).any(|p| p == path) {
+            return true;
+        }
+        if self.due.len() >= DUE_MAX {
+            return false;
+        }
+        self.due.push(path.to_string());
+        true
+    }
+}
+
+/// The ends of the thread that asks a drive again. It is never joined and holds nothing but the
+/// two questions, so a drive that does not answer delays neither a tick nor the end of the trace.
+/// It ends when these are dropped (after the question it is in).
+struct Worker {
+    batches: Sender<Vec<String>>,
+    answers: Receiver<Answer>,
+}
+
+/// A path and what the drive said about its times.
+type Answer = (String, Option<FileTimes>);
+
+impl Worker {
+    fn start(fixed: FixedHook, stat: StatHook) -> Self {
+        let (batches, todo) = channel::<Vec<String>>();
+        let (done, answers) = channel();
+        std::thread::spawn(move || {
+            for path in todo.into_iter().flatten() {
+                let times = if fixed(&path) {
+                    stat(&path).times
+                } else {
+                    None
+                };
+                if done.send((path, times)).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { batches, answers }
+    }
+}
+
+type FixedHook = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type StatHook = Arc<dyn Fn(&str) -> FileStat + Send + Sync>;
 
 impl SizeCache {
     pub fn new() -> Self {
+        Self::with_refresh(is_fixed_drive, stat_file)
+    }
+
+    /// `new` with the two questions a refresh asks of a drive.
+    fn with_refresh(
+        fixed: impl Fn(&str) -> bool + Send + Sync + 'static,
+        stat: impl Fn(&str) -> FileStat + Send + Sync + 'static,
+    ) -> Self {
         Self {
             sizes: RefCell::new(HashMap::new()),
+            refresh: RefCell::new(Refresh {
+                fixed: Arc::new(fixed),
+                stat: Arc::new(stat),
+                due: Vec::new(),
+                asked: Vec::new(),
+                worker: None,
+            }),
         }
     }
 
     /// The size of `path`, or `None` when it is not a plain drive-letter path or cannot be read.
     pub fn get(&self, path: &str) -> Option<u64> {
+        self.facts(path, diskwatch_core::clock::now_ms()).len
+    }
+
+    /// The size and change time of `path` at `now_ms` (the watchdog's clock). Only a path seen
+    /// for the first time is looked at here.
+    pub fn facts(&self, path: &str, now_ms: u64) -> FileFacts {
+        self.facts_with(path, now_ms, &stat_file)
+    }
+
+    fn facts_with(&self, path: &str, now_ms: u64, stat: &dyn Fn(&str) -> FileStat) -> FileFacts {
         if !is_drive_path(path) {
-            return None;
+            return FileFacts::default();
         }
+        self.take_answers();
         let mut map = self.sizes.borrow_mut();
-        if let Some(v) = map.get(path) {
-            return *v;
+        if let Some(c) = map.get_mut(path) {
+            // With the queue full the path stays due and is queued by a later look.
+            if now_ms.saturating_sub(c.asked_ms) >= CHANGED_TTL_MS
+                && self.refresh.borrow_mut().queue(path)
+            {
+                c.asked_ms = now_ms;
+            }
+            return c.facts();
         }
-        let size = std::fs::metadata(path)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len());
+        let first = stat(path);
+        let mut change = ChangeMemo::default();
+        change.note(first.times);
+        let c = Cached {
+            len: first.len,
+            change,
+            asked_ms: now_ms,
+        };
         if map.len() >= SIZE_CACHE_MAX {
             map.clear();
         }
-        map.insert(path.to_string(), size);
-        size
+        map.insert(path.to_string(), c);
+        c.facts()
+    }
+
+    /// Hand the queued change times to the worker, which asks only about files on fixed local
+    /// disks. Never waits: while the worker still holds a batch the queue stays as it is.
+    pub fn refresh_changed(&self) {
+        self.take_answers();
+        let mut r = self.refresh.borrow_mut();
+        if !r.asked.is_empty() || r.due.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut r.due);
+        if r.worker.is_none() {
+            r.worker = Some(Worker::start(Arc::clone(&r.fixed), Arc::clone(&r.stat)));
+        }
+        let sent = r
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.batches.send(batch.clone()).is_ok());
+        if sent {
+            r.asked = batch;
+        } else {
+            r.worker = None;
+            r.due = batch;
+        }
+    }
+
+    /// Note what the worker has answered so far, without waiting.
+    fn take_answers(&self) {
+        let mut r = self.refresh.borrow_mut();
+        let Some(worker) = &r.worker else {
+            return;
+        };
+        let mut answers = Vec::new();
+        let ended = loop {
+            match worker.answers.try_recv() {
+                Ok(answer) => answers.push(answer),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
+        for answer in answers {
+            self.note(&mut r, answer);
+        }
+        if ended {
+            // It only ends by itself when a question panicked: the next batch gets a new one.
+            r.worker = None;
+            r.asked.clear();
+        }
+    }
+
+    fn note(&self, r: &mut Refresh, (path, times): Answer) {
+        r.asked.retain(|p| *p != path);
+        // Only the change time moves: the size decides whether there is an alert at all, so it
+        // stays as first seen.
+        if let Some(c) = self.sizes.borrow_mut().get_mut(&path) {
+            c.change.note(times);
+        }
+    }
+
+    /// Wait for the whole batch the worker holds.
+    #[cfg(test)]
+    fn wait_for_answers(&self) {
+        let mut r = self.refresh.borrow_mut();
+        while !r.asked.is_empty() {
+            let answer = r
+                .worker
+                .as_ref()
+                .expect("a worker holds the batch")
+                .answers
+                .recv_timeout(Duration::from_secs(30))
+                .expect("an answer");
+            self.note(&mut r, answer);
+        }
+    }
+}
+
+/// The metadata of a file; nothing for a directory or what cannot be read.
+fn stat_file(path: &str) -> FileStat {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => FileStat {
+            len: Some(m.len()),
+            times: Some(FileTimes {
+                modified: m.modified().ok(),
+                created: m.created().ok(),
+                sys_now: SystemTime::now(),
+                now_ms: diskwatch_core::clock::now_ms(),
+            }),
+        },
+        _ => FileStat::default(),
     }
 }
 
@@ -92,8 +310,41 @@ pub fn watch_tick_with_reads(
     sizes: &SizeCache,
     disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
 ) {
+    observe_tick(live, wd, labeler, sizes, disk_reads);
+    sizes.refresh_changed();
+}
+
+/// `watch_tick_with_reads` for a shared watchdog: the queued files are handed on after it is let
+/// go.
+fn watch_tick_shared(
+    live: &Live,
+    watchdog: &Mutex<Watchdog>,
+    labeler: &dyn ProcessLabeler,
+    sizes: &SizeCache,
+    disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+) {
+    if let Ok(mut wd) = watchdog.lock() {
+        observe_tick(live, &mut wd, labeler, sizes, disk_reads);
+    }
+    sizes.refresh_changed();
+}
+
+/// The part of a tick that runs while the aggregator is locked.
+fn observe_tick(
+    live: &Live,
+    wd: &mut Watchdog,
+    labeler: &dyn ProcessLabeler,
+    sizes: &SizeCache,
+    disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+) {
     let _ = live.with(|agg, now| {
-        wd.observe_with_disk_reads(now, agg, labeler, &|p: &str| sizes.get(p), disk_reads)
+        wd.observe_files(
+            now,
+            agg,
+            labeler,
+            &|p: &str| sizes.facts(p, now),
+            disk_reads,
+        )
     });
 }
 
@@ -159,7 +410,7 @@ impl LiveSource {
         let watch_thread = live.as_ref().ok().map(|l| {
             let (l, w, st) = (Arc::clone(l), Arc::clone(&watchdog), Arc::clone(&stop));
             let rd = Arc::clone(&reads);
-            std::thread::spawn(move || watch_loop(&l, &w, &st, &rd))
+            std::thread::spawn(move || watch_loop(&l, &w, &st, &rd, &SizeCache::new()))
         });
         Self {
             state,
@@ -215,6 +466,24 @@ fn wait_ready(ready: impl Fn() -> bool, limit: Duration, step: Duration, failed:
 }
 
 #[cfg(test)]
+mod status_tests {
+    use super::running_status;
+    use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
+
+    #[test]
+    fn the_status_says_why_the_disk_events_are_missing() {
+        let plain = running_status(DiskStatus::Off);
+        assert!(!plain.contains("--disk-io"), "{plain}");
+        for why in [DiskUnavailable::NoFreeLogger, DiskUnavailable::Stopped] {
+            let text = running_status(DiskStatus::Unavailable(why));
+            assert!(text.starts_with(&plain), "{text}");
+            assert!(text.contains(&why.to_string()), "{text}");
+            assert!(text.contains("sampled"), "{text}");
+        }
+    }
+}
+
+#[cfg(test)]
 impl LiveSource {
     /// A source over `live`, without sampling threads and so without disks.
     pub(crate) fn over(live: Live) -> Self {
@@ -235,6 +504,13 @@ impl LiveSource {
     pub(crate) fn about_to_alert() -> Self {
         let s = Self::over(Live::offline(tests::busy_minutes()));
         tests::prime(&mut s.watchdog.lock().unwrap());
+        s
+    }
+
+    /// `over` an offline view whose watchdog has seen one alert come and go.
+    pub(crate) fn with_a_cleared_alert() -> Self {
+        let s = Self::over(Live::offline(Vec::new()));
+        tests::clear_one(&mut s.watchdog.lock().unwrap());
         s
     }
 
@@ -263,7 +539,11 @@ impl Drop for LiveSource {
 impl ReportSource for LiveSource {
     fn report(&self, window_secs: u64) -> Report {
         self.wait_for_first_sample();
-        let window_secs = window_secs.max(1);
+        // The window the rows really cover (D83): rates are divided by it.
+        let mut window_secs = window_secs.max(1);
+        if let Ok(l) = &self.live {
+            window_secs = window_secs.min(l.window_limit_secs(crate::live::now_ms()));
+        }
         let tables = |disk: u32| -> (Vec<ProcessRow>, Vec<FileRow>) {
             match &self.live {
                 Ok(l) => l
@@ -374,12 +654,32 @@ impl ReportSource for LiveSource {
         self.watchdog.lock().map(|w| w.alerts()).unwrap_or_default()
     }
 
+    fn ended_alerts(&self) -> Vec<Alert> {
+        self.watchdog
+            .lock()
+            .map(|w| w.ended_alerts())
+            .unwrap_or_default()
+    }
+
     fn status(&self) -> String {
         match &self.live {
-            Ok(_) => "ETW running: per-disk totals plus process and file data".to_string(),
+            Ok(l) => running_status(l.disk_status()),
             Err(e) => e.clone(),
         }
     }
+}
+
+/// The status of a running trace. With `--disk-io` and no disk events, say why: the reconcile
+/// figures then come from the counters and nothing else would tell.
+fn running_status(disk: diskwatch_etw::session::DiskStatus) -> String {
+    let mut text = "ETW running: per-disk totals plus process and file data".to_string();
+    if let diskwatch_etw::session::DiskStatus::Unavailable(why) = disk {
+        text.push_str(&format!(
+            "; --disk-io has no effect: {why}; the disk bytes are sampled from the performance \
+             counters"
+        ));
+    }
+    text
 }
 
 fn watch_loop(
@@ -387,19 +687,17 @@ fn watch_loop(
     watchdog: &Mutex<Watchdog>,
     stop: &AtomicBool,
     reads: &Mutex<DiskReadHistory>,
+    sizes: &SizeCache,
 ) {
     let labeler = ServiceLabeler::new();
-    let sizes = SizeCache::new();
     while !stop.load(Ordering::Relaxed) {
-        if let Ok(mut wd) = watchdog.lock() {
-            let disk_reads = |disk: u32, secs: u64| {
-                reads
-                    .lock()
-                    .ok()
-                    .and_then(|r| r.bytes_in(disk, crate::live::now_ms(), secs))
-            };
-            watch_tick_with_reads(live, &mut wd, &labeler, &sizes, &disk_reads);
-        }
+        let disk_reads = |disk: u32, secs: u64| {
+            reads
+                .lock()
+                .ok()
+                .and_then(|r| r.bytes_in(disk, crate::live::now_ms(), secs))
+        };
+        watch_tick_shared(live, watchdog, &labeler, sizes, &disk_reads);
         pause_unless_stopped(
             Duration::from_secs(1),
             Duration::from_millis(100),
@@ -604,7 +902,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let reads = Mutex::new(DiskReadHistory::new());
         let seen = std::thread::scope(|s| {
-            let worker = s.spawn(|| watch_loop(&live, &watchdog, &stop, &reads));
+            let worker = s.spawn(|| watch_loop(&live, &watchdog, &stop, &reads, &SizeCache::new()));
             let begun = Instant::now();
             let mut seen = false;
             while !seen && !worker.is_finished() && begun.elapsed() < Duration::from_secs(30) {
@@ -628,6 +926,27 @@ mod tests {
     }
 
     #[test]
+    fn the_source_hands_out_the_cleared_alerts_of_its_watchdog() {
+        let source = LiveSource::over(Live::offline(Vec::new()));
+        clear_one(&mut source.watchdog.lock().unwrap());
+        assert!(source.alerts().is_empty());
+        assert_eq!(source.ended_alerts().len(), 1);
+    }
+
+    /// Let `a.exe` write for two minutes and then be quiet until its alert clears.
+    pub(crate) fn clear_one(wd: &mut Watchdog) {
+        let mut agg = Aggregator::new(Config::default());
+        for ev in busy_minutes() {
+            agg.record(&ev);
+        }
+        let now = crate::live::now_ms();
+        for sec in 0..600u64 {
+            let at = now - 120_000 + sec * 1000;
+            wd.observe_with_disk_reads(at, &agg, &NoLabel, &|_| None, &|_, _| None);
+        }
+    }
+
+    #[test]
     fn the_status_says_whether_tracing_runs_or_why_not() {
         let mut source = LiveSource::over(Live::offline(Vec::new()));
         assert_eq!(
@@ -647,6 +966,34 @@ mod tests {
         let report = source.report(5);
         assert_eq!(report.disks.len(), 1);
         assert!((report.disks[0].latency_ms - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_report_covers_no_more_time_than_has_been_collected() {
+        let mut live = Live::offline(busy_minutes());
+        live.started_ago(100);
+        let source = LiveSource::over(live);
+        let sample = DiskSample::new(3, Vec::new());
+        store_disk_samples(&mut source.state.lock().unwrap(), vec![sample]);
+        let report = source.report(300);
+        assert!(
+            (100..=101).contains(&report.window_secs),
+            "{}",
+            report.window_secs
+        );
+        // the rate of the table is over that time too: 50 MiB/s, not a third of it
+        let row = &report.disks[0].top_processes[0];
+        let rate = row.counters.write_bytes / report.window_secs;
+        assert!(rate > 40 * 1024 * 1024, "{row:?}");
+        // a shorter window than what was collected stays as asked
+        assert_eq!(source.report(30).window_secs, 30);
+    }
+
+    #[test]
+    fn a_report_right_after_the_start_covers_one_second() {
+        let mut live = Live::offline(Vec::new());
+        live.started_ago(0);
+        assert_eq!(LiveSource::over(live).report(300).window_secs, 1);
     }
 
     #[test]
@@ -758,6 +1105,346 @@ mod tests {
         // A directory is not a file; a missing file is remembered as unknown.
         assert_eq!(c.get(&dir.to_string_lossy()), None);
         assert_eq!(c.get(&format!("{path}.missing")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A look at a file of `len` bytes whose change time lands at `at` on the watchdog's clock.
+    fn looked(len: u64, at: u64) -> FileStat {
+        use std::time::UNIX_EPOCH;
+        let now_ms = 100_000_000;
+        FileStat {
+            len: Some(len),
+            times: Some(FileTimes {
+                modified: Some(UNIX_EPOCH + Duration::from_millis(at)),
+                created: None,
+                sys_now: UNIX_EPOCH + Duration::from_millis(now_ms),
+                now_ms,
+            }),
+        }
+    }
+
+    /// A pretend drive: what the next look finds, and how often it was looked at.
+    #[derive(Clone)]
+    struct Drive(Arc<Mutex<(FileStat, u32)>>);
+
+    impl Drive {
+        fn holding(stat: FileStat) -> Self {
+            Self(Arc::new(Mutex::new((stat, 0))))
+        }
+
+        fn set(&self, stat: FileStat) {
+            self.0.lock().unwrap().0 = stat;
+        }
+
+        fn look(&self) -> FileStat {
+            let mut d = self.0.lock().unwrap();
+            d.1 += 1;
+            d.0
+        }
+
+        fn looks(&self) -> u32 {
+            self.0.lock().unwrap().1
+        }
+
+        fn cache(&self) -> SizeCache {
+            let drive = self.clone();
+            SizeCache::with_refresh(|_| true, move |_| drive.look())
+        }
+    }
+
+    #[test]
+    fn the_change_time_is_asked_again_apart_and_the_size_stays_remembered() {
+        let disk = Drive::holding(looked(100, 1));
+        let c = disk.cache();
+        let ask = |now| {
+            let f = c.facts_with(r"C:\x\f.log", now, &|_| disk.look());
+            (f.len, f.changed_ms)
+        };
+        let refresh = || {
+            c.refresh_changed();
+            c.wait_for_answers();
+        };
+        assert_eq!(ask(1_000), (Some(100), Some(1)));
+        // The file grows and is written again.
+        disk.set(looked(900, 2_000));
+        assert_eq!(ask(1_000 + CHANGED_TTL_MS - 1), (Some(100), Some(1)));
+        refresh();
+        assert_eq!(disk.looks(), 1);
+        // Due: the lookup, which runs under the aggregator's lock, only queues the question.
+        for t in 0..3 {
+            assert_eq!(ask(1_000 + CHANGED_TTL_MS + t), (Some(100), Some(1)));
+        }
+        assert_eq!(disk.looks(), 1);
+        refresh();
+        assert_eq!(disk.looks(), 2, "asked once");
+        // The size decides whether there is an alert at all: it is not refreshed.
+        let new = (Some(100), Some(2_000));
+        assert_eq!(ask(1_000 + CHANGED_TTL_MS + 3), new);
+        // A file that vanished keeps what was seen of it.
+        disk.set(FileStat::default());
+        ask(1_000 + 3 * CHANGED_TTL_MS);
+        refresh();
+        assert_eq!(disk.looks(), 3);
+        assert_eq!(ask(1_000 + 3 * CHANGED_TTL_MS + 1), new);
+    }
+
+    #[test]
+    fn a_drive_that_is_not_fixed_is_not_asked_again() {
+        let disk = Drive::holding(looked(100, 2_000));
+        let look = disk.clone();
+        let c = SizeCache::with_refresh(|_| false, move |_| look.look());
+        c.facts_with(r"Z:\f", 0, &|_| FileStat::default());
+        c.facts_with(r"Z:\f", CHANGED_TTL_MS, &|_| panic!("asked under the lock"));
+        c.refresh_changed();
+        c.wait_for_answers();
+        assert_eq!(disk.looks(), 0);
+    }
+
+    const HUNG: &str = r"C:\x\hung.log";
+
+    /// A cache with one path due on a drive that answers only after `release` was used or
+    /// dropped (or, so that a failing test ends, after ten seconds).
+    struct Hung {
+        cache: SizeCache,
+        release: std::sync::mpsc::Sender<()>,
+        entered: std::sync::mpsc::Receiver<()>,
+        answered: Arc<AtomicBool>,
+    }
+
+    fn hung() -> Hung {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let (enter, entered) = std::sync::mpsc::channel();
+        let (gate, enter) = (Mutex::new(gate), Mutex::new(enter));
+        let answered = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&answered);
+        let cache = SizeCache::with_refresh(
+            |_| true,
+            move |_| {
+                let _ = enter.lock().unwrap().send(());
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                done.store(true, Ordering::SeqCst);
+                looked(900, 2_000)
+            },
+        );
+        cache.facts_with(HUNG, 1_000, &|_| looked(100, 1));
+        cache.facts_with(HUNG, 1_000 + CHANGED_TTL_MS, &|_| panic!("asked again"));
+        Hung {
+            cache,
+            release,
+            entered,
+            answered,
+        }
+    }
+
+    #[test]
+    fn a_tick_does_not_wait_for_a_hung_drive() {
+        let h = hung();
+        h.cache.refresh_changed();
+        assert!(!h.answered.load(Ordering::SeqCst), "the tick waited");
+        h.entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("asked");
+        // later ticks serve the old answer meanwhile
+        h.cache.refresh_changed();
+        let now = 1_000 + CHANGED_TTL_MS + 1;
+        let f = h.cache.facts_with(HUNG, now, &|_| panic!("asked again"));
+        assert_eq!((f.len, f.changed_ms), (Some(100), Some(1)));
+        // and the answer arrives when the drive gives it
+        h.release.send(()).unwrap();
+        h.cache.wait_for_answers();
+        let f = h.cache.facts_with(HUNG, now, &|_| panic!("asked again"));
+        assert_eq!((f.len, f.changed_ms), (Some(100), Some(2_000)));
+    }
+
+    #[test]
+    fn one_batch_at_a_time_holds_each_path_once_and_the_queue_is_bounded() {
+        let h = hung();
+        let c = &h.cache;
+        let path = |i: usize| format!(r"C:\x\{i}.log");
+        for i in 0..DUE_MAX + 5 {
+            c.facts_with(&path(i), 1_000, &|_| FileStat::default());
+        }
+        c.refresh_changed();
+        // The worker hangs on the first batch: the others wait, each once.
+        for round in 1..4 {
+            for i in 0..DUE_MAX + 5 {
+                c.facts_with(&path(i), 1_000 + round * CHANGED_TTL_MS, &|_| {
+                    panic!("asked")
+                });
+            }
+            c.facts_with(HUNG, 1_000 + (round + 1) * CHANGED_TTL_MS, &|_| {
+                panic!("asked")
+            });
+            c.refresh_changed();
+            let r = c.refresh.borrow();
+            assert_eq!(r.asked, [HUNG]);
+            assert_eq!(r.due.len(), DUE_MAX);
+            assert!(!r.due.iter().any(|p| p == HUNG), "already being asked");
+            let mut once = r.due.clone();
+            once.sort();
+            once.dedup();
+            assert_eq!(once.len(), DUE_MAX);
+        }
+        // A path that found no room stays due: it gets in once there is room.
+        let left_out = path(DUE_MAX + 4);
+        assert!(!c.refresh.borrow().due.contains(&left_out));
+        h.release.send(()).unwrap();
+        drop(h.release);
+        c.wait_for_answers();
+        c.refresh_changed();
+        c.facts_with(&left_out, 1_000 + 3 * CHANGED_TTL_MS + 1, &|_| {
+            panic!("asked")
+        });
+        assert_eq!(c.refresh.borrow().due, [left_out]);
+        c.wait_for_answers();
+        assert!(c.refresh.borrow().asked.is_empty());
+    }
+
+    #[test]
+    fn a_worker_that_died_is_replaced() {
+        let calls = Arc::new(Mutex::new(0u32));
+        let counted = Arc::clone(&calls);
+        let c = SizeCache::with_refresh(
+            |_| true,
+            move |_| {
+                let n = {
+                    let mut n = counted.lock().unwrap();
+                    *n += 1;
+                    *n
+                };
+                assert!(n > 1, "the first question fails on purpose");
+                looked(900, 2_000)
+            },
+        );
+        c.facts_with(HUNG, 0, &|_| looked(100, 1));
+        c.facts_with(HUNG, CHANGED_TTL_MS, &|_| panic!("asked"));
+        c.refresh_changed();
+        let begun = Instant::now();
+        while c.refresh.borrow().worker.is_some() && begun.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5));
+            c.take_answers();
+        }
+        c.facts_with(HUNG, 2 * CHANGED_TTL_MS, &|_| panic!("asked"));
+        c.refresh_changed();
+        c.wait_for_answers();
+        let f = c.facts_with(HUNG, 2 * CHANGED_TTL_MS + 1, &|_| panic!("asked"));
+        assert_eq!(f.changed_ms, Some(2_000));
+    }
+
+    #[test]
+    fn dropping_the_source_does_not_wait_for_a_hung_drive() {
+        let Hung {
+            cache,
+            release,
+            entered,
+            answered,
+        } = hung();
+        let mut source = LiveSource::over(Live::offline(Vec::new()));
+        let live = Arc::clone(source.live.as_ref().unwrap());
+        let view = Arc::downgrade(&live);
+        let (watchdog, stop) = (Arc::clone(&source.watchdog), Arc::clone(&source.stop));
+        source.watch_thread = Some(std::thread::spawn(move || {
+            let reads = Mutex::new(DiskReadHistory::new());
+            watch_loop(&live, &watchdog, &stop, &reads, &cache);
+        }));
+        entered
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the watch thread asked");
+        drop(source);
+        assert!(!answered.load(Ordering::SeqCst), "shutdown waited");
+        // nothing of the view, and so of the trace, is held by whoever still waits
+        assert!(view.upgrade().is_none());
+        drop(release);
+    }
+
+    /// A new empty folder of this test run.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dw-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_real_file_reports_when_it_changed_and_a_directory_does_not() {
+        let dir = scratch("changed");
+        let file = dir.join("a.bin");
+        std::fs::write(&file, [0u8; 7]).unwrap();
+        let now = diskwatch_core::clock::now_ms();
+        let f = SizeCache::new().facts(&file.to_string_lossy(), now);
+        let after = diskwatch_core::clock::now_ms();
+        let d = SizeCache::new().facts(&dir.to_string_lossy(), now);
+        let unc = SizeCache::new().facts(r"\\server\share\x.exe", now);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(f.len, Some(7));
+        assert!(
+            f.changed_ms
+                .is_some_and(|at| at <= after && at + 60_000 > now),
+            "{f:?}"
+        );
+        assert_eq!(d, FileFacts::default());
+        assert_eq!(unc, FileFacts::default());
+    }
+
+    #[test]
+    fn a_tick_says_that_a_re_read_file_was_written_since() {
+        use diskwatch_core::watch::AlertParams;
+        let dir = scratch("reread");
+        let file = dir.join("a.bin");
+        std::fs::write(&file, vec![0u8; 1 << 20]).unwrap();
+        let path: Arc<str> = Arc::from(&*file.to_string_lossy());
+        // Reads that began two minutes before the file was written.
+        let events: Vec<IoEvent> = busy_minutes()
+            .into_iter()
+            .map(|e| IoEvent {
+                file: Some(Arc::clone(&path)),
+                kind: IoKind::Read,
+                bytes: 20 << 20,
+                ..e
+            })
+            .collect();
+        let live = Live::offline(events);
+        let mut wd = primed();
+        watch_tick(&live, &mut wd, &NoLabel, &SizeCache::new());
+        let alerts = wd.alerts();
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = alerts
+            .iter()
+            .find(|a| a.code == "repeated_read")
+            .unwrap_or_else(|| panic!("{alerts:?}"));
+        assert!(
+            matches!(
+                a.params(),
+                Some(AlertParams::RepeatedRead {
+                    modified_between_reads: true,
+                    ..
+                })
+            ),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn both_kinds_of_tick_ask_the_queued_files() {
+        let dir = scratch("queued");
+        let live = Live::offline(Vec::new());
+        for (name, shared) in [("a.bin", false), ("b.bin", true)] {
+            let path = dir.join(name).to_string_lossy().into_owned();
+            let sizes = SizeCache::new();
+            let now = diskwatch_core::clock::now_ms();
+            // Missing at first, written, then due.
+            assert_eq!(sizes.facts(&path, 0), FileFacts::default());
+            std::fs::write(&path, [0u8; 3]).unwrap();
+            assert_eq!(sizes.facts(&path, now), FileFacts::default());
+            if shared {
+                let wd = Mutex::new(primed());
+                watch_tick_shared(&live, &wd, &NoLabel, &sizes, &|_, _| None);
+            } else {
+                watch_tick(&live, &mut primed(), &NoLabel, &sizes);
+            }
+            sizes.wait_for_answers();
+            let f = sizes.facts(&path, now);
+            assert!(f.changed_ms.is_some(), "shared {shared}: {f:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

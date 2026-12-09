@@ -186,4 +186,72 @@ exclude_re = [
   # The refusal line goes into the empty buffer of a new instance: the write never waits, so its
   # deadline is never looked at.
   'ipc/src/win/server\.rs:\d+:\d+: replace \+ with - in refuse',
+
+  # --- D99 mutation run of the GUI (tests: kill_settings.rs, kill_app.rs, kill_misc.rs) ---
+  # sheet(): done_w = (text width + 32).max(72). The real "Done" labels (en, vi, zh, ja) are under
+  # 40 points wide, so `+ 32` -> `- 32` also gives 72.
+  'settings_ui\.rs:\d+:48: replace \+ with - in sheet',
+  # row_select: `delta > 0` -> `>=` steps by 0 at delta 0; the `||` of ".." and "." is redundant
+  # because both also end with a dot.
+  'row_select\.rs:\d+:\d+: replace > with >= in move_index',
+  'row_select\.rs:\d+:\d+: replace \|\| with && in explorer_select_arg',
+  # ellipsize_middle: max_chars 1 gives the same "..." through the general path.
+  'layout\.rs:\d+:\d+: delete match arm 1 in ellipsize_middle',
+  # Table::id: read, write and Columns all use id(), so swapping the two ids changes nothing.
+  'column_resize\.rs:\d+:\d+: replace == with != in Table::id',
+  # fit: at 0 the `> 0` / `>= 0` steps add 0.0, and `over > 0` / `grown > 0` only decide a `keep`
+  # that is unused when grown == 0.
+  'column_resize\.rs:\d+:\d+: replace (>|&&) with (>=|\|\|) in fit',
+  # borders: `dx.abs() > 0.1` -> `>=` differs only for a pointer exactly 0.1 pt off.
+  'column_resize\.rs:\d+:\d+: replace > with >= in Columns::borders',
+  # The three grip dots are symmetric around the centre, so `+` -> `-` draws the same dots.
+  'alerts\.rs:\d+:\d+: replace \+ with - in overflow_button',
+  'section_resize\.rs:\d+:\d+: replace \+ with - in handle',
+  # open_in_explorer opens a real Explorer window.
+  'app\.rs:\d+:\d+: replace open_in_explorer with \(\)',
+  # PanelState::with_prefs: `sizes` and `view` are saved settings that a demo App does not have.
+  'app\.rs:\d+:\d+: delete field (sizes|view) from struct Self expression in PanelState::with_prefs',
+  # apply_saved: `b && alert_log.is_some()` needs a non-demo App, whose alert log is the real folder.
+  'app\.rs:\d+:\d+: replace && with \|\| in App::apply_saved',
+  # Table height `avail - 6` -> `+`: 12 px more below the pane, clipped by it.
+  'app\.rs:\d+:\d+: replace - with \+ in <impl TabViewer for Viewer<.*>>::ui',
+  # top_bar widths cache: only changes whether request_repaint is called (the demo always asks).
+  'app\.rs:\d+:\d+: replace - with [+/] in App::top_bar',
+  'app\.rs:\d+:\d+: replace > with >= in App::top_bar',
+  # paint_mark: the clip never starts within 6 pt of a row.
+  'app\.rs:\d+:\d+: replace \+ with [-*] in paint_mark',
+  # filter_edit: the x press calls request_focus first, so has_focus() is already true.
+  'app\.rs:\d+:\d+: replace \|\| with && in filter_edit',
+  # storage_table: `ROW_H + 2.0` is only a minimum row height; the open-window button is taller.
+  'app\.rs:\d+:\d+: replace \+ with - in storage_table',
+  # reconcile_line: `height < reserved` at equality adds a 0 px space.
+  'app\.rs:\d+:\d+: replace < with <= in reconcile_line',
+  # main(): opens the real eframe window; the flag decisions are tested in parse_startup.
+  'gui/src/main\.rs:\d+:\d+: .* in main$',
+  # clock.rs: the `#[cfg(not(test))]` bodies, never compiled in a test build.
+  'clock\.rs:\d+:\d+: replace (now_ms|started_ms) ->',
+  # nice_max(): the final `10.0 * base` is unreachable (no value m > 10*base after the loop).
+  'model\.rs:\d+:\d+: replace \* with (\+|/) in nice_max',
+  # `vec![]` is the same empty vector as `Vec::new()`.
+  'source\.rs:\d+:\d+: replace AlertEngine::ignored_processes -> Vec<String> with vec!\[\]$',
+  # name_diag needs a live ETW collector, which a test cannot start.
+  'source\.rs:\d+:\d+: replace Source::name_diag -> ',
+  'bridge_panel\.rs:\d+:\d+: replace <impl BridgeSource for Source>::name_diag -> ',
+  # Drop for Source only stores the stop flag read by the real PDH/space/size threads.
+  'source\.rs:\d+:\d+: replace <impl Drop for Source>::drop with \(\)',
+  # pdh_loop: the live PDH thread.
+  'source\.rs:\d+:\d+: .* in pdh_loop$',
+  # space_loop: the sleep-in-steps loop only changes how long the thread waits (wall-clock time);
+  # the while condition of the outer loop (line before it) is tested.
+  'source\.rs:14[6-9]\d:\d+: .* in space_loop$',
+  # AppProvider: a test that blocks on recv() hangs under these mutations, which is how they are
+  # detected (cargo-mutants reports a timeout); reports_are_cached_for_one_second_per_window also
+  # fails fast on them.
+  'bridge_panel\.rs:\d+:\d+: .* in AppProvider::(fresh|last_good)$',
+  'bridge_panel\.rs:\d+:\d+: replace AppProvider::(fresh|last_good) ',
+  'bridge_panel\.rs:\d+:\d+: replace <impl BridgeProvider for AppProvider>::report ',
+
+  # insert_spans(): `len > 0` -> `>=` keeps an empty span [start, start), which `volume_at`
+  # (start <= offset < end) can never match.
+  'volume\.rs:\d+:\d+: replace > with >= in VolumeMap::insert_spans',
 ]

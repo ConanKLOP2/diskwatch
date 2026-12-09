@@ -176,7 +176,10 @@ pub fn format_line(a: &Alert, include_files: bool) -> String {
     s.push_str(",\"process\":");
     push_json_str(&mut s, &a.process);
     s.push_str(",\"pid\":");
-    s.push_str(&a.pid.to_string());
+    match crate::model::known_pid(a.pid) {
+        Some(pid) => s.push_str(&pid.to_string()),
+        None => s.push_str("null"),
+    }
     if let Some(l) = &a.label {
         s.push_str(",\"label\":");
         push_json_str(&mut s, l);
@@ -247,6 +250,8 @@ mod tests {
             last_seen_ms: 1_700_000_000_000,
             cache_served: None,
             params: None,
+            top_files: Vec::new(),
+            top_files_secs: 0,
         }
     }
 
@@ -400,6 +405,22 @@ mod tests {
             format_line(&a, false),
             "{\"ts_ms\":5,\"severity\":\"critical\",\"code\":\"sustained_io\",\"disk\":3,\"process\":\"a.exe\",\"pid\":7,\"title\":\"T\",\"detail\":\"D\"}\n"
         );
+    }
+
+    #[test]
+    fn the_log_never_records_the_files_taken_with_an_alert() {
+        let mut a = alert("sustained_io", None);
+        a.top_files = vec![crate::watch::AlertFile {
+            path: r"C:\Users\me\hidden-name.bin".into(),
+            read_bytes: 1,
+            write_bytes: 2,
+        }];
+        a.top_files_secs = 120;
+        for include_files in [false, true] {
+            let line = format_line(&a, include_files);
+            assert!(!line.contains("hidden-name"), "{line}");
+            assert!(!line.contains("top_files"), "{line}");
+        }
     }
 
     #[test]
@@ -635,5 +656,14 @@ mod tests {
         run("an empty base means nowhere", &[("LOCALAPPDATA", "")]);
         run("nothing set means nowhere", &[]);
         assert!(!root.exists(), "asking for the folder creates nothing");
+    }
+
+    #[test]
+    fn an_unknown_pid_is_logged_as_null() {
+        let mut a = full_alert();
+        a.pid = crate::model::NO_PID;
+        let line = format_line(&a, false);
+        assert!(line.contains("\"pid\":null,"), "{line}");
+        assert!(!line.contains("4294967295"));
     }
 }

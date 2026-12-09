@@ -11,12 +11,13 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 | `crates/pdh` | PDH per-disk counters (M2) |
 | `crates/cli` | `diskwatch` binary and library (tables, export, live collector, TUI) |
 | `crates/ipc` | named-pipe bridge: the elevated app serves its data to an unprivileged `diskwatch mcp` (opt-in, ceiling enforced by the server) |
-| `crates/mcp` | MCP server over stdio (`diskwatch mcp`): JSON-RPC, seven read-only tools (`get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`), privacy enforced by `core::report::redact` |
+| `crates/mcp` | MCP server over stdio (`diskwatch mcp`): JSON-RPC, seven read-only tools (`get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`) and two update tools (`get_update` reads, `request_update` only asks the user; D115), privacy enforced by `core::report::redact` |
 | `crates/ai` | Anthropic Messages API client: request building, preview, parsing, rate limit, key never logged |
 | `crates/gui` | `diskwatch-gui` (egui): one panel per disk, tabs / side by side / own window, texts in `i18n.rs` (English default, vi, zh, ja) |
 
 ## Rules
-- `cargo fmt --all` before every commit; `cargo clippy --workspace --all-targets -- -D warnings` must pass; `cargo test --workspace --no-fail-fast`.
+- `cargo fmt --all` before every commit; `cargo clippy --workspace --all-targets -- -D warnings` must pass; `cargo test --workspace --exclude diskwatch-gui --no-fail-fast` (the GUI tests run only when the user asks, see below).
+- **No UI tests unless the user asks** (the user, 2026-12-09): do not run `cargo test -p diskwatch-gui`, `ui_check`, screenshots or GUI mutation testing on this machine on your own. CI runs the GUI tests on every PR; if it is red, fix it (running just the failing test locally is fine). Say in the PR that the GUI tests were left to CI. Still write the UI tests a change needs; `clippy --all-targets` compiles them.
 - Untrusted numbers (event sizes, lengths, counters) use `checked_*` / `saturating_*` / `try_from`, never a bare `+ - *` or `as`.
 - Every `unsafe` block has a `// SAFETY:` comment; keep `unsafe` small and at the Windows boundary: `etw`, `pdh`, `ipc` (pipes and their security) and the few Win32 calls of `cli` and `gui`. `core`, `mcp` and `ai` have none.
 - Every new behaviour is an option the user chooses; defaults keep the safe behaviour.
@@ -34,14 +35,33 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 - Privacy model and threat model: `docs/SECURITY.md`. Anything that can leave the machine goes through `core::report::redact` / `limit_alerts`; never send raw reports.
 - Parallel work: agents work in git worktrees, one crate each, never staging `Cargo.lock`; the lead merges and reruns fmt, clippy and the tests. E2E tests (`crates/cli/tests/e2e.rs`) run the real binary and must pass on both an elevated and a non-elevated machine.
 
+## Prove it on real data (learned from D100 → D102)
+D100 assumed that Kernel-Disk has no file key, wrote a test that asserted the assumption, ran a real probe that only checked that rows and totals appeared, and shipped a default view in which almost every file was `<unknown>`.
+- What an ETW or PDH field means is a hypothesis until a real elevated run shows it. A unit test with made-up events cannot prove it.
+- A real run checks what the user will read: for anything that names things, count the rows without a name and put the number in the PR. A high share is a bug to investigate, not a platform limitation to document.
+- Record something as a limitation only after trying the other way of getting it (here: looking the same value up as a file key).
+- A new mode is checked with every option and output it combines with (`--cumulative`, export, MCP, the bridge, alerts), and a probe is only evidence if that command really takes the new path.
+- When the user reports a symptom, reproduce it where they see it (GUI, CLI or MCP) before explaining it. State a cause only when it has been checked; otherwise say it is a guess.
+
+## Spend the machine carefully (the user, 2026-12-09: Rust builds and tests cost too much)
+This is the machine the user is working on. Memory and disk are shared with their own programs.
+- While working, check only what changed: `cargo check -p <crate>`, then `cargo test -p <crate> <filter>`. The whole workspace (`clippy --workspace`, `test --workspace --exclude diskwatch-gui`) runs once, right before the commit. Do not run it again for the same tree; CI runs it too.
+- Docs-only changes: build and test nothing.
+- One heavy cargo job at a time, never two in parallel. Keep the user's machine usable: `CARGO_BUILD_JOBS=4`.
+- Release builds only to install or to measure something real.
+- No extra `CARGO_TARGET_DIR`. If one cannot be avoided, delete it in the same turn.
+- Mutation testing costs hours: ask first with the mutant count, run only the changed code (`--in-diff`), at most `-j 2`, and never while measuring performance or event loss.
+- Real elevated probes: put the questions into one run, as short as they allow; every run also asks the user to click.
+- Screenshots only for the changed scenes (`DW_SHOTS_FILTER`).
+
 ## UI checks without taking over the machine
 The GUI is checked headless by `crates/gui/src/ui_check.rs` (D53): the real `App` runs in `egui_kittest` on the demo source with an injected clock, driven by synthetic egui input, rendered by a software wgpu adapter. No window is ever shown.
-- E2E checks (about a minute in a debug build, part of the normal run): `cargo test -p diskwatch-gui ui_check`
-- Screenshots (PNG of every scene in en/vi/zh/ja at 1296x839 and 760x700): `DW_SHOTS_DIR=<folder> cargo test -p diskwatch-gui ui_check::shots -- --ignored` (PowerShell: `$env:DW_SHOTS_DIR='C:\MyProjects\dw-uiux-shots\headless'` first). The test is `#[ignore]` unless asked; `DW_SHOTS_FILTER=<text>` keeps only the files whose name contains the text. Output goes OUTSIDE the repo (for example `<repo>\..\<repo>-shots\headless`); never commit the PNGs.
+- E2E checks (several minutes in a debug build; run by CI, locally only when the user asks): `cargo test -p diskwatch-gui ui_check`
+- Screenshots (PNG of every scene in en/vi/zh/ja at 1296x839, 950x670 and 760x700; the `-520` scenes once at 520x670): `DW_SHOTS_DIR=<folder> cargo test -p diskwatch-gui ui_check::shots -- --ignored` (PowerShell: `$env:DW_SHOTS_DIR='C:\MyProjects\dw-uiux-shots\headless'` first). The test is `#[ignore]` unless asked; `DW_SHOTS_FILTER=<text>` keeps only the files whose name contains the text. Output goes OUTSIDE the repo (for example `<repo>\..\<repo>-shots\headless`); never commit the PNGs.
 - To look at a picture, open the PNG with the Read tool. To add a scene or a check, extend `SCENES` / `scene()` and the tests in `ui_check.rs`; use `crate::clock::advance` for time, never `sleep`.
 
 ## UI review rules
-The user follows the GUI on a real screen; a label that exists in the widget tree is not proof that it can be seen. For every change to the GUI:
+The user follows the GUI on a real screen; a label that exists in the widget tree is not proof that it can be seen. These steps apply when the user asks for a UI check; otherwise write the checks of 1-4 with the change, leave running them to CI, skip 5, and say in the report that nothing was looked at.
 1. Every display mode (tabs, side by side, monitor, a disk in its own window) has a scene or check in `ui_check.rs`.
 2. Check several widths, including a middle one (about 950x670) and a narrow one, not only 1296x839 and 760x700.
 3. Check geometry: buttons, text and columns lie inside the visible area and not under a scroll bar. Finding a label by name is not enough.
@@ -49,9 +69,7 @@ The user follows the GUI on a real screen; a label that exists in the widget tre
 5. Render PNGs of the changed scenes and open them before reporting the work as done; `scripts/compare-shots.ps1 <before> <after>` lists the files that changed.
 6. A review report names the scenes, sizes, modes and languages that were not checked.
 
-Not met yet (as of 0d64831; remove a line when it is fixed):
-- A disk in its own window has no scene and no check (`app.rs` draws it with `show_viewport_immediate`, 760x640 by default).
-- `shots` renders only 1296x839 and 760x700; no scene uses a size near 950x670. Some single checks use other widths.
+Not met yet (remove a line when it is fixed):
 - Many checks only count labels (for example `tables_keep_name_read_and_write_at_every_width`); a few check geometry or pixels.
-- The demo data has 9 fixed event sources and short paths (about 60 characters at most).
+- The demo data has 9 fixed event sources and short paths (about 60 characters at most); only the crowded scenes of D95 add hundreds of rows with longer paths.
 - `every_scene_builds_and_draws_something` runs in English at 1296x839 (except `idle-disk`), plus `findings-cards` in all languages at 760x700. `shots` is `#[ignore]`, so CI makes no pictures.

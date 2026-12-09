@@ -102,7 +102,7 @@ fn win32_code(e: &TraceError) -> Option<u32> {
     })
 }
 
-fn start_failure(e: &TraceError) -> Failure {
+pub(crate) fn start_failure(e: &TraceError) -> Failure {
     if win32_code(e) == Some(ERROR_NO_SYSTEM_RESOURCES) {
         Failure::NoFreeLogger
     } else {
@@ -141,6 +141,8 @@ pub fn collect_file_names(run: Duration) -> Result<Vec<(u64, String)>, Failure> 
     let (trace, handle) = match started {
         Ok(s) => s,
         Err(e) => {
+            // ferrisetw leaves the session running when only opening it for reading failed.
+            let _ = stop_trace_by_name(&name);
             release_session_name(&name);
             return Err(start_failure(&e));
         }

@@ -19,9 +19,11 @@ mod export_ui;
 mod finding_text;
 mod findings;
 mod findings_keep;
+mod fonts;
 mod graph_zoom;
 mod i18n;
 mod layout;
+mod level;
 mod model;
 mod profile_ui;
 mod report_build;
@@ -34,7 +36,9 @@ mod source;
 mod states;
 mod theme;
 mod units;
+mod updater;
 mod view_opts;
+mod volume_tabs;
 mod volumes;
 
 const USAGE: &str = "usage: diskwatch-gui [--demo] [--tabs|--monitor] [--open-window N] \
@@ -53,14 +57,14 @@ fn parse_profile_arg(args: &[String]) -> Result<Option<ProfileChoice>, ()> {
         .ok_or(())
 }
 
-/// `--disk-io`: opt in to the Kernel-Disk provider (D67); absent means off.
+/// `--disk-io`: opt in to the disk events (D67, D112); absent means off.
 fn parse_disk_io_arg(args: &[String]) -> bool {
     args.iter().any(|a| a == "--disk-io")
 }
 
 /// `--connect-collector` (D75): run without tracing here and get the data from the elevated
 /// helper, started at once with the Windows prompt. It makes no sense with `--demo` (no real
-/// data) or `--disk-io` (the helper has no Kernel-Disk events): that is an error.
+/// data) or `--disk-io` (the helper has no disk events): that is an error.
 fn parse_connect_arg(args: &[String]) -> Result<bool, ()> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let connect = has("--connect-collector");
@@ -77,37 +81,86 @@ fn window_icon() -> eframe::egui::IconData {
         .unwrap_or_default()
 }
 
-fn main() -> eframe::Result {
-    diskwatch_core::buildinfo::init(env!("DW_GIT"));
-    let args: Vec<String> = std::env::args().collect();
-    let demo = args.iter().any(|a| a == "--demo");
-    // Panics and collector failures go to errors.jsonl (D35): a release build has no console.
-    // Never in demo mode; `--no-error-log` turns it off.
-    if !demo && !args.iter().any(|a| a == "--no-error-log") {
-        diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "gui");
-    }
-    // The names of already open files are asked for by default (D81).
-    diskwatch_etw::rundown::set_enabled(!args.iter().any(|a| a == "--no-name-rundown"));
-    // Starting arrangement (the user can rearrange everything afterwards).
-    let preset_flag = if args.iter().any(|a| a == "--monitor") {
+/// What the plain flags of the command line choose (everything but `--profile` and the helper
+/// flags, which have their own parsers).
+#[derive(Debug, PartialEq)]
+struct Startup {
+    /// `--demo`: synthetic data.
+    demo: bool,
+    /// Whether panics and collector failures go to `errors.jsonl` (D35): never in demo mode,
+    /// and `--no-error-log` turns it off.
+    error_log: bool,
+    /// The names of already open files are asked for by default (D81); `--no-name-rundown`.
+    name_rundown: bool,
+    /// `--monitor` or `--tabs`; `None` when the command line does not say.
+    preset: Option<app::Preset>,
+    /// `--open-window N` opens disk N in its own window at start (repeatable).
+    open: Vec<u32>,
+    /// `--lang en|vi|zh|ja`; `None` when absent or not a language.
+    lang: Option<i18n::Lang>,
+}
+
+fn parse_startup(args: &[String]) -> Startup {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let demo = has("--demo");
+    let preset = if has("--monitor") {
         Some(app::Preset::Monitor)
-    } else if args.iter().any(|a| a == "--tabs") {
+    } else if has("--tabs") {
         Some(app::Preset::Tabs)
     } else {
         None
     };
+    Startup {
+        demo,
+        error_log: !demo && !has("--no-error-log"),
+        name_rundown: !has("--no-name-rundown"),
+        preset,
+        open: args
+            .windows(2)
+            .filter(|w| w[0] == "--open-window")
+            .filter_map(|w| w[1].parse().ok())
+            .collect(),
+        lang: args
+            .windows(2)
+            .find(|w| w[0] == "--lang")
+            .and_then(|w| i18n::Lang::parse(&w[1])),
+    }
+}
+
+/// The main window: title, sizes and icon.
+fn window_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_icon(window_icon())
+            .with_title(format!(
+                "diskwatch {} {}",
+                env!("CARGO_PKG_VERSION"),
+                env!("DW_GIT")
+            ))
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([640.0, 400.0]),
+        ..Default::default()
+    }
+}
+
+fn main() -> eframe::Result {
+    diskwatch_core::buildinfo::init(env!("DW_GIT"));
+    let args: Vec<String> = std::env::args().collect();
+    let Startup {
+        demo,
+        error_log,
+        name_rundown,
+        preset: preset_flag,
+        open,
+        lang: lang_flag,
+    } = parse_startup(&args);
+    // Panics and collector failures go to errors.jsonl (D35): a release build has no console.
+    if error_log {
+        diskwatch_core::error_log::init(diskwatch_core::error_log::default_path(), "gui");
+    }
+    diskwatch_etw::rundown::set_enabled(name_rundown);
+    // Starting arrangement (the user can rearrange everything afterwards).
     let preset = preset_flag.unwrap_or(app::Preset::SideBySide);
-    // `--open-window N` opens disk N in its own window at start (repeatable).
-    let open: Vec<u32> = args
-        .windows(2)
-        .filter(|w| w[0] == "--open-window")
-        .filter_map(|w| w[1].parse().ok())
-        .collect();
-    // `--lang en|vi|zh|ja` (default English).
-    let lang_flag = args
-        .windows(2)
-        .find(|w| w[0] == "--lang")
-        .and_then(|w| i18n::Lang::parse(&w[1]));
     let lang = lang_flag.unwrap_or_default();
     // `--profile auto|standard|nvme` (default auto): threshold profile of the findings and alerts.
     let profile_flag = match parse_profile_arg(&args) {
@@ -124,7 +177,7 @@ fn main() -> eframe::Result {
         profile: profile_flag.is_some(),
         preset: preset_flag.is_some(),
     };
-    // `--disk-io` (off by default): also trace Kernel-Disk events, so the disk bytes of the
+    // `--disk-io` (off by default): also trace the disk events, so the disk bytes of the
     // reconcile line are measured instead of sampled (Administrator only, D67).
     let Ok(connect) = parse_connect_arg(&args) else {
         eprintln!("{USAGE}");
@@ -132,20 +185,10 @@ fn main() -> eframe::Result {
     };
     let source_options = source::SourceOptions {
         disk_io: parse_disk_io_arg(&args),
+        physical_level: settings::level_at_start() == level::Level::Disk,
         helper_only: connect,
     };
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_icon(window_icon())
-            .with_title(format!(
-                "diskwatch {} {}",
-                env!("CARGO_PKG_VERSION"),
-                env!("DW_GIT")
-            ))
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([640.0, 400.0]),
-        ..Default::default()
-    };
+    let options = window_options();
     eframe::run_native(
         "diskwatch",
         options,
@@ -162,6 +205,8 @@ fn main() -> eframe::Result {
             .with_settings(settings::Store::default_dir(), given)
             // The only place that can raise the helper's prompt.
             .with_helper(Box::new(diskwatch::live::HelperPlan::elevated));
+            // after the settings file: it can choose the language
+            app.preload_fonts(&cc.egui_ctx);
             if connect {
                 app.start_helper(&cc.egui_ctx);
             }

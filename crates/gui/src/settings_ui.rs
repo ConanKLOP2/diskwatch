@@ -9,6 +9,7 @@
 use crate::buildline::BuildLine;
 use crate::export_ui::{self, ExportState, Gate};
 use crate::i18n::{t, Lang, Text};
+use crate::level::{Level, LevelStatus};
 use crate::profile_ui::{self, ProfileState};
 use crate::settings::Appearance;
 use crate::states::fill;
@@ -42,11 +43,11 @@ const SLIDE_SECS: f32 = 0.2;
 const SWITCH_W: f32 = 46.0;
 const SWITCH_H: f32 = 28.0;
 
-fn body_font() -> FontId {
+pub(crate) fn body_font() -> FontId {
     FontId::proportional(14.5)
 }
 
-fn small_font() -> FontId {
+pub(crate) fn small_font() -> FontId {
     FontId::proportional(12.5)
 }
 
@@ -62,12 +63,12 @@ pub fn sheet_width(screen_w: f32) -> f32 {
 /// Space between the header's hairline and the first card.
 const BODY_GAP: f32 = 6.0;
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+pub(crate) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
-fn dim(c: Color32, enabled: bool) -> Color32 {
+pub(crate) fn dim(c: Color32, enabled: bool) -> Color32 {
     if enabled {
         c
     } else {
@@ -97,14 +98,14 @@ fn track(r: &egui::Response) {
     }
 }
 
-fn focus_list_id() -> Id {
+pub(crate) fn focus_list_id() -> Id {
     Id::new("settings-focus-list")
 }
 
 /// Tab and Shift+Tab never leave the sheet (D64). egui's own order also stops at things that
 /// are not controls (the scroll bar) and, past the last control, at nothing: here the focus
 /// wraps from the last control to Done and back, over the controls drawn this frame only.
-fn keep_focus_inside(ctx: &egui::Context) {
+pub(crate) fn keep_focus_inside(ctx: &egui::Context) {
     let list: Vec<Id> = ctx
         .data(|d| d.get_temp(focus_list_id()))
         .unwrap_or_default();
@@ -139,7 +140,7 @@ fn keep_focus_inside(ctx: &egui::Context) {
     }
 }
 
-fn focus_ring(ui: &Ui, p: &Palette, r: &egui::Response, rect: Rect, radius: f32) {
+pub(crate) fn focus_ring(ui: &Ui, p: &Palette, r: &egui::Response, rect: Rect, radius: f32) {
     if r.has_focus() {
         ui.painter().rect_stroke(
             rect.shrink(1.0),
@@ -156,7 +157,7 @@ fn label_galley(ui: &Ui, text: &str, color: Color32, wrap: f32) -> std::sync::Ar
 }
 
 /// A full-width row of at least `ROW_H`, clickable when enabled. Paints the hover highlight.
-fn row_rect(ui: &mut Ui, p: &Palette, h: f32, enabled: bool) -> (Rect, egui::Response) {
+pub(crate) fn row_rect(ui: &mut Ui, p: &Palette, h: f32, enabled: bool) -> (Rect, egui::Response) {
     let sense = if enabled {
         Sense::click()
     } else {
@@ -171,7 +172,7 @@ fn row_rect(ui: &mut Ui, p: &Palette, h: f32, enabled: bool) -> (Rect, egui::Res
 }
 
 /// A thin separator inset like iOS (it starts under the text, not at the card edge).
-fn separator(ui: &mut Ui, p: &Palette) {
+pub(crate) fn separator(ui: &mut Ui, p: &Palette) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().line_segment(
         [
@@ -225,7 +226,7 @@ fn footnote(ui: &mut Ui, p: &Palette, text: &str) {
 }
 
 /// One iOS switch: the track colours from grey to green and the knob slides.
-fn paint_switch(ui: &Ui, p: &Palette, rect: Rect, on: bool, id: Id, enabled: bool) {
+pub(crate) fn paint_switch(ui: &Ui, p: &Palette, rect: Rect, on: bool, id: Id, enabled: bool) {
     let k = ui
         .ctx()
         .animate_bool_with_time_and_easing(id, on, 0.16, easing::cubic_out);
@@ -354,7 +355,7 @@ pub fn button_row(
 /// A row that opens and closes `body` (small text under it, inside the card): the profile's
 /// detected disks and threshold numbers live behind one (D64). The state is kept in memory for
 /// the session only.
-fn details_row(ui: &mut Ui, p: &Palette, label: &str, body: &str) {
+pub(crate) fn details_row(ui: &mut Ui, p: &Palette, label: &str, body: &str) {
     let text_color = p.label;
     let wrap = ui.available_width() - PAD * 2.0 - 28.0;
     let galley = label_galley(ui, label, text_color, wrap);
@@ -414,7 +415,7 @@ fn details_row(ui: &mut Ui, p: &Palette, label: &str, body: &str) {
 }
 
 /// A row that only shows `label` and a grey `value` at the right.
-fn value_row(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
+pub(crate) fn value_row(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
     let text_color = p.label;
     let value_galley = ui
         .painter()
@@ -636,6 +637,11 @@ pub struct SheetModel<'a> {
     pub lang: &'a mut Lang,
     pub appearance: &'a mut Appearance,
     pub units: &'a mut ByteUnits,
+    pub level: &'a mut Level,
+    pub level_status: LevelStatus,
+    /// The update card (D114): what was typed, and what the last look found.
+    pub update: &'a mut crate::updater::Ui,
+    pub update_found: crate::updater::Found,
     pub same_scale: &'a mut bool,
     pub show_tips: &'a mut bool,
     pub alerts_on: &'a mut bool,
@@ -665,6 +671,8 @@ pub struct SheetOut {
     pub remember: Option<bool>,
     pub open_folder: bool,
     pub copy_about: bool,
+    /// The user confirmed installing the newer build that was found.
+    pub install_update: bool,
     /// The user pressed "Export history..." and the gate was open: write this file.
     pub export_path: Option<std::path::PathBuf>,
 }
@@ -795,7 +803,7 @@ fn export_rows(
     pressed
 }
 
-fn profile_rows(ui: &mut Ui, p: &Palette, lang: Lang, profile: &mut ProfileState) {
+pub(crate) fn profile_rows(ui: &mut Ui, p: &Palette, lang: Lang, profile: &mut ProfileState) {
     let auto = profile.auto_resolved();
     let choices = [
         ProfileChoice::Auto,
@@ -817,11 +825,105 @@ fn profile_rows(ui: &mut Ui, p: &Palette, lang: Lang, profile: &mut ProfileState
     }
 }
 
-fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
+/// The measurement level: one choice for all disks (D100).
+fn level_card(ui: &mut Ui, p: &Palette, lang: Lang, m: &mut SheetModel) {
+    card(ui, p, |ui| {
+        let names: Vec<String> = [Text::LevelDisk, Text::LevelFile]
+            .into_iter()
+            .map(|k| t(lang, k).to_string())
+            .collect();
+        let sel = Level::ALL.iter().position(|l| l == m.level).unwrap_or(0);
+        ui.add_enabled_ui(m.level_status.available, |ui| {
+            if let Some(i) = segmented_row(ui, p, "level", t(lang, Text::LevelLabel), &names, sel) {
+                *m.level = Level::ALL[i];
+            }
+        });
+    });
+    let note = if !m.level_status.available {
+        Text::LevelUnavailable
+    } else if m.level_status.restarting {
+        Text::LevelRestarting
+    } else if m.level_status.failed {
+        Text::LevelFailed
+    } else {
+        Text::NoteLevel
+    };
+    footnote(ui, p, t(lang, note));
+}
+
+/// The update card (D114): the folder, what the last look found and the install behind a
+/// confirmation. Nothing here is downloaded.
+fn update_card(ui: &mut Ui, p: &Palette, lang: Lang, m: &mut SheetModel, out: &mut SheetOut) {
+    use crate::updater::Found;
+    card(ui, p, |ui| {
+        let changed = text_row(
+            ui,
+            p,
+            t(lang, Text::UpdateLabel),
+            &mut m.update.folder,
+            t(lang, Text::UpdateFolderHint),
+        );
+        if changed {
+            m.update.confirming = false;
+            m.update.failed = None;
+        }
+        ui.add_space(8.0);
+    });
+    match &m.update_found {
+        Found::Off => {}
+        Found::Checking => footnote(ui, p, t(lang, Text::UpdateChecking)),
+        Found::Nothing => footnote(ui, p, t(lang, Text::UpdateNothing)),
+        Found::Error(e) => footnote(ui, p, &fill(t(lang, Text::UpdateError), &[e])),
+        Found::Newer(c) => {
+            let names: Vec<&str> = c.parts.iter().map(|part| part.name).collect();
+            footnote(
+                ui,
+                p,
+                &fill(t(lang, Text::UpdateFound), &[&names.join(", ")]),
+            );
+            let asked = m.update.asked_by_agent;
+            if m.update.confirming || asked {
+                let text = if asked {
+                    Text::UpdateConfirmAgent
+                } else {
+                    Text::UpdateConfirm
+                };
+                footnote(ui, p, t(lang, text));
+                ui.horizontal(|ui| {
+                    ui.add_space(PAD);
+                    if ui.button(t(lang, Text::UpdateYes)).clicked() {
+                        out.install_update = true;
+                    }
+                    if ui.button(t(lang, Text::UpdateCancel)).clicked() {
+                        m.update.confirming = false;
+                        m.update.asked_by_agent = false;
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add_space(PAD);
+                    if ui.button(t(lang, Text::UpdateInstall)).clicked() {
+                        m.update.confirming = true;
+                    }
+                });
+            }
+        }
+    }
+    if let Some(e) = &m.update.failed {
+        footnote(ui, p, &fill(t(lang, Text::UpdateFailed), &[e]));
+    }
+    footnote(ui, p, t(lang, Text::UpdateNote));
+}
+
+pub(crate) fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
     let lang = *m.lang;
     caption(ui, p, t(lang, Text::SecDisplay));
     card(ui, p, |ui| {
-        let langs: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_string()).collect();
+        let cjk = crate::fonts::cjk_loaded(ui.ctx());
+        let langs: Vec<String> = Lang::ALL
+            .iter()
+            .map(|l| l.picker_name(cjk).to_string())
+            .collect();
         let sel = Lang::ALL.iter().position(|l| *l == lang).unwrap_or(0);
         if let Some(i) = segmented_row(ui, p, "lang", t(lang, Text::Language), &langs, sel) {
             *m.lang = Lang::ALL[i];
@@ -863,6 +965,8 @@ fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
         toggle_row(ui, p, t(lang, Text::ShowTips), m.show_tips, true);
     });
     footnote(ui, p, t(lang, Text::NoteDisplay));
+    level_card(ui, p, lang, m);
+    update_card(ui, p, lang, m, out);
 
     caption(ui, p, t(lang, Text::SecAlerts));
     card(ui, p, |ui| {
@@ -1108,6 +1212,9 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
             // the scrolling cards are cut at the hairline under the header, so a row that
             // scrolls up never runs under the title or Done
             body_ui.set_clip_rect(body.intersect(full).intersect(screen));
+            // the one scroll bar that floats (D95): it lies in the empty margin right of the
+            // cards, which stay centred under the header
+            body_ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
             egui::ScrollArea::vertical()
                 .id_salt("settings-scroll")
                 // no invisible drag area: it would be a stop for Tab (D64)
@@ -1125,6 +1232,7 @@ pub fn sheet(ctx: &egui::Context, open: bool, m: &mut SheetModel) -> SheetOut {
                             bottom: 0,
                         })
                         .show(ui, |ui| {
+                            ui.spacing_mut().scroll = crate::theme::scroll_style();
                             ui.set_min_width(ui.available_width());
                             // a gap under the hairline, so the first row does not touch it
                             ui.add_space(BODY_GAP);

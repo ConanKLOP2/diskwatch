@@ -275,6 +275,11 @@ fn rows_of_a_helper_reach_the_aggregator_and_dropping_the_view_ends_the_helper()
         .totals(crate::cumulative::Scope::Disk(3));
     assert_eq!(t.read_bytes, 150);
     assert!(live.physical().is_none());
+    assert_eq!(
+        live.disk_status(),
+        diskwatch_etw::session::DiskStatus::Off,
+        "a helper has no disk events"
+    );
     assert!(!server.seen.dropped.load(Ordering::SeqCst));
     drop(live);
     assert_eq!(server.end.recv_timeout(LONG), Ok(ExitReason::Bye));

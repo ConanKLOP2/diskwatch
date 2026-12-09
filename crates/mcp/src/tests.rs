@@ -5,6 +5,7 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::report::{DiskReport, PathDetail, Severity};
+use diskwatch_core::update_info::{UpdateAnswer, UpdateInfo};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -180,10 +181,12 @@ fn full_conversation() {
             "top_processes",
             "top_files",
             "find_anomalies",
-            "get_alerts"
+            "get_alerts",
+            "get_update",
+            "request_update"
         ]
     );
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 9);
     assert!(instr.contains("get_alerts"));
     for t in tools {
         assert!(t["description"].as_str().unwrap().len() > 40);
@@ -393,6 +396,8 @@ fn parameter_validation() {
         ("find_anomalies", json!({"window_secs": 0})),
         ("find_anomalies", json!({"disk": 0})),
         ("get_alerts", json!({"disk": 0})),
+        ("get_update", json!({"disk": 0})),
+        ("request_update", json!({"now": true})),
     ];
     for (tool, args) in bad {
         let r = call(tool, args.clone());
@@ -470,6 +475,8 @@ use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
 struct AlertFake {
     report: Report,
     alerts: Vec<Alert>,
+    ended: Vec<Alert>,
+    ceiling: Option<PathDetail>,
 }
 
 impl ReportSource for AlertFake {
@@ -481,6 +488,12 @@ impl ReportSource for AlertFake {
     }
     fn alerts(&self) -> Vec<Alert> {
         self.alerts.clone()
+    }
+    fn ended_alerts(&self) -> Vec<Alert> {
+        self.ended.clone()
+    }
+    fn source_path_ceiling(&self) -> Option<PathDetail> {
+        self.ceiling
     }
 }
 
@@ -503,6 +516,8 @@ fn sustained_alert() -> Alert {
         last_seen_ms: 721_000,
         cache_served: None,
         params: None,
+        top_files: Vec::new(),
+        top_files_secs: 0,
     }
 }
 
@@ -523,6 +538,8 @@ fn repeated_alert() -> Alert {
         last_seen_ms: 65_500,
         cache_served: None,
         params: None,
+        top_files: Vec::new(),
+        top_files_secs: 0,
     }
 }
 
@@ -530,6 +547,8 @@ fn alert_src(alerts: Vec<Alert>) -> AlertFake {
     AlertFake {
         report: report(),
         alerts,
+        ended: Vec::new(),
+        ceiling: None,
     }
 }
 
@@ -661,6 +680,8 @@ fn get_alerts_reports_when_the_watchdog_cannot_run() {
     let src = AlertFake {
         report: rep,
         alerts: Vec::new(),
+        ended: Vec::new(),
+        ceiling: None,
     };
     let v = tool_json(&call_with(
         &src,
@@ -776,8 +797,11 @@ fn full_paths_honoured_with_permission() {
         .map(|f| f["path"].as_str().unwrap())
         .collect();
     assert!(paths.contains(&SECRET_PATH), "{paths:?}");
-    // The permission does not widen the default.
+    // With the permission the default is full (D110), and asking for less still gives less.
     let d = tool_json(&call_with(&fake(), &o, "top_files", json!({"disk": 0})));
+    assert!(d.to_string().contains("alice"));
+    let less = json!({"disk": 0, "paths": "extension"});
+    let d = tool_json(&call_with(&fake(), &o, "top_files", less));
     assert!(!d.to_string().contains("alice"));
 }
 
@@ -1873,6 +1897,8 @@ fn repeated_with_params() -> Alert {
             window_secs: 60.0,
             file_size: Some(1000),
             ratio: Some(60.0),
+            modified_between_reads: false,
+            process_count: None,
             suggestion: Some(SuggestionKind::ProgramFileOther {
                 file_name: "holiday.mkv".into(),
                 reader: "svchost.exe".into(),
@@ -1941,6 +1967,26 @@ fn get_alerts_params_are_numbers_only_where_the_texts_are_generic() {
             assert!(p["window_secs"].as_f64().unwrap() > 0.0);
         }
     }
+}
+
+#[test]
+fn get_alerts_params_carry_the_notes_of_a_repeated_read() {
+    let mut alert = repeated_with_params();
+    if let Some(AlertParams::RepeatedRead {
+        modified_between_reads,
+        process_count,
+        ..
+    }) = alert.params.as_mut()
+    {
+        *modified_between_reads = true;
+        *process_count = Some(37);
+    }
+    let p = &alert_result(alert.clone(), &opts(true, true))["params"];
+    assert_eq!(p["modified_between_reads"], true);
+    assert_eq!(p["process_count"], 37);
+    let p = &alert_result(alert, &opts(false, true))["params"];
+    assert_eq!(p["modified_between_reads"], false);
+    assert!(p["process_count"].is_null());
 }
 
 #[test]
@@ -3008,12 +3054,14 @@ fn no_tool_description_has_a_run_of_spaces_from_a_lost_line_continuation() {
 }
 
 #[test]
-fn an_empty_file_table_says_when_the_app_withholds_the_names() {
-    struct Hiding(Report);
+fn top_files_says_when_the_app_withholds_the_names() {
+    struct Hiding(Report, bool);
     impl ReportSource for Hiding {
         fn report(&self, _window_secs: u64) -> Report {
             let mut r = self.0.clone();
-            r.disks.iter_mut().for_each(|d| d.top_files.clear());
+            if self.1 {
+                r.disks.iter_mut().for_each(|d| d.top_files.clear());
+            }
             r
         }
         fn status(&self) -> String {
@@ -3023,20 +3071,332 @@ fn an_empty_file_table_says_when_the_app_withholds_the_names() {
             Some(PathDetail::None)
         }
     }
-    let src = Hiding(fake().report);
-    let disk = src.0.disks[0].disk;
-    let resp = call_with(
+    // with an empty table, and with rows whose names the app already took out
+    for empty in [true, false] {
+        let src = Hiding(fake().report, empty);
+        let disk = src.0.disks[0].disk;
+        let resp = call_with(
+            &src,
+            &ServerOptions::default(),
+            "top_files",
+            json!({"disk": disk}),
+        );
+        let answer = tool_json(&resp);
+        assert_eq!(answer["files"].as_array().unwrap().is_empty(), empty);
+        let note = answer["note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("withheld by the running diskwatch app"),
+            "{note}"
+        );
+    }
+}
+
+// ---- the files of an alert, and cleared alerts ------------------------------------------
+
+fn alert_with_files() -> Alert {
+    let file = |path: &str, read_bytes| diskwatch_core::watch::AlertFile {
+        path: path.into(),
+        read_bytes,
+        write_bytes: 7,
+    };
+    Alert {
+        top_files: vec![file(ALERT_FILE, 5), file("<unknown>", 3)],
+        top_files_secs: 120,
+        ..sustained_alert()
+    }
+}
+
+#[test]
+fn get_alerts_shows_files_only_as_far_as_the_server_may() {
+    let mut src = alert_src(vec![alert_with_files()]);
+    src.ended = vec![alert_with_files()];
+    for names in [true, false] {
+        let r = call_with(&src, &opts(false, names), "get_alerts", json!({}));
+        let t = tool_text(&r);
+        for secret in ["alice", "holiday", "private"] {
+            assert!(!t.contains(secret), "{t}");
+        }
+        let v = tool_json(&r);
+        for a in [&v["alerts"][0], &v["ended"][0]] {
+            assert_eq!(
+                a["top_files"],
+                json!([
+                    {"path": r"C:\*.mkv", "read_bytes": 5, "write_bytes": 7},
+                    {"path": "<unknown>", "read_bytes": 3, "write_bytes": 7},
+                ])
+            );
+            assert_eq!(a["top_files_secs"], 120);
+        }
+        let v = tool_json(&call_with(
+            &src,
+            &opts(true, names),
+            "get_alerts",
+            json!({}),
+        ));
+        for a in [&v["alerts"][0], &v["ended"][0]] {
+            assert_eq!(a["top_files"][0]["path"], ALERT_FILE);
+        }
+    }
+}
+
+#[test]
+fn cleared_alerts_are_listed_apart_and_not_counted() {
+    let mut src = alert_src(Vec::new());
+    src.ended = vec![alert_with_files()];
+    let o = opts(false, true);
+    let v = tool_json(&call_with(&src, &o, "get_alerts", json!({})));
+    assert_eq!(v["count"], 0);
+    assert_eq!(v["alerts"], json!([]));
+    assert_eq!(v["ended"].as_array().unwrap().len(), 1);
+    assert!(v.get("ended_truncated").is_none());
+    assert!(v.get("note").is_none());
+    let status = tool_json(&call_with(&src, &o, "get_status", json!({})));
+    assert_eq!(status["active_alerts"], 0);
+    // an alert without files has neither field
+    src.ended = vec![sustained_alert()];
+    let v = tool_json(&call_with(&src, &o, "get_alerts", json!({})));
+    assert!(v["ended"][0].get("top_files").is_none());
+    assert!(v["ended"][0].get("top_files_secs").is_none());
+}
+
+#[test]
+fn get_alerts_says_when_the_app_withholds_file_names() {
+    let mut src = alert_src(vec![sustained_alert()]);
+    src.ceiling = Some(PathDetail::None);
+    let v = tool_json(&call_with(&src, &opts(true, true), "get_alerts", json!({})));
+    let note = v["note"].as_str().unwrap_or_default();
+    assert!(note.contains("file names"), "{v}");
+    src.ceiling = Some(PathDetail::Extension);
+    let v = tool_json(&call_with(&src, &opts(true, true), "get_alerts", json!({})));
+    assert!(v.get("note").is_none(), "{v}");
+}
+
+/// A `sustained_io` alert with ten long paths, about 2.5 KB as an item of the answer.
+fn alert_with_long_paths() -> Alert {
+    let file = diskwatch_core::watch::AlertFile {
+        path: format!(r"C:\data\{}.bin", "n".repeat(110)),
+        read_bytes: 1,
+        write_bytes: 2,
+    };
+    Alert {
+        top_files: vec![file; 10],
+        top_files_secs: 120,
+        ..sustained_alert()
+    }
+}
+
+/// `get_alerts` with full paths for `active` and `ended` copies of `alert`.
+fn many_alerts(alert: &Alert, active: usize, ended: usize) -> Value {
+    let mut src = alert_src(vec![alert.clone(); active]);
+    src.ended = vec![alert.clone(); ended];
+    let r = call_with(&src, &opts(true, true), "get_alerts", json!({}));
+    assert!(tool_text(&r).len() <= MAX_TOOL_OUTPUT_BYTES);
+    tool_json(&r)
+}
+
+fn len_of(v: &Value, key: &str) -> usize {
+    v[key].as_array().unwrap().len()
+}
+
+#[test]
+fn cleared_alerts_never_take_the_place_of_active_ones() {
+    let v = many_alerts(&alert_with_long_paths(), 20, 20);
+    assert_eq!(len_of(&v, "alerts"), 20);
+    assert_eq!(v["truncated"], false);
+    assert_eq!(len_of(&v, "alerts"), v["count"]);
+    // what is left goes to the cleared ones, and the answer says some did not fit
+    let ended = len_of(&v, "ended");
+    assert!(ended > 0 && ended < 20, "{ended}");
+    assert_eq!(v["ended_truncated"], true);
+    // the active alerts fit with their files, so they keep them
+    assert_eq!(v["alerts"][19]["top_files"].as_array().unwrap().len(), 10);
+    assert!(v.get("top_files_dropped").is_none());
+}
+
+#[test]
+fn files_of_active_alerts_are_dropped_before_any_active_alert() {
+    for ended in [0, 20] {
+        let v = many_alerts(&alert_with_long_paths(), 40, ended);
+        assert_eq!(len_of(&v, "alerts"), 40, "ended: {ended}");
+        assert_eq!(v["truncated"], false);
+        assert_eq!(v["top_files_dropped"], true);
+        for key in ["alerts", "ended"] {
+            for a in v[key].as_array().unwrap() {
+                assert!(
+                    a.get("top_files").is_none() && a.get("top_files_secs").is_none(),
+                    "{key}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn active_alerts_that_overflow_are_as_many_with_cleared_ones_as_without() {
+    let big = Alert {
+        detail: "d".repeat(5_000),
+        ..sustained_alert()
+    };
+    let alone = many_alerts(&big, 20, 0);
+    let both = many_alerts(&big, 20, 20);
+    assert!(len_of(&alone, "alerts") < 20);
+    assert_eq!(len_of(&both, "alerts"), len_of(&alone, "alerts"));
+    assert_eq!(both["truncated"], true);
+    assert_eq!(both["ended_truncated"], true);
+}
+
+#[test]
+fn a_long_list_of_cleared_alerts_gets_at_most_half_of_the_answer() {
+    let big = Alert {
+        detail: "d".repeat(5_000),
+        ..sustained_alert()
+    };
+    let v = many_alerts(&big, 1, 20);
+    let ended = v["ended"].as_array().unwrap();
+    assert!(!ended.is_empty() && ended.len() < 20, "{}", ended.len());
+    assert_eq!(v["ended_truncated"], true);
+    let size: usize = ended.iter().map(|a| a.to_string().len()).sum();
+    assert!(size <= MAX_TOOL_OUTPUT_BYTES / 2, "{size}");
+}
+
+#[test]
+fn an_unknown_process_has_a_null_pid() {
+    let mut r = report();
+    let none = diskwatch_core::NO_PID;
+    r.disks[0].top_processes = vec![proc_row(none, "<unknown>", counters(9, 9, 1, 0))];
+    r.disks[0].top_files = vec![file_row(
+        r"C:\u.bin",
+        none,
+        "<unknown>",
+        counters(9, 9, 1, 0),
+    )];
+    let src = Fake { report: r };
+    for (tool, list) in [("top_processes", "processes"), ("top_files", "files")] {
+        let resp = call_with(&src, &ServerOptions::default(), tool, json!({"disk": 0}));
+        let v = tool_json(&resp);
+        assert_eq!(v[list][0]["process"], "<unknown>", "{v}");
+        assert_eq!(v[list][0]["pid"], Value::Null, "{v}");
+    }
+}
+
+#[test]
+fn findings_and_alerts_of_an_unknown_process_have_a_null_pid() {
+    let none = diskwatch_core::NO_PID;
+    let mut alert = sustained_alert();
+    alert.pid = none;
+    let src = alert_src(vec![alert]);
+    let r = tool_json(&call_with(
         &src,
-        &ServerOptions::default(),
-        "top_files",
-        json!({"disk": disk}),
+        &opts(false, true),
+        "get_alerts",
+        json!({}),
+    ));
+    assert_eq!(r["alerts"][0]["pid"], Value::Null, "{r}");
+
+    // one process of no known pid does almost all the disk's work
+    let mut rep = report();
+    rep.disks[0].read_bps = 50.0 * 1024.0 * 1024.0;
+    rep.disks[0].top_processes = vec![proc_row(
+        none,
+        "<unknown>",
+        counters(500 * 1024 * 1024, 0, 10, 0),
+    )];
+    let src = Fake { report: rep };
+    let o = opts(false, true);
+    let v = tool_json(&call_with(&src, &o, "find_anomalies", json!({})));
+    let text = v.to_string();
+    assert!(text.contains("\"kind\":\"dominant_process\""), "{text}");
+    assert!(text.contains("\"pid\":null"), "{text}");
+    assert!(!text.contains("4294967295"), "{text}");
+}
+
+#[test]
+fn top_files_defaults_to_full_paths_only_once_the_user_allowed_them() {
+    let mut rep = report();
+    rep.disks[0].top_files = vec![file_row(
+        r"C:\salary-2026.xlsx",
+        2,
+        "big.exe",
+        counters(1, 1, 1, 1),
+    )];
+    let src = Fake { report: rep };
+    for (allowed, default, shown) in [(true, "full", true), (false, "extension", false)] {
+        let o = opts(allowed, true);
+        let answer = tool_json(&call_with(&src, &o, "top_files", json!({"disk": 0})));
+        assert_eq!(answer["paths"], default);
+        assert_eq!(answer.to_string().contains("salary"), shown, "{answer}");
+        // asking for less is still honoured
+        let less = json!({"disk": 0, "paths": "extension"});
+        let answer = tool_json(&call_with(&src, &o, "top_files", less));
+        assert!(!answer.to_string().contains("salary"), "{answer}");
+        // and the tool list says which default is in force
+        let list = send(
+            &src,
+            &o,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let files = tools.iter().find(|t| t["name"] == "top_files").unwrap();
+        assert_eq!(
+            files["inputSchema"]["properties"]["paths"]["default"],
+            default
+        );
+    }
+}
+
+struct Updating {
+    info: UpdateInfo,
+    asked: std::cell::Cell<u32>,
+}
+
+impl ReportSource for Updating {
+    fn report(&self, _window_secs: u64) -> Report {
+        Report::default()
+    }
+    fn status(&self) -> String {
+        "updating".to_string()
+    }
+    fn update_info(&self) -> UpdateInfo {
+        self.info.clone()
+    }
+    fn request_update(&self) -> UpdateAnswer {
+        self.asked.set(self.asked.get() + 1);
+        UpdateAnswer::Asked
+    }
+}
+
+#[test]
+fn an_agent_can_ask_for_an_update_but_not_install_one() {
+    // a source that offers no update: off, and a request that nobody hears
+    let r = tool_json(&call("get_update", json!({})));
+    assert_eq!(r["state"], "off");
+    assert_eq!(
+        tool_json(&call("request_update", json!({})))["answer"],
+        "off"
     );
-    let note = tool_json(&resp)["note"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    assert!(
-        note.contains("withheld by the running diskwatch app"),
-        "{note}"
+    let src = Updating {
+        info: UpdateInfo {
+            state: "newer".into(),
+            files: vec!["diskwatch.exe".into(), "diskwatch-gui.exe".into()],
+            asked: false,
+        },
+        asked: std::cell::Cell::new(0),
+    };
+    let o = ServerOptions::default();
+    let r = tool_json(&call_with(&src, &o, "get_update", json!({})));
+    assert_eq!(r["state"], "newer");
+    assert_eq!(r["files"], json!(["diskwatch.exe", "diskwatch-gui.exe"]));
+    assert_eq!(src.asked.get(), 0, "looking asks nobody");
+    let r = tool_json(&call_with(&src, &o, "request_update", json!({})));
+    assert_eq!(r["answer"], "asked");
+    assert!(r["note"].as_str().unwrap().contains("press Install"), "{r}");
+    assert_eq!(src.asked.get(), 1);
+    // nothing in either answer can be a path
+    let all = format!(
+        "{}{}",
+        tool_json(&call_with(&src, &o, "get_update", json!({}))),
+        r
     );
+    assert!(!all.contains('\\'), "{all}");
 }

@@ -12,6 +12,7 @@ use crate::source::DiskInfo;
 use crate::theme::pal;
 use diskwatch_core::cache::{CacheClass, CacheEvidence};
 use diskwatch_core::fmt::human_bytes;
+use diskwatch_core::pid_text;
 use diskwatch_core::report::{Finding, Severity};
 use diskwatch_core::watch::Alert;
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -379,7 +380,7 @@ pub fn alert_group_text(lang: Lang, members: &[&Alert], disks: &[DiskInfo]) -> S
         "  {}: {} (PID {})\n",
         t(lang, Text::ColProcess),
         who(first),
-        first.pid
+        pid_text(first.pid)
     ));
     s.push_str(&format!(
         "  {}: {}\n",
@@ -500,16 +501,65 @@ fn show_on_disk_button(ui: &mut Ui, lang: Lang, a: &Alert) -> bool {
         .clicked()
 }
 
-/// True in a window narrower than the Settings sheet's full-width limit: the banner then keeps
-/// only the severity, the subject and Details (the rest is on the cards), D61.
+/// True in a window narrower than the Settings sheet's full-width limit: the group in focus then
+/// gets most of the room.
 pub fn is_narrow(ctx: &egui::Context) -> bool {
     ctx.screen_rect().width() < crate::settings_ui::FULL_WIDTH_BELOW
 }
 
-/// The banner. Returns what the user pressed.
+/// The banner keeps its description beside the other items while this much is left for it.
+const SUMMARY_MIN: f32 = 150.0;
+/// Width of the button of the banner's overflow menu.
+const OVERFLOW_W: f32 = 28.0;
+
+fn text_width(ui: &Ui, text: &str, style: egui::TextStyle) -> f32 {
+    let font = style.resolve(ui.style());
+    ui.fonts(|f| {
+        f.layout_no_wrap(text.to_string(), font, Color32::WHITE)
+            .size()
+            .x
+    })
+}
+
+/// The button of the overflow menu: three painted dots; `name` is its tooltip and accessible name.
+fn overflow_button(ui: &mut Ui, name: &str) -> egui::Response {
+    let size = egui::vec2(OVERFLOW_W, ui.spacing().interact_size.y);
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    let look = ui.style().interact(&r);
+    let (fill, border, radius) = (look.weak_bg_fill, look.bg_stroke, look.corner_radius);
+    let color = look.text_color();
+    ui.painter()
+        .rect(rect, radius, fill, border, egui::StrokeKind::Inside);
+    for dx in [-5.0, 0.0, 5.0] {
+        ui.painter()
+            .circle_filled(rect.center() + egui::vec2(dx, 0.0), 1.7, color);
+    }
+    crate::settings_ui::focus_ring(ui, &pal(ui), &r, rect, 3.0);
+    r.on_hover_text(name)
+}
+
+/// The description in the banner: one line, cut at the end; the whole text is its tooltip and
+/// accessible name.
+fn banner_summary(ui: &mut Ui, text: &str, cache: Option<&str>) {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let label = egui::Label::new(line)
+        .truncate()
+        .show_tooltip_when_elided(false);
+    let r = ui.add(label);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    r.on_hover_text(match cache {
+        Some(c) => format!("{text}\n\n{c}"),
+        None => text.to_string(),
+    });
+}
+
+/// The banner: one row when there is room (the description cut to what is left, D96), else the
+/// buttons go on a row of their own and wrap there. "Ignore alerts" sits in the overflow menu
+/// with its full wording. Returns what the user pressed.
 pub fn banner_ui(ui: &mut Ui, lang: Lang, b: &Banner, snooze_secs: u64) -> Vec<AlertAction> {
+    use egui::TextStyle::{Body, Button, Small};
     let mut out = Vec::new();
-    let narrow = is_narrow(ui.ctx());
     let a = &b.alert;
     // With params: the localised sentences; without: core's English as it was.
     let (title, summary) = if a.params().is_some() {
@@ -518,39 +568,95 @@ pub fn banner_ui(ui: &mut Ui, lang: Lang, b: &Banner, snooze_secs: u64) -> Vec<A
         (b.title.clone(), b.summary.clone())
     };
     let muted = pal(ui).muted;
+    let cache = b
+        .cache
+        .map(|c| (c.class, evidence_badge(lang, &c), evidence_text(lang, &c)));
+    let full_cache = cache.as_ref().map(|c| c.2.as_str());
+    let more = (b.more > 0).then(|| more_text(lang, b.more));
     egui::Frame::new()
         .fill(severity_color(b.severity).gamma_multiply(0.22))
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                tag(ui, lang, b.severity);
-                ui.label(RichText::new(title).strong());
-                if !narrow {
-                    ui.label(summary);
-                    if let Some(c) = &b.cache {
-                        badge_ui(
-                            ui,
-                            c.class,
-                            evidence_badge(lang, c),
-                            &evidence_text(lang, c),
-                        );
-                    }
+            // the tint spans the window, whatever the rows hold
+            ui.set_min_width(ui.available_width());
+            let sp = ui.spacing().item_spacing.x;
+            let button = |ui: &Ui, text: &str| {
+                text_width(ui, text, Button) + ui.spacing().button_padding.x * 2.0 + sp
+            };
+            let avail = ui.available_width();
+            let head = text_width(ui, t(lang, severity_text(b.severity)), Body)
+                + text_width(ui, &title, Body)
+                + sp * 2.0;
+            let mut tail = button(ui, t(lang, Text::AlertDetails))
+                + button(ui, &dismiss_label(lang, snooze_secs))
+                + OVERFLOW_W
+                + sp;
+            if let Some((_, short, _)) = &cache {
+                tail += text_width(ui, short, Small) + sp;
+            }
+            if let Some(m) = &more {
+                tail += text_width(ui, m, Body) + sp;
+            }
+            // one spacing of slack: a row that fits by a hair must not push a button out
+            let room = avail - head - tail - sp;
+
+            let mut rest = |ui: &mut Ui| {
+                if let Some((class, short, full)) = &cache {
+                    badge_ui(ui, *class, short, full);
                 }
-                if b.more > 0 {
-                    ui.label(RichText::new(more_text(lang, b.more)).color(muted));
+                if let Some(m) = &more {
+                    ui.label(RichText::new(m).color(muted));
                 }
                 if ui.button(t(lang, Text::AlertDetails)).clicked() {
                     out.push(AlertAction::ShowDetails);
                 }
-                if !narrow {
-                    if dismiss_button(ui, lang, snooze_secs, 1) {
-                        out.push(AlertAction::Dismiss(b.key.clone()));
-                    }
+                if dismiss_button(ui, lang, snooze_secs, 1) {
+                    out.push(AlertAction::Dismiss(b.key.clone()));
+                }
+                let menu = overflow_button(ui, t(lang, Text::MoreActions));
+                // the menu belongs to the alert it was opened on: when another one takes the
+                // banner it closes, so its entry never changes under the pointer
+                let id = egui::Id::new(("banner-menu", &b.key));
+                egui::Popup::menu(&menu).id(id).show(|ui| {
+                    let widest = (ui.ctx().screen_rect().width() - 32.0).min(480.0);
+                    ui.set_max_width(widest);
                     if ignore_button(ui, lang, &b.process) {
                         out.push(AlertAction::Ignore(b.process.clone()));
+                        // a press from the keyboard or an assistive tool is no pointer
+                        // click: the menu would stay open
+                        ui.close();
                     }
+                });
+            };
+            if room >= SUMMARY_MIN {
+                ui.horizontal(|ui| {
+                    tag(ui, lang, b.severity);
+                    ui.label(RichText::new(&title).strong());
+                    let size = egui::vec2(room, ui.spacing().interact_size.y);
+                    let layout = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.allocate_ui_with_layout(size, layout, |ui| {
+                        ui.set_max_width(room);
+                        banner_summary(ui, &summary, full_cache);
+                    });
+                    rest(ui);
+                });
+            } else {
+                if avail - head - sp >= SUMMARY_MIN {
+                    // a row that does not wrap: the cut description takes what is left of it
+                    ui.horizontal(|ui| {
+                        tag(ui, lang, b.severity);
+                        ui.label(RichText::new(&title).strong());
+                        banner_summary(ui, &summary, full_cache);
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        tag(ui, lang, b.severity);
+                        ui.add(egui::Label::new(RichText::new(&title).strong()).wrap());
+                    });
+                    banner_summary(ui, &summary, full_cache);
                 }
-            });
+                ui.horizontal_wrapped(rest);
+            }
         });
     out
 }
@@ -567,7 +673,7 @@ pub fn alert_text(lang: Lang, a: &Alert, disks: &[DiskInfo]) -> String {
         "  {}: {} (PID {})\n",
         t(lang, Text::ColProcess),
         who(a),
-        a.pid
+        pid_text(a.pid)
     ));
     s.push_str(&format!(
         "  {}: {}\n",
@@ -736,11 +842,11 @@ fn history_alerts(members: &[&HistoryEntry]) -> Vec<Alert> {
         .collect()
 }
 
-fn history_start(members: &[&HistoryEntry]) -> u64 {
+pub(crate) fn history_start(members: &[&HistoryEntry]) -> u64 {
     members.iter().map(|e| e.started_ms).min().unwrap_or(0)
 }
 
-fn history_end(members: &[&HistoryEntry]) -> u64 {
+pub(crate) fn history_end(members: &[&HistoryEntry]) -> u64 {
     members
         .iter()
         .map(|e| e.ended_ms.unwrap_or(e.started_ms))
@@ -917,7 +1023,11 @@ fn alert_body_ui(ui: &mut Ui, lang: Lang, a: &Alert, disks: &[DiskInfo]) {
     );
     muted_wrapped(
         ui,
-        format!("PID {}  ·  {}", a.pid, disk_name(lang, Some(a.disk), disks)),
+        format!(
+            "PID {}  ·  {}",
+            pid_text(a.pid),
+            disk_name(lang, Some(a.disk), disks)
+        ),
     );
     if a.params().is_some() {
         if let Some(f) = a.file.as_deref() {
@@ -1048,7 +1158,7 @@ pub fn history_section_ui(
                             ui,
                             format!(
                                 "PID {}  ·  {}",
-                                e.alert.pid,
+                                pid_text(e.alert.pid),
                                 disk_name(lang, Some(e.alert.disk), disks)
                             ),
                         );
@@ -1233,7 +1343,7 @@ fn alert_card_ui(
                             ui,
                             format!(
                                 "PID {}  ·  {}",
-                                first.pid,
+                                pid_text(first.pid),
                                 disk_name(lang, Some(first.disk), disks)
                             ),
                         );
@@ -1347,6 +1457,8 @@ mod tests {
             last_seen_ms: last,
             cache_served: None,
             params: None,
+            top_files: Vec::new(),
+            top_files_secs: 0,
         }
     }
 
@@ -1624,11 +1736,67 @@ mod tests {
             click_nth("Hide for 1 h", 0, draw),
             [AlertAction::Dismiss("key-a".to_string())]
         );
+        assert_eq!(click_nth("Details", 0, draw), [AlertAction::ShowDetails]);
+    }
+
+    #[test]
+    fn the_banner_menu_closes_when_another_alert_takes_the_banner() {
+        use egui_kittest::kittest::Queryable;
+        let first = banner_model(&two_alerts()).unwrap();
+        let shown = std::rc::Rc::new(std::cell::RefCell::new(first.clone()));
+        let seen = shown.clone();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(900.0, 300.0))
+            .build_ui(move |ui| {
+                banner_ui(ui, Lang::En, &seen.borrow(), 3600);
+            });
+        h.run_steps(3);
+        h.get_by_label("More actions").click_accesskit();
+        h.run_steps(3);
+        let ignore = ignore_label(Lang::En, &first.process);
+        assert!(h.query_by_label(&ignore).is_some(), "the menu is open");
+        let other = Banner {
+            key: "another".to_string(),
+            process: "other.exe".to_string(),
+            ..first
+        };
+        *shown.borrow_mut() = other;
+        h.run_steps(3);
+        let swapped = ignore_label(Lang::En, "other.exe");
+        assert!(
+            h.query_by_label(&swapped).is_none(),
+            "no entry under the pointer"
+        );
+        assert!(h.query_by_label(&ignore).is_none());
+    }
+
+    #[test]
+    fn the_banner_ignores_the_top_alert_only_through_its_overflow_menu() {
+        use egui_kittest::kittest::Queryable;
+        let b = banner_model(&two_alerts()).unwrap();
+        let acts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = acts.clone();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(900.0, 300.0))
+            .build_ui(move |ui| {
+                seen.borrow_mut().extend(banner_ui(ui, Lang::En, &b, 3600));
+            });
+        h.run_steps(3);
+        let ignore = "Ignore alerts for all proc-a.exe (every disk)";
+        assert!(
+            h.query_by_label(ignore).is_none(),
+            "closed menu: no long button in the banner"
+        );
+        h.get_by_label("More actions").click_accesskit();
+        h.run_steps(3);
+        assert!(acts.borrow().is_empty(), "opening the menu does nothing");
+        h.get_by_label(ignore).click_accesskit();
+        h.run_steps(3);
         assert_eq!(
-            click_nth("Ignore alerts for all proc-a.exe (every disk)", 0, draw),
+            *acts.borrow(),
             [AlertAction::Ignore("proc-a.exe".to_string())]
         );
-        assert_eq!(click_nth("Details", 0, draw), [AlertAction::ShowDetails]);
+        assert!(h.query_by_label(ignore).is_none(), "the menu closed");
     }
 
     #[test]
@@ -2098,6 +2266,53 @@ mod tests {
     }
 
     #[test]
+    fn a_banner_with_cache_evidence_keeps_badge_and_buttons_inside() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut a = alert("c", Severity::Critical, 0, 10);
+        a.process = "svchost.exe".to_string();
+        a.cache_served = Some(evidence(CacheClass::MostlyCache));
+        let mut b = banner_model(&[a]).unwrap();
+        b.more = 12;
+        for lang in Lang::ALL {
+            for width in [1296.0, 950.0, 760.0, 520.0, 360.0] {
+                let drawn = b.clone();
+                let mut h = egui_kittest::Harness::builder()
+                    .with_size(Vec2::new(width, 300.0))
+                    .build_ui(move |ui| {
+                        banner_ui(ui, lang, &drawn, 3600);
+                    });
+                h.run_steps(3);
+                let screen = h.ctx.screen_rect();
+                let names = [
+                    t(lang, Text::CacheBadgeMostly).to_string(),
+                    t(lang, Text::AlertDetails).to_string(),
+                    dismiss_label(lang, 3600),
+                    t(lang, Text::MoreActions).to_string(),
+                ];
+                let rects = names.map(|name| {
+                    let node = h.query_all_by_label(&name).next().expect("drawn");
+                    let r = node.accesskit_node().bounding_box().expect("placed");
+                    Rect::from_min_max(
+                        Pos2::new(r.x0 as f32, r.y0 as f32),
+                        Pos2::new(r.x1 as f32, r.y1 as f32),
+                    )
+                });
+                for (i, r) in rects.iter().enumerate() {
+                    assert!(screen.contains_rect(*r), "{lang:?} {width}: {r:?}");
+                    for other in &rects[i + 1..] {
+                        // rows may touch: only a real overlap counts
+                        let inner = r.shrink(0.5);
+                        assert!(
+                            !inner.intersects(*other),
+                            "{lang:?} {width}: {r:?} {other:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn banner_and_card_header_show_the_cache_evidence() {
         // banner
         let mut a = alert("c", Severity::Critical, 0, 10);
@@ -2427,6 +2642,16 @@ mod tests {
             assert!(!ignore_hint(lang, "chrome.exe")
                 .contains(&fill(t(lang, Text::AlertIgnoreHostNote), &["chrome.exe"])));
         }
+    }
+
+    #[test]
+    fn a_copied_alert_of_an_unknown_process_shows_a_dash() {
+        let mut a = rr("a.bin", diskwatch_core::NO_PID, Severity::Warning, 10);
+        a.detail = String::new();
+        let one = alert_text(Lang::En, &a, &[]);
+        assert!(one.contains("p.exe (PID -)"), "{one}");
+        let group = alert_group_text(Lang::En, &[&a, &a], &[]);
+        assert!(group.contains("p.exe (PID -)"), "{group}");
     }
 }
 

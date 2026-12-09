@@ -14,38 +14,61 @@
 use super::*;
 use crate::alert_ux::UndoKind;
 use crate::graph_zoom::Span;
+use crate::row_ui;
 use crate::source::AlertEngine;
+use crate::volume_tabs::panel_ids;
 use diskwatch_core::cache::{CacheClass, CacheEvidence};
-use diskwatch_core::watch::{ProcessLabeler, Watchdog};
+use diskwatch_core::watch::{AlertParams, FileFacts, ProcessLabeler, Watchdog};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 
 type H = Harness<'static, App>;
 
 const BIG: (f32, f32) = (1296.0, 839.0);
+const MID: (f32, f32) = (950.0, 670.0);
 const SMALL: (f32, f32) = (760.0, 700.0);
+/// The narrow width of the "-narrow-520" scenes.
+const NARROW: (f32, f32) = (520.0, 670.0);
 
 // ---------------------------------------------------------------------------------------------
 // building blocks
 // ---------------------------------------------------------------------------------------------
 
-/// The wgpu instance, adapter, device and queue of this test thread, borrowed from a pool. Every
-/// harness gets its own fresh `RenderState` (renderer and textures) on top of them. A thread gives
-/// them back when it ends, so the process creates about one device per test running at once, not
-/// one per harness, and never uses one from two tests at the same time. That matters: on the
-/// software DX12 adapter of Windows 10, a harness built on the same device between another
-/// harness's frames and its first picture can leave that picture fully transparent.
+/// The wgpu instance, adapter, device and queue of this test thread, borrowed from a small pool.
+/// Every harness gets its own fresh `RenderState` (renderer and textures) on top of them.
+///
+/// Why not one device for the whole process: on the software Direct3D 12 adapter of Windows 10,
+/// building a harness on a device blanks the pictures of every other harness already built on it
+/// (they stay fully transparent for good), so tests running in parallel failed at random. Why
+/// not one device per harness: a device of the software adapter costs memory, and about 150 of
+/// them (or 24 test threads with an unbounded pool) ran it out. So a thread keeps one device
+/// until it ends, at most `MAX_DEVICES` exist, and a thread that finds none free waits.
+///
+/// The instance has Direct3D 12 only (WARP is always there). Every harness enumerates the
+/// adapters of the instance, and the OpenGL backend takes a per-instance lock there that panics
+/// after 1 s ("Could not lock adapter context") when many test threads wait for it.
 fn shared_wgpu() -> eframe::egui_wgpu::WgpuSetup {
     use eframe::egui_wgpu::WgpuSetupExisting;
-    use std::sync::{Mutex, PoisonError};
-    static IDLE: Mutex<Vec<WgpuSetupExisting>> = Mutex::new(Vec::new());
+    use std::sync::{Condvar, Mutex, PoisonError};
+
+    const MAX_DEVICES: usize = 8;
+    struct Pool {
+        idle: Vec<WgpuSetupExisting>,
+        made: usize,
+    }
+    static POOL: Mutex<Pool> = Mutex::new(Pool {
+        idle: Vec::new(),
+        made: 0,
+    });
+    static FREED: Condvar = Condvar::new();
 
     struct Lease(WgpuSetupExisting);
     impl Drop for Lease {
         fn drop(&mut self) {
             // the pool keeps a handle, so nothing of wgpu is torn down while the thread exits
-            let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
-            idle.push(self.0.clone());
+            let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
+            pool.idle.push(self.0.clone());
+            FREED.notify_one();
         }
     }
     thread_local! {
@@ -54,9 +77,18 @@ fn shared_wgpu() -> eframe::egui_wgpu::WgpuSetup {
     LEASE.with(|lease| {
         lease
             .get_or_init(|| {
-                // the lock is held while creating: one adapter search at a time
-                let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
-                Lease(idle.pop().unwrap_or_else(new_wgpu))
+                let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(setup) = pool.idle.pop() {
+                        return Lease(setup);
+                    }
+                    if pool.made < MAX_DEVICES {
+                        pool.made += 1;
+                        // the lock is held while creating: one adapter search at a time
+                        return Lease(new_wgpu());
+                    }
+                    pool = FREED.wait(pool).unwrap_or_else(PoisonError::into_inner);
+                }
             })
             .0
             .clone()
@@ -64,25 +96,38 @@ fn shared_wgpu() -> eframe::egui_wgpu::WgpuSetup {
     })
 }
 
-/// A new device on the adapter `egui_kittest` prefers (a software one when there is one). GL is
-/// left out: it is never the one picked, and its context lock can panic under load.
+/// A new device on the Direct3D 12 adapter `egui_kittest` prefers (the software one when there
+/// is one).
 fn new_wgpu() -> eframe::egui_wgpu::WgpuSetupExisting {
     use eframe::egui_wgpu::{wgpu, WgpuSetup, WgpuSetupExisting};
     let mut setup = egui_kittest::wgpu::default_wgpu_setup();
-    if let WgpuSetup::CreateNew(new) = &mut setup {
-        new.instance_descriptor.backends.remove(wgpu::Backends::GL);
-    }
+    let WgpuSetup::CreateNew(new) = &mut setup else {
+        unreachable!("the default test setup creates its own instance")
+    };
+    new.instance_descriptor.backends = wgpu::Backends::DX12;
+    let instance = wgpu::Instance::new(&new.instance_descriptor);
     let first = egui_kittest::wgpu::create_render_state(setup);
     WgpuSetupExisting {
-        // not used with an existing device, but the setup asks for one
-        instance: wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all().difference(wgpu::Backends::GL),
-            ..Default::default()
-        }),
+        instance,
         adapter: first.adapter.clone(),
         device: first.device.clone(),
         queue: first.queue.clone(),
     }
+}
+
+/// `h.render()`, but a picture with nothing painted at all is an error: checks that look for
+/// the absence of a colour would otherwise pass on a blank picture.
+macro_rules! rendered {
+    ($h:expr) => {{
+        let img = $h.render();
+        if let Ok(i) = &img {
+            assert!(
+                i.pixels().any(|p| p.0[3] != 0),
+                "the picture is fully transparent: a device shared with another harness?"
+            );
+        }
+        img
+    }};
 }
 
 /// A small harness that paints everything red, one frame in.
@@ -106,8 +151,36 @@ fn a_harness_built_on_another_thread_does_not_blank_this_ones_picture() {
     std::thread::spawn(|| drop(red_harness()))
         .join()
         .expect("the other thread");
-    let img = mine.render().expect("render");
+    let img = rendered!(mine).expect("render");
     assert_eq!(img.get_pixel(32, 32).0, [255, 0, 0, 255]);
+}
+
+/// Many threads at once need more harnesses than there are devices: they wait for a free one
+/// instead of creating more, and none of them gets a blank picture.
+#[test]
+fn more_threads_than_devices_wait_their_turn() {
+    let threads: Vec<_> = (0..20)
+        .map(|_| {
+            std::thread::spawn(|| {
+                let mut h = red_harness();
+                let img = rendered!(h).expect("render");
+                assert_eq!(img.get_pixel(32, 32).0, [255, 0, 0, 255]);
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().expect("a thread");
+    }
+}
+
+#[test]
+fn the_test_renderer_never_loads_opengl() {
+    use eframe::egui_wgpu::{wgpu, WgpuSetup};
+    let WgpuSetup::Existing(s) = shared_wgpu() else {
+        panic!("the shared setup")
+    };
+    assert_eq!(s.instance.enumerate_adapters(wgpu::Backends::GL).len(), 0);
+    assert_eq!(s.adapter.get_info().backend, wgpu::Backend::Dx12);
 }
 
 fn harness_for(app: App, (w, h): (f32, f32)) -> H {
@@ -115,9 +188,16 @@ fn harness_for(app: App, (w, h): (f32, f32)) -> H {
         .with_size(egui::vec2(w, h))
         .wgpu_setup(shared_wgpu())
         .build_eframe(move |cc| {
+            // as `main` does
             install_fonts(&cc.egui_ctx);
+            app.preload_fonts(&cc.egui_ctx);
             app
         })
+}
+
+/// How the language selector names `lang` right now (D108).
+fn picker_name(h: &H, lang: Lang) -> &'static str {
+    lang.picker_name(crate::fonts::cjk_loaded(&h.ctx))
 }
 
 /// The test clock back at its fixed epoch: every scene starts at the same instant, whatever
@@ -136,6 +216,24 @@ fn demo(lang: Lang, size: (f32, f32), preset: Preset) -> H {
     let mut h = harness_for(demo_app(lang, preset), size);
     h.run_steps(3);
     h
+}
+
+#[test]
+fn the_tables_show_a_dash_for_the_pid_of_an_unknown_process() {
+    let mut h = demo(Lang::En, (1296.0, 839.0), Preset::Tabs);
+    h.state_mut().paused = true;
+    {
+        let t = h.state_mut().snap.tables.get_mut(&0).expect("disk 0");
+        for r in &mut t.procs {
+            r.pid = diskwatch_core::NO_PID;
+        }
+        for r in &mut t.files {
+            r.pid = diskwatch_core::NO_PID;
+        }
+    }
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label_contains("4294967295").count(), 0);
+    assert!(h.query_all_by_label("-").count() >= 2);
 }
 
 /// Move the injected clock forward by `secs`, one frame per 5 s so the watchdog sees every step.
@@ -280,6 +378,12 @@ fn click_exact(h: &mut H, label: &str) {
     h.run_steps(3);
 }
 
+/// Open the overflow menu of the alert banner (D96): the "ignore" action is in it.
+#[track_caller]
+fn open_banner_menu(h: &mut H, lang: Lang) {
+    click_exact(h, t(lang, Text::MoreActions));
+}
+
 /// Click, then collect every text the app put on the clipboard while the frames ran.
 #[track_caller]
 fn click_and_copy(h: &mut H, label: &str) -> Vec<String> {
@@ -308,22 +412,27 @@ fn click_and_copy(h: &mut H, label: &str) -> Vec<String> {
 struct Grouped(Watchdog);
 
 impl Grouped {
-    fn extend(&self, mut v: Vec<Alert>) -> Vec<Alert> {
-        let extra: Vec<Alert> = v
-            .iter()
-            .filter(|a| a.code == "repeated_read")
-            .flat_map(|a| {
-                ["games.pak", "textures.pak"].into_iter().map(move |f| {
-                    let mut b = a.clone();
-                    b.key = format!("{}#{f}", a.key);
-                    b.file = Some(format!(r"C:\Program Files\Cloudflare\Cloudflare WARP\{f}"));
-                    b
-                })
-            })
-            .collect();
-        v.extend(extra);
-        v
+    fn extend(&self, v: Vec<Alert>) -> Vec<Alert> {
+        with_two_more_files(v)
     }
+}
+
+/// `v` plus two copies of each `repeated_read` alert about other files of the same folder.
+fn with_two_more_files(mut v: Vec<Alert>) -> Vec<Alert> {
+    let extra: Vec<Alert> = v
+        .iter()
+        .filter(|a| a.code == "repeated_read")
+        .flat_map(|a| {
+            ["games.pak", "textures.pak"].into_iter().map(move |f| {
+                let mut b = a.clone();
+                b.key = format!("{}#{f}", a.key);
+                b.file = Some(format!(r"C:\Program Files\Cloudflare\Cloudflare WARP\{f}"));
+                b
+            })
+        })
+        .collect();
+    v.extend(extra);
+    v
 }
 
 impl AlertEngine for Grouped {
@@ -390,6 +499,216 @@ impl AlertEngine for WithCache {
     fn ignore_process(&mut self, image: &str) {
         AlertEngine::ignore_process(&mut self.0, image);
     }
+}
+
+/// A watchdog that reports every alert as coming from the service host, so the banner with the
+/// long "ignore ALL services" action can be pictured and checked.
+struct AsSvchost(Watchdog);
+
+impl AsSvchost {
+    fn mark(mut v: Vec<Alert>) -> Vec<Alert> {
+        for a in &mut v {
+            a.process = "svchost.exe".into();
+        }
+        v
+    }
+}
+
+impl AlertEngine for AsSvchost {
+    fn observe(
+        &mut self,
+        now_ms: u64,
+        agg: &diskwatch_core::Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_size: &dyn Fn(&str) -> Option<u64>,
+    ) {
+        AlertEngine::observe(&mut self.0, now_ms, agg, labeler, file_size);
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        Self::mark(self.0.alerts())
+    }
+    fn take_new(&mut self) -> Vec<Alert> {
+        Self::mark(self.0.take_new())
+    }
+    fn dismiss(&mut self, key: &str, now_ms: u64) {
+        AlertEngine::dismiss(&mut self.0, key, now_ms);
+    }
+    fn ignore_process(&mut self, image: &str) {
+        AlertEngine::ignore_process(&mut self.0, image);
+    }
+    fn unignore_process(&mut self, image: &str) {
+        AlertEngine::unignore_process(&mut self.0, image);
+    }
+    fn ignored_processes(&self) -> Vec<String> {
+        AlertEngine::ignored_processes(&self.0)
+    }
+}
+
+/// A watchdog told that every file changed just now, whose re-read alerts also claim the most
+/// processes it remembers and a service name: both notes of D97, in their longest form (the
+/// demo has no file metadata and one process per file). Only those alerts are kept, so the
+/// banner shows one; `grouped` makes it a card of three files.
+struct Reread {
+    wd: Watchdog,
+    grouped: bool,
+}
+
+impl Reread {
+    fn mark(&self, mut v: Vec<Alert>) -> Vec<Alert> {
+        v.retain(|a| a.code == "repeated_read");
+        for a in &mut v {
+            a.label = Some("InventorySvc".into());
+            if let Some(AlertParams::RepeatedRead { process_count, .. }) = a.params.as_mut() {
+                *process_count = Some(1024);
+            }
+        }
+        if self.grouped {
+            v = with_two_more_files(v);
+        }
+        v
+    }
+}
+
+impl AlertEngine for Reread {
+    fn observe(
+        &mut self,
+        now_ms: u64,
+        agg: &diskwatch_core::Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_size: &dyn Fn(&str) -> Option<u64>,
+    ) {
+        AlertEngine::observe(&mut self.wd, now_ms, agg, labeler, file_size);
+    }
+    fn observe_files(
+        &mut self,
+        now_ms: u64,
+        agg: &diskwatch_core::Aggregator,
+        labeler: &dyn ProcessLabeler,
+        file_facts: &dyn Fn(&str) -> FileFacts,
+        disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
+    ) {
+        let changed = |p: &str| FileFacts {
+            changed_ms: Some(now_ms),
+            ..file_facts(p)
+        };
+        AlertEngine::observe_files(&mut self.wd, now_ms, agg, labeler, &changed, disk_reads);
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        self.mark(self.wd.alerts())
+    }
+    fn take_new(&mut self) -> Vec<Alert> {
+        let v = self.wd.take_new();
+        self.mark(v)
+    }
+    fn dismiss(&mut self, key: &str, now_ms: u64) {
+        AlertEngine::dismiss(&mut self.wd, key, now_ms);
+    }
+    fn ignore_process(&mut self, image: &str) {
+        AlertEngine::ignore_process(&mut self.wd, image);
+    }
+}
+
+/// The demo whose only alerts are re-reads that carry both notes of D97.
+fn reread_demo(lang: Lang, size: (f32, f32), preset: Preset, grouped: bool) -> H {
+    fresh_clock();
+    let source = Arc::new(Source::demo(move |c| {
+        Box::new(Reread {
+            wd: Watchdog::new(c),
+            grouped,
+        })
+    }));
+    let app = App::with_source(source, true, preset, Vec::new(), lang, ProfileChoice::Auto);
+    let mut h = harness_for(app, size);
+    h.run_steps(3);
+    wait_for(&mut h, |a| a.code == "repeated_read");
+    h
+}
+
+/// The expanded Findings pane scrolled to the re-read card.
+fn reread_notes(lang: Lang, size: (f32, f32), preset: Preset, grouped: bool) -> H {
+    let mut h = reread_demo(lang, size, preset, grouped);
+    show_findings_expanded(&mut h, lang);
+    expand_cards(&mut h, lang);
+    // bring the first of the sentences near the top of the pane
+    let top = contains_rects(&h, t(lang, Text::AlDetModified))
+        .first()
+        .expect("the sentence")
+        .top();
+    if top > 260.0 {
+        scroll_findings(&mut h, size, top - 260.0);
+    }
+    h
+}
+
+#[test]
+fn the_notes_of_a_repeated_read_are_wholly_visible_in_every_language() {
+    for preset in [Preset::Tabs, Preset::SideBySide, Preset::Monitor] {
+        for grouped in [false, true] {
+            for size in [BIG, MID, SMALL] {
+                for lang in Lang::ALL {
+                    let h = reread_notes(lang, size, preset, grouped);
+                    let place = format!("{preset:?} grouped {grouped} {lang:?} {size:?}");
+                    let details = contains_rects(&h, t(lang, Text::AlDetModified));
+                    assert!(
+                        details.len() >= if grouped { 3 } else { 1 },
+                        "{place}: {} cards or lines",
+                        details.len()
+                    );
+                    assert!(count_contains(&h, "1024") >= 1, "{place}: the count");
+                    for r in &details {
+                        assert!(
+                            r.left() >= 0.0 && r.right() <= size.0 - BAR,
+                            "{place}: detail spans {r:?}"
+                        );
+                    }
+                    let first = details[0];
+                    assert!(
+                        first.top() >= 0.0 && first.bottom() <= size.1,
+                        "{place}: detail spans {first:?}"
+                    );
+                    let advice =
+                        crate::alert_text::fill_n(t(lang, Text::AlSugProgram), &["warp-svc.exe"]);
+                    for r in contains_rects(&h, &advice) {
+                        assert!(
+                            r.left() >= 0.0 && r.right() <= size.0 - BAR,
+                            "{place}: advice spans {r:?}"
+                        );
+                    }
+                    if !grouped {
+                        assert!(!contains_rects(&h, &advice).is_empty(), "{place}: advice");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_banner_of_a_repeated_read_with_both_notes_keeps_its_buttons_inside() {
+    for preset in [Preset::Tabs, Preset::SideBySide, Preset::Monitor] {
+        for size in [BIG, MID, SMALL, NARROW] {
+            for lang in Lang::ALL {
+                let h = reread_demo(lang, size, preset, false);
+                for r in banner_buttons(&h, lang) {
+                    assert!(
+                        r.left() >= 0.0 && r.right() <= size.0 && r.bottom() <= size.1,
+                        "{preset:?} {lang:?} {size:?}: a button at {r:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The demo with alerts that all come from `svchost.exe`.
+fn svchost_alerted(lang: Lang, size: (f32, f32), preset: Preset) -> H {
+    fresh_clock();
+    let source = Arc::new(Source::demo(|c| Box::new(AsSvchost(Watchdog::new(c)))));
+    let app = App::with_source(source, true, preset, Vec::new(), lang, ProfileChoice::Auto);
+    let mut h = harness_for(app, size);
+    h.run_steps(3);
+    wait_for_alerts(&mut h);
+    h
 }
 
 /// The expanded Findings pane of the demo with cache evidence on its re-read alerts.
@@ -482,6 +801,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
                 ui,
                 lang,
                 &disk,
+                &disk.label,
                 None,
                 &mut st,
                 5,
@@ -501,14 +821,16 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
     // font set applies from the next frame
     install_fonts(&h.ctx);
     h.run_steps(3);
-    h.render()
+    rendered!(h)
         .expect("render")
         .save(path)
         .expect("save the PNG");
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 43] = [
+const SCENES: [&str; 63] = [
+    "cjk-names",
+    "volume-panels",
     "storage-banner",
     "findings-cards",
     "findings-grouped",
@@ -552,6 +874,24 @@ const SCENES: [&str; 43] = [
     "helper-connecting",
     "helper-lost",
     "cache-badge",
+    "window-crowded",
+    "window-narrow",
+    "crowded-tabs",
+    "crowded-side-by-side",
+    "crowded-monitor",
+    "crowded-alerts",
+    "banner-svchost",
+    "etw-running",
+    "crowded-narrow-520",
+    "banner-narrow-520",
+    "banner-menu",
+    "help-open",
+    "alerts-reread",
+    "alerts-reread-grouped",
+    "disk-silent",
+    "disk-no-logger",
+    "disk-stopped",
+    "disk-sampled",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -561,7 +901,7 @@ fn save_scene(name: &str, lang: Lang, size: (f32, f32), path: &std::path::Path) 
     }
     let mut h = scene(name, lang, size);
     h.step();
-    h.render()
+    rendered!(h)
         .unwrap_or_else(|e| panic!("render {name}: {e}"))
         .save(path)
         .expect("save the PNG");
@@ -571,16 +911,80 @@ fn save_scene(name: &str, lang: Lang, size: (f32, f32), path: &std::path::Path) 
 fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
     match name {
         "storage-banner" => alerted(lang, size, Preset::Tabs),
+        "cjk-names" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            by_disk(&mut h, Preset::Tabs);
+            cjk_rows(&mut h);
+            h.run_steps(8);
+            h
+        }
+        "volume-panels" => demo(lang, size, Preset::SideBySide),
+        "disk-silent" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            h.state()
+                .source
+                .set_disk_quiet_since(crate::clock::now_ms());
+            disk_traffic(&mut h, 20);
+            h
+        }
+        "disk-no-logger" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            h.state()
+                .source
+                .set_disk_unavailable(diskwatch_etw::session::DiskUnavailable::NoFreeLogger);
+            h.run_steps(3);
+            h
+        }
+        "disk-stopped" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            h.state().source.set_disk_status(disk_gone());
+            h.run_steps(3);
+            h
+        }
+        "disk-sampled" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            h.state().source.set_disk_io_without_events();
+            h.state_mut().level = crate::level::Level::File;
+            h.run_steps(3);
+            h
+        }
         "cache-badge" => {
             let mut h = cache_badge(lang, size);
             scroll_findings(&mut h, size, 360.0);
             h
         }
+        "window-crowded" => crowded(lang, size, Crowded::Window),
+        "window-narrow" => crowded(lang, (230.0, 600.0), Crowded::Window),
+        "crowded-tabs" => crowded(lang, size, Crowded::Tabs),
+        "crowded-side-by-side" => crowded(lang, size, Crowded::SideBySide),
+        "crowded-monitor" => crowded(lang, size, Crowded::Monitor),
+        "crowded-alerts" => {
+            let mut h = alerted(lang, size, Preset::Tabs);
+            crowd(&mut h, Crowded::Tabs);
+            h
+        }
+        "banner-svchost" => svchost_alerted(lang, size, Preset::Tabs),
+        "etw-running" => without_collector(lang, size, EtwState::Running),
+        "banner-menu" => {
+            let mut h = svchost_alerted(lang, size, Preset::Tabs);
+            open_banner_menu(&mut h, lang);
+            h
+        }
+        "help-open" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            show_disk(&mut h, 0);
+            click_exact(&mut h, &row_ui::help_text(lang));
+            h
+        }
+        "crowded-narrow-520" => crowded(lang, NARROW, Crowded::Tabs),
+        "banner-narrow-520" => svchost_alerted(lang, NARROW, Preset::Tabs),
         "findings-cards" => {
             let mut h = alerted(lang, size, Preset::Tabs);
             show_findings_expanded(&mut h, lang);
             h
         }
+        "alerts-reread" => reread_notes(lang, size, Preset::Tabs, false),
+        "alerts-reread-grouped" => reread_notes(lang, size, Preset::Tabs, true),
         "findings-grouped" => {
             fresh_clock();
             let source = Arc::new(Source::demo(|c| Box::new(Grouped(Watchdog::new(c)))));
@@ -849,8 +1253,12 @@ fn shots() {
     let only = std::env::var("DW_SHOTS_FILTER").unwrap_or_default();
     let mut written = 0;
     for lang in Lang::ALL {
-        for (w, hgt) in [BIG, SMALL] {
+        for (w, hgt) in [BIG, MID, SMALL] {
             for name in SCENES {
+                // a scene with a size of its own is made once
+                if name.ends_with("-520") && (w, hgt) != MID {
+                    continue;
+                }
                 let file = format!("{}-{}x{}-{name}.png", lang.code(), w as u32, hgt as u32);
                 if !file.contains(&only) {
                     continue;
@@ -872,8 +1280,15 @@ fn the_demo_watchdog_raises_alerts_and_the_banner_shows_them() {
     let h = alerted(Lang::En, BIG, Preset::Tabs);
     assert!(!h.state().snap.alerts.is_empty());
     assert!(count_contains(&h, "Hide for") >= 1, "banner has Hide");
-    assert!(count_contains(&h, "Ignore ") >= 1, "banner has Ignore");
     assert_eq!(count_label(&h, "Details"), 1, "banner has Details");
+    let mut h = h;
+    assert_eq!(
+        count_contains(&h, "Ignore "),
+        0,
+        "the long action is in the menu"
+    );
+    open_banner_menu(&mut h, Lang::En);
+    assert_eq!(count_contains(&h, "Ignore "), 1, "banner menu has Ignore");
 }
 
 #[test]
@@ -936,6 +1351,7 @@ fn ignore_lists_the_process_and_watch_again_removes_it() {
         .expect("alerts are present")
         .process;
 
+    open_banner_menu(&mut h, Lang::En);
     click_contains(&mut h, "Ignore ");
     // The banner button ignores the process of the alert it shows. Which alert that is depends on
     // the alert set of the frame that handled the click, so read the answer instead of assuming
@@ -965,6 +1381,7 @@ fn ignore_lists_the_process_and_watch_again_removes_it() {
 #[test]
 fn ignore_can_be_undone_from_the_strip() {
     let mut h = alerted(Lang::En, BIG, Preset::Tabs);
+    open_banner_menu(&mut h, Lang::En);
     click_contains(&mut h, "Ignore ");
     assert!(!h.state().source.ignored_processes().is_empty());
     click_exact(&mut h, "Undo");
@@ -1005,10 +1422,16 @@ fn show_on_disk_sets_the_filter_and_focuses_the_disk_tab() {
             .snap
             .alerts
             .iter()
-            .any(|a| a.disk == disk && a.process == filter),
+            .any(|a| a.disk == physical(disk) && a.process == filter),
         "the filter is the process of an alert of that disk"
     );
-    assert!(is_active(&h.state().dock, Pane::Disk(disk)));
+    // a disk shown by drive letter gets the filter on each, and one of them comes forward
+    assert!(h
+        .state()
+        .panels
+        .iter()
+        .filter(|(_, p)| !p.filter.is_empty())
+        .any(|(d, _)| is_active(&h.state().dock, Pane::Disk(*d))));
 }
 
 #[test]
@@ -1058,6 +1481,11 @@ fn restore_layout_brings_back_the_closed_panels() {
         Pane::Disk(1),
         Pane::Disk(2),
     ] {
+        let pane = if pane == Pane::Disk(1) {
+            Pane::Disk(d_panel())
+        } else {
+            pane
+        };
         assert!(h.state().dock.find_tab(&pane).is_some(), "{pane:?} is back");
     }
     assert_eq!(h.state().current_preset, Preset::Tabs);
@@ -1086,7 +1514,7 @@ fn close_findings_and_replace_layout(h: &mut H, lang: Lang) {
 #[test]
 fn closing_a_panel_makes_restore_layout_stand_out_and_it_brings_the_panel_back() {
     let mut h = demo(Lang::En, BIG, Preset::Tabs);
-    let disks = h.state().disk_ids();
+    let disks = panel_ids(&h.state().snap.disks);
     assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks, false));
     let tab = h.state().dock.find_tab(&Pane::Findings).expect("Findings");
     h.state_mut().dock.remove_tab(tab);
@@ -1402,6 +1830,7 @@ fn scripted_session() -> Outcome {
     pass_time(&mut h, 15);
     keys.push(keys_of(&h));
 
+    open_banner_menu(&mut h, Lang::En);
     click_contains(&mut h, "Ignore ");
     banner_texts.push(
         banner_model(&h.state().snap.alerts)
@@ -1536,6 +1965,228 @@ fn drag_by(h: &mut H, from: egui::Pos2, dy: f32) {
     h.run_steps(3);
 }
 
+/// `secs` seconds of counter traffic on the demo's disks, a MiB each second.
+fn disk_traffic(h: &mut H, secs: u32) {
+    for _ in 0..secs {
+        crate::clock::advance(1000);
+        h.state().source.add_disk_traffic(1048576.0);
+    }
+    h.run_steps(3);
+}
+
+/// The notice is drawn whole, inside the window and above the tables.
+fn assert_notice_above_the_tables(h: &H, lang: Lang, size: (f32, f32), key: Text) {
+    let text = t(lang, key);
+    let found: Vec<egui::Rect> = h
+        .query_all_by_label_contains(text)
+        .filter_map(|n| rect_of(&n))
+        .collect();
+    assert_eq!(found.len(), 1, "{lang:?} {size:?}: the notice once");
+    let notice = found[0];
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0, size.1));
+    assert!(
+        window.contains_rect(notice),
+        "{lang:?} {size:?}: {notice:?} outside the window"
+    );
+    // the filter box stands on the heading row of the process table
+    let heading = h
+        .query_all_by_label_contains(t(lang, Text::ActiveOnly))
+        .filter_map(|n| rect_of(&n))
+        .map(|r| r.top())
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        heading.is_finite() && notice.bottom() <= heading,
+        "{lang:?} {size:?}: notice {notice:?}, tables at {heading}"
+    );
+}
+
+/// D112: a disk level that delivers nothing while the disks are busy says so above the tables,
+/// and not right after the start, on an idle disk, after an event or at the file level.
+#[test]
+fn a_silent_disk_level_is_said_above_the_tables_and_only_then() {
+    use crate::level::Level;
+    for lang in Lang::ALL {
+        for size in [BIG, MID] {
+            let mut h = demo(lang, size, Preset::Tabs);
+            let notice = t(lang, Text::DiskSilentNotice);
+            h.state()
+                .source
+                .set_disk_quiet_since(crate::clock::now_ms());
+            disk_traffic(&mut h, 10);
+            assert_eq!(count_contains(&h, notice), 0, "right after the start");
+            disk_traffic(&mut h, 10);
+            assert_notice_above_the_tables(&h, lang, size, Text::DiskSilentNotice);
+            // an event arrives
+            h.state()
+                .source
+                .set_disk_quiet_since(crate::clock::now_ms());
+            h.run_steps(3);
+            assert_eq!(count_contains(&h, notice), 0, "events arrive again");
+            // idle: a long quiet without traffic
+            crate::clock::advance(600_000);
+            h.run_steps(3);
+            assert_eq!(count_contains(&h, notice), 0, "an idle disk");
+            disk_traffic(&mut h, 20);
+            assert_eq!(count_contains(&h, notice), 1);
+            h.state_mut().level = Level::File;
+            h.run_steps(3);
+            assert_eq!(count_contains(&h, notice), 0, "the file level");
+        }
+    }
+}
+
+fn disk_gone() -> diskwatch_etw::session::DiskStatus {
+    use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
+    DiskStatus::Unavailable(DiskUnavailable::Stopped)
+}
+
+/// D112: a disk trace that ended, and `--disk-io` without its events, are said above the tables.
+#[test]
+fn an_ended_disk_trace_and_sampled_disk_bytes_are_said_above_the_tables() {
+    for lang in Lang::ALL {
+        for size in [BIG, MID] {
+            for (name, key) in [
+                ("disk-stopped", Text::DiskStoppedNotice),
+                ("disk-sampled", Text::DiskSampledNotice),
+            ] {
+                let h = scene(name, lang, size);
+                assert_notice_above_the_tables(&h, lang, size, key);
+            }
+        }
+    }
+}
+
+/// D112: a disk level that could not be started says why above the tables.
+#[test]
+fn a_disk_level_that_could_not_start_says_why_above_the_tables() {
+    use diskwatch_etw::session::DiskUnavailable;
+    for lang in Lang::ALL {
+        for size in [BIG, MID] {
+            for (why, key) in [
+                (DiskUnavailable::NoFreeLogger, Text::DiskNoLoggerNotice),
+                (DiskUnavailable::Failed, Text::DiskFailedNotice),
+            ] {
+                let mut h = demo(lang, size, Preset::Tabs);
+                h.state().source.set_disk_unavailable(why);
+                h.run_steps(3);
+                assert_notice_above_the_tables(&h, lang, size, key);
+            }
+        }
+    }
+}
+
+/// D112: a disk in a window of its own says it too.
+#[test]
+fn a_disk_window_shows_the_silent_disk_notice() {
+    let mut h = crowded(Lang::En, (760.0, 640.0), Crowded::Window);
+    let notice = t(Lang::En, Text::DiskSilentNotice);
+    assert_eq!(count_contains(&h, notice), 0);
+    h.state()
+        .source
+        .set_disk_quiet_since(crate::clock::now_ms());
+    disk_traffic(&mut h, 20);
+    assert_eq!(count_contains(&h, notice), 1);
+}
+
+/// D100: one measurement level for every disk, in Settings; the physical disk is the default.
+#[test]
+fn the_measurement_level_is_one_choice_in_settings_and_the_disk_is_the_default() {
+    use crate::level::Level;
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    h.state_mut().dock = DockState::new(vec![Pane::Disk(0)]);
+    h.run_steps(3);
+    assert_eq!(h.state().level, Level::Disk);
+    let line = t(Lang::En, Text::LevelDiskLine);
+    assert!(
+        count_contains(&h, line) >= 1,
+        "the disk level says so above the tables"
+    );
+    open_settings(&mut h, Lang::En);
+    click_exact(&mut h, "Files");
+    h.run_steps(3);
+    assert_eq!(h.state().level, Level::File);
+    assert_eq!(h.state().source.level_status().wanted, Level::File);
+    assert_eq!(
+        count_contains(&h, line),
+        0,
+        "nothing is said at the file level"
+    );
+    assert_eq!(h.state().saved().level, Some(Level::File));
+    click_exact(&mut h, "Physical disk");
+    h.run_steps(3);
+    assert_eq!(h.state().level, Level::Disk);
+    assert!(count_contains(&h, line) >= 1);
+}
+
+/// D100: the saved level comes back at the next start, and a missing or bad one is the default.
+#[test]
+fn the_saved_level_comes_back() {
+    use crate::level::Level;
+    let dir = temp_dir("level");
+    let store = Store::in_dir(dir.clone());
+    store
+        .save(&Saved {
+            level: Some(Level::File),
+            ..Saved::default()
+        })
+        .unwrap();
+    fresh_clock();
+    let app = App::new(
+        true,
+        Preset::Tabs,
+        Vec::new(),
+        Lang::En,
+        ProfileChoice::Auto,
+    )
+    .with_settings(Some(store), crate::app::Given::default());
+    let mut h = harness_for(app, BIG);
+    h.run_steps(3);
+    assert_eq!(h.state().level, Level::File);
+    assert_eq!(h.state().source.level_status().wanted, Level::File);
+    let bad = Saved::parse(br#"{"version": 1, "level": "cache"}"#);
+    assert_eq!(bad.level, None);
+}
+
+/// D100: a disk that holds two volumes lets the tables be narrowed to one of them.
+#[test]
+fn the_volume_choice_narrows_the_tables_of_a_disk_with_two_volumes() {
+    use diskwatch_core::aggregate::ProcessRow;
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    h.state_mut().dock = DockState::new(vec![Pane::Disk(0)]);
+    h.run_steps(3);
+    let row = |name: &str| ProcessRow {
+        pid: 7,
+        process: name.into(),
+        counters: diskwatch_core::Counters::default(),
+    };
+    let nested = |name: &str| {
+        std::sync::Arc::new(crate::source::DiskTables {
+            procs: vec![row(name)],
+            ..Default::default()
+        })
+    };
+    {
+        let t = h.state_mut().snap.tables.get_mut(&0).expect("disk 0");
+        t.procs = vec![row("whole-disk.exe")];
+        t.volumes = vec![
+            ("C:".into(), nested("on-c.exe")),
+            ("D:".into(), nested("on-d.exe")),
+        ];
+    }
+    h.state_mut().paused = true;
+    h.run_steps(3);
+    assert!(count_contains(&h, "whole-disk.exe") >= 1);
+    assert_eq!(count_contains(&h, "on-d.exe"), 0);
+    click_exact(&mut h, "D:");
+    h.run_steps(3);
+    assert!(count_contains(&h, "on-d.exe") >= 1);
+    assert_eq!(count_contains(&h, "on-c.exe"), 0);
+    assert_eq!(count_contains(&h, "whole-disk.exe"), 0);
+    click_exact(&mut h, t(Lang::En, Text::VolumeAll));
+    h.run_steps(3);
+    assert!(count_contains(&h, "whole-disk.exe") >= 1);
+}
+
 /// D86: the border left of a column follows the pointer, the columns before it move with it, and
 /// a double click restores the width.
 #[test]
@@ -1653,8 +2304,8 @@ fn a_disk_panel_has_three_named_handles_with_a_tall_hit_area_and_no_size_before_
         assert_eq!(sizes(&h, 0), SectionHeights::default());
         for r in &rects {
             assert!(
-                (20.0..=24.0).contains(&r.height()),
-                "{lang:?}: hit area {} px tall",
+                (10.0..=14.0).contains(&r.height()),
+                "{lang:?}: hit area {} px tall (D101: about 12)",
                 r.height()
             );
         }
@@ -2108,7 +2759,8 @@ fn the_language_segmented_control_switches_every_text() {
         "the sheet follows"
     );
     for lang in [Lang::Zh, Lang::Ja, Lang::En] {
-        click_exact(&mut h, lang.name());
+        let name = picker_name(&h, lang);
+        click_exact(&mut h, name);
         assert_eq!(h.state().lang, lang);
         assert_eq!(count_label(&h, t(lang, Text::RestoreLayout)), 1);
     }
@@ -2243,7 +2895,8 @@ fn remember_off_writes_nothing_and_on_writes_and_off_deletes() {
     assert_eq!(saved.window, Some(30));
 
     // a later change is written after the debounce, not before
-    click_exact(&mut h, Lang::Ja.name());
+    let name = picker_name(&h, Lang::Ja);
+    click_exact(&mut h, name);
     let Loaded::Present(early) = Store::in_dir(dir.clone()).load() else {
         panic!("file missing")
     };
@@ -2408,7 +3061,8 @@ fn command_line_flags_win_over_the_file_and_the_file_keeps_its_own_value() {
     assert_eq!(now.preset, Some(Preset::Monitor));
     // once the user picks a language in the sheet, that is what is remembered
     open_settings(&mut h, Lang::Ja);
-    click_exact(&mut h, Lang::Zh.name());
+    let name = picker_name(&h, Lang::Zh);
+    click_exact(&mut h, name);
     pass_time(&mut h, 5);
     let Loaded::Present(now) = store.load() else {
         panic!("file missing")
@@ -2607,7 +3261,10 @@ fn focused_label(h: &H) -> Option<String> {
 
 /// Every label a control of the Settings sheet can have (the focus never leaves this set).
 fn sheet_control_labels(lang: Lang) -> Vec<String> {
-    let mut v: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_string()).collect();
+    let mut v: Vec<String> = Lang::ALL
+        .iter()
+        .flat_map(|l| [l.name(), l.picker_name(false)].map(String::from))
+        .collect();
     for k in [
         Text::AppearanceSystem,
         Text::AppearanceLight,
@@ -2615,6 +3272,13 @@ fn sheet_control_labels(lang: Lang) -> Vec<String> {
         Text::UnitsCell,
         Text::UnitsMb,
         Text::UnitsColumn,
+        Text::LevelDisk,
+        Text::LevelFile,
+        // the update card (D114): the folder box, named by its label, and its buttons
+        Text::UpdateLabel,
+        Text::UpdateInstall,
+        Text::UpdateYes,
+        Text::UpdateCancel,
         Text::SameScale,
         Text::ShowTips,
         Text::AlertsSwitch,
@@ -2797,7 +3461,7 @@ fn every_control_of_the_sheet_has_a_hit_area_of_44_px() {
             .to_string(),
         ]
         .into_iter()
-        .chain(Lang::ALL.iter().map(|l| l.name().to_string()))
+        .chain(Lang::ALL.iter().map(|l| picker_name(&h, *l).to_string()))
         .chain(
             [
                 Text::AppearanceSystem,
@@ -3135,12 +3799,39 @@ fn copied_during(h: &mut H, frames: usize) -> Vec<String> {
     copied
 }
 
+/// Where `row_color` samples a row.
+fn row_sample(label: egui::Rect) -> (u32, u32) {
+    // just after the text: the bar that marks the selected row stands before it (D64)
+    ((label.right() + 3.0) as u32, label.center().y as u32)
+}
+
 /// What the panel paints just after the name of a row (where only the row background shows).
 fn row_color(h: &mut H, label: egui::Rect) -> [u8; 4] {
-    let img = h.render().expect("render");
-    // just after the text: the bar that marks the selected row stands before it (D64)
-    let (x, y) = ((label.right() + 3.0) as u32, label.center().y as u32);
+    let img = rendered!(h).expect("render");
+    let (x, y) = row_sample(label);
     img.get_pixel(x, y).0
+}
+
+/// The adapter that renders the tests.
+fn adapter_note() -> String {
+    let eframe::egui_wgpu::WgpuSetup::Existing(s) = shared_wgpu() else {
+        return "unknown adapter".into();
+    };
+    let i = s.adapter.get_info();
+    format!(
+        "adapter {:?} ({:?}), driver {:?} {:?}",
+        i.name, i.backend, i.driver, i.driver_info
+    )
+}
+
+/// What a failed row colour check says, so it can be diagnosed on the machine where it fails:
+/// the colour read and where, the colour it was compared with and the renderer.
+fn pixel_note(label: egui::Rect, read: [u8; 4], compared: [u8; 4]) -> String {
+    format!(
+        "read {read:?} at {:?}, compared with {compared:?}, {}",
+        row_sample(label),
+        adapter_note()
+    )
 }
 
 fn near(a: [u8; 4], c: egui::Color32) -> bool {
@@ -3184,13 +3875,20 @@ fn the_selected_row_is_painted_stronger_than_the_zebra_stripes() {
     let mut h = disk0(Lang::En);
     let label = proc_label(&h, "chrome.exe");
     let before = row_color(&mut h, label);
-    assert!(!near(before, selection_fill(&h)));
+    let fill = selection_fill(&h);
+    assert!(
+        !near(before, fill),
+        "no selection yet: {}",
+        pixel_note(label, before, fill.to_array())
+    );
     click_proc(&mut h, "chrome.exe");
     let label = proc_label(&h, "chrome.exe");
     let after = row_color(&mut h, label);
+    let fill = selection_fill(&h);
     assert!(
-        near(after, selection_fill(&h)),
-        "the selected row has the selection colour: {after:?}"
+        near(after, fill),
+        "the selected row has the selection colour: {}",
+        pixel_note(label, after, fill.to_array())
     );
 }
 
@@ -3208,7 +3906,12 @@ fn the_highlight_follows_the_row_when_the_table_is_resorted_or_refreshed() {
     assert_ne!(y0, label.top(), "the sort moved the row");
     assert_eq!(sel(&h, 0), id0, "the identity is kept");
     let c = row_color(&mut h, label);
-    assert!(near(c, selection_fill(&h)), "the moved row is the lit one");
+    let fill = selection_fill(&h);
+    assert!(
+        near(c, fill),
+        "the moved row is the lit one: {}",
+        pixel_note(label, c, fill.to_array())
+    );
     // another sort order and a minute of refreshes
     panel0(&mut h).proc_sort = Sort {
         col: ProcCol::Pid,
@@ -3218,7 +3921,12 @@ fn the_highlight_follows_the_row_when_the_table_is_resorted_or_refreshed() {
     let label = proc_label(&h, "chrome.exe");
     let c = row_color(&mut h, label);
     assert_eq!(sel(&h, 0), id0);
-    assert!(near(c, selection_fill(&h)));
+    let fill = selection_fill(&h);
+    assert!(
+        near(c, fill),
+        "lit after the refreshes: {}",
+        pixel_note(label, c, fill.to_array())
+    );
 }
 
 #[test]
@@ -3235,7 +3943,12 @@ fn a_selected_row_that_is_not_in_view_is_kept_with_a_hint_and_comes_back() {
     assert_eq!(count_label(&h, "Selected row not in view"), 0);
     let label = proc_label(&h, "chrome.exe");
     let c = row_color(&mut h, label);
-    assert!(near(c, selection_fill(&h)), "lit again");
+    let fill = selection_fill(&h);
+    assert!(
+        near(c, fill),
+        "lit again: {}",
+        pixel_note(label, c, fill.to_array())
+    );
 }
 
 #[test]
@@ -3249,7 +3962,12 @@ fn the_selection_belongs_to_the_disk_and_survives_moving_the_panel() {
     assert_eq!(sel(&h, 0), Some(Selection::Process(chrome())));
     let label = proc_label(&h, "chrome.exe");
     let c = row_color(&mut h, label);
-    assert!(near(c, selection_fill(&h)));
+    let fill = selection_fill(&h);
+    assert!(
+        near(c, fill),
+        "lit after the move: {}",
+        pixel_note(label, c, fill.to_array())
+    );
     assert_eq!(sel(&h, 1), None, "another disk has its own selection");
 }
 
@@ -3275,14 +3993,27 @@ fn selecting_a_process_softly_lights_its_files_and_the_reverse() {
         row_color(&mut h, c),
         row_color(&mut h, d),
     ];
-    assert!(near(now[0], selection_fill(&h)));
-    assert_ne!(now[1], base[1], "the file of the process is tinted");
-    assert!(
-        !near(now[1], selection_fill(&h)),
-        "softer than the selected row"
+    let fill = selection_fill(&h);
+    let f = fill.to_array();
+    assert!(near(now[0], fill), "{}", pixel_note(a, now[0], f));
+    assert_ne!(
+        now[1],
+        base[1],
+        "the file of the process is tinted: {}",
+        pixel_note(b, now[1], base[1])
     );
-    assert_eq!(now[2], base[2], "another process's file is untouched");
-    assert_eq!(now[3], base[3]);
+    assert!(
+        !near(now[1], fill),
+        "softer than the selected row: {}",
+        pixel_note(b, now[1], f)
+    );
+    assert_eq!(
+        now[2],
+        base[2],
+        "another process's file is untouched: {}",
+        pixel_note(c, now[2], base[2])
+    );
+    assert_eq!(now[3], base[3], "{}", pixel_note(d, now[3], base[3]));
     // a file: the process row is tinted, the file itself is the strongest
     click_file(&mut h, "data_3");
     let (a, b) = (proc_label(&h, "chrome.exe"), file_label(&h, "data_3"));
@@ -3292,10 +4023,15 @@ fn selecting_a_process_softly_lights_its_files_and_the_reverse() {
         row_color(&mut h, b),
         row_color(&mut h, c),
     ];
-    assert_ne!(now[0], base[0], "the process of the file is tinted");
-    assert!(!near(now[0], selection_fill(&h)));
-    assert!(near(now[1], selection_fill(&h)));
-    assert_eq!(now[2], base[3]);
+    assert_ne!(
+        now[0],
+        base[0],
+        "the process of the file is tinted: {}",
+        pixel_note(a, now[0], base[0])
+    );
+    assert!(!near(now[0], fill), "{}", pixel_note(a, now[0], f));
+    assert!(near(now[1], fill), "{}", pixel_note(b, now[1], f));
+    assert_eq!(now[2], base[3], "{}", pixel_note(c, now[2], base[3]));
 }
 
 /// Every node id of the accessibility tree.
@@ -3364,7 +4100,7 @@ fn the_menu_entry_chosen_with_the_keyboard_is_filled() {
     let chosen = entry(&h, &crate::row_ui::hide_label(Lang::En, "chrome.exe"));
     let other = entry(&h, t(Lang::En, Text::RowCopyName));
     let fill = selection_fill(&h);
-    let img = h.render().expect("render");
+    let img = rendered!(h).expect("render");
     // near the right end of an entry, where there is no text
     let at = |r: egui::Rect| {
         img.get_pixel((r.right() - 6.0) as u32, r.center().y as u32)
@@ -3986,13 +4722,21 @@ fn the_menu_shows_its_shortcuts_and_the_keys_that_drive_it() {
 }
 
 #[test]
-fn a_hint_under_the_filter_says_what_the_bar_and_the_tint_mean_and_how_to_open_the_menu() {
+fn the_help_beside_the_heading_says_what_the_bar_and_the_tint_mean_and_how_to_open_the_menu() {
     for lang in Lang::ALL {
         let h = disk0(lang);
+        let name = row_ui::help_text(lang);
+        assert!(name.contains(t(lang, Text::RowHint)) && name.contains(t(lang, Text::RowHintTip)));
         assert_eq!(
-            count_label(&h, t(lang, Text::RowHint)),
+            count_label(&h, &name),
             1,
-            "{lang:?}: one hint line under the filter, not one per pane"
+            "{lang:?}: one (?) per disk panel"
+        );
+        assert!(
+            !painted_texts(&h)
+                .iter()
+                .any(|x| x.contains(t(lang, Text::RowHint))),
+            "{lang:?}: no hint line takes room"
         );
         assert!(t(lang, Text::RowHint).contains("Shift+F10"), "{lang:?}");
         assert!(t(lang, Text::RowHintTip).contains("Ctrl+C"), "{lang:?}");
@@ -4128,12 +4872,23 @@ fn rects_of_filter(h: &H) -> egui::Rect {
         .expect("the filter box")
 }
 
-/// True when the render has a pixel of `color` in the 6 px wide strip left of `label`.
-fn bar_before(h: &mut H, label: egui::Rect, color: egui::Color32) -> bool {
-    let img = h.render().expect("render");
+/// True when the render has a pixel of `color` in the strip up to 40 px left of `label`, with
+/// what was read for the message of a failed check.
+fn bar_before(h: &mut H, label: egui::Rect, color: egui::Color32) -> (bool, String) {
+    let img = rendered!(h).expect("render");
     let y = label.center().y as u32;
-    ((label.left() as u32).saturating_sub(40)..=label.left() as u32)
-        .any(|x| near(img.get_pixel(x, y).0, color))
+    let (from, to) = (
+        (label.left() as u32).saturating_sub(40),
+        label.left() as u32,
+    );
+    let read: Vec<[u8; 4]> = (from..=to).map(|x| img.get_pixel(x, y).0).collect();
+    let found = read.iter().any(|p| near(*p, color));
+    let note = format!(
+        "bar colour {:?}, read at x {from}..={to}, y {y}: {read:?}, {}",
+        color.to_array(),
+        adapter_note()
+    );
+    (found, note)
 }
 
 #[test]
@@ -4149,33 +4904,32 @@ fn the_selected_row_has_a_solid_bar_and_the_related_rows_only_the_soft_tint() {
         let accent = crate::theme::Palette::of(dark).accent;
         let chrome_row = proc_label(&h, "chrome.exe");
         let file_row = file_label(&h, "data_3");
-        assert!(
-            !bar_before(&mut h, chrome_row, accent),
-            "dark={dark}: no bar before a click"
-        );
+        let (found, note) = bar_before(&mut h, chrome_row, accent);
+        assert!(!found, "dark={dark}: no bar before a click: {note}");
         click_proc(&mut h, "chrome.exe");
         let chrome_row = proc_label(&h, "chrome.exe");
         let file_row2 = file_label(&h, "data_3");
         assert_eq!(file_row, file_row2, "rows did not move");
+        let (found, note) = bar_before(&mut h, chrome_row, accent);
         assert!(
-            bar_before(&mut h, chrome_row, accent),
-            "dark={dark}: the selected process row has the accent bar"
+            found,
+            "dark={dark}: the selected process row has the accent bar: {note}"
         );
+        let (found, note) = bar_before(&mut h, file_row2, accent);
         assert!(
-            !bar_before(&mut h, file_row2, accent),
-            "dark={dark}: its file row (related) has the tint but no bar"
+            !found,
+            "dark={dark}: its file row (related) has the tint but no bar: {note}"
         );
         // the other way round
         click_file(&mut h, "data_3");
         let file_row3 = file_label(&h, "data_3");
-        assert!(
-            bar_before(&mut h, file_row3, accent),
-            "dark={dark}: the file row has the bar"
-        );
+        let (found, note) = bar_before(&mut h, file_row3, accent);
+        assert!(found, "dark={dark}: the file row has the bar: {note}");
         let chrome_row = proc_label(&h, "chrome.exe");
+        let (found, note) = bar_before(&mut h, chrome_row, accent);
         assert!(
-            !bar_before(&mut h, chrome_row, accent),
-            "dark={dark}: the process of a selected file is only tinted"
+            !found,
+            "dark={dark}: the process of a selected file is only tinted: {note}"
         );
     }
 }
@@ -4219,8 +4973,18 @@ fn the_ignore_button_names_its_real_scope_and_undo_and_watch_again_stay_easy_to_
     let header = label_rects(&h, "svchost.exe (camsvc)")[0];
     left_click(&mut h, header.center());
     h.run_steps(3);
-    // every Ignore says every disk; the service host says it silences all its services
-    assert!(count_contains(&h, "(every disk)") >= 2);
+    // every Ignore says every disk (the card's, and the one in the banner's menu); the service
+    // host says it silences all its services
+    assert_eq!(count_contains(&h, "(every disk)"), 1, "the card");
+    open_banner_menu(&mut h, Lang::En);
+    assert_eq!(
+        count_contains(&h, "(every disk)"),
+        2,
+        "and the banner's menu"
+    );
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(3);
+    assert_eq!(count_contains(&h, "(every disk)"), 1, "Esc closes the menu");
     let host = "Ignore alerts for ALL services in svchost.exe (every disk)";
     assert_eq!(
         count_label(&h, host),
@@ -4659,10 +5423,7 @@ fn the_etw_advice_follows_the_kind_of_error_in_every_language() {
 }
 
 #[test]
-fn a_narrow_banner_keeps_severity_subject_and_details_only() {
-    let wide = alerted(Lang::En, BIG, Preset::Tabs);
-    assert!(count_contains(&wide, "Hide for") >= 1 && count_contains(&wide, "Ignore ") >= 1);
-
+fn a_narrow_banner_keeps_every_action() {
     let mut h = alerted(Lang::En, SMALL, Preset::Tabs);
     let top = banner_model(&h.state().snap.alerts)
         .expect("a banner")
@@ -4672,20 +5433,13 @@ fn a_narrow_banner_keeps_severity_subject_and_details_only() {
         "the subject is there"
     );
     assert_eq!(count_label(&h, "Details"), 1);
-    assert_eq!(
-        count_contains(&h, "Hide for"),
-        0,
-        "no Hide in the narrow banner"
+    assert_eq!(count_contains(&h, "Hide for"), 1, "Hide stays");
+    assert!(
+        count_contains(&h, &crate::alert_text::detail(Lang::En, &top)) >= 1,
+        "the whole description is the name of the cut line"
     );
-    assert_eq!(
-        count_contains(&h, "Ignore "),
-        0,
-        "no Ignore in the narrow banner"
-    );
-    // nothing was lost: the cards still have both
-    show_pane(&mut h, Pane::Findings);
-    expand_cards(&mut h, Lang::En);
-    assert!(count_contains(&h, "Hide for") >= 1 && count_contains(&h, "Ignore ") >= 1);
+    open_banner_menu(&mut h, Lang::En);
+    assert_eq!(count_contains(&h, "Ignore "), 1, "Ignore is in the menu");
 }
 
 #[test]
@@ -4704,7 +5458,7 @@ fn a_narrow_window_gives_the_focused_group_most_of_the_room() {
     );
     assert!(share_of(&h.state().dock, Pane::Findings) < 0.3);
     // the program's own resizing is not "customised": Restore layout stays quiet
-    let disks = h.state().disk_ids();
+    let disks = panel_ids(&h.state().snap.disks);
     assert!(!is_customised(&h.state().dock, Preset::Tabs, &disks, true));
     // a wide window is left alone
     let mut w = alerted(Lang::En, BIG, Preset::Tabs);
@@ -4760,13 +5514,14 @@ fn show_on_disk_says_which_filter_it_set_and_clear_filter_undoes_it() {
             .state()
             .panels
             .iter()
-            .find(|(_, p)| !p.filter.is_empty())
+            .find(|(d, p)| !p.filter.is_empty() && is_active(&h.state().dock, Pane::Disk(**d)))
             .map(|(d, p)| (*d, p.filter.clone()))
-            .expect("one disk got a filter");
+            .expect("the panel in front got a filter");
         let note = crate::alerts::fill(t(lang, Text::ShowFilterNote), &[&filter]);
         assert!(count_label(&h, &note) >= 1, "{lang:?}: the filter is named");
         assert!(
-            crate::alerts::show_on_disk_label(lang, disk).contains(&disk.to_string()),
+            crate::alerts::show_on_disk_label(lang, physical(disk))
+                .contains(&physical(disk).to_string()),
             "{lang:?}: the button names the disk"
         );
         // Clear filter empties the box and the strip goes
@@ -4966,14 +5721,14 @@ fn a_scrolled_settings_sheet_never_paints_over_its_header() {
             let mut h = settings_scene(Lang::En, size, look, 0.0);
             click_exact(&mut h, t(Lang::En, Text::ProfDetailsRow));
             h.run_steps(3);
-            h.render().expect("render")
+            rendered!(h).expect("render")
         };
         let moved = {
             let mut h = settings_scene(Lang::En, size, look, 0.0);
             click_exact(&mut h, t(Lang::En, Text::ProfDetailsRow));
             h.run_steps(3);
             scroll_sheet(&mut h, size, 420.0);
-            h.render().expect("render")
+            rendered!(h).expect("render")
         };
         // the header strip of the sheet (56 points, plus its hairline), the same in both
         let w = crate::settings_ui::sheet_width(size.0);
@@ -5372,6 +6127,26 @@ fn filter_by_a_name_with_spaces_or_an_equals_sign_is_quoted_so_it_matches_as_tex
 
 fn view_of(h: &H, disk: u32) -> ViewChoice {
     h.state().panels[&disk].view
+}
+
+/// The panel of D:, which the demo keeps on one disk with E:.
+fn d_panel() -> u32 {
+    crate::volume_tabs::id(1, "D:").expect("D:")
+}
+
+/// The layout with one panel per physical disk (a panel the "+" menu still offers), for the
+/// checks of that panel's geometry.
+fn by_disk(h: &mut H, kind: Preset) {
+    let disks = h.state().disk_ids();
+    h.state_mut().dock = preset(kind, &disks);
+    // a narrow window gives the group in focus its room again for the new layout
+    h.state_mut().was_narrow = false;
+    h.run_steps(3);
+}
+
+/// The physical disk of a panel number.
+fn physical(panel: u32) -> u32 {
+    crate::volume_tabs::parts(panel).map_or(panel, |(disk, _)| disk)
 }
 
 fn graph_rect(h: &H, lang: Lang, disk: u32) -> egui::Rect {
@@ -5866,7 +6641,7 @@ mod helper {
             }
         }
         let h = without_collector(Lang::En, BIG, EtwState::Helper(Connected));
-        assert!(count_label(&h, t(Lang::En, Text::HelperRunning)) >= 1);
+        assert!(count_contains(&h, t(Lang::En, Text::HelperRunning)) >= 1);
         assert_eq!(count_label(&h, t(Lang::En, Text::HelperAgain)), 0);
     }
 
@@ -5977,7 +6752,7 @@ mod helper {
                 && s.tables.get(&0).is_some_and(|t| !t.procs.is_empty())
         });
         assert!(count_contains(&h, "fromhelper.exe") >= 1);
-        assert!(count_label(&h, t(Lang::En, Text::HelperRunning)) >= 1);
+        assert!(count_contains(&h, t(Lang::En, Text::HelperRunning)) >= 1);
         let source = Arc::clone(&h.state().source);
         assert!(source.has_history());
         // the other readers (the bridge) never get what the helper sent
@@ -6009,4 +6784,1421 @@ mod helper {
         let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
         assert_eq!(kept["lost_events"], 9, "lost by ETW plus the full channel");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// D95: nothing under a scroll bar, every column reachable
+// ---------------------------------------------------------------------------------------------
+
+/// The size of the disk window of the report this check came from.
+const REPORTED: (f32, f32) = (950.0, 670.0);
+/// What a scroll bar takes at its widest.
+const BAR: f32 = 10.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Crowded {
+    /// Disk 0 in a window of its own.
+    Window,
+    Tabs,
+    SideBySide,
+    Monitor,
+}
+
+/// The demo with 48 processes and 500 files with long paths on every disk, frozen so that the
+/// rows stay.
+fn crowded(lang: Lang, size: (f32, f32), place: Crowded) -> H {
+    let preset = match place {
+        Crowded::SideBySide => Preset::SideBySide,
+        Crowded::Monitor => Preset::Monitor,
+        _ => Preset::Tabs,
+    };
+    let mut h = demo(lang, size, preset);
+    by_disk(&mut h, preset);
+    crowd(&mut h, place);
+    h
+}
+
+/// Fill the tables of the running demo with the bad case and freeze it.
+fn crowd(h: &mut H, place: Crowded) {
+    use diskwatch_core::aggregate::{FileRow, ProcessRow};
+    let app = h.state_mut();
+    app.paused = true;
+    let counters = |i: u64| diskwatch_core::Counters {
+        read_bytes: (600 - i) * 150_000,
+        write_bytes: (600 - i) * 90_000,
+        read_ops: 8_000 - i,
+        write_ops: 500,
+        latency_us_sum: 1_900,
+        latency_ops: 1,
+    };
+    for tb in app.snap.tables.values_mut() {
+        tb.procs = (0..48u64)
+            .map(|i| ProcessRow {
+                pid: 41_000 + i as u32,
+                process: format!("build-worker-{i:02}.exe").into(),
+                counters: counters(i),
+            })
+            .collect();
+        tb.files = (0..500u64)
+            .map(|i| FileRow {
+                path: format!(
+                    r"C:\Work\sample-project\target\debug\incremental\a-long-folder-name\object-{i:03}.bin"
+                )
+                .into(),
+                pid: 41_000 + (i % 48) as u32,
+                process: format!("build-worker-{:02}.exe", i % 48).into(),
+                counters: counters(i),
+            })
+            .collect();
+    }
+    if place == Crowded::Window {
+        app.detached = vec![0];
+        app.window_only = true;
+    }
+    h.run_steps(8);
+}
+
+/// The right edges of every widget whose label starts with `label` (a sorted column has an
+/// arrow after its name).
+fn rights(h: &H, label: &str) -> Vec<f32> {
+    h.query_all_by_label_contains(label)
+        .filter(|n| n.accesskit_node().role() != egui::accesskit::Role::Label)
+        .filter_map(|n| rect_of(&n))
+        .map(|r| r.right())
+        .collect()
+}
+
+#[test]
+fn a_crowded_disk_window_draws_nothing_under_its_scroll_bars() {
+    for width in [REPORTED.0, 760.0, 520.0] {
+        for lang in Lang::ALL {
+            let h = crowded(lang, (width, REPORTED.1), Crowded::Window);
+            // the window's margin, then the bar of the panel
+            let panel = width - 8.0 - BAR;
+            let range = crate::graph_zoom::range_button_name(lang, Span::S300);
+            let buttons = rights(&h, &range);
+            assert!(!buttons.is_empty(), "{lang:?} {width}: no {range}");
+            for r in buttons {
+                assert!(r <= panel, "{lang:?} {width}: range button ends at {r}");
+            }
+            // the last column of both tables also stays clear of the table's own bar
+            let last = if width >= REPORTED.0 {
+                "IOPS"
+            } else {
+                t(lang, Text::ColWrite)
+            };
+            let found = rights(&h, last);
+            assert!(found.len() >= 2, "{lang:?} {width}: {last} {found:?}");
+            for r in found {
+                assert!(
+                    r <= panel - BAR + 0.5,
+                    "{lang:?} {width}: {last} ends at {r}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_crowded_disk_panel_in_the_main_window_draws_nothing_under_its_scroll_bars() {
+    for place in [Crowded::Tabs, Crowded::SideBySide] {
+        let h = crowded(Lang::En, REPORTED, place);
+        // the dock's own edge is at least 2 px inside the window
+        let panel = REPORTED.0 - 2.0 - BAR;
+        let iops = rights(&h, "IOPS");
+        let last = if iops.is_empty() {
+            rights(&h, t(Lang::En, Text::ColWrite))
+        } else {
+            iops
+        };
+        assert!(!last.is_empty());
+        for r in last {
+            assert!(r <= panel - BAR + 0.5, "a column ends at {r}");
+        }
+        let mut buttons = 0;
+        for span in Span::ALL {
+            let name = crate::graph_zoom::range_button_name(Lang::En, span);
+            for r in rights(&h, &name) {
+                buttons += 1;
+                assert!(r <= panel + 0.5, "{name} ends at {r}");
+            }
+        }
+        // a narrow graph shows only the chosen range, but never none
+        assert!(buttons > 0, "no range button");
+        if place == Crowded::SideBySide {
+            each_panel_keeps_its_own_edges(&h, Lang::En, &[0, 1, 2]);
+        }
+    }
+}
+
+/// Panels side by side: each disk's graph, table columns and range buttons against the edges of
+/// that panel (the window's edge says nothing about the ones further left). The edges come from
+/// the dock's layout, not from anything the panel draws: content that is too wide as a whole
+/// must not move them.
+#[track_caller]
+fn each_panel_keeps_its_own_edges(h: &H, lang: Lang, disks: &[u32]) {
+    let bodies: Vec<egui::Rect> = disks.iter().map(|d| panel_body(h, *d)).collect();
+    let margin = f32::from(h.ctx.style().spacing.window_margin.right);
+    for (i, (disk, body)) in disks.iter().zip(&bodies).enumerate() {
+        // A panel owns what starts between its left edge and the next panel's, so that a widget
+        // pushed over its own right edge is still counted as its own.
+        let next = bodies.get(i + 1).map_or(f32::INFINITY, |b| b.left());
+        assert!(next >= body.right() - 0.5, "panels are not left to right");
+        let own = |r: &egui::Rect| r.left() >= body.left() - 0.5 && r.left() < next - 0.5;
+        // the dock's margin, then the bar of the panel; each table keeps room for its own too
+        let content = body.right() - margin - BAR;
+        let graph = graph_rect(h, lang, *disk);
+        assert!(
+            own(&graph) && graph.right() <= content + 0.5,
+            "disk {disk}: the graph {graph:?} reaches the scroll bar of {body:?}"
+        );
+        let headers = |label: &str| -> Vec<egui::Rect> {
+            h.query_all_by_label_contains(label)
+                .filter(|n| n.accesskit_node().role() != egui::accesskit::Role::Label)
+                .filter_map(|n| rect_of(&n))
+                .filter(|r| own(r) && r.top() >= graph.bottom())
+                .collect()
+        };
+        let mut columns = headers(t(lang, Text::ColWrite));
+        assert!(columns.len() >= 2, "disk {disk}: Write columns {columns:?}");
+        // the columns a wide panel has to the right of Write
+        for label in [t(lang, Text::ColTotal), t(lang, Text::ColResponse), "IOPS"] {
+            columns.extend(headers(label));
+        }
+        for r in columns {
+            assert!(
+                r.right() <= content - BAR + 0.5,
+                "disk {disk}: a column {r:?} reaches the scroll bar of {body:?}"
+            );
+        }
+        let mut buttons = 0;
+        for span in Span::ALL {
+            let name = crate::graph_zoom::range_button_name(lang, span);
+            for r in label_rects(h, &name).into_iter().filter(|r| own(r)) {
+                buttons += 1;
+                assert!(
+                    r.right() <= content + 0.5,
+                    "disk {disk}: {name} {r:?} reaches the scroll bar of {body:?}"
+                );
+            }
+        }
+        assert!(buttons > 0, "disk {disk}: no range button");
+    }
+}
+
+/// Where the dock drew the body of a disk's panel.
+#[track_caller]
+fn panel_body(h: &H, disk: u32) -> egui::Rect {
+    h.state()
+        .dock
+        .iter_leaves()
+        .find(|(_, leaf)| leaf.tabs.contains(&Pane::Disk(disk)))
+        .map(|(_, leaf)| leaf.viewport)
+        .unwrap_or_else(|| panic!("no panel of disk {disk}"))
+}
+
+/// A window narrower than the smallest table scrolls sideways to the last column.
+#[test]
+fn a_window_narrower_than_its_tables_scrolls_sideways_to_the_last_column() {
+    let size = (200.0, 600.0);
+    let mut h = crowded(Lang::En, size, Crowded::Window);
+    let write = t(Lang::En, Text::ColWrite);
+    let before = rights(&h, write);
+    let edge = size.0 - 8.0;
+    assert!(
+        before.iter().any(|r| *r > edge),
+        "this width should be too narrow: {before:?}"
+    );
+    for _ in 0..3 {
+        let input = h.input_mut();
+        input
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(100.0, 400.0)));
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-600.0, 0.0),
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(20);
+    }
+    let after = rights(&h, write);
+    assert!(
+        after.len() >= 2 && after.iter().all(|r| *r <= edge - BAR + 0.5),
+        "{before:?} -> {after:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// the compact layout (D96): geometry
+// ---------------------------------------------------------------------------------------------
+
+/// Everything labelled exactly `label` whose centre lies in `area`.
+fn rects_in(h: &H, label: &str, area: egui::Rect) -> Vec<egui::Rect> {
+    label_rects(h, label)
+        .into_iter()
+        .filter(|r| area.contains(r.center()))
+        .collect()
+}
+
+/// The one widget labelled `label` in `area`.
+#[track_caller]
+fn rect_in(h: &H, label: &str, area: egui::Rect) -> egui::Rect {
+    let found = rects_in(h, label, area);
+    assert_eq!(found.len(), 1, "{label:?} in {area:?}: {found:?}");
+    found[0]
+}
+
+/// The part of the window a disk panel covers sideways: its graph spans it, the header's scroll
+/// bar room included when `with_bar`.
+fn column_of(h: &H, lang: Lang, disk: u32) -> egui::Rect {
+    let g = graph_rect(h, lang, disk);
+    egui::Rect::from_x_y_ranges(g.left()..=g.right(), 0.0..=h.ctx.screen_rect().bottom())
+}
+
+/// The rectangle of the reconcile line of the panel in `area`.
+fn reconcile_rect(h: &H, lang: Lang, area: egui::Rect) -> egui::Rect {
+    let part = t(lang, Text::ReconTip);
+    let found: Vec<egui::Rect> = contains_rects(h, part)
+        .into_iter()
+        .filter(|r| area.contains(r.center()))
+        .collect();
+    assert_eq!(found.len(), 1, "{lang:?}: reconcile line {found:?}");
+    found[0]
+}
+
+#[test]
+fn the_disk_header_is_two_rows_at_the_big_size() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    let column = column_of(&h, Lang::En, 0);
+    let graph = graph_rect(&h, Lang::En, 0);
+    let header = egui::Rect::from_x_y_ranges(column.x_range(), 40.0..=graph.top());
+    let title = rect_in(&h, "Disk 0  C:", header);
+    for label in ["Read", "Write", "Active time", "Queue", "Response"] {
+        let r = rect_in(&h, label, header);
+        assert!(
+            (r.center().y - title.center().y).abs() < 4.0,
+            "{label} is not on the title's row: {r:?} {title:?}"
+        );
+    }
+    let open = rect_in(
+        &h,
+        "Open in new window",
+        header.expand2(egui::vec2(BAR, 0.0)),
+    );
+    assert!((open.center().y - title.center().y).abs() < 4.0, "{open:?}");
+    assert!(
+        open.right() >= graph.right() - 12.0,
+        "the icon is at the right: {open:?} {graph:?}"
+    );
+    assert!(open.width() <= 32.0, "an icon, not a text button: {open:?}");
+    let line = reconcile_rect(&h, Lang::En, header);
+    assert!(
+        line.top() >= title.bottom() - 1.0 && line.height() < 20.0,
+        "{line:?}"
+    );
+    assert!(graph.top() - line.bottom() < 10.0, "{line:?} {graph:?}");
+    assert!(
+        graph.top() - title.top() <= 48.0,
+        "two rows, not {} px",
+        graph.top() - title.top()
+    );
+}
+
+#[test]
+fn the_reconcile_line_and_the_icon_carry_the_full_texts() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    let gap = h.state().snap.disks[0].gap.expect("a gap");
+    let full = crate::i18n::reconcile_summary(Lang::En, &gap);
+    assert_eq!(count_contains(&h, &full), 1, "the name holds the full line");
+    assert_eq!(count_contains(&h, t(Lang::En, Text::ReconTip)), 1);
+    assert_eq!(count_label(&h, "Open in new window"), 1);
+    let painted = painted_texts(&h);
+    assert!(!painted.iter().any(|x| x == &full), "the long line is gone");
+    assert!(
+        !painted.iter().any(|x| x == "Open in new window"),
+        "the button is an icon"
+    );
+    // the tooltip, with the pointer resting on the line
+    let area = column_of(&h, Lang::En, 0);
+    let at = reconcile_rect(&h, Lang::En, area).left_center() + egui::vec2(20.0, 0.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.run_steps(40);
+    assert!(
+        painted_texts(&h)
+            .iter()
+            .any(|x| x.contains(&full) && x.contains(t(Lang::En, Text::ReconTip))),
+        "the tooltip explains the line"
+    );
+}
+
+#[test]
+fn the_icon_button_opens_the_disk_in_a_window_of_its_own() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    assert!(h.state().detached.is_empty());
+    click_exact(&mut h, "Open in new window");
+    assert_eq!(h.state().detached, [0]);
+}
+
+#[test]
+fn a_working_collector_is_a_dot_with_the_text_in_its_name_and_trouble_is_in_words() {
+    for lang in Lang::ALL {
+        let mut h = without_collector(lang, BIG, EtwState::Running);
+        let text = t(lang, Text::EtwRunning);
+        assert_eq!(count_label(&h, text), 1, "{lang:?}: the dot has a name");
+        assert!(
+            !painted_texts(&h).iter().any(|x| x == text),
+            "{lang:?}: no words in the toolbar"
+        );
+        let dot = label_rects(&h, text)[0];
+        assert!(dot.width() <= 24.0 && dot.top() < 60.0, "{dot:?}");
+        assert!(h.ctx.screen_rect().contains_rect(dot), "{dot:?}");
+        h.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(dot.center()));
+        h.run_steps(40);
+        assert!(
+            painted_texts(&h).iter().any(|x| x == text),
+            "{lang:?}: the tooltip says it"
+        );
+        let mut h = without_collector(lang, BIG, EtwState::Running);
+        h.query_all_by_label(text).next().expect("the dot").focus();
+        h.run_steps(5);
+        assert!(
+            painted_texts(&h).iter().any(|x| x == text),
+            "{lang:?}: the keyboard focus shows it too"
+        );
+        let h = without_collector(lang, BIG, EtwState::Failed("boom (os error 2)".into()));
+        let error = t(lang, Text::EtwError);
+        assert!(
+            painted_texts(&h)
+                .iter()
+                .any(|x| x.contains(error) && x.contains("boom")),
+            "{lang:?}: an error is written out"
+        );
+    }
+}
+
+/// The widgets of the banner: Details, Hide and the overflow button.
+fn banner_buttons(h: &H, lang: Lang) -> [egui::Rect; 3] {
+    [
+        t(lang, Text::AlertDetails).to_string(),
+        crate::alerts::dismiss_label(lang, h.state().source.snooze_secs()),
+        t(lang, Text::MoreActions).to_string(),
+    ]
+    .map(|label| label_rects(h, &label)[0])
+}
+
+#[test]
+fn the_banner_is_one_row_when_there_is_room() {
+    for size in [BIG, MID] {
+        let h = svchost_alerted(Lang::En, size, Preset::Tabs);
+        let buttons = banner_buttons(&h, Lang::En);
+        let top = banner_model(&h.state().snap.alerts).expect("a banner");
+        let title = label_rects(&h, &crate::alert_text::title(Lang::En, &top.alert))[0];
+        let detail = label_rects(&h, &crate::alert_text::detail(Lang::En, &top.alert))[0];
+        for r in buttons.iter().chain([&detail]) {
+            assert!(
+                (r.center().y - title.center().y).abs() < 4.0,
+                "{size:?}: {r:?} is not on the row of {title:?}"
+            );
+        }
+        assert!(detail.left() >= title.right(), "{detail:?} {title:?}");
+        assert!(detail.right() <= buttons[0].left(), "{detail:?}");
+        assert!(buttons[2].right() <= size.0, "{:?}", buttons[2]);
+        // the whole banner is one row: the dock starts right under it
+        let toolbar = rect_named(&h, t(Lang::En, Text::SettingsTitle));
+        let tallest = buttons[2].bottom() - toolbar.bottom();
+        assert!(tallest < 40.0, "{size:?}: the banner takes {tallest} px");
+    }
+}
+
+#[test]
+fn a_wrapped_banner_keeps_the_description_beside_the_title_and_the_buttons_below() {
+    let h = svchost_alerted(Lang::En, SMALL_NARROW_BANNER, Preset::Tabs);
+    let top = banner_model(&h.state().snap.alerts).expect("a banner");
+    let title = label_rects(&h, &crate::alert_text::title(Lang::En, &top.alert))[0];
+    let detail = label_rects(&h, &crate::alert_text::detail(Lang::En, &top.alert))[0];
+    assert!(
+        (detail.center().y - title.center().y).abs() < 4.0,
+        "{detail:?} {title:?}"
+    );
+    assert!(detail.right() <= SMALL_NARROW_BANNER.0, "{detail:?}");
+    for b in banner_buttons(&h, Lang::En) {
+        assert!(b.top() >= title.bottom() - 1.0, "{b:?} {title:?}");
+        assert!(b.bottom() - title.top() < 60.0, "two rows: {b:?}");
+    }
+}
+
+/// A width at which the English banner needs a second row for its buttons.
+const SMALL_NARROW_BANNER: (f32, f32) = (640.0, 600.0);
+
+#[test]
+fn nothing_of_the_banner_or_its_menu_leaves_a_narrow_window() {
+    for size in [BIG, MID, SMALL, NARROW] {
+        for lang in Lang::ALL {
+            let mut h = svchost_alerted(lang, size, Preset::Tabs);
+            let screen = h.ctx.screen_rect();
+            let buttons = banner_buttons(&h, lang);
+            for (i, a) in buttons.iter().enumerate() {
+                assert!(screen.contains_rect(*a), "{lang:?} {size:?}: {a:?}");
+                for b in &buttons[i + 1..] {
+                    assert!(!a.intersects(*b), "{lang:?} {size:?}: {a:?} over {b:?}");
+                }
+            }
+            let ignore = crate::alerts::ignore_label(lang, "svchost.exe");
+            assert_eq!(count_label(&h, &ignore), 0);
+            open_banner_menu(&mut h, lang);
+            let entry = rect_named(&h, &ignore);
+            assert!(screen.contains_rect(entry), "{lang:?} {size:?}: {entry:?}");
+            click_exact(&mut h, &ignore);
+            assert_eq!(
+                h.state().source.ignored_processes(),
+                ["svchost.exe"],
+                "{lang:?} {size:?}"
+            );
+            assert_eq!(count_label(&h, t(lang, Text::UndoButton)), 1);
+        }
+    }
+}
+
+#[test]
+fn the_banner_menu_and_the_help_work_from_the_keyboard() {
+    let mut h = svchost_alerted(Lang::En, BIG, Preset::Tabs);
+    let ignore = crate::alerts::ignore_label(Lang::En, "svchost.exe");
+    h.get_by_label("More actions").focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(count_label(&h, &ignore), 1, "Enter opens the menu");
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(3);
+    assert_eq!(count_label(&h, &ignore), 0, "Esc closes it");
+    h.get_by_label("More actions").focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    h.get_by_label(&ignore).focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().source.ignored_processes(), ["svchost.exe"]);
+
+    let mut h = disk0(Lang::En);
+    let name = row_ui::help_text(Lang::En);
+    let hint = t(Lang::En, Text::RowHint);
+    assert!(!painted_texts(&h).iter().any(|x| x.contains(hint)));
+    h.get_by_label(&name).focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    assert!(
+        painted_texts(&h).iter().any(|x| x.contains(hint)),
+        "Enter shows the hint"
+    );
+}
+
+#[test]
+fn esc_that_closes_a_popup_keeps_the_selected_row() {
+    let mut h = crowded(Lang::En, BIG, Crowded::Tabs);
+    click_proc(&mut h, "build-worker-01.exe");
+    assert!(sel(&h, 0).is_some(), "a row is selected");
+    let name = row_ui::help_text(Lang::En);
+    h.get_by_label(&name).focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    assert!(egui::Popup::is_any_open(&h.ctx), "the help is open");
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(3);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(sel(&h, 0).is_some(), "Esc belonged to the popup");
+    // with nothing open, Esc clears the selection as before
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(3);
+    assert!(sel(&h, 0).is_none());
+}
+
+#[test]
+fn ctrl_f_closes_an_open_popup_so_that_esc_belongs_to_the_filter_it_focused() {
+    for place in [Crowded::Tabs, Crowded::Window] {
+        let mut h = crowded(Lang::En, BIG, place);
+        press_with(&mut h, egui::Key::F, ctrl());
+        h.input_mut()
+            .events
+            .push(egui::Event::Text("worker-07".to_string()));
+        h.run_steps(3);
+        assert_eq!(h.state().panels[&0].filter, "worker-07", "{place:?}");
+        h.get_by_label(&row_ui::help_text(Lang::En)).focus();
+        h.run_steps(2);
+        press_key(&mut h, egui::Key::Enter);
+        h.run_steps(3);
+        assert!(egui::Popup::is_any_open(&h.ctx), "{place:?}: help is open");
+        press_with(&mut h, egui::Key::F, ctrl());
+        h.run_steps(2);
+        assert!(
+            !egui::Popup::is_any_open(&h.ctx),
+            "{place:?}: the popup stays open beside the focused filter"
+        );
+        assert_eq!(h.state().panels[&0].filter, "worker-07", "{place:?}");
+        // with the popup gone, Esc is the filter's, as always
+        press_key(&mut h, egui::Key::Escape);
+        h.run_steps(3);
+        assert_eq!(h.state().panels[&0].filter, "", "{place:?}");
+    }
+}
+
+#[test]
+fn a_sliver_shows_its_drive_letters_and_the_window_button_without_scrolling_sideways() {
+    for lang in Lang::ALL {
+        let h = crowded(lang, SMALL, Crowded::SideBySide);
+        let mut slivers = 0;
+        for disk in [1u32, 2] {
+            let graph = graph_rect(&h, lang, disk);
+            if graph.width() >= SLIVER {
+                continue;
+            }
+            slivers += 1;
+            let column = column_of(&h, lang, disk);
+            let info = h.state().snap.disks.iter().find(|d| d.disk == disk);
+            let title = disk_title(lang, disk, &info.expect("disk").label);
+            let inside = |name: &str| {
+                let r = label_rects(&h, name)
+                    .into_iter()
+                    .find(|r| column.x_range().contains(r.left()) && r.bottom() <= graph.top())
+                    .unwrap_or_else(|| panic!("{lang:?} {disk}: no {name:?}"));
+                assert!(
+                    r.right() <= graph.right() + BAR + 0.5 && r.bottom() <= SMALL.1,
+                    "{lang:?} {disk}: {name:?} {r:?} leaves {graph:?}"
+                );
+                r
+            };
+            let top = inside(&title);
+            let open = inside(t(lang, Text::OpenWindow));
+            assert!(open.top() >= top.bottom() - 1.0, "{open:?} {top:?}");
+            assert!(
+                graph.bottom() <= SMALL.1,
+                "{lang:?} {disk}: graph {graph:?}"
+            );
+            let line = contains_rects(&h, t(lang, Text::ReconTip))
+                .into_iter()
+                .find(|r| column.x_range().contains(r.left()))
+                .expect("the reconcile line");
+            assert!(line.top() >= graph.bottom() - 1.0, "{line:?} {graph:?}");
+            assert!(line.right() <= graph.right() + BAR + 0.5, "{line:?}");
+        }
+        assert!(slivers > 0, "{lang:?}: no sliver at {SMALL:?}");
+    }
+}
+
+#[test]
+fn the_filter_sits_on_the_process_heading_and_filters_both_tables() {
+    let mut h = crowded(Lang::En, BIG, Crowded::Tabs);
+    let area = column_of(&h, Lang::En, 0);
+    let heading = rect_named(&h, "Processes with disk activity (48)");
+    for label in ["Filter:", "Active only", "Cumulative since start"] {
+        let r = rect_in(&h, label, area);
+        assert!(
+            (r.center().y - heading.center().y).abs() < 5.0,
+            "{label} is not on the heading's row: {r:?} {heading:?}"
+        );
+    }
+    // Ctrl+F, then typing: both tables follow
+    press_with(&mut h, egui::Key::F, ctrl());
+    h.input_mut()
+        .events
+        .push(egui::Event::Text("worker-07".into()));
+    h.run_steps(4);
+    assert_eq!(h.state().panels[&0].filter, "worker-07");
+    assert_eq!(count_label(&h, "Processes with disk activity (1)"), 1);
+    assert_eq!(count_label(&h, "Disk activity (files) (11)"), 1);
+    assert_eq!(count_contains(&h, "worker-08"), 0);
+    press_key(&mut h, egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().panels[&0].filter.is_empty());
+    assert_eq!(count_label(&h, "Processes with disk activity (48)"), 1);
+    // closing the section keeps the filter within reach
+    click_exact(&mut h, "Processes with disk activity (48)");
+    h.run_steps(20);
+    assert_eq!(count_label(&h, "Filter:"), 1);
+    assert_eq!(handle_rects(&h, Lang::En).len(), 2);
+}
+
+/// Process rows wholly visible in the table of disk 0: between the handle of the graph and the
+/// handle of the process table, inside the panel.
+fn visible_process_rows(h: &H, lang: Lang) -> usize {
+    let column = column_of(h, lang, 0);
+    let handles: Vec<egui::Rect> = handle_rects(h, lang)
+        .into_iter()
+        .filter(|r| column.x_range().contains(r.center().x))
+        .collect();
+    let bottom = rect_named(h, t(lang, Text::HintDismiss)).top() - 4.0;
+    let area = egui::Rect::from_x_y_ranges(
+        column.x_range(),
+        handles[0].bottom()..=handles[1].top().min(bottom),
+    );
+    // a narrow panel cuts the middle of a name; the end stays
+    h.query_all_by_label_contains(".exe")
+        .filter_map(|n| rect_of(&n))
+        .filter(|r| area.contains_rect(*r))
+        .count()
+}
+
+#[test]
+fn the_process_table_shows_five_rows_or_more_by_default_with_crowded_data() {
+    for lang in Lang::ALL {
+        let h = crowded(lang, BIG, Crowded::Tabs);
+        let plain = visible_process_rows(&h, lang);
+        assert!(plain >= 5, "{lang:?}: {plain} rows");
+        let h = crowded(lang, BIG, Crowded::SideBySide);
+        let columns = visible_process_rows(&h, lang);
+        assert!(columns >= 5, "{lang:?}: {columns} rows side by side");
+        let mut h = alerted(lang, BIG, Preset::Tabs);
+        crowd(&mut h, Crowded::Tabs);
+        let with_banner = visible_process_rows(&h, lang);
+        assert!(
+            with_banner >= 5,
+            "{lang:?}: {with_banner} rows with the banner"
+        );
+        // the room the compact header gives back: the same at 950x670, where there were three
+        let mut h = alerted(lang, MID, Preset::Tabs);
+        crowd(&mut h, Crowded::Tabs);
+        let mid = visible_process_rows(&h, lang);
+        assert!(mid >= 5, "{lang:?}: {mid} rows at {MID:?}");
+        println!(
+            "{lang:?} process rows: 1296x839 {plain}, side by side {columns},              with the banner {with_banner}; 950x670 {mid}"
+        );
+    }
+}
+
+#[test]
+fn the_filter_row_stays_put_while_the_process_count_changes() {
+    for lang in Lang::ALL {
+        for width in (640..=1040).step_by(25) {
+            let mut h = crowded(lang, (width as f32, MID.1), Crowded::Tabs);
+            let at = |h: &H| {
+                [t(lang, Text::Filter), t(lang, Text::ActiveOnly)]
+                    .map(|label| label_rects(h, label)[0])
+            };
+            let many = at(&h);
+            h.state_mut().panels.get_mut(&0).expect("panel").filter = "worker-07".into();
+            h.run_steps(4);
+            let one = format!("{} (1)", t(lang, Text::ProcessesHeader));
+            assert_eq!(count_label(&h, &one), 1, "{lang:?} {width}");
+            for (a, b) in many.iter().zip(at(&h)) {
+                assert!(
+                    (a.min - b.min).length() < 0.5 && (a.size() - b.size()).length() < 0.5,
+                    "{lang:?} {width}: {a:?} moved to {b:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Columns narrower than this show next to nothing.
+const SLIVER: f32 = 100.0;
+/// The width under which the window gives the group in focus most of the room.
+const SETTINGS_FULL: f32 = crate::settings_ui::FULL_WIDTH_BELOW;
+
+/// Graphs narrower than this belong to a squeezed column.
+const SQUEEZED: f32 = 200.0;
+
+/// The widgets a disk panel adds to its header and heading rows, checked to lie inside the
+/// panel's column and the window, none over another.
+#[track_caller]
+fn panel_is_inside(h: &H, lang: Lang, disk: u32, window_only: bool, what: &str) {
+    let screen = h.ctx.screen_rect();
+    let column = column_of(h, lang, disk);
+    let graph = graph_rect(h, lang, disk);
+    // the header starts with the title (a Storage table above has the same column names) and is
+    // above the scroll area, so it may use the room beside the body's bar
+    let info = h.state().snap.disks.iter().find(|d| d.disk == disk);
+    let title = disk_title(lang, disk, &info.expect("disk").label);
+    let top = label_rects(h, &title)
+        .into_iter()
+        .find(|r| column.x_range().contains(r.left()) && r.bottom() <= graph.top())
+        .unwrap_or_else(|| panic!("{what}: no title {title:?}"))
+        .top();
+    let header = egui::Rect::from_min_max(
+        egui::pos2(graph.left(), top - 4.0),
+        egui::pos2(graph.right() + BAR + 0.5, graph.top()),
+    );
+    let first_handle = handle_rects(h, lang)
+        .into_iter()
+        .filter(|r| column.x_range().contains(r.center().x))
+        .map(|r| r.bottom())
+        .fold(f32::INFINITY, f32::min);
+    let body = egui::Rect::from_min_max(
+        egui::pos2(graph.left() - 0.5, graph.bottom()),
+        egui::pos2(graph.right() + 0.5, screen.bottom()),
+    );
+    let mut found: Vec<(String, egui::Rect, egui::Rect)> = Vec::new();
+    let mut add = |label: String, area: egui::Rect, must: bool| {
+        let rects: Vec<egui::Rect> = label_rects(h, &label)
+            .into_iter()
+            .filter(|r| {
+                column.x_range().contains(r.left()) && area.y_range().contains(r.center().y)
+            })
+            .collect();
+        assert!(!must || !rects.is_empty(), "{what}: no {label:?}");
+        if let Some(r) = rects.first() {
+            found.push((label, *r, area));
+        }
+    };
+    let state = h.state();
+    add(title.clone(), header, true);
+    for key in [
+        Text::ColRead,
+        Text::ColWrite,
+        Text::ColActive,
+        Text::ColQueue,
+        Text::ColResponse,
+    ] {
+        add(t(lang, key).to_string(), header, true);
+    }
+    if !window_only {
+        add(t(lang, Text::OpenWindow).to_string(), header, true);
+    }
+    // a column squeezed to a sliver (side by side in a small window) wraps into more rows than
+    // are in view; its body scrolls down to them
+    let squeezed = graph.width() < SQUEEZED;
+    let bottom = if squeezed {
+        screen.bottom() + 200.0
+    } else {
+        screen.bottom()
+    };
+    let heading_area = egui::Rect::from_x_y_ranges(
+        body.x_range(),
+        first_handle..=(first_handle + 200.0).min(bottom),
+    );
+    let count = state.snap.tables[&disk].procs.len();
+    add(
+        format!("{} ({count})", t(lang, Text::ProcessesHeader)),
+        heading_area,
+        true,
+    );
+    add(row_ui::help_text(lang), heading_area, true);
+    add(t(lang, Text::Filter).to_string(), heading_area, true);
+    add(t(lang, Text::ActiveOnly).to_string(), heading_area, true);
+    add(t(lang, Text::Cumulative).to_string(), heading_area, true);
+    for (label, r, area) in &found {
+        let scrolled_to = squeezed && *area == heading_area;
+        assert!(
+            screen.x_range().contains(r.left())
+                && screen.x_range().contains(r.right())
+                && (scrolled_to || screen.contains_rect(*r)),
+            "{what}: {label:?} leaves the window: {r:?}"
+        );
+        assert!(
+            r.left() >= area.left() - 0.5 && r.right() <= area.right() + 0.5,
+            "{what}: {label:?} leaves its panel or lies under the bar: {r:?} in {area:?}"
+        );
+    }
+    for (i, (a, ra, _)) in found.iter().enumerate() {
+        for (b, rb, _) in &found[i + 1..] {
+            assert!(
+                !ra.shrink(0.5).intersects(rb.shrink(0.5)),
+                "{what}: {a:?} {ra:?} over {b:?} {rb:?}"
+            );
+        }
+    }
+    // the second header row is there, above the graph (in a very narrow panel at the top of the
+    // scrolled body) and inside the panel
+    if info.is_some_and(|d| d.gap.is_some()) {
+        let line = contains_rects(h, t(lang, Text::ReconTip))
+            .into_iter()
+            .find(|r| column.x_range().contains(r.left()))
+            .unwrap_or_else(|| panic!("{what}: no reconcile line"));
+        assert!(
+            line.right() <= header.right() && line.bottom() <= graph.top() + 0.5,
+            "{what}: reconcile line {line:?} {graph:?}"
+        );
+    }
+}
+
+#[test]
+fn the_compact_panel_stays_inside_in_every_mode_width_and_language() {
+    for size in [BIG, MID, SMALL, NARROW] {
+        for lang in Lang::ALL {
+            for place in [Crowded::Tabs, Crowded::SideBySide, Crowded::Window] {
+                // side by side, three disks cannot be read in the narrowest window at all
+                if place == Crowded::SideBySide && size.0 < SMALL.0 {
+                    continue;
+                }
+                let h = crowded(lang, size, place);
+                let what = format!("{lang:?} {size:?} {place:?}");
+                panel_is_inside(&h, lang, 0, place == Crowded::Window, &what);
+                // below 800 px the group in focus takes most of the room and the other disks
+                // are slivers that scroll sideways: those are not checked
+                if place == Crowded::SideBySide && graph_rect(&h, lang, 1).width() >= SLIVER {
+                    panel_is_inside(&h, lang, 1, false, &what);
+                }
+                assert!(
+                    size.0 < SETTINGS_FULL || place != Crowded::SideBySide || {
+                        graph_rect(&h, lang, 1).width() >= SLIVER
+                    },
+                    "{what}: a sliver in a wide window"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_help_of_a_single_table_pane_stays_on_the_filter_row() {
+    for size in [BIG, MID, SMALL] {
+        for lang in Lang::ALL {
+            let h = crowded(lang, size, Crowded::Monitor);
+            let help = label_rects(&h, &row_ui::help_text(lang));
+            let boxes = label_rects(&h, t(lang, Text::Filter));
+            assert!(!help.is_empty());
+            for r in help {
+                assert!(
+                    boxes
+                        .iter()
+                        .any(|b| (b.center().y - r.center().y).abs() < 6.0),
+                    "{lang:?} {size:?}: (?) {r:?} on a row of its own: {boxes:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_single_table_panes_of_the_monitor_keep_filter_and_help_inside() {
+    for size in [BIG, MID, SMALL] {
+        for lang in Lang::ALL {
+            let h = crowded(lang, size, Crowded::Monitor);
+            let screen = h.ctx.screen_rect();
+            let help = label_rects(&h, &row_ui::help_text(lang));
+            assert!(!help.is_empty(), "{lang:?} {size:?}: no (?)");
+            // the graphs of the monitor stand right of the tables
+            let graphs = graph_rect(&h, lang, 0).left();
+            for label in [
+                row_ui::help_text(lang),
+                t(lang, Text::Filter).to_string(),
+                t(lang, Text::ActiveOnly).to_string(),
+                t(lang, Text::Cumulative).to_string(),
+            ] {
+                for r in label_rects(&h, &label) {
+                    assert!(
+                        screen.contains_rect(r) && r.right() <= graphs,
+                        "{lang:?} {size:?}: {label:?} {r:?} (graphs from {graphs})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// the Storage table as wide as its content, the hidden-columns cue on one line
+// ---------------------------------------------------------------------------------------------
+
+/// The body of the dock leaf that holds `pane`.
+fn pane_rect(h: &H, pane: Pane) -> egui::Rect {
+    let dock = &h.state().dock;
+    let (surface, node, _) = dock.find_tab(&pane).expect("the pane is open");
+    match &dock[surface][node] {
+        Node::Leaf(leaf) => leaf.viewport,
+        _ => panic!("{pane:?} is not in a leaf"),
+    }
+}
+
+/// What the dock leaves around the body of a tab.
+const TAB_MARGIN: f32 = 4.0;
+
+#[test]
+fn the_window_buttons_of_the_storage_table_are_inside_its_pane() {
+    for size in [BIG, MID] {
+        for lang in Lang::ALL {
+            for place in [Crowded::Tabs, Crowded::SideBySide, Crowded::Monitor] {
+                // the Storage pane of the monitor is about two thirds of the window: at 950 the
+                // table scrolls sideways there
+                if place == Crowded::Monitor && size == MID {
+                    continue;
+                }
+                let h = crowded(lang, size, place);
+                let what = format!("{lang:?} {size:?} {place:?}");
+                let pane = pane_rect(&h, Pane::Storage);
+                // the text buttons: the disk headers below have an icon with the same name
+                let buttons: Vec<egui::Rect> = [Text::OpenWindow, Text::OpenWindowShort]
+                    .into_iter()
+                    .flat_map(|k| label_rects(&h, t(lang, k)))
+                    .filter(|r| r.size() != egui::vec2(OPEN_ICON_W, OPEN_ICON_H))
+                    .collect();
+                assert_eq!(buttons.len(), h.state().snap.disks.len(), "{what}");
+                for r in buttons {
+                    assert!(
+                        r.left() >= pane.left()
+                            && r.right() <= pane.right() - TAB_MARGIN - BAR + 0.5,
+                        "{what}: the button {r:?} is cut by the pane {pane:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A text the last frame painted.
+#[derive(Debug)]
+struct Painted {
+    /// The whole text, also when only a part of it is shown.
+    text: String,
+    /// Where its glyphs are.
+    rect: egui::Rect,
+    clip: egui::Rect,
+    /// Cut short with an ellipsis for want of room.
+    cut: bool,
+}
+
+/// Every text the last frame painted. (The accessibility rectangle of a label is its cell, so it
+/// cannot show a text that does not fit.)
+fn painted(h: &H) -> Vec<Painted> {
+    fn walk(s: &egui::Shape, clip: egui::Rect, v: &mut Vec<Painted>) {
+        match s {
+            egui::Shape::Text(t) if !t.galley.text().is_empty() => v.push(Painted {
+                text: t.galley.text().to_string(),
+                rect: t.galley.mesh_bounds.translate(t.pos.to_vec2()),
+                clip,
+                cut: t.galley.elided,
+            }),
+            egui::Shape::Vec(inner) => inner.iter().for_each(|x| walk(x, clip, v)),
+            _ => {}
+        }
+    }
+    let mut v = Vec::new();
+    h.output()
+        .shapes
+        .iter()
+        .for_each(|c| walk(&c.shape, c.clip_rect, &mut v));
+    v
+}
+
+#[test]
+fn the_storage_columns_grow_for_very_large_numbers_and_tags_without_overlapping() {
+    // wide enough for the grown table: only its own columns could cut or cover a text
+    let wide = (2200.0, 700.0);
+    for lang in Lang::ALL {
+        let mut h = crowded(lang, wide, Crowded::Tabs);
+        let app = h.state_mut();
+        app.dock = DockState::new(vec![Pane::Storage]);
+        for d in &mut app.snap.disks {
+            d.read_bps = 9.0e30;
+            d.write_bps = 9.0e30;
+            d.queue = 1.0e24;
+            d.latency_ms = 1.0e24;
+            d.active_percent = Some(100.0);
+            d.space = Some((u64::MAX, u64::MAX));
+            for v in &mut d.volumes {
+                v.read_bps = 9.0e30;
+                v.write_bps = 9.0e30;
+                v.space = Some((u64::MAX, u64::MAX));
+                v.note.kind = diskwatch_core::VolumeKind::Removable;
+            }
+        }
+        h.run_steps(8);
+        let pane = pane_rect(&h, Pane::Storage);
+        let cells: Vec<Painted> = painted(&h)
+            .into_iter()
+            .filter(|c| pane.contains(c.rect.center()))
+            .collect();
+        // the queue and response of every disk row, twenty digits and more
+        let huge = cells
+            .iter()
+            .filter(|c| c.text.starts_with("999999999999999"))
+            .count();
+        assert_eq!(
+            huge,
+            2 * h.state().snap.disks.len(),
+            "{lang:?}: the large numbers are not there: {cells:?}"
+        );
+        for (i, a) in cells.iter().enumerate() {
+            assert!(
+                !a.cut && a.clip.expand(0.5).contains_rect(a.rect),
+                "{lang:?}: the column cuts {a:?}"
+            );
+            for b in &cells[i + 1..] {
+                assert!(
+                    !a.rect.shrink(0.5).intersects(b.rect.shrink(0.5)),
+                    "{lang:?}: {a:?} over {b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_hidden_columns_cue_is_one_line_with_the_whole_sentence_on_hover() {
+    for lang in Lang::ALL {
+        let mut h = crowded(lang, MID, Crowded::SideBySide);
+        let column = column_of(&h, lang, 0);
+        let cue = format!("\u{2026} {}", t(lang, Text::ColumnsHidden));
+        let small = egui::TextStyle::Small.resolve(&h.ctx.style());
+        let line = h.ctx.fonts(|f| f.row_height(&small));
+        let found: Vec<egui::Rect> = label_rects(&h, &cue)
+            .into_iter()
+            .filter(|r| column.x_range().contains(r.left()))
+            .collect();
+        assert!(!found.is_empty(), "{lang:?}: no cue");
+        for r in &found {
+            assert!(r.height() < 1.5 * line, "{lang:?}: {r:?}, a line is {line}");
+            assert!(
+                r.right() <= column.right() + 0.5,
+                "{lang:?}: {r:?} {column:?}"
+            );
+        }
+        let whole = h.ctx.fonts(|f| {
+            f.layout_no_wrap(cue.clone(), small.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+        });
+        // with the cue on two lines the Vietnamese panel showed two rows
+        let rows = visible_process_rows(&h, lang);
+        assert!(
+            rows >= 3,
+            "{lang:?}: {rows} process rows side by side at {MID:?}"
+        );
+        // cut short on one line, the whole sentence is its tooltip
+        if whole > found[0].width() + 0.5 {
+            let painted = |h: &H| painted_texts(h).iter().filter(|x| **x == cue).count();
+            let before = painted(&h);
+            let at = found[0].left_center() + egui::vec2(8.0, 0.0);
+            h.input_mut().events.push(egui::Event::PointerMoved(at));
+            h.run_steps(8);
+            assert_eq!(painted(&h), before + 1, "{lang:?}: no tooltip");
+        }
+    }
+}
+
+// Tests that kill surviving mutants, one file per area (D99).
+#[path = "kill_app.rs"]
+mod kill_app;
+#[path = "kill_misc.rs"]
+mod kill_misc;
+#[path = "kill_settings.rs"]
+mod kill_settings;
+
+#[test]
+fn drive_letters_of_one_disk_get_panels_of_their_own_side_by_side() {
+    for lang in Lang::ALL {
+        let h = demo(lang, BIG, Preset::SideBySide);
+        let (d, e) = (d_panel(), crate::volume_tabs::id(1, "E:").expect("E:"));
+        for pane in [Pane::Disk(0), Pane::Disk(d), Pane::Disk(e), Pane::Disk(2)] {
+            assert!(h.state().dock.find_tab(&pane).is_some(), "{pane:?}");
+        }
+        assert!(h.state().dock.find_tab(&Pane::Disk(1)).is_none());
+        // both are on screen at once, each with its own graph, left to right
+        let (left, right) = (graph_rect(&h, lang, d), graph_rect(&h, lang, e));
+        assert!(left.right() <= right.left(), "{lang:?}: {left:?} {right:?}");
+        for panel in [d, e] {
+            let title = disk_title(lang, panel, "");
+            assert!(count_label(&h, &title) >= 1, "{lang:?}: {title:?}");
+        }
+        assert!(disk_title(lang, d, "").starts_with("D:"));
+        // the tables of each panel hold only what the whole disk lists for that letter
+        let whole = &h.state().snap.tables[&1];
+        for (panel, letter) in [(d, "D:"), (e, "E:")] {
+            let own = &h.state().snap.tables[&panel].files;
+            assert!(!own.is_empty(), "{letter}");
+            assert!(
+                own.iter().all(|f| f.path.starts_with(letter)),
+                "{letter}: another volume's file"
+            );
+            assert!(own.len() < whole.files.len(), "{letter}");
+        }
+    }
+}
+
+#[test]
+fn a_volume_panel_adds_up_totals_of_its_own_drive_letter() {
+    let mut h = demo(Lang::En, BIG, Preset::SideBySide);
+    let (d, e) = (d_panel(), crate::volume_tabs::id(1, "E:").expect("E:"));
+    for panel in [d, e] {
+        h.state_mut()
+            .panels
+            .get_mut(&panel)
+            .expect("panel")
+            .view
+            .cumulative = true;
+    }
+    pass_time(&mut h, 30);
+    for (panel, letter) in [(d, "D:"), (e, "E:")] {
+        let totals = h.state().snap.tables[&panel].totals.clone();
+        let totals = totals.unwrap_or_else(|| panic!("{letter}: no totals"));
+        assert!(totals.secs > 0 && !totals.files.is_empty(), "{letter}");
+        assert!(
+            totals.files.iter().all(|f| f.path.starts_with(letter)),
+            "{letter}: another volume's file"
+        );
+    }
+    // frozen: the totals stay on the panel
+    h.state_mut().paused = true;
+    h.run_steps(3);
+    assert!(h.state().snap.tables[&d].totals.is_some());
+    // switching one off drops only that one
+    h.state_mut().paused = false;
+    h.state_mut()
+        .panels
+        .get_mut(&d)
+        .expect("panel")
+        .view
+        .cumulative = false;
+    h.run_steps(3);
+    assert!(h.state().snap.tables[&d].totals.is_none());
+    assert!(h.state().snap.tables[&e].totals.is_some());
+}
+
+// ---------------------------------------------------------------------------------------------
+// D108: the Chinese and Japanese fonts are loaded when something painted needs them
+// ---------------------------------------------------------------------------------------------
+
+/// Freeze the demo with Chinese and Japanese process, file and folder names on every disk.
+fn cjk_rows(h: &mut H) {
+    use diskwatch_core::aggregate::{FileRow, ProcessRow};
+    let app = h.state_mut();
+    app.paused = true;
+    for tb in app.snap.tables.values_mut() {
+        let names = ["备份工具.exe", "ドキュメント同期.exe", "chrome.exe"];
+        let paths = [
+            r"C:\Users\sample\文档\年度报告（最终版）.docx",
+            r"C:\Users\sample\ドキュメント\テスト_ﾊﾝｶｸ_ＡＢＣ.xlsx",
+            r"C:\Users\sample\写真\旅行【京都】。png",
+        ];
+        let counters = |i: usize| diskwatch_core::Counters {
+            read_bytes: 9_000_000 - i as u64 * 1_000_000,
+            write_bytes: 3_000_000,
+            read_ops: 80,
+            write_ops: 50,
+            latency_us_sum: 1_900,
+            latency_ops: 1,
+        };
+        tb.procs = (0..names.len())
+            .map(|i| ProcessRow {
+                pid: 51_000 + i as u32,
+                process: names[i].into(),
+                counters: counters(i),
+            })
+            .collect();
+        tb.files = (0..paths.len())
+            .map(|i| FileRow {
+                path: paths[i].into(),
+                pid: 51_000 + i as u32,
+                process: names[i].into(),
+                counters: counters(i),
+            })
+            .collect();
+    }
+}
+
+fn cjk_on_this_machine() -> bool {
+    std::path::Path::new(r"C:\Windows\Fonts\msyh.ttc").is_file()
+}
+
+fn has_glyph(h: &H, c: char) -> bool {
+    h.ctx
+        .fonts(|f| f.has_glyph(&egui::FontId::proportional(14.0), c))
+}
+
+/// Everything the app writes by itself in English and Vietnamese, symbols included, is shown by
+/// Segoe UI and egui's own fonts, and the CJK fonts stay unread.
+#[test]
+fn no_english_or_vietnamese_scene_needs_a_cjk_font() {
+    for name in SCENES {
+        if name == "idle-disk" || name == "cjk-names" {
+            continue;
+        }
+        for lang in [Lang::En, Lang::Vi] {
+            let h = scene(name, lang, BIG);
+            let beyond = crate::fonts::beyond_latin(&h.ctx);
+            assert!(beyond.is_empty(), "{name} {lang:?}: {beyond:?}");
+            assert!(!crate::fonts::cjk_loaded(&h.ctx), "{name} {lang:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cjk_name_in_any_layout_loads_the_fonts_for_the_next_frame() {
+    if !cjk_on_this_machine() {
+        return;
+    }
+    for (preset, window) in [
+        (Preset::Tabs, false),
+        (Preset::SideBySide, false),
+        (Preset::Monitor, false),
+        (Preset::Tabs, true),
+    ] {
+        let mut h = demo(Lang::En, BIG, preset);
+        by_disk(&mut h, preset);
+        if window {
+            h.state_mut().detached = vec![0];
+            h.state_mut().window_only = true;
+            h.run_steps(3);
+        }
+        assert!(!crate::fonts::cjk_loaded(&h.ctx), "{preset:?} {window}");
+        cjk_rows(&mut h);
+        h.step();
+        assert!(crate::fonts::cjk_loaded(&h.ctx), "{preset:?} {window}");
+        h.step();
+        for c in "备份ドキュ报告（ﾊＡ【。".chars() {
+            assert!(has_glyph(&h, c), "{preset:?} {window}: {c}");
+        }
+    }
+}
+
+#[test]
+fn chinese_typed_into_the_filter_loads_the_fonts() {
+    if !cjk_on_this_machine() {
+        return;
+    }
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    show_disk(&mut h, 0);
+    h.input_mut().events.push(egui::Event::Key {
+        key: egui::Key::F,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    });
+    h.run_steps(2);
+    assert!(!crate::fonts::cjk_loaded(&h.ctx));
+    h.input_mut().events.push(egui::Event::Text("报".into()));
+    h.run_steps(2);
+    assert!(crate::fonts::cjk_loaded(&h.ctx));
+    assert!(has_glyph(&h, '报'));
+}
+
+/// Opening Settings must not load the fonts for the sake of two names in the language selector.
+#[test]
+fn the_language_selector_shows_no_boxes_and_loads_no_font() {
+    let mut h = demo(Lang::En, BIG, Preset::Tabs);
+    open_settings(&mut h, Lang::En);
+    assert_eq!(count_label(&h, "Chinese"), 1);
+    assert_eq!(count_label(&h, "Japanese"), 1);
+    assert!(!crate::fonts::cjk_loaded(&h.ctx));
+    if !cjk_on_this_machine() {
+        return;
+    }
+    click_exact(&mut h, "Chinese");
+    h.run_steps(2);
+    assert_eq!(h.state().lang, Lang::Zh);
+    assert!(crate::fonts::cjk_loaded(&h.ctx));
+    assert_eq!(count_label(&h, "中文"), 1, "its own name from now on");
+    assert_eq!(count_label(&h, "日本語"), 1);
+}
+
+/// `--lang zh` / `ja`, or a remembered one: the very first frame has the fonts.
+#[test]
+fn a_chinese_or_japanese_start_has_the_fonts_before_the_first_frame() {
+    if !cjk_on_this_machine() {
+        return;
+    }
+    for lang in [Lang::Zh, Lang::Ja] {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        demo_app(lang, Preset::Tabs).preload_fonts(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!(crate::fonts::cjk_loaded(&ctx), "{lang:?}");
+    }
+}
+
+#[test]
+fn a_newer_build_in_the_update_folder_is_announced_and_installing_asks_first() {
+    use crate::updater::Found;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "diskwatch-ui-update-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in diskwatch::update::FILES {
+        std::fs::write(dir.join(name), b"MZ newer build").unwrap();
+    }
+    let lang = Lang::En;
+    let mut h = demo(lang, BIG, Preset::Tabs);
+    // off by default: nothing in the bar, nothing found
+    assert_eq!(count_label(&h, t(lang, Text::UpdateStatusBar)), 0);
+    h.state_mut().update.folder = dir.to_string_lossy().into_owned();
+    // the look runs on its own thread: wait for it, bounded
+    let start = std::time::Instant::now();
+    loop {
+        h.run_steps(2);
+        if matches!(h.state().update_watch.found(), Found::Newer(_)) {
+            break;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "no update found"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    h.run_steps(3);
+    assert_eq!(
+        count_label(&h, t(lang, Text::UpdateStatusBar)),
+        1,
+        "the bar says so"
+    );
+    open_settings(&mut h, lang);
+    // installing asks first: the button only opens the confirmation
+    click_exact(&mut h, t(lang, Text::UpdateInstall));
+    assert!(h.state().update.confirming);
+    assert_eq!(count_label(&h, t(lang, Text::UpdateYes)), 1);
+    click_exact(&mut h, t(lang, Text::UpdateCancel));
+    assert!(!h.state().update.confirming);
+    assert_eq!(
+        count_label(&h, t(lang, Text::UpdateInstall)),
+        1,
+        "back to the button"
+    );
+    // clearing the folder switches the feature off again
+    h.state_mut().update.folder.clear();
+    h.run_steps(3);
+    assert_eq!(h.state().update_watch.found(), Found::Off);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agents_request_for_the_update_opens_the_same_confirmation_once() {
+    use crate::updater::Found;
+    let dir = std::env::temp_dir().join(format!("diskwatch-ui-agent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in diskwatch::update::FILES {
+        std::fs::write(dir.join(name), b"MZ newer build").unwrap();
+    }
+    let lang = Lang::En;
+    let mut h = demo(lang, BIG, Preset::Tabs);
+    h.state_mut().update.folder = dir.to_string_lossy().into_owned();
+    let start = std::time::Instant::now();
+    while !matches!(h.state().update_watch.found(), Found::Newer(_)) {
+        h.run_steps(2);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "no update found"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!h.state().settings_open);
+    // the agent's call (what the bridge does) only makes the window ask the user
+    let answer = h.state().update_watch.handle().ask();
+    assert_eq!(answer, diskwatch_core::update_info::UpdateAnswer::Asked);
+    h.run_steps(4);
+    assert!(
+        h.state().settings_open,
+        "the question is put in front of the user"
+    );
+    assert_eq!(count_label(&h, t(lang, Text::UpdateYes)), 1);
+    // nothing was installed and the window is still there
+    assert!(h.state().update.asked_by_agent);
+    click_exact(&mut h, t(lang, Text::UpdateCancel));
+    h.run_steps(3);
+    assert!(
+        !h.state().update_watch.asked(),
+        "the request is over once the user decided"
+    );
+    assert_eq!(count_label(&h, t(lang, Text::UpdateYes)), 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }

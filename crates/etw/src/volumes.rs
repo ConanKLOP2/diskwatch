@@ -39,6 +39,16 @@ pub fn build_volume_map() -> VolumeMap {
     map
 }
 
+/// True when the drive letter `path` starts with is a fixed local disk (`DRIVE_FIXED`). Only
+/// the letter is looked at: the file itself is not touched.
+pub fn is_fixed_drive(path: &str) -> bool {
+    let Some(letter) = path.chars().next().filter(char::is_ascii_alphabetic) else {
+        return false;
+    };
+    let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
+    drive_kind(&root) == VolumeKind::Local
+}
+
 /// `GetDriveTypeW` of a NUL-terminated root (`C:\` or `\\?\Volume{...}\`) as a kind.
 fn drive_kind(root: &[u16]) -> VolumeKind {
     debug_assert_eq!(root.last(), Some(&0));
@@ -74,9 +84,10 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
         .position(|&c| c == 0)
         .unwrap_or(guid_path.len());
     let guid = &guid_path[..len]; // `\\?\Volume{...}\`
-    let Some(disks) = disk_extents(guid) else {
+    let Some(spans) = disk_extents(guid) else {
         return;
     };
+    let disks = distinct_disks(&spans);
     if disks.is_empty() {
         return;
     }
@@ -92,6 +103,7 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
     });
     if let Some(dev) = &device_name {
         map.insert_with_kind(dev, disks.clone(), kind);
+        map.insert_spans(dev, &spans);
     }
     // Drive letters / mount points.
     let mut names = vec![0u16; 1024];
@@ -110,6 +122,10 @@ fn add_volume(map: &mut VolumeMap, guid_path: &[u16]) {
             // Only plain drive roots (`C:\`) are useful as path prefixes.
             if is_drive_root(&s) {
                 map.insert_with_kind(&s[..2], disks.clone(), kind);
+                if device_name.is_none() {
+                    // no device name to key the spans by: the letter does it
+                    map.insert_spans(&s[..2], &spans);
+                }
                 if let Some(dev) = &device_name {
                     map.insert_letter(dev, &s[..2]);
                 }
@@ -146,7 +162,8 @@ fn is_drive_root(path: &str) -> bool {
     path.len() == 3 && path.ends_with(":\\")
 }
 
-fn disk_extents(guid_path: &[u16]) -> Option<Vec<u32>> {
+/// The extents of a volume: `(disk, start offset, length)` in bytes.
+fn disk_extents(guid_path: &[u16]) -> Option<Vec<(u32, u64, u64)>> {
     // Open `\\?\Volume{...}` without the trailing backslash, with no access rights.
     let mut path: Vec<u16> = guid_path.to_vec();
     while path.last() == Some(&(b'\\' as u16)) {
@@ -174,7 +191,7 @@ fn disk_extents(guid_path: &[u16]) -> Option<Vec<u32>> {
     result
 }
 
-fn query_extents(handle: HANDLE) -> Option<Vec<u32>> {
+fn query_extents(handle: HANDLE) -> Option<Vec<(u32, u64, u64)>> {
     // u64 elements give 8-byte alignment for `VOLUME_DISK_EXTENTS`.
     let mut buf = vec![0u64; 512]; // 4 KB: room for ~100 extents
     let mut returned = 0u32;
@@ -193,12 +210,30 @@ fn query_extents(handle: HANDLE) -> Option<Vec<u32>> {
         )
     }
     .ok()?;
-    parse_extents(&buf, usize::try_from(returned).ok()?)
+    parse_spans(&buf, usize::try_from(returned).ok()?)
+}
+
+/// The distinct disk numbers of some extents, in order.
+fn distinct_disks(spans: &[(u32, u64, u64)]) -> Vec<u32> {
+    let mut disks = Vec::new();
+    for (disk, _, _) in spans {
+        if !disks.contains(disk) {
+            disks.push(*disk);
+        }
+    }
+    disks
 }
 
 /// The distinct disk numbers of a `VOLUME_DISK_EXTENTS` answer of `returned` bytes in `buf`.
-/// `None` when the extents it announces do not fit in the buffer or in what was returned.
+#[cfg(test)]
 fn parse_extents(buf: &[u64], returned: usize) -> Option<Vec<u32>> {
+    parse_spans(buf, returned).map(|s| distinct_disks(&s))
+}
+
+/// The extents of a `VOLUME_DISK_EXTENTS` answer of `returned` bytes in `buf`, as `(disk, start,
+/// length)`; a negative offset or length counts as 0. `None` when the extents it announces do not
+/// fit in the buffer or in what was returned.
+fn parse_spans(buf: &[u64], returned: usize) -> Option<Vec<(u32, u64, u64)>> {
     let size = buf.len().checked_mul(8)?;
     // NumberOfDiskExtents is the first u32; the rest of the word is padding.
     let n = u32::try_from(buf.first()? & 0xFFFF_FFFF).ok()?;
@@ -210,17 +245,19 @@ fn parse_extents(buf: &[u64], returned: usize) -> Option<Vec<u32>> {
         return None;
     }
     let base = buf.as_ptr().cast::<u8>();
-    let mut disks = Vec::new();
+    let mut spans = Vec::new();
     for i in 0..n {
         let off = 8 + i * ext_size;
         // SAFETY: `off + ext_size <= needed <= size`, inside `buf`; `DISK_EXTENT` is 8-aligned
         // and every bit pattern is valid for its integer fields.
         let ext = unsafe { &*base.add(off).cast::<DISK_EXTENT>() };
-        if !disks.contains(&ext.DiskNumber) {
-            disks.push(ext.DiskNumber);
-        }
+        spans.push((
+            ext.DiskNumber,
+            u64::try_from(ext.StartingOffset).unwrap_or(0),
+            u64::try_from(ext.ExtentLength).unwrap_or(0),
+        ));
     }
-    Some(disks)
+    Some(spans)
 }
 
 #[cfg(test)]
@@ -356,6 +393,20 @@ mod tests {
         assert_eq!(parse_extents(&buf, 8 + 4 * 24), Some(vec![7, 3, 5]));
         assert_eq!(parse_extents(&buf, 256), Some(vec![7, 3, 5]));
         assert_eq!(parse_extents(&extents(1, &[]), 8), Some(vec![]));
+    }
+
+    #[test]
+    fn spans_carry_the_offset_and_length_of_every_extent() {
+        let buf = extents(32, &[7, 3]);
+        assert_eq!(
+            parse_spans(&buf, 8 + 2 * 24),
+            Some(vec![(7, 1_000, 2_000), (3, 1_001, 2_001)])
+        );
+        // a negative offset or length is not an extent of anything
+        let mut neg = extents(32, &[1]);
+        neg[2] = u64::MAX;
+        neg[3] = u64::MAX;
+        assert_eq!(parse_spans(&neg, 8 + 24), Some(vec![(1, 0, 0)]));
     }
 
     #[test]

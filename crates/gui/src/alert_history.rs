@@ -203,6 +203,8 @@ mod tests {
             last_seen_ms: first,
             cache_served: None,
             params: None,
+            top_files: Vec::new(),
+            top_files_secs: 0,
         }
     }
 

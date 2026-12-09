@@ -1,7 +1,7 @@
 //! The MCP tools: schemas, argument validation and the data they return.
 
 use crate::{ReportSource, RpcError, ServerOptions, MAX_TOOL_OUTPUT_BYTES};
-use diskwatch_core::aggregate::{FileRow, ProcessRow};
+use diskwatch_core::aggregate::{FileRow, ProcessRow, OTHER, UNKNOWN_FILE};
 use diskwatch_core::model::Counters;
 use diskwatch_core::reconcile::{DiskGap, Gap};
 use diskwatch_core::report::{
@@ -9,7 +9,7 @@ use diskwatch_core::report::{
     PathDetail, Redaction, Report, SlowKind, VolumeReport,
 };
 use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
-use diskwatch_core::Filter;
+use diskwatch_core::{known_pid, Filter};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
@@ -79,8 +79,18 @@ fn schema(properties: Value, required: &[&str]) -> Value {
         "additionalProperties": false})
 }
 
+/// What `top_files` shows when the agent does not say: full paths once the user allowed them
+/// (they asked for that when they started the server), else drive and extension.
+fn default_paths(options: &ServerOptions) -> &'static str {
+    if options.allow_full_paths {
+        "full"
+    } else {
+        "extension"
+    }
+}
+
 /// The `tools/list` entries.
-pub(crate) fn definitions() -> Value {
+pub(crate) fn definitions(options: &ServerOptions) -> Value {
     json!([
         {
             "name": "get_status",
@@ -109,7 +119,7 @@ pub(crate) fn definitions() -> Value {
     read, write and total: gap_bytes = physical - file (negative: the cache or a different \
     window; positive: metadata, paging or other callers), gap_percent (of file_bytes, null when \
     there are none) and not_attributable_bytes (physical bytes no file event explains). `source` \
-    says where physical_bytes came from: `diskio` (measured, Kernel-Disk events, opt-in) or \
+    says where physical_bytes came from: `diskio` (measured, kernel disk events, opt-in) or \
     `pdh` (sampled once a second); with `diskio`, no_file_bytes counts disk transfers that name \
     no file. Numbers only.",
             "inputSchema": schema(json!({"window_secs": window_prop("the rates")}), &[])
@@ -129,7 +139,8 @@ pub(crate) fn definitions() -> Value {
         {
             "name": "top_processes",
             "description": "The processes doing the most I/O on one disk over the window. Per \
-    row: pid, process, read_bps and write_bps (bytes per second), iops (operations per second), \
+    row: pid (null, with process `<unknown>`, when the process could not be told), process, \
+    read_bps and write_bps (bytes per second), iops (operations per second), \
     avg_latency_ms (FILE-LEVEL response time of the process's requests in milliseconds; not the \
     same as the physical disk latency_ms of list_disks, null when unmeasured). Needs ETW, i.e. \
     administrator rights; otherwise the list is empty. Process names may be replaced by \
@@ -146,11 +157,13 @@ pub(crate) fn definitions() -> Value {
         {
             "name": "top_files",
             "description": "The files with the most I/O on one disk over the window. Per row: \
-    path, process, pid, read_bps and write_bps (bytes per second), iops (operations per second), \
+    path, process, pid (null when the process could not be told), read_bps and write_bps (bytes \
+    per second), iops (operations per second), \
     avg_latency_ms (FILE-LEVEL response time in milliseconds, not the physical disk latency). Needs \
     ETW, i.e. administrator rights; otherwise empty. File names reveal what the user does, so by \
-    default paths are reduced to drive and extension (`C:\\*.mkv`); `none` returns no file rows; \
-    `full` is refused unless the user started the server with full-path permission.",
+    default paths are reduced to drive and extension (`C:\\*.mkv`) unless the user started the \
+    server with full-path permission, then the default is `full`; `none` returns no file rows; \
+    `full` is refused without that permission.",
             "inputSchema": schema(json!({
                 "disk": disk_prop(),
                 "volume": volume_prop(),
@@ -159,8 +172,8 @@ pub(crate) fn definitions() -> Value {
                 "sort_by": sort_prop(),
                 "filter": filter_prop("the files (pid, pname, path)"),
                 "paths": {"type": "string", "enum": ["none", "extension", "full"],
-                    "default": "extension",
-                    "description": "How much of each path to reveal. Default `extension`."}
+                    "default": default_paths(options),
+                    "description": "How much of each path to reveal; see `default`."}
             }), &["disk"])
         },
         {
@@ -183,10 +196,43 @@ pub(crate) fn definitions() -> Value {
     label (the Windows services a shared host such as svchost.exe runs, null when unknown), file \
     (for repeated_read), first_seen_ms / last_seen_ms (milliseconds timestamps) and duration_secs. \
     `params` (when known) holds the numbers behind detail and suggestion, so a client can phrase \
-    them in its own language. `watching` tells whether the watchdog is running (it needs ETW, \
+    them in its own language. For repeated_read, `params.modified_between_reads` true means the \
+    file was modified after the first of the counted reads (false also when unknown), and \
+    `params.process_count` is a lower bound of the processes of that name that read it (null \
+    when unknown or hidden). `watching` tells whether the watchdog is running (it needs ETW, \
     i.e. administrator rights). \
+    A `sustained_io` alert may carry `top_files`: up to 10 files (path, read_bytes, \
+    write_bytes) that process moved the most bytes in during the `top_files_secs` seconds before \
+    the alert was raised or escalated; later I/O is not in it. The list can be INCOMPLETE and is \
+    not the whole of the traffic: smaller files are left out, rows the collector folded together \
+    are lost, and `<unknown>` stands for bytes without a file name. It is missing when file names \
+    are withheld. `ended` lists alerts that have cleared since the app or server started \
+    watching, the last cleared first, at most 20, kept in memory only; they are not active and \
+    not part of `count` (`ended_truncated` true when some did not fit). The active `alerts` are \
+    served first: `ended` gets only the room they leave. When the active ones do not fit with \
+    their file lists, all their `top_files`, and those of `ended`, are left out \
+    (`top_files_dropped` true) before any alert is. \
     Process names, labels and file names follow the user's privacy options; with hidden process \
-    names the text fields are generic. An empty list means nothing suspicious right now.",
+    names the text fields are generic. An empty `alerts` list means nothing suspicious right \
+    now.",
+            "inputSchema": schema(json!({}), &[])
+        },
+        {
+            "name": "get_update",
+            "description": "Whether a newer build of diskwatch is waiting in the update folder \
+    the user chose in the app (a folder on this computer; nothing is downloaded). `state` is one \
+    of off (no update folder), checking, none (nothing newer), newer or error; `files` names the \
+    files of a newer build; `asked` is true while an earlier request waits for the user. No paths \
+    are returned. Needs the diskwatch app to be running.",
+            "inputSchema": schema(json!({}), &[])
+        },
+        {
+            "name": "request_update",
+            "description": "Asks the USER to install the newer build that waits in their update \
+    folder. This installs nothing: the app opens a confirmation and only the user pressing \
+    Install installs it, after which the app closes and starts again. `answer` is asked, \
+    already_asked (an earlier request is still waiting), nothing_newer or off (no update folder, \
+    or no app running). It does not wait for the decision: call get_update later to see.",
             "inputSchema": schema(json!({}), &[])
         }
     ])
@@ -491,7 +537,7 @@ fn sorted<T>(rows: &[T], sort: Sort, counters: impl Fn(&T) -> &Counters) -> Vec<
 
 fn process_json(p: &ProcessRow, window: u64) -> Value {
     let mut m = Map::new();
-    m.insert("pid".into(), json!(p.pid));
+    m.insert("pid".into(), json!(known_pid(p.pid)));
     m.insert("process".into(), json!(&*p.process));
     for (k, v) in counters_json(&p.counters, window) {
         m.insert(k.into(), v);
@@ -580,7 +626,7 @@ fn file_json(f: &FileRow, window: u64, paths: PathDetail) -> Value {
     let mut m = Map::new();
     m.insert("path".into(), json!(path));
     m.insert("process".into(), json!(&*f.process));
-    m.insert("pid".into(), json!(f.pid));
+    m.insert("pid".into(), json!(known_pid(f.pid)));
     for (k, v) in counters_json(&f.counters, window) {
         m.insert(k.into(), v);
     }
@@ -690,7 +736,12 @@ pub(crate) fn call(
                 &["bytes", "iops", "latency"],
                 "bytes",
             )?);
-            let word = enum_arg(args, "paths", &["none", "extension", "full"], "extension")?;
+            let word = enum_arg(
+                args,
+                "paths",
+                &["none", "extension", "full"],
+                default_paths(options),
+            )?;
             let paths = PathDetail::from_word(word).unwrap_or(PathDetail::Extension);
             Ok(top_files(
                 src,
@@ -718,6 +769,14 @@ pub(crate) fn call(
         "get_alerts" => {
             reject_unknown(args, &[])?;
             Ok(get_alerts(src, options))
+        }
+        "get_update" => {
+            reject_unknown(args, &[])?;
+            Ok(get_update(src))
+        }
+        "request_update" => {
+            reject_unknown(args, &[])?;
+            Ok(request_update(src))
         }
         _ => Err(RpcError::invalid_params(format!("unknown tool: {name}"))),
     }
@@ -824,10 +883,14 @@ fn redacted(
     (report, r)
 }
 
-/// Said when the file table is empty because the app that serves the data withholds it.
-const SOURCE_HIDES_FILES_NOTE: &str = "file rows are withheld by the running diskwatch app: its \
-AI bridge is set to show no file names. This says nothing about disk activity; ask the user to \
+/// Said when the app that serves the data withholds the file names (no rows, or rows whose path
+/// is `<redacted>`).
+const SOURCE_HIDES_FILES_NOTE: &str = "file names are withheld by the running diskwatch app: its \
+AI bridge is set to show no file names, so rows are missing or read <redacted>. This says nothing about disk activity; ask the user to \
 choose \"extension\" or \"full\" file names in that panel.";
+
+/// Said by `get_alerts` when the running app withholds file names.
+const SOURCE_HIDES_ALERT_FILES_NOTE: &str = "the running diskwatch app withholds file names: its AI bridge is set to show none, so alerts carry no file and no top_files.";
 
 /// Said when a volume was asked for, its tables are empty and the disk's are not: the source
 /// (for example the GUI bridge) fills only the disk tables.
@@ -955,7 +1018,7 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
             "note".into(),
             json!("paths is none: file rows are withheld."),
         );
-    } else if rows.is_empty() && src.source_path_ceiling() == Some(PathDetail::None) {
+    } else if src.source_path_ceiling() == Some(PathDetail::None) {
         m.insert("note".into(), json!(SOURCE_HIDES_FILES_NOTE));
     } else if vol.is_some_and(|v| v.top_files.is_empty()) && !d.top_files.is_empty() {
         m.insert("note".into(), json!(NO_VOLUME_TABLES_NOTE));
@@ -1011,7 +1074,7 @@ fn finding_params_json(p: &FindingParams) -> Value {
             share_percent,
             disk_bps,
             window_secs,
-        } => json!({"kind": p.code(), "process": process, "pid": pid,
+        } => json!({"kind": p.code(), "process": process, "pid": known_pid(*pid),
                     "share_percent": share_percent, "disk_bps": disk_bps,
                     "window_secs": window_secs}),
         FindingParams::SlowResponse {
@@ -1021,7 +1084,7 @@ fn finding_params_json(p: &FindingParams) -> Value {
             avg_ms,
             ops,
             threshold_ms,
-        } => json!({"kind": p.code(), "what": kind.as_str(), "name": name, "pid": pid,
+        } => json!({"kind": p.code(), "what": kind.as_str(), "name": name, "pid": known_pid(*pid),
                     "avg_ms": avg_ms, "ops": ops, "threshold_ms": threshold_ms}),
         FindingParams::DataQuality {
             lost,
@@ -1150,6 +1213,8 @@ fn alert_params_json(p: &AlertParams) -> Value {
             window_secs,
             file_size,
             ratio,
+            modified_between_reads,
+            process_count,
             suggestion,
         } => json!({
             "kind": "repeated_read",
@@ -1157,6 +1222,8 @@ fn alert_params_json(p: &AlertParams) -> Value {
             "window_secs": window_secs,
             "file_size": file_size,
             "ratio": ratio,
+            "modified_between_reads": modified_between_reads,
+            "process_count": process_count,
             "suggestion": suggestion.as_ref().map(suggestion_params_json),
         }),
     }
@@ -1219,7 +1286,7 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
         "detail": detail,
         "suggestion": suggestion,
         "process": process,
-        "pid": pid,
+        "pid": known_pid(pid),
         "label": label,
         "file": file,
         "first_seen_ms": a.first_seen_ms,
@@ -1237,6 +1304,25 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
         };
         m.insert("params".into(), alert_params_json(&shown));
     }
+    // Additive: the files taken with the alert, under the same path rule as `file`.
+    if let (false, Some(m)) = (a.top_files.is_empty(), v.as_object_mut()) {
+        let files: Vec<Value> = a
+            .top_files
+            .iter()
+            .map(|f| {
+                // The fixed words for unnamed or folded bytes name no file.
+                let fixed = f.path == UNKNOWN_FILE || f.path == OTHER;
+                let path = if fixed || options.allow_full_paths {
+                    f.path.clone()
+                } else {
+                    guard_extension_path(&extension_path(&f.path))
+                };
+                json!({"path": path, "read_bytes": f.read_bytes, "write_bytes": f.write_bytes})
+            })
+            .collect();
+        m.insert("top_files".into(), Value::Array(files));
+        m.insert("top_files_secs".into(), json!(a.top_files_secs));
+    }
     // Additive (D49): present only when known; numbers and a fixed word, never a name.
     if let (Some(c), Some(m)) = (&a.cache_served, v.as_object_mut()) {
         m.insert(
@@ -1251,21 +1337,107 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
     v
 }
 
+/// How many items from the head of a list fit in `room` bytes, and the bytes they take.
+fn fitting(items: &[Value], room: usize) -> (usize, usize) {
+    let mut used = 0usize;
+    let mut count = 0usize;
+    for item in items {
+        let next = used.saturating_add(item.to_string().len().saturating_add(1));
+        if next > room {
+            break;
+        }
+        used = next;
+        count = count.saturating_add(1);
+    }
+    (count, used)
+}
+
+/// Take the file lists out of alert items. True when there was any.
+fn drop_top_files(items: &mut [Value]) -> bool {
+    let mut any = false;
+    for m in items.iter_mut().filter_map(Value::as_object_mut) {
+        any |= m.remove("top_files").is_some();
+        m.remove("top_files_secs");
+    }
+    any
+}
+
+/// What `get_update` answers: words and file names only, never the folder.
+fn get_update(src: &dyn ReportSource) -> Value {
+    let info = src.update_info().clamped();
+    text_result(
+        json!({"state": info.state, "files": info.files, "asked": info.asked}).to_string(),
+        false,
+    )
+}
+
+/// What `request_update` answers. Only a request: the user decides in the app.
+fn request_update(src: &dyn ReportSource) -> Value {
+    let answer = src.request_update();
+    text_result(
+        json!({
+            "answer": answer.word(),
+            "note": "nothing was installed: the user has to press Install in the app",
+        })
+        .to_string(),
+        false,
+    )
+}
+
 fn get_alerts(src: &dyn ReportSource, options: &ServerOptions) -> Value {
     let alerts = src.alerts();
     // The watchdog is fed by ETW, so it runs exactly when ETW does.
     let watching = src.report(DEFAULT_WINDOW_SECS).etw_available;
     let mut aliases = Aliases::default();
-    let items: Vec<Value> = alerts
+    let mut items: Vec<Value> = alerts
         .iter()
         .map(|a| alert_json(a, options, &mut aliases))
         .collect();
+    let ended = src.ended_alerts();
     let mut m = Map::new();
     m.insert("count".into(), json!(items.len()));
     m.insert("watching".into(), json!(watching));
     if !watching {
         m.insert("note".into(), json!(ETW_NOTE));
+    } else if src.source_path_ceiling() == Some(PathDetail::None) {
+        m.insert("note".into(), json!(SOURCE_HIDES_ALERT_FILES_NOTE));
     }
+    // The room for the two lists: everything else, with every flag that may be added, is taken
+    // off first. The active alerts are served from it before any cleared one.
+    let mut shell = m.clone();
+    for flag in ["truncated", "ended_truncated", "top_files_dropped"] {
+        shell.insert(flag.into(), Value::Bool(false));
+    }
+    shell.insert("ended".into(), Value::Array(Vec::new()));
+    shell.insert("alerts".into(), Value::Array(Vec::new()));
+    let free = MAX_TOOL_OUTPUT_BYTES
+        .saturating_sub(Value::Object(shell).to_string().len().saturating_add(1));
+    // The file lists are extra detail: they go before any active alert does, as on the bridge.
+    let dropped = fitting(&items, free).0 < items.len() && drop_top_files(&mut items);
+    if dropped {
+        m.insert("top_files_dropped".into(), Value::Bool(true));
+    }
+    // The cleared alerts get what the active ones leave, at most half of the answer.
+    let mut room = free
+        .saturating_sub(fitting(&items, free).1)
+        .min(MAX_TOOL_OUTPUT_BYTES / 2);
+    let mut cleared = Vec::new();
+    for a in &ended {
+        let mut item = alert_json(a, options, &mut aliases);
+        if dropped {
+            // Detail of a cleared alert never takes the place of that of an active one.
+            drop_top_files(std::slice::from_mut(&mut item));
+        }
+        let Some(left) = room.checked_sub(item.to_string().len().saturating_add(1)) else {
+            break;
+        };
+        room = left;
+        cleared.push(item);
+    }
+    if cleared.len() < ended.len() {
+        m.insert("ended_truncated".into(), Value::Bool(true));
+    }
+    m.insert("ended".into(), Value::Array(cleared));
     m.insert("alerts".into(), Value::Array(items));
     finish(m, "alerts", MAX_TOOL_OUTPUT_BYTES)
 }

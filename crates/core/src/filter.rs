@@ -20,6 +20,7 @@
 //! ignored there, exactly like the old `--path` flag. A finding (MCP `find_anomalies`) is
 //! different: it has no table, so a finding without the asked field does not match.
 
+use crate::model::known_pid;
 use std::fmt;
 
 /// Longest filter text in bytes.
@@ -295,7 +296,7 @@ impl Filter {
     pub fn matches_process(&self, pid: u32, name: &str) -> bool {
         self.is_empty()
             || self.eval(&Row {
-                pid: Some(pid),
+                pid: known_pid(pid),
                 name: Some(name.to_lowercase()),
                 path: None,
                 has_paths: false,
@@ -306,7 +307,7 @@ impl Filter {
     pub fn matches_file(&self, path: &str, pid: u32, name: &str) -> bool {
         self.is_empty()
             || self.eval(&Row {
-                pid: Some(pid),
+                pid: known_pid(pid),
                 name: Some(name.to_lowercase()),
                 path: Some(path.to_lowercase()),
                 has_paths: true,
@@ -323,7 +324,7 @@ impl Filter {
     ) -> bool {
         self.is_empty()
             || self.eval(&Row {
-                pid,
+                pid: pid.and_then(known_pid),
                 name: name.map(str::to_lowercase),
                 path: path.map(str::to_lowercase),
                 has_paths: true,
@@ -1177,5 +1178,19 @@ mod tests {
                 Err(e) => assert!(!e.to_string().is_empty()),
             }
         }
+    }
+
+    #[test]
+    fn an_unknown_process_has_no_pid_to_match() {
+        let f = Filter::parse(&format!("pid={}", crate::model::NO_PID)).unwrap();
+        let none = crate::model::NO_PID;
+        assert!(!f.matches_process(none, "<unknown>"));
+        assert!(!f.matches_file("c:\\a", none, "<unknown>"));
+        assert!(!f.matches_finding(Some(none), Some("<unknown>"), None));
+        // it is still found by name, and a real pid still matches
+        assert!(Filter::parse("pname=<unknown>")
+            .unwrap()
+            .matches_process(none, "<unknown>"));
+        assert!(Filter::parse("pid=7").unwrap().matches_process(7, "a"));
     }
 }

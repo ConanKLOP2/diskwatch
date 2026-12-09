@@ -136,21 +136,6 @@ pub fn format_minute(unix_ms: u64, offset_secs: i64) -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
 }
 
-/// When the process started: `00:31` when that was the same local day as `now_ms`, otherwise
-/// with the date (`2026-11-29 00:31`): an old window left open for days is the case this shows.
-pub fn format_started(started_ms: u64, now_ms: u64, offset_secs: i64) -> String {
-    let full = format_minute(started_ms, offset_secs);
-    let (a, b) = (civil(started_ms, offset_secs), civil(now_ms, offset_secs));
-    if (a.0, a.1, a.2) == (b.0, b.1, b.2) {
-        match full.split_once(' ') {
-            Some((_, time)) => time.to_string(),
-            None => full,
-        }
-    } else {
-        full
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,20 +170,6 @@ mod tests {
         assert_eq!(civil_to_secs(2026, 12, 1, 7, 49, 0), 1_796_111_340);
         assert_eq!(civil_to_secs(1970, 1, 1, 0, 0, 0), 0);
         assert_eq!(civil_to_secs(2024, 2, 29, 12, 0, 0), 1_709_208_000);
-    }
-
-    #[test]
-    fn started_shows_only_the_time_on_the_same_day() {
-        let now = T + 3 * 3_600_000;
-        assert_eq!(format_started(T, now, 0), "07:49");
-        let two_days = T + 2 * 86_400_000;
-        assert_eq!(format_started(T, two_days, 0), "2026-12-01 07:49");
-        // same UTC day but different local day because of the offset
-        assert_eq!(
-            format_started(T - 3_600_000, T, 17 * 3600),
-            "2026-12-01 23:49"
-        );
-        assert_eq!(format_started(T, T + 3_600_000, 17 * 3600), "00:49");
     }
 
     fn info(built: Option<SystemTime>) -> BuildInfo {

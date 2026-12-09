@@ -24,6 +24,17 @@ impl Lang {
         }
     }
 
+    /// The name in the language selector. Without a Chinese / Japanese font (`cjk_loaded`) those
+    /// two are named in English: their own names would load the fonts for everybody who opens
+    /// Settings (D108).
+    pub fn picker_name(self, cjk_loaded: bool) -> &'static str {
+        match self {
+            Lang::Zh if !cjk_loaded => "Chinese",
+            Lang::Ja if !cjk_loaded => "Japanese",
+            _ => self.name(),
+        }
+    }
+
     /// The language code sent to the AI model: `en`, `vi`, `zh` or `ja`.
     pub fn code(self) -> &'static str {
         match self {
@@ -314,6 +325,37 @@ pub enum Text {
     UnitsCell,
     UnitsMb,
     UnitsColumn,
+    LevelLabel,
+    LevelDisk,
+    LevelFile,
+    LevelDiskLine,
+    LevelDiskTip,
+    LevelRestarting,
+    LevelFailed,
+    DiskSilentNotice,
+    DiskNoLoggerNotice,
+    DiskFailedNotice,
+    DiskStoppedNotice,
+    DiskSampledNotice,
+    LevelUnavailable,
+    NoteLevel,
+    UpdateLabel,
+    UpdateFolderHint,
+    UpdateNote,
+    UpdateChecking,
+    UpdateNothing,
+    UpdateFound,
+    UpdateInstall,
+    UpdateConfirm,
+    UpdateConfirmAgent,
+    UpdateYes,
+    UpdateCancel,
+    UpdateStatusBar,
+    UpdateFailed,
+    UpdateError,
+    VolumeLabel,
+    VolumeAll,
+    VolumeCumulativeTip,
     ShowTips,
     NoteLogPath,
     RememberLabel,
@@ -357,6 +399,9 @@ pub enum Text {
     AlDetHosted,
     AlDetRepeated,
     AlDetRepeatedRatio,
+    AlDetProcesses,
+    AlDetProcessesNamed,
+    AlDetModified,
     AlSugRestart,
     AlSugProgram,
     AlSugSame,
@@ -382,7 +427,10 @@ pub enum Text {
     ReconSrcDiskIo,
     ReconSrcPdh,
     ReconNoFile,
+    ReconSystemShort,
+    ReconNoFileShort,
     ReconTip,
+    MoreActions,
     SecExport,
     ExportFormatLabel,
     ExportPathsLabel,
@@ -448,8 +496,7 @@ pub enum Text {
 }
 
 impl Text {
-    #[cfg(test)]
-    pub const ALL: [Text; 395] = [
+    pub const ALL: [Text; 432] = [
         Text::ModeTabs,
         Text::ModeSide,
         Text::ModeMonitor,
@@ -714,6 +761,37 @@ impl Text {
         Text::UnitsCell,
         Text::UnitsMb,
         Text::UnitsColumn,
+        Text::LevelLabel,
+        Text::LevelDisk,
+        Text::LevelFile,
+        Text::LevelDiskLine,
+        Text::LevelDiskTip,
+        Text::LevelRestarting,
+        Text::LevelFailed,
+        Text::DiskSilentNotice,
+        Text::DiskNoLoggerNotice,
+        Text::DiskFailedNotice,
+        Text::DiskStoppedNotice,
+        Text::DiskSampledNotice,
+        Text::LevelUnavailable,
+        Text::NoteLevel,
+        Text::UpdateLabel,
+        Text::UpdateFolderHint,
+        Text::UpdateNote,
+        Text::UpdateChecking,
+        Text::UpdateNothing,
+        Text::UpdateFound,
+        Text::UpdateInstall,
+        Text::UpdateConfirm,
+        Text::UpdateConfirmAgent,
+        Text::UpdateYes,
+        Text::UpdateCancel,
+        Text::UpdateStatusBar,
+        Text::UpdateFailed,
+        Text::UpdateError,
+        Text::VolumeLabel,
+        Text::VolumeAll,
+        Text::VolumeCumulativeTip,
         Text::ShowTips,
         Text::NoteLogPath,
         Text::RememberLabel,
@@ -757,6 +835,9 @@ impl Text {
         Text::AlDetHosted,
         Text::AlDetRepeated,
         Text::AlDetRepeatedRatio,
+        Text::AlDetProcesses,
+        Text::AlDetProcessesNamed,
+        Text::AlDetModified,
         Text::AlSugRestart,
         Text::AlSugProgram,
         Text::AlSugSame,
@@ -782,7 +863,10 @@ impl Text {
         Text::ReconSrcDiskIo,
         Text::ReconSrcPdh,
         Text::ReconNoFile,
+        Text::ReconSystemShort,
+        Text::ReconNoFileShort,
         Text::ReconTip,
+        Text::MoreActions,
         Text::SecExport,
         Text::ExportFormatLabel,
         Text::ExportPathsLabel,
@@ -850,6 +934,10 @@ impl Text {
 
 /// `Disk 1  D:` in the chosen language (the label part is omitted when empty).
 pub fn disk_title(lang: Lang, disk: u32, label: &str) -> String {
+    // a volume panel is called by its drive letter, with the disk it lives on (D103)
+    if let Some((on, letter)) = crate::volume_tabs::parts(disk) {
+        return format!("{letter}:  ({} {on})", t(lang, Text::ColDisk));
+    }
     format!("{} {disk}  {label}", t(lang, Text::ColDisk))
         .trim_end()
         .to_string()
@@ -860,11 +948,12 @@ pub fn name_diag_line(lang: Lang, d: &diskwatch_etw::session::NameDiag) -> Strin
     let size = diskwatch_core::fmt::human_bytes(d.unnamed_bytes as f64);
     let (after, clears, startup) = (d.unnamed_after_clear, d.table_clears, d.startup_names);
     let (code, system) = (d.rundown, d.system);
+    let (lists, added) = (d.rundown_lists, d.rundown_names_added);
     match lang {
-        Lang::En => format!("Names: {size} unnamed ({after} events after the name table first dropped names); name table drops: {clears}; names in the first 5 s: {startup}; rundown result: {code} (0 = accepted); system rundown: {system}"),
-        Lang::Vi => format!("Tên file: {size} không có tên ({after} sự kiện sau lần đầu bảng tên bỏ tên); số lần bảng tên bỏ tên cũ: {clears}; tên nhận trong 5 giây đầu: {startup}; kết quả rundown: {code} (0 = được chấp nhận); rundown hệ thống: {system}"),
-        Lang::Zh => format!("文件名：{size} 无名称（名称表首次丢弃名称后 {after} 个事件）；名称表丢弃旧名称次数：{clears}；前 5 秒收到的名称：{startup}；rundown 结果：{code}（0 = 已接受）；系统 rundown：{system}"),
-        Lang::Ja => format!("ファイル名：{size} が名前なし（名前表が初めて名前を破棄した後 {after} 件）；名前表が古い名前を破棄した回数：{clears}；最初の 5 秒で受信した名前：{startup}；rundown の結果：{code}（0 = 受理）；システム rundown：{system}"),
+        Lang::En => format!("Names: {size} unnamed ({after} events after the name table first dropped names); name table drops: {clears}; names in the first 5 s: {startup}; rundown result: {code} (0 = accepted); system rundown: {system}; rundown lists: {lists}; names added by rundown: {added}"),
+        Lang::Vi => format!("Tên file: {size} không có tên ({after} sự kiện sau lần đầu bảng tên bỏ tên); số lần bảng tên bỏ tên cũ: {clears}; tên nhận trong 5 giây đầu: {startup}; kết quả rundown: {code} (0 = được chấp nhận); rundown hệ thống: {system}; số danh sách rundown: {lists}; số tên rundown đã thêm: {added}"),
+        Lang::Zh => format!("文件名：{size} 无名称（名称表首次丢弃名称后 {after} 个事件）；名称表丢弃旧名称次数：{clears}；前 5 秒收到的名称：{startup}；rundown 结果：{code}（0 = 已接受）；系统 rundown：{system}；rundown 列表数：{lists}；rundown 添加的名称：{added}"),
+        Lang::Ja => format!("ファイル名：{size} が名前なし（名前表が初めて名前を破棄した後 {after} 件）；名前表が古い名前を破棄した回数：{clears}；最初の 5 秒で受信した名前：{startup}；rundown の結果：{code}（0 = 受理）；システム rundown：{system}；rundown の一覧数：{lists}；rundown が追加した名前：{added}"),
     }
 }
 
@@ -884,16 +973,17 @@ pub fn unnamed_processes_line(
                 size(k.key_named_before),
                 size(k.key_named_after),
             );
+            let (x, y) = (size(k.key_named_by_delete), size(k.key_delete_unwatched));
             let (d, o, u) = (
                 size(k.key_deleted),
                 size(k.other_thread),
                 size(k.unknown_thread),
             );
             match lang {
-                Lang::En => format!("{name} {total} ({n} events; writes {w}, paging {p}, no flags {f}, no file key {z}, key named before {b}, key named after {a}, key deleted {d}, thread of another process {o}, thread unknown {u})"),
-                Lang::Vi => format!("{name} {total} ({n} sự kiện; ghi {w}, phân trang {p}, không có cờ {f}, không có khóa file {z}, khóa đã có tên trước đó {b}, khóa có tên ngay sau đó {a}, khóa đã bị xoá tên {d}, luồng thuộc tiến trình khác {o}, không rõ luồng {u})"),
-                Lang::Zh => format!("{name} {total}（{n} 个事件；写入 {w}，分页 {p}，无标志 {f}，无文件键 {z}，文件键此前已有名称 {b}，文件键随后获得名称 {a}，文件键名称已删除 {d}，线程属于其他进程 {o}，线程未知 {u}）"),
-                Lang::Ja => format!("{name} {total}（{n} 件；書き込み {w}、ページング {p}、フラグなし {f}、ファイルキーなし {z}、キーに以前名前あり {b}、キーに直後に名前あり {a}、キーの名前は削除済み {d}、別プロセスのスレッド {o}、スレッド不明 {u}）"),
+                Lang::En => format!("{name} {total} ({n} events; writes {w}, paging {p}, no flags {f}, no file key {z}, key named before {b}, key named after {a}, key deleted {d}, key got a name delete later {x}, no longer watched for a name delete (memory limit) {y}, thread of another process {o}, thread unknown {u})"),
+                Lang::Vi => format!("{name} {total} ({n} sự kiện; ghi {w}, phân trang {p}, không có cờ {f}, không có khóa file {z}, khóa đã có tên trước đó {b}, khóa có tên ngay sau đó {a}, khóa đã bị xoá tên {d}, khóa về sau có sự kiện xoá tên {x}, thôi chờ sự kiện xoá tên (giới hạn bộ nhớ) {y}, luồng thuộc tiến trình khác {o}, không rõ luồng {u})"),
+                Lang::Zh => format!("{name} {total}（{n} 个事件；写入 {w}，分页 {p}，无标志 {f}，无文件键 {z}，文件键此前已有名称 {b}，文件键随后获得名称 {a}，文件键名称已删除 {d}，文件键之后收到删除名称事件 {x}，因内存上限不再等待删除名称事件 {y}，线程属于其他进程 {o}，线程未知 {u}）"),
+                Lang::Ja => format!("{name} {total}（{n} 件；書き込み {w}、ページング {p}、フラグなし {f}、ファイルキーなし {z}、キーに以前名前あり {b}、キーに直後に名前あり {a}、キーの名前は削除済み {d}、キーに後で名前削除イベントあり {x}、メモリ上限で名前削除の待機を終了 {y}、別プロセスのスレッド {o}、スレッド不明 {u}）"),
             }
         })
         .collect();
@@ -959,6 +1049,60 @@ pub fn reconcile_summary(lang: Lang, g: &diskwatch_core::reconcile::DiskGap) -> 
         ));
     }
     s
+}
+
+/// The same numbers as `reconcile_summary` as one short line for the disk panel header: short
+/// labels, the source by its name only. The full line and its explanation are the tooltip.
+pub fn reconcile_compact(lang: Lang, g: &diskwatch_core::reconcile::DiskGap) -> String {
+    reconcile_parts(lang, g, false).join(RECON_SEP)
+}
+
+/// Between two values of the compact reconciliation line.
+pub const RECON_SEP: &str = " \u{b7} ";
+
+/// The values of `reconcile_compact`, one "label value" each. `sample` swaps the live numbers for
+/// long ones, so that the room the line is given does not change while the numbers do.
+pub fn reconcile_parts(
+    lang: Lang,
+    g: &diskwatch_core::reconcile::DiskGap,
+    sample: bool,
+) -> Vec<String> {
+    use diskwatch_core::fmt::{human_bytes, signed_bytes};
+    use diskwatch_core::reconcile::PhysicalSource;
+    let total = g.total();
+    let source = match g.source {
+        PhysicalSource::DiskIo => "DiskIo",
+        PhysicalSource::Pdh => "PDH",
+    };
+    let percent = total
+        .gap_percent
+        .map(|p| format!(" ({p:+.0}%)"))
+        .unwrap_or_default();
+    let part = |label: Text, value: String| {
+        let value = match label {
+            _ if !sample => value,
+            Text::ReconGap => "+1000.0 MB (+9999%)".to_string(),
+            _ => "1000.0 MB".to_string(),
+        };
+        format!("{} {value}", t(lang, label))
+    };
+    let mut parts = vec![
+        part(Text::ReconFiles, human_bytes(total.file_bytes as f64)),
+        part(Text::ReconDisk, human_bytes(total.physical_bytes as f64)),
+        part(
+            Text::ReconGap,
+            format!("{}{percent}", signed_bytes(total.gap_bytes)),
+        ),
+        part(
+            Text::ReconSystemShort,
+            human_bytes(total.unattributed_bytes as f64),
+        ),
+    ];
+    if let Some(n) = g.no_file_bytes {
+        parts.push(part(Text::ReconNoFileShort, human_bytes(n as f64)));
+    }
+    parts.push(format!("{source} {} s", g.window_secs));
+    parts
 }
 
 pub fn t(lang: Lang, key: Text) -> &'static str {
@@ -1239,6 +1383,37 @@ fn en(k: Text) -> &'static str {
         UnitsCell => "In cells",
         UnitsMb => "MB",
         UnitsColumn => "Per column",
+        VolumeLabel => "Volume",
+        VolumeAll => "All",
+        VolumeCumulativeTip => "The totals since the start are kept per disk, so the volume choice is not used while they are on.",
+        LevelLabel => "Measure",
+        LevelDisk => "Physical disk",
+        LevelFile => "Files",
+        LevelDiskLine => "Measure: physical disk",
+        LevelDiskTip => "Only I/O that really reaches the disk. Cache writes that the system flushes to the disk usually show under System. A few rows may have no file name. Change it in Settings > Display.",
+        LevelRestarting => "Switching the measurement; the history starts again...",
+        LevelFailed => "The measurement could not be switched (see the error log); the running one stays.",
+        DiskSilentNotice => "No disk events are arriving although the disks are busy, so the process and file tables are empty or out of date. Switch Settings > Display > Measure to Files.",
+        DiskNoLoggerNotice => "The physical disk level is not available: other tracing tools use every Windows system logger. The tables count Files. Close such a tool, then restart diskwatch.",
+        DiskFailedNotice => "The physical disk level could not be started (see the error log). The tables count Files.",
+        DiskStoppedNotice => "The disk events stopped (another tool may have ended the trace), so the process and file tables are out of date. Switch Settings > Display > Measure to Files; switching back starts a new trace.",
+        DiskSampledNotice => "No disk events although --disk-io was asked for (see the error log). The disk figures are sampled from the performance counters.",
+        LevelUnavailable => "Needs a trace of this program (Administrator); the elevated helper only gives file level.",
+        NoteLevel => "Physical disk counts only I/O that reaches the disk, by process; a few rows may have no file name, and cache writes flushed later usually show under System. Files counts every file operation with its name, reads answered by the cache included. Switching restarts the trace and the history. Alerts and Export history stay at file level.",
+        UpdateLabel => "Update from a build folder",
+        UpdateFolderHint => "Folder with diskwatch.exe and diskwatch-gui.exe (empty = off)",
+        UpdateNote => "Looks in this folder on this computer every 30 seconds for a newer diskwatch.exe and diskwatch-gui.exe. Nothing is downloaded. Installing asks you first, closes this window and opens it again; the history is lost.",
+        UpdateChecking => "Looking in the folder...",
+        UpdateNothing => "No newer build in the folder.",
+        UpdateFound => "A newer build is in the folder: {}",
+        UpdateInstall => "Install the new build...",
+        UpdateConfirm => "Install now? This window closes and opens again.",
+        UpdateConfirmAgent => "An agent asked for this update. Install now? This window closes and opens again.",
+        UpdateYes => "Install",
+        UpdateCancel => "Cancel",
+        UpdateStatusBar => "New build in the update folder (Settings)",
+        UpdateFailed => "The installer could not be started: {}",
+        UpdateError => "Update folder: {}",
         ShowTips => "Show tips",
         NoteLogPath => "Alerts are appended to {} (time, severity, process and disk; never file names).",
         RememberLabel => "Remember settings",
@@ -1282,8 +1457,11 @@ fn en(k: Text) -> &'static str {
         AlDetHosted => "Hosted services: {}.",
         AlDetRepeated => "{0} read in {1}.",
         AlDetRepeatedRatio => "{0} read in {1} (about {2} times the file size of {3}).",
+        AlDetProcesses => "At least {0} processes with this name read it in this time; the amount is for all of them together, and the PID shown is only one of them.",
+        AlDetProcessesNamed => "At least {0} processes with this name read it in this time; the amount is for all of them together, and the PID and service name shown are those of only one of them.",
+        AlDetModified => "The file was modified after the first of these reads, so they may not all be reads of the same contents.",
         AlSugRestart => "Restart the service from an elevated PowerShell:",
-        AlSugProgram => "{0} is a program file read by this process, not by itself. Often this is a one-off check after an install or update. If it keeps repeating for more than an hour, stop {0} for a minute: if the reads stop, update or reinstall it.",
+        AlSugProgram => "{0} is a program file read by this process, not by itself. Windows and security services read program files, for example after an install or update or while programs are being built or started. If you do not recognise this process, check where it comes from. If the reads go on for more than an hour with none of that happening, close the program {0} belongs to, or pause what starts it, for a minute: if the reads stop, using that program is what triggers them, which alone does not mean it is damaged. Check for updates of both programs; reinstalling is worth trying only if that program also misbehaves.",
         AlSugSame => "This process keeps reading the same file. If this continues, restart or update the program.",
         AlSugCheck => "Check what this process is doing (Task Manager / Resource Monitor) and close or update it if it is not needed.",
         AlCompact => "Compact",
@@ -1304,10 +1482,13 @@ fn en(k: Text) -> &'static str {
         ReconDisk => "Disk",
         ReconGap => "Gap",
         ReconSystem => "System / not attributable",
-        ReconSrcDiskIo => "measured (Kernel-Disk)",
+        ReconSrcDiskIo => "measured (disk events)",
         ReconSrcPdh => "sampled (PDH)",
         ReconNoFile => "disk transfers without a file",
-        ReconTip => "Files: bytes the file system was asked to move (ETW), including reads answered from the OS cache. Disk: bytes the physical disk moved, measured from Kernel-Disk events or sampled from performance counters (the source is in brackets). Gap = disk - files: negative means the cache answered or the numbers do not line up; positive means the disk did more than any file event explains (metadata, paging, other callers) and is shown as System / not attributable.",
+        ReconSystemShort => "System",
+        ReconNoFileShort => "No file",
+        MoreActions => "More actions",
+        ReconTip => "Files: bytes the file system was asked to move (ETW), including reads answered from the OS cache. Disk: bytes the physical disk moved, measured from disk events or sampled from performance counters (the source is in brackets). Gap = disk - files: negative means the cache answered or the numbers do not line up; positive means the disk did more than any file event explains (metadata, paging, other callers) and is shown as System / not attributable.",
         SecExport => "Export",
         ExportFormatLabel => "Format",
         ExportPathsLabel => "Include file paths",
@@ -1640,6 +1821,37 @@ fn vi(k: Text) -> &'static str {
         UnitsCell => "Trong ô",
         UnitsMb => "MB",
         UnitsColumn => "Theo cột",
+        VolumeLabel => "Ổ logic",
+        VolumeAll => "Tất cả",
+        VolumeCumulativeTip => "Số cộng dồn được giữ theo từng ổ vật lý, nên lựa chọn ổ logic không dùng khi đang bật cộng dồn.",
+        LevelLabel => "Mức đo",
+        LevelDisk => "Ổ cứng",
+        LevelFile => "Tệp",
+        LevelDiskLine => "Mức đo: ổ cứng",
+        LevelDiskTip => "Chỉ I/O thật sự chạm ổ cứng. Phần ghi từ bộ nhớ đệm xuống ổ do hệ thống làm thường hiện dưới System. Một số ít dòng có thể không có tên tệp. Đổi trong Cài đặt > Hiển thị.",
+        LevelRestarting => "Đang chuyển mức đo; lịch sử bắt đầu lại...",
+        LevelFailed => "Không đổi được mức đo (xem nhật ký lỗi); mức đang chạy vẫn giữ.",
+        DiskSilentNotice => "Ổ cứng đang bận nhưng không nhận được sự kiện đĩa nào, nên bảng tiến trình và bảng tệp bị trống hoặc đã cũ. Hãy chuyển Cài đặt > Hiển thị > Mức đo sang Tệp.",
+        DiskNoLoggerNotice => "Không dùng được mức ổ cứng: các công cụ theo dõi khác đang chiếm hết system logger của Windows. Các bảng đang đếm theo Tệp. Hãy đóng công cụ đó rồi mở lại diskwatch.",
+        DiskFailedNotice => "Không khởi động được mức ổ cứng (xem nhật ký lỗi). Các bảng đang đếm theo Tệp.",
+        DiskStoppedNotice => "Sự kiện đĩa đã ngừng (có thể công cụ khác đã dừng phiên theo dõi), nên bảng tiến trình và bảng tệp đã cũ. Hãy chuyển Cài đặt > Hiển thị > Mức đo sang Tệp; chuyển lại sẽ mở phiên theo dõi mới.",
+        DiskSampledNotice => "Không có sự kiện đĩa dù đã dùng --disk-io (xem nhật ký lỗi). Số liệu ổ đĩa được lấy mẫu từ bộ đếm hiệu năng.",
+        LevelUnavailable => "Cần việc theo dõi của chính chương trình này (quyền Administrator); trình hỗ trợ nâng quyền chỉ cho mức tệp.",
+        NoteLevel => "Ổ cứng chỉ đếm I/O chạm ổ, theo tiến trình; một số ít dòng có thể không có tên tệp, và phần ghi từ bộ nhớ đệm xuống ổ thường hiện dưới System. Tệp đếm mọi thao tác trên tệp kèm tên, kể cả lần đọc bộ nhớ đệm trả lời. Đổi mức đo khởi động lại việc theo dõi và lịch sử. Cảnh báo và Xuất lịch sử vẫn ở mức tệp.",
+        UpdateLabel => "Cập nhật từ thư mục build",
+        UpdateFolderHint => "Thư mục có diskwatch.exe và diskwatch-gui.exe (để trống = tắt)",
+        UpdateNote => "Cứ 30 giây xem thư mục này trên máy có diskwatch.exe và diskwatch-gui.exe mới hơn không. Không tải gì từ mạng. Cài sẽ hỏi bạn trước, đóng cửa sổ này rồi mở lại; lịch sử sẽ mất.",
+        UpdateChecking => "Đang xem thư mục...",
+        UpdateNothing => "Không có bản mới hơn trong thư mục.",
+        UpdateFound => "Có bản mới hơn trong thư mục: {}",
+        UpdateInstall => "Cài bản mới...",
+        UpdateConfirm => "Cài ngay? Cửa sổ này sẽ đóng rồi mở lại.",
+        UpdateConfirmAgent => "Một tác tử yêu cầu cập nhật này. Cài ngay? Cửa sổ này sẽ đóng rồi mở lại.",
+        UpdateYes => "Cài",
+        UpdateCancel => "Huỷ",
+        UpdateStatusBar => "Có bản mới trong thư mục cập nhật (Cài đặt)",
+        UpdateFailed => "Không khởi động được trình cài: {}",
+        UpdateError => "Thư mục cập nhật: {}",
         ShowTips => "Hiện gợi ý",
         NoteLogPath => "Cảnh báo được ghi thêm vào {} (giờ, mức độ, tiến trình, ổ đĩa; không bao giờ có tên tệp).",
         RememberLabel => "Ghi nhớ cài đặt",
@@ -1683,8 +1895,11 @@ fn vi(k: Text) -> &'static str {
         AlDetHosted => "Dịch vụ được lưu trữ: {}.",
         AlDetRepeated => "Đã đọc {0} trong {1}.",
         AlDetRepeatedRatio => "Đã đọc {0} trong {1} (khoảng {2} lần kích thước tệp {3}).",
+        AlDetProcesses => "Có ít nhất {0} tiến trình cùng tên đã đọc tệp này trong khoảng đó; số byte là của tất cả cộng lại, và PID hiển thị chỉ là một trong số chúng.",
+        AlDetProcessesNamed => "Có ít nhất {0} tiến trình cùng tên đã đọc tệp này trong khoảng đó; số byte là của tất cả cộng lại, còn PID và tên dịch vụ hiển thị chỉ là của một trong số chúng.",
+        AlDetModified => "Tệp đã bị sửa sau lần đọc đầu tiên trong số này, nên có thể không phải mọi lượt đều đọc cùng một nội dung.",
         AlSugRestart => "Khởi động lại dịch vụ từ PowerShell chạy với quyền quản trị:",
-        AlSugProgram => "{0} là tệp chương trình do tiến trình này đọc, không phải tự nó đọc. Thường đây là lần kiểm tra một lần sau khi cài đặt hoặc cập nhật. Nếu việc đọc lặp lại hơn một giờ, hãy dừng {0} trong một phút: nếu việc đọc dừng theo, hãy cập nhật hoặc cài đặt lại nó.",
+        AlSugProgram => "{0} là tệp chương trình do tiến trình này đọc, không phải tự nó đọc. Các dịch vụ của Windows và phần mềm bảo mật có đọc tệp chương trình, ví dụ sau khi cài đặt, cập nhật, hoặc khi chương trình đang được build hay khởi chạy. Nếu bạn không nhận ra tiến trình đang đọc, hãy kiểm tra nó từ đâu ra. Nếu việc đọc kéo dài hơn một giờ khi không có việc nào như vậy, hãy đóng chương trình chứa {0}, hoặc tạm dừng thứ đang khởi chạy chương trình đó, trong một phút: nếu việc đọc dừng theo thì việc dùng chương trình đó là thứ kích hoạt việc đọc, riêng điều đó chưa có nghĩa là nó bị hỏng. Hãy kiểm tra bản cập nhật của cả hai chương trình; chỉ thử cài lại nếu chính chương trình đó cũng hoạt động bất thường.",
         AlSugSame => "Tiến trình này liên tục đọc cùng một tệp. Nếu còn tiếp diễn, hãy khởi động lại hoặc cập nhật chương trình.",
         AlSugCheck => "Hãy xem tiến trình này đang làm gì (Task Manager / Resource Monitor) và đóng hoặc cập nhật nó nếu không cần.",
         AlCompact => "Thu gọn",
@@ -1705,10 +1920,13 @@ fn vi(k: Text) -> &'static str {
         ReconDisk => "Đĩa",
         ReconGap => "Chênh lệch",
         ReconSystem => "Hệ thống / không gán được cho tệp",
-        ReconSrcDiskIo => "đo trực tiếp (Kernel-Disk)",
+        ReconSrcDiskIo => "đo trực tiếp (sự kiện đĩa)",
         ReconSrcPdh => "lấy mẫu (PDH)",
         ReconNoFile => "lượt truyền đĩa không gắn với tệp",
-        ReconTip => "Tệp: số byte hệ thống tệp được yêu cầu di chuyển (ETW), gồm cả phần đọc được bộ nhớ đệm của hệ điều hành trả lời. Đĩa: số byte đĩa vật lý thực sự di chuyển, đo từ sự kiện Kernel-Disk hoặc lấy mẫu từ bộ đếm hiệu năng (nguồn ghi trong ngoặc). Chênh lệch = đĩa - tệp: số âm nghĩa là bộ nhớ đệm đã trả lời hoặc hai số liệu không khớp thời điểm; số dương nghĩa là đĩa làm nhiều hơn mọi sự kiện tệp giải thích được (siêu dữ liệu, phân trang, bên gọi khác) và được hiện là Hệ thống / không gán được cho tệp.",
+        ReconSystemShort => "Hệ thống",
+        ReconNoFileShort => "Không tệp",
+        MoreActions => "Thao tác khác",
+        ReconTip => "Tệp: số byte hệ thống tệp được yêu cầu di chuyển (ETW), gồm cả phần đọc được bộ nhớ đệm của hệ điều hành trả lời. Đĩa: số byte đĩa vật lý thực sự di chuyển, đo từ sự kiện đĩa hoặc lấy mẫu từ bộ đếm hiệu năng (nguồn ghi trong ngoặc). Chênh lệch = đĩa - tệp: số âm nghĩa là bộ nhớ đệm đã trả lời hoặc hai số liệu không khớp thời điểm; số dương nghĩa là đĩa làm nhiều hơn mọi sự kiện tệp giải thích được (siêu dữ liệu, phân trang, bên gọi khác) và được hiện là Hệ thống / không gán được cho tệp.",
         SecExport => "Xuất dữ liệu",
         ExportFormatLabel => "Định dạng",
         ExportPathsLabel => "Kèm đường dẫn tệp",
@@ -2041,6 +2259,37 @@ fn zh(k: Text) -> &'static str {
         UnitsCell => "单元格内",
         UnitsMb => "MB",
         UnitsColumn => "按列",
+        VolumeLabel => "卷",
+        VolumeAll => "全部",
+        VolumeCumulativeTip => "自开始累计按磁盘保存，因此开启时不使用卷的选择。",
+        LevelLabel => "统计层级",
+        LevelDisk => "物理磁盘",
+        LevelFile => "文件",
+        LevelDiskLine => "统计：物理磁盘",
+        LevelDiskTip => "只统计真正到达磁盘的 I/O。系统之后从缓存写入磁盘的数据通常显示在 System 下。少数行可能没有文件名。可在 设置 > 显示 中更改。",
+        LevelRestarting => "正在切换统计层级；历史记录将重新开始……",
+        LevelFailed => "无法切换统计层级（见错误日志）；仍使用当前层级。",
+        DiskSilentNotice => "磁盘正忙，但没有收到任何磁盘事件，因此进程表和文件表为空或已过时。请在 设置 > 显示 > 统计层级 中改为“文件”。",
+        DiskNoLoggerNotice => "无法使用物理磁盘层级：其他跟踪工具占用了 Windows 的全部系统记录器。表格按“文件”统计。请关闭该工具，然后重新启动 diskwatch。",
+        DiskFailedNotice => "无法启动物理磁盘层级（见错误日志）。表格按“文件”统计。",
+        DiskStoppedNotice => "磁盘事件已停止（可能被其他工具结束了跟踪），因此进程表和文件表已过时。请在 设置 > 显示 > 统计层级 中改为“文件”；再切换回来会启动新的跟踪。",
+        DiskSampledNotice => "虽然使用了 --disk-io，但没有磁盘事件（见错误日志）。磁盘数值取自性能计数器的采样。",
+        LevelUnavailable => "需要本程序自己的跟踪（管理员）；提权助手只提供文件层级。",
+        NoteLevel => "物理磁盘只统计到达磁盘的 I/O，按进程；少数行可能没有文件名，缓存之后写出的数据通常显示在 System 下。文件层级统计每个文件操作并带名称，包括缓存应答的读取。切换会重启跟踪和历史记录。警报和导出历史仍为文件层级。",
+        UpdateLabel => "从构建文件夹更新",
+        UpdateFolderHint => "包含 diskwatch.exe 和 diskwatch-gui.exe 的文件夹（留空 = 关闭）",
+        UpdateNote => "每 30 秒在本机的此文件夹中查找更新的 diskwatch.exe 和 diskwatch-gui.exe。不会下载任何内容。安装前会先询问，随后关闭并重新打开此窗口；历史记录会丢失。",
+        UpdateChecking => "正在查看文件夹…",
+        UpdateNothing => "文件夹中没有更新的版本。",
+        UpdateFound => "文件夹中有更新的版本：{}",
+        UpdateInstall => "安装新版本…",
+        UpdateConfirm => "现在安装？此窗口将关闭并重新打开。",
+        UpdateConfirmAgent => "代理请求了此更新。现在安装？此窗口将关闭并重新打开。",
+        UpdateYes => "安装",
+        UpdateCancel => "取消",
+        UpdateStatusBar => "更新文件夹中有新版本（设置）",
+        UpdateFailed => "无法启动安装程序：{}",
+        UpdateError => "更新文件夹：{}",
         ShowTips => "显示提示",
         NoteLogPath => "警报会追加写入 {}（时间、级别、进程、磁盘；绝不包含文件名）。",
         RememberLabel => "记住设置",
@@ -2084,8 +2333,11 @@ fn zh(k: Text) -> &'static str {
         AlDetHosted => "托管的服务：{}。",
         AlDetRepeated => "{1}内读取了 {0}。",
         AlDetRepeatedRatio => "{1}内读取了 {0}（约为文件大小 {3} 的 {2} 倍）。",
+        AlDetProcesses => "这段时间内至少有 {0} 个同名进程读取过该文件；读取量是它们的总和，显示的 PID 只是其中之一。",
+        AlDetProcessesNamed => "这段时间内至少有 {0} 个同名进程读取过该文件；读取量是它们的总和，显示的 PID 和服务名称只属于其中一个。",
+        AlDetModified => "在这些读取中的第一次之后，该文件被修改过，因此它们读到的内容可能并不都相同。",
         AlSugRestart => "在以管理员身份运行的 PowerShell 中重启该服务：",
-        AlSugProgram => "{0} 是程序文件，由该进程读取，而不是它自己在读。这通常是安装或更新后的一次性检查。如果重复超过一小时，请将 {0} 停止一分钟：若读取随之停止，请更新或重新安装它。",
+        AlSugProgram => "{0} 是程序文件，由该进程读取，而不是它自己在读。Windows 服务和安全软件会读取程序文件，例如在安装或更新之后，或在程序正在构建或启动时。如果您不认识这个读取它的进程，请查明它的来源。如果在没有上述情况时读取仍持续超过一小时，请关闭 {0} 所属的程序，或暂停启动该程序的来源，持续一分钟：若读取随之停止，说明是使用该程序引发了读取，仅凭这一点并不代表它已损坏。请检查两个程序的更新；只有当该程序本身也出现异常时，才值得尝试重新安装它。",
         AlSugSame => "该进程一直在读取同一个文件。如果持续出现，请重启或更新该程序。",
         AlSugCheck => "请在任务管理器 / 资源监视器中查看该进程在做什么，如果不需要，请关闭或更新它。",
         AlCompact => "紧凑",
@@ -2106,10 +2358,13 @@ fn zh(k: Text) -> &'static str {
         ReconDisk => "磁盘",
         ReconGap => "差额",
         ReconSystem => "系统 / 无法归属",
-        ReconSrcDiskIo => "实测 (Kernel-Disk)",
+        ReconSrcDiskIo => "实测 (磁盘事件)",
         ReconSrcPdh => "采样 (PDH)",
         ReconNoFile => "未关联文件的磁盘传输",
-        ReconTip => "文件：文件系统被要求传输的字节数 (ETW)，包括由操作系统缓存满足的读取。磁盘：物理磁盘实际传输的字节数，来自 Kernel-Disk 事件的实测值或性能计数器的采样值（来源在括号中）。差额 = 磁盘 - 文件：负数表示缓存已响应或两组数据的时间不对齐；正数表示磁盘的工作量超出任何文件事件所能解释的范围（元数据、分页、其他调用方），显示为 系统 / 无法归属。",
+        ReconSystemShort => "系统",
+        ReconNoFileShort => "无文件",
+        MoreActions => "更多操作",
+        ReconTip => "文件：文件系统被要求传输的字节数 (ETW)，包括由操作系统缓存满足的读取。磁盘：物理磁盘实际传输的字节数，来自磁盘事件的实测值或性能计数器的采样值（来源在括号中）。差额 = 磁盘 - 文件：负数表示缓存已响应或两组数据的时间不对齐；正数表示磁盘的工作量超出任何文件事件所能解释的范围（元数据、分页、其他调用方），显示为 系统 / 无法归属。",
         SecExport => "导出",
         ExportFormatLabel => "格式",
         ExportPathsLabel => "包含文件路径",
@@ -2444,6 +2699,37 @@ fn ja(k: Text) -> &'static str {
         UnitsCell => "セル内",
         UnitsMb => "MB",
         UnitsColumn => "列ごと",
+        VolumeLabel => "ボリューム",
+        VolumeAll => "すべて",
+        VolumeCumulativeTip => "開始からの累計はディスクごとに保持されるため、オンの間はボリュームの選択は使われません。",
+        LevelLabel => "計測レベル",
+        LevelDisk => "物理ディスク",
+        LevelFile => "ファイル",
+        LevelDiskLine => "計測: 物理ディスク",
+        LevelDiskTip => "実際にディスクへ届いた I/O のみです。システムが後でキャッシュから書き出す分は通常 System に表示されます。一部の行はファイル名が付かないことがあります。設定 > 表示で変更できます。",
+        LevelRestarting => "計測レベルを切り替え中です。履歴は最初からになります...",
+        LevelFailed => "計測レベルを切り替えられませんでした（エラーログを参照）。現在のレベルを使い続けます。",
+        DiskSilentNotice => "ディスクは使用中なのにディスク イベントが届かないため、プロセスとファイルの表は空か古いままです。設定 > 表示 > 計測レベル を「ファイル」に切り替えてください。",
+        DiskNoLoggerNotice => "物理ディスク レベルは使えません。ほかのトレース ツールが Windows のシステム ロガーをすべて使っています。表は「ファイル」で数えています。そのツールを終了してから diskwatch を再起動してください。",
+        DiskFailedNotice => "物理ディスク レベルを開始できませんでした（エラーログを参照）。表は「ファイル」で数えています。",
+        DiskStoppedNotice => "ディスク イベントが停止しました（ほかのツールがトレースを終了した可能性があります）。プロセスとファイルの表は古いままです。設定 > 表示 > 計測レベル を「ファイル」に切り替えてください。戻すと新しいトレースが始まります。",
+        DiskSampledNotice => "--disk-io を指定しましたがディスク イベントがありません（エラーログを参照）。ディスクの数値はパフォーマンス カウンターのサンプルです。",
+        LevelUnavailable => "このプログラム自身のトレース（管理者）が必要です。昇格ヘルパーはファイルレベルのみです。",
+        NoteLevel => "物理ディスクはディスクに届いた I/O のみをプロセス別に集計します。一部の行はファイル名が付かないことがあり、後でキャッシュから書き出される分は通常 System に表示されます。ファイルはキャッシュが応答した読み取りを含む全てのファイル操作を名前付きで集計します。切り替えるとトレースと履歴が再開されます。アラートと履歴のエクスポートはファイルレベルのままです。",
+        UpdateLabel => "ビルドフォルダーから更新",
+        UpdateFolderHint => "diskwatch.exe と diskwatch-gui.exe があるフォルダー（空 = オフ）",
+        UpdateNote => "このコンピューター上のこのフォルダーを 30 秒ごとに調べ、新しい diskwatch.exe と diskwatch-gui.exe を探します。何もダウンロードしません。インストール前に確認し、このウィンドウを閉じて開き直します。履歴は失われます。",
+        UpdateChecking => "フォルダーを確認しています…",
+        UpdateNothing => "フォルダーに新しいビルドはありません。",
+        UpdateFound => "フォルダーに新しいビルドがあります：{}",
+        UpdateInstall => "新しいビルドをインストール…",
+        UpdateConfirm => "今すぐインストールしますか？このウィンドウは閉じて開き直します。",
+        UpdateConfirmAgent => "エージェントがこの更新を要求しました。今すぐインストールしますか？このウィンドウは閉じて開き直します。",
+        UpdateYes => "インストール",
+        UpdateCancel => "キャンセル",
+        UpdateStatusBar => "更新フォルダーに新しいビルドがあります（設定）",
+        UpdateFailed => "インストーラーを起動できませんでした：{}",
+        UpdateError => "更新フォルダー：{}",
         ShowTips => "ヒントを表示",
         NoteLogPath => "アラートは {} に追記されます（時刻、重大度、プロセス、ディスクのみで、ファイル名は含みません）。",
         RememberLabel => "設定を保存",
@@ -2487,8 +2773,11 @@ fn ja(k: Text) -> &'static str {
         AlDetHosted => "ホストされているサービス：{}。",
         AlDetRepeated => "{1}に {0} を読み取りました。",
         AlDetRepeatedRatio => "{1}に {0} を読み取り（ファイルサイズ {3} の約 {2} 倍）。",
+        AlDetProcesses => "この間に同じ名前のプロセスが少なくとも {0} 個、このファイルを読み取りました。読み取り量はその合計で、表示されている PID はそのうちの一つにすぎません。",
+        AlDetProcessesNamed => "この間に同じ名前のプロセスが少なくとも {0} 個、このファイルを読み取りました。読み取り量はその合計で、表示されている PID とサービス名はそのうちの一つのものにすぎません。",
+        AlDetModified => "これらの読み取りのうち最初のものより後にファイルが変更されたため、すべてが同じ内容の読み取りとは限りません。",
         AlSugRestart => "管理者として開いた PowerShell でサービスを再起動します：",
-        AlSugProgram => "{0} はプログラムのファイルで、読んでいるのはこのプロセスであり、{0} 自身ではありません。インストールや更新の後に一度だけ確認していることがよくあります。1 時間以上繰り返す場合は {0} を 1 分間停止してください。読み取りが止まれば、更新または再インストールしてください。",
+        AlSugProgram => "{0} はプログラムのファイルで、読んでいるのはこのプロセスであり、{0} 自身ではありません。Windows のサービスやセキュリティ ソフトは、インストールや更新の後、プログラムのビルド中や起動時などにプログラムのファイルを読むことがあります。読んでいるプロセスに心当たりがなければ、その出どころを確認してください。そうした状況がないのに読み取りが 1 時間以上続く場合は、{0} が属するプログラムを閉じるか、そのプログラムを起動しているものを 1 分間止めてください。読み取りが止まればそのプログラムの使用がきっかけですが、それだけで壊れているとは限りません。両方のプログラムの更新を確認し、そのプログラム自体の動作もおかしい場合に限り再インストールを試してください。",
         AlSugSame => "このプロセスは同じファイルを読み続けています。続く場合は、プログラムを再起動または更新してください。",
         AlSugCheck => "このプロセスが何をしているかをタスク マネージャー / リソース モニターで確認し、不要なら閉じるか更新してください。",
         AlCompact => "コンパクト",
@@ -2509,10 +2798,13 @@ fn ja(k: Text) -> &'static str {
         ReconDisk => "ディスク",
         ReconGap => "差分",
         ReconSystem => "システム / 帰属不可",
-        ReconSrcDiskIo => "実測 (Kernel-Disk)",
+        ReconSrcDiskIo => "実測 (ディスク イベント)",
         ReconSrcPdh => "サンプリング (PDH)",
         ReconNoFile => "ファイルに紐づかないディスク転送",
-        ReconTip => "ファイル：ファイル システムが転送を求められたバイト数 (ETW)。OS キャッシュが応答した読み取りを含みます。ディスク：物理ディスクが実際に転送したバイト数で、Kernel-Disk イベントの実測値またはパフォーマンス カウンターのサンプル値です（括弧内が取得元）。差分 = ディスク - ファイル：負の値はキャッシュが応答したか、2 つの数値の時間が揃っていないことを示します。正の値はファイル イベントでは説明できない分（メタデータ、ページング、他の呼び出し元）で、システム / 帰属不可 として表示されます。",
+        ReconSystemShort => "システム",
+        ReconNoFileShort => "ファイルなし",
+        MoreActions => "その他の操作",
+        ReconTip => "ファイル：ファイル システムが転送を求められたバイト数 (ETW)。OS キャッシュが応答した読み取りを含みます。ディスク：物理ディスクが実際に転送したバイト数で、ディスク イベントの実測値またはパフォーマンス カウンターのサンプル値です（括弧内が取得元）。差分 = ディスク - ファイル：負の値はキャッシュが応答したか、2 つの数値の時間が揃っていないことを示します。正の値はファイル イベントでは説明できない分（メタデータ、ページング、他の呼び出し元）で、システム / 帰属不可 として表示されます。",
         SecExport => "エクスポート",
         ExportFormatLabel => "形式",
         ExportPathsLabel => "ファイル パスを含める",
@@ -2635,6 +2927,32 @@ mod tests {
     }
 
     #[test]
+    fn the_name_line_ends_with_the_rundown_counters_in_every_language() {
+        let d = diskwatch_etw::session::NameDiag {
+            unnamed_bytes: 1,
+            unnamed_after_clear: 2,
+            table_clears: 3,
+            startup_names: 4,
+            rundown: 5,
+            system: diskwatch_etw::rundown::SystemRundown::Done(6),
+            rundown_lists: 71,
+            rundown_names_added: 72,
+        };
+        for (lang, end) in [
+            (Lang::En, "rundown lists: 71; names added by rundown: 72"),
+            (
+                Lang::Vi,
+                "số danh sách rundown: 71; số tên rundown đã thêm: 72",
+            ),
+            (Lang::Zh, "rundown 列表数：71；rundown 添加的名称：72"),
+            (Lang::Ja, "rundown の一覧数：71；rundown が追加した名前：72"),
+        ] {
+            let line = name_diag_line(lang, &d);
+            assert!(line.ends_with(end), "{lang:?}: {line}");
+        }
+    }
+
+    #[test]
     fn every_unnamed_part_is_shown_after_its_own_label() {
         let kinds = diskwatch_etw::decode::UnnamedKinds {
             writes: 101,
@@ -2644,8 +2962,10 @@ mod tests {
             key_named_before: 105,
             key_named_after: 106,
             key_deleted: 107,
-            other_thread: 108,
-            unknown_thread: 109,
+            key_named_by_delete: 108,
+            key_delete_unwatched: 109,
+            other_thread: 110,
+            unknown_thread: 111,
         };
         let rows = [diskwatch_etw::decode::UnnamedProcess {
             process: "a.exe".into(),
@@ -2664,6 +2984,8 @@ mod tests {
                     "key named before",
                     "key named after",
                     "key deleted",
+                    "key got a name delete later",
+                    "no longer watched for a name delete (memory limit)",
                     "thread of another process",
                     "thread unknown",
                 ],
@@ -2678,6 +3000,8 @@ mod tests {
                     "khóa đã có tên trước đó",
                     "khóa có tên ngay sau đó",
                     "khóa đã bị xoá tên",
+                    "khóa về sau có sự kiện xoá tên",
+                    "thôi chờ sự kiện xoá tên (giới hạn bộ nhớ)",
                     "luồng thuộc tiến trình khác",
                     "không rõ luồng",
                 ],
@@ -2692,6 +3016,8 @@ mod tests {
                     "文件键此前已有名称",
                     "文件键随后获得名称",
                     "文件键名称已删除",
+                    "文件键之后收到删除名称事件",
+                    "因内存上限不再等待删除名称事件",
                     "线程属于其他进程",
                     "线程未知",
                 ],
@@ -2706,6 +3032,8 @@ mod tests {
                     "キーに以前名前あり",
                     "キーに直後に名前あり",
                     "キーの名前は削除済み",
+                    "キーに後で名前削除イベントあり",
+                    "メモリ上限で名前削除の待機を終了",
                     "別プロセスのスレッド",
                     "スレッド不明",
                 ],
@@ -2795,7 +3123,7 @@ mod tests {
         let mut g = a_gap(PhysicalSource::DiskIo);
         g.no_file_bytes = Some(2048);
         let s = reconcile_summary(Lang::En, &g);
-        assert!(s.contains("[measured (Kernel-Disk), 30 s]"), "{s}");
+        assert!(s.contains("[measured (disk events), 30 s]"), "{s}");
         assert!(
             s.ends_with("   disk transfers without a file: 2.0 KB"),
             "{s}"

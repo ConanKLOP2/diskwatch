@@ -38,6 +38,12 @@ impl KeepLog {
         }
     }
 
+    /// Whether findings would be written to a file (test aid: the demo must have no path).
+    #[cfg(test)]
+    pub(crate) fn has_path(&self) -> bool {
+        self.path.is_some()
+    }
+
     pub fn is_on(&self) -> bool {
         self.on
     }

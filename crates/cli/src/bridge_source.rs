@@ -8,6 +8,7 @@ use crate::live::LiveOptions;
 use crate::monitor::LiveSource;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::report::{PathDetail, Report};
+use diskwatch_core::update_info::{UpdateAnswer, UpdateInfo};
 use diskwatch_core::watch::Alert;
 use diskwatch_ipc::{BridgeClient, BridgeError};
 use diskwatch_mcp::ReportSource;
@@ -134,6 +135,16 @@ fn classify<R>(res: Result<R, BridgeError>) -> (Outcome<R>, bool) {
     }
 }
 
+/// The alert list of an outcome. A refusal is an empty list and never reaches `local`: an app
+/// that predates `ended_alerts` answers "unknown op", and it is still the one collecting.
+fn alert_list(outcome: Outcome<Vec<Alert>>, local: impl FnOnce() -> Vec<Alert>) -> Vec<Alert> {
+    match outcome {
+        Outcome::Ok(a) => a,
+        Outcome::Server(_) => Vec::new(),
+        Outcome::Local => local(),
+    }
+}
+
 impl ReportSource for ChainSource {
     fn report(&self, window_secs: u64) -> Report {
         let answer = self.with_bridge(|c| c.report(window_secs).map(|r| (r, c.path_ceiling())));
@@ -154,10 +165,27 @@ impl ReportSource for ChainSource {
     }
 
     fn alerts(&self) -> Vec<Alert> {
-        match self.with_bridge(|c| c.alerts()) {
-            Outcome::Ok(a) => a,
-            Outcome::Server(_) => Vec::new(),
-            Outcome::Local => self.local().alerts(),
+        alert_list(self.with_bridge(|c| c.alerts()), || self.local().alerts())
+    }
+
+    fn ended_alerts(&self) -> Vec<Alert> {
+        alert_list(self.with_bridge(|c| c.ended_alerts()), || {
+            self.local().ended_alerts()
+        })
+    }
+
+    fn update_info(&self) -> UpdateInfo {
+        match self.with_bridge(|c| c.update_info()) {
+            Outcome::Ok(info) => info,
+            // no app, or one that predates updates: nothing to say
+            Outcome::Server(_) | Outcome::Local => UpdateInfo::off(),
+        }
+    }
+
+    fn request_update(&self) -> UpdateAnswer {
+        match self.with_bridge(|c| c.request_update()) {
+            Outcome::Ok(answer) => answer,
+            Outcome::Server(_) | Outcome::Local => UpdateAnswer::Off,
         }
     }
 
@@ -325,6 +353,28 @@ mod tests {
         assert_eq!(chain.alerts().len(), 1);
         assert_eq!(chain.status(), chain.local().status());
         assert!(chain.status().starts_with("ETW running"));
+    }
+
+    #[test]
+    fn an_app_without_the_cleared_alerts_op_never_starts_local_collection() {
+        let mut st = BridgeState::<Fake>::new();
+        let o = step(
+            &mut st,
+            Instant::now(),
+            || Some(Fake { calls: 0 }),
+            |_| Err::<Vec<Alert>, _>(BridgeError::Server("unknown op".into())),
+        );
+        assert!(alert_list(o, || panic!("must not collect locally")).is_empty());
+        assert!(st.client.is_some(), "the connection is kept");
+    }
+
+    #[test]
+    fn without_a_bridge_cleared_alerts_are_those_of_the_local_source() {
+        let chain = ChainSource::new(false, Profile::Standard);
+        // put in place beforehand: the test starts no sampling and no tracing
+        assert!(chain.local.set(LiveSource::with_a_cleared_alert()).is_ok());
+        assert_eq!(chain.ended_alerts().len(), 1);
+        assert!(chain.alerts().is_empty());
     }
 
     #[test]

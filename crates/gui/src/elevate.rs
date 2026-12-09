@@ -50,6 +50,32 @@ fn relaunch_params(disk_io: bool) -> Option<Vec<u16>> {
     disk_io.then(|| "--disk-io".encode_utf16().chain([0]).collect())
 }
 
+/// Start `exe` elevated with `params` (one command line, already quoted). Windows asks the user;
+/// the error says what to tell them when it did not start (D114).
+pub fn run_elevated(exe: &std::path::Path, params: &str) -> Result<(), String> {
+    let mut path: Vec<u16> = exe.to_string_lossy().encode_utf16().collect();
+    path.push(0);
+    let params: Vec<u16> = params.encode_utf16().chain([0]).collect();
+    // SAFETY: both strings are NUL-terminated and outlive the call; no window handle is passed.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(path.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // SAFETY: reads the calling thread's last-error value; nothing ran in between.
+    let last = unsafe { GetLastError() }.0;
+    match classify(result.0 as usize, last) {
+        Relaunch::Started => Ok(()),
+        Relaunch::Cancelled => Err("the Windows prompt was cancelled".to_string()),
+        Relaunch::Failed => Err(format!("{} could not be started", exe.display())),
+    }
+}
+
 /// Start this executable elevated, keeping `--disk-io` when this run has it. `Started` means the
 /// user approved the UAC prompt and the caller should close this instance; `Cancelled` and
 /// `Failed` leave it running.

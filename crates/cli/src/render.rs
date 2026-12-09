@@ -3,7 +3,7 @@
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::report::Severity;
 use diskwatch_core::watch::Alert;
-use diskwatch_core::Counters;
+use diskwatch_core::{pid_text, Counters};
 
 pub use diskwatch_core::fmt::human_bytes;
 use diskwatch_core::fmt::signed_bytes;
@@ -51,7 +51,7 @@ pub fn process_table(rows: &[ProcessRow], secs: u64) -> String {
         let (rd, wr, ops) = rates(&r.counters, secs);
         out.push_str(&format!(
             "{:>7}  {:<28} {:>12} {:>12} {:>9} {:>7}\n",
-            r.pid,
+            pid_text(r.pid),
             shorten_path(&r.process, 28),
             rd,
             wr,
@@ -107,7 +107,7 @@ pub fn process_totals_table(rows: &[ProcessRow]) -> String {
         let (rd, wr, ops) = totals_cells(&r.counters);
         out.push_str(&format!(
             "{:>7}  {:<28} {:>12} {:>12} {:>9} {:>9}\n",
-            r.pid,
+            pid_text(r.pid),
             shorten_path(&printable(&r.process, false), 28),
             rd,
             wr,
@@ -207,7 +207,7 @@ pub fn reconcile_line(g: &diskwatch_core::reconcile::DiskGap) -> String {
     use diskwatch_core::reconcile::PhysicalSource;
     let t = g.total();
     let source = match g.source {
-        PhysicalSource::DiskIo => "measured: Kernel-Disk events",
+        PhysicalSource::DiskIo => "measured: disk events",
         PhysicalSource::Pdh => "sampled: PDH counters, once a second",
     };
     let percent = t.gap_percent.map_or_else(
@@ -272,7 +272,8 @@ pub fn alert_text(a: &Alert, ts_text: &str) -> String {
     } else {
         out.push_str(&format!(
             "    Process: {who}, pid {}, disk {}\n",
-            a.pid, a.disk
+            pid_text(a.pid),
+            a.disk
         ));
     }
     if let Some(f) = &a.file {
@@ -317,6 +318,8 @@ mod tests {
             last_seen_ms: 1000,
             cache_served: None,
             params: None,
+            top_files: Vec::new(),
+            top_files_secs: 0,
         }
     }
 
@@ -553,7 +556,7 @@ mod tests {
             "reconcile (last 60s, disk bytes sampled: PDH counters, once a second): files 1.0 MB, disk 256.0 KB, gap -768.0 KB (-75%), System / not attributable 0 B"
         );
         let l = reconcile_line(&gap(PhysicalSource::DiskIo, 1_000, 4_000));
-        assert!(l.contains("measured: Kernel-Disk events"), "{l}");
+        assert!(l.contains("measured: disk events"), "{l}");
         assert!(l.contains("gap +2.9 KB (+300%)"), "{l}");
         assert!(l.contains("System / not attributable 2.9 KB"), "{l}");
         assert!(!l.contains("without a file"), "{l}");
@@ -611,5 +614,26 @@ mod tests {
             10,
         );
         assert_eq!(cells(f), "f a.exe 2.0 KB 1.0 MB - 3");
+    }
+
+    #[test]
+    fn an_unknown_process_has_a_dash_for_its_pid() {
+        use diskwatch_core::NO_PID;
+        let row = ProcessRow {
+            pid: NO_PID,
+            process: Arc::from("<unknown>"),
+            counters: Counters::default(),
+        };
+        let mut a = alert(Severity::Warning);
+        a.pid = NO_PID;
+        for text in [
+            process_table(std::slice::from_ref(&row), 1),
+            process_totals_table(std::slice::from_ref(&row)),
+        ] {
+            let line = text.lines().nth(1).unwrap();
+            assert!(line.starts_with("      -  <unknown>"), "{line}");
+        }
+        let text = alert_text(&a, "now");
+        assert!(text.contains("pid -, disk 2"), "{text}");
     }
 }

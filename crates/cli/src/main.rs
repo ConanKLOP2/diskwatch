@@ -31,6 +31,13 @@ struct Cli {
     command: Cmd,
 }
 
+/// What `top` counts (D100).
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Level {
+    File,
+    Disk,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum By {
     File,
@@ -130,7 +137,7 @@ struct ReconcileOpt {
     /// the physical disk moved (needs an elevated terminal; D67)
     #[arg(long)]
     reconcile: bool,
-    /// With --reconcile: also trace Kernel-Disk (DiskIo) events, so the disk bytes are measured
+    /// With --reconcile: also trace the disk events (DiskIo), so the disk bytes are measured
     /// instead of sampled from performance counters (Administrator only; off by default)
     #[arg(long, requires = "reconcile")]
     disk_io: bool,
@@ -161,6 +168,11 @@ enum Cmd {
         by: By,
         #[arg(long, value_enum, default_value = "bytes")]
         sort: Sort,
+        /// What is counted: every file operation (`file`, includes reads the cache answered) or
+        /// only what reaches the physical disk (`disk`, Administrator; process rows, and a file
+        /// when Windows can still say which one it is)
+        #[arg(long, value_enum, default_value = "file")]
+        level: Level,
         /// Refresh interval, e.g. 500ms, 1s, 2m
         #[arg(short = 'd', long, default_value = "1s", value_parser = parse_interval)]
         interval: Duration,
@@ -183,6 +195,28 @@ enum Cmd {
         #[command(flatten)]
         filters: Filters,
     },
+    /// Look for a newer build in a folder on this machine and, when asked, install it (D113).
+    /// Nothing is downloaded. Without `--install` it only says what it found.
+    Update {
+        /// The folder holding the newer `diskwatch.exe` and `diskwatch-gui.exe` (an absolute
+        /// path on a local drive)
+        #[arg(long, value_name = "FOLDER")]
+        from: String,
+        /// Replace the installed files (needs rights to write the install folder, so an
+        /// elevated terminal) with the ones approved by `--approve`
+        #[arg(long, requires = "approve")]
+        install: bool,
+        /// `name=sha256` of a file to install, as printed by the check; the install refuses a
+        /// file whose bytes no longer have that hash
+        #[arg(long, value_name = "NAME=SHA256")]
+        approve: Vec<String>,
+        /// With --install: first wait for this process (the running window) to end
+        #[arg(long, value_name = "PID", requires = "install")]
+        wait_pid: Option<u32>,
+        /// With --install: start `diskwatch-gui.exe` again afterwards, with `--lang` as given
+        #[arg(long, value_name = "LANG", requires = "install")]
+        relaunch_lang: Option<String>,
+    },
     /// MCP server on stdin/stdout so an AI agent can query the disks and the watchdog alerts
     /// (local only, no network)
     Mcp {
@@ -192,7 +226,7 @@ enum Cmd {
         /// Replace process names by process-1, process-2...
         #[arg(long)]
         hide_process_names: bool,
-        /// Also trace Kernel-Disk (DiskIo) events when this process collects locally, so
+        /// Also trace the disk events (DiskIo) when this process collects locally, so
         /// `reconcile` numbers are measured instead of sampled (Administrator only; off by default)
         #[arg(long)]
         disk_io: bool,
@@ -485,6 +519,13 @@ fn run(cmd: Cmd) -> i32 {
                 rules,
             )
         }
+        Cmd::Update {
+            from,
+            install,
+            approve,
+            wait_pid,
+            relaunch_lang,
+        } => update_command(&from, install, &approve, wait_pid, relaunch_lang.as_deref()),
         Cmd::Mcp {
             allow_full_paths,
             hide_process_names,
@@ -504,6 +545,7 @@ fn run(cmd: Cmd) -> i32 {
             reconcile,
             by,
             sort,
+            level,
             interval,
             window,
             count,
@@ -517,6 +559,7 @@ fn run(cmd: Cmd) -> i32 {
             reconcile,
             by,
             sort_by(sort),
+            level,
             interval,
             window.clamp(1, 3600),
             count,
@@ -628,16 +671,32 @@ fn disks(reconcile: ReconcileOpt, window: u64) -> i32 {
     0
 }
 
+/// What a command collects: the disk events when asked for, and the second set of rows only for
+/// the disk level.
+#[cfg(windows)]
+fn live_options(disk_io: bool, level: Level) -> diskwatch::live::LiveOptions {
+    diskwatch::live::LiveOptions {
+        disk_io,
+        physical_level: level == Level::Disk,
+    }
+}
+
+/// The line comparing file and disk bytes: asked for, and only beside file-level rows.
+#[cfg(windows)]
+fn shows_gap(reconcile: bool, level: Level) -> bool {
+    reconcile && level == Level::File
+}
+
 /// `disks --reconcile`: collect for `window` seconds, then print one line per disk comparing the
 /// file-level bytes with the physical ones. Needs ETW, i.e. an elevated terminal.
 #[cfg(windows)]
 fn disks_reconcile(disks: &[u32], window: u64, disk_io: bool) -> i32 {
-    use diskwatch::live::{Live, LiveOptions};
+    use diskwatch::live::Live;
     use diskwatch::reconcile::PdhRecorder;
     let stop = install_ctrlc();
     let live = match Live::start_with(
         diskwatch::reconcile::window_config(window),
-        LiveOptions { disk_io },
+        live_options(disk_io, Level::File),
     ) {
         Ok(l) => l,
         Err(e) => {
@@ -646,6 +705,9 @@ fn disks_reconcile(disks: &[u32], window: u64, disk_io: bool) -> i32 {
             return 1;
         }
     };
+    if let Some(refused) = disk_refusal(Level::File, disk_io, live.disk_status()) {
+        eprintln!("{}", refused.text);
+    }
     let rec = PdhRecorder::start();
     let collect = diskwatch::reconcile::collect_secs(window);
     eprintln!("collecting for {collect} s to compare {window} s...");
@@ -657,6 +719,16 @@ fn disks_reconcile(disks: &[u32], window: u64, disk_io: bool) -> i32 {
         .map(|d| (*d, live.gap(*d, window, &rec.history(*d))))
         .collect();
     print!("{}", diskwatch::render::reconcile_block(&gaps));
+    print!(
+        "{}",
+        disk_footer(
+            Level::File,
+            live.disk_status(),
+            live.disk_events_lost(),
+            Some(&rec),
+            diskwatch::live::now_ms()
+        )
+    );
     if let Some(s) = live.stats() {
         print!(
             "{}",
@@ -674,6 +746,7 @@ fn install_ctrlc() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     let f = Arc::clone(&flag);
     // On Ctrl+C the loops end normally, so the ETW session is stopped by `Drop`.
     let _ = ctrlc::set_handler(move || f.store(true, Ordering::SeqCst));
+    stop_traces_on_console_end();
     flag
 }
 
@@ -727,6 +800,7 @@ fn top(
     reconcile: ReconcileOpt,
     by: By,
     sort: SortBy,
+    level: Level,
     interval: Duration,
     window: u64,
     count: usize,
@@ -735,16 +809,13 @@ fn top(
     active_only: bool,
     cumulative: bool,
 ) -> i32 {
-    use diskwatch::live::LiveOptions;
     use diskwatch::live::{disk_labels, Live};
     let stop = install_ctrlc();
     // Totals since the start are only collected when asked for.
     let (totals, observer) = totals_observer(cumulative);
     let live = match Live::start_observed(
         Config::default(),
-        LiveOptions {
-            disk_io: reconcile.disk_io,
-        },
+        live_options(reconcile.disk_io, level),
         observer,
     ) {
         Ok(l) => l,
@@ -753,45 +824,184 @@ fn top(
             return 1;
         }
     };
-    // The PDH sampler only runs when the gap line was asked for.
-    let recorder = reconcile
-        .reconcile
-        .then(diskwatch::reconcile::PdhRecorder::start);
+    // The disk level asked for and not there: say why instead of printing empty tables.
+    if let Some(refused) = disk_refusal(level, reconcile.disk_io, live.disk_status()) {
+        eprintln!("{}", refused.text);
+        if refused.fatal {
+            return 1;
+        }
+    }
+    let recorder =
+        needs_pdh(reconcile.reconcile, level).then(diskwatch::reconcile::PdhRecorder::start);
     let labels = disk_labels();
     let wait = || sleep_unless_stopped(interval, &stop);
     refresh_loop(iterations, &stop, wait, || {
-        let text = live
-            .with(|agg, now| {
-                // `gap_in`, not `gap`: the aggregator is already locked here.
-                let gap_of = |d: u32| {
-                    let r = recorder.as_ref()?;
-                    live.gap_in(agg, now, d, window, &r.history(d))
-                };
-                // Lock order: the aggregator (held here) before the totals.
-                let running = totals.as_ref().and_then(|t| t.lock().ok());
-                diskwatch::volume::top_text(
-                    agg,
-                    now,
-                    &diskwatch::volume::TopView {
-                        disk,
-                        volume: volume.as_deref(),
-                        by_file: matches!(by, By::File),
-                        sort,
-                        window,
-                        count,
-                        filter: &filter,
-                        gap: recorder.as_ref().map(|_| &gap_of as &dyn Fn(u32) -> _),
-                        active_only,
-                        cumulative: running.as_deref(),
-                    },
-                    &labels,
-                )
-            })
-            .unwrap_or_default();
+        let render = |agg: &diskwatch_core::Aggregator, now: u64| {
+            // `gap_in`, not `gap`: the aggregator is already locked here. The gap compares
+            // file level with the disk, so it has no meaning at the disk level.
+            let gap_of = |d: u32| {
+                let r = recorder.as_ref()?;
+                live.gap_in(agg, now, d, window, &r.history(d))
+            };
+            // Lock order: the aggregator (held here) before the totals.
+            let running = totals.as_ref().and_then(|t| t.lock().ok());
+            diskwatch::volume::top_text(
+                agg,
+                now,
+                &diskwatch::volume::TopView {
+                    disk,
+                    volume: volume.as_deref(),
+                    by_file: matches!(by, By::File),
+                    sort,
+                    window,
+                    count,
+                    filter: &filter,
+                    gap: recorder
+                        .as_ref()
+                        .filter(|_| shows_gap(reconcile.reconcile, level))
+                        .map(|_| &gap_of as &dyn Fn(u32) -> _),
+                    active_only,
+                    cumulative: running.as_deref(),
+                },
+                &labels,
+            )
+        };
+        let text = match level {
+            Level::File => live.with(render),
+            Level::Disk => live.with_physical(render),
+        }
+        .unwrap_or_default();
         let stats = live.stats();
-        println!("{text}{}", stats_line(stats.as_ref()));
+        let disk = disk_footer(
+            level,
+            live.disk_status(),
+            live.disk_events_lost(),
+            recorder.as_ref(),
+            diskwatch::live::now_ms(),
+        );
+        println!("{text}{}{disk}", stats_line(stats.as_ref()));
     });
     0
+}
+
+/// Why the disk events asked for are not there, and whether the command has nothing left to do.
+#[cfg(windows)]
+struct DiskRefusal {
+    text: String,
+    fatal: bool,
+}
+
+/// `None` when the disk events were not asked for or are collected.
+#[cfg(windows)]
+fn disk_refusal(
+    level: Level,
+    disk_io: bool,
+    status: diskwatch_etw::session::DiskStatus,
+) -> Option<DiskRefusal> {
+    let diskwatch_etw::session::DiskStatus::Unavailable(why) = status else {
+        return None;
+    };
+    if level == Level::Disk {
+        Some(DiskRefusal {
+            text: format!("the disk level is not available: {why}. Use --level file."),
+            fatal: true,
+        })
+    } else {
+        disk_io.then(|| DiskRefusal {
+            text: format!(
+                "disk events are not available: {why}. The disk bytes are sampled from the \
+                 performance counters."
+            ),
+            fatal: false,
+        })
+    }
+}
+
+/// The PDH sampler runs for the gap line, and to notice a silent disk level (D112).
+#[cfg(windows)]
+fn needs_pdh(reconcile: bool, level: Level) -> bool {
+    reconcile || level == Level::Disk
+}
+
+/// What the disk trace delivered, and a warning when it is silent or gone (D112). `counters` are
+/// the performance counters the silence is judged by. Empty without a disk trace.
+#[cfg(windows)]
+fn disk_footer(
+    level: Level,
+    status: diskwatch_etw::session::DiskStatus,
+    lost: Option<u64>,
+    counters: Option<&diskwatch::reconcile::PdhRecorder>,
+    now_ms: u64,
+) -> String {
+    use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
+    let a = match status {
+        DiskStatus::Running(a) => a,
+        // The other reasons were said before the first refresh.
+        DiskStatus::Unavailable(why @ DiskUnavailable::Stopped) => {
+            let next = if level == Level::Disk {
+                "The tables of the disk level are out of date. Use --level file."
+            } else {
+                "The disk bytes are sampled from the performance counters."
+            };
+            return format!("WARNING: {why}. {next}\n");
+        }
+        _ => return String::new(),
+    };
+    let last = a.last_event_ms.map_or("never".to_string(), |t| {
+        format!("{} s ago", now_ms.saturating_sub(t) / 1000)
+    });
+    let mut out = format!(
+        "[disk events: {}  last: {last}  lost in the disk session: {}]\n",
+        a.events,
+        lost.map_or("?".to_string(), |v| v.to_string())
+    );
+    if counters.is_some_and(|c| c.events_missing(now_ms, a.quiet_since_ms())) {
+        let quiet = now_ms.saturating_sub(a.quiet_since_ms()) / 1000;
+        let next = if level == Level::Disk {
+            "the tables of the disk level are empty or out of date. Use --level file."
+        } else {
+            "do not trust disk bytes that are said to be measured."
+        };
+        out.push_str(&format!(
+            "WARNING: the disks are busy (performance counters) but no disk event has arrived \
+             for {quiet} s, so {next}\n"
+        ));
+    }
+    out
+}
+
+/// Whether the console is going away and the process with it, without any destructor: the window
+/// was closed, or the user logs off or shuts down.
+#[cfg(windows)]
+fn ends_the_process(kind: u32) -> bool {
+    use windows::Win32::System::Console::{
+        CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
+    [CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT].contains(&kind)
+}
+
+#[cfg(windows)]
+fn on_console_end(kind: u32, stop: impl FnOnce()) {
+    if ends_the_process(kind) {
+        stop();
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn console_end(kind: u32) -> windows::core::BOOL {
+    on_console_end(kind, diskwatch_etw::session::stop_own_sessions);
+    // Not handled here: the next handler (Ctrl+C's flag, or the default) goes on.
+    false.into()
+}
+
+/// Stop this process's trace sessions when its console is closed. Handlers run newest first, so
+/// call it after `ctrlc::set_handler`, which ends the chain.
+#[cfg(windows)]
+fn stop_traces_on_console_end() {
+    // SAFETY: a plain function that stays valid for the whole process. Failure leaves the
+    // sessions to the clean-up of the next elevated start.
+    let _ =
+        unsafe { windows::Win32::System::Console::SetConsoleCtrlHandler(Some(console_end), true) };
 }
 
 /// The running totals of `--cumulative` and the observer that feeds them (a no-op without).
@@ -868,6 +1078,7 @@ fn run_command(count: usize, command: &[std::ffi::OsString]) -> i32 {
     let _ = ctrlc::set_handler(move || {
         pressed.fetch_add(1, Ordering::SeqCst);
     });
+    stop_traces_on_console_end();
     let session = Arc::new(Mutex::new(Session::new(std::process::id(), now_ms())));
     let job: Arc<OnceLock<JobWatch>> = Arc::new(OnceLock::new());
     let (s, j) = (Arc::clone(&session), Arc::clone(&job));
@@ -1000,7 +1211,7 @@ fn unnamed_processes_line(rows: &[diskwatch_etw::decode::UnnamedProcess]) -> Str
             let size = |b: u64| diskwatch_core::fmt::human_bytes(b as f64);
             let k = &r.kinds;
             format!(
-                "{} {} ({} events; writes {}, paging {}, no flags {}, no file key {}, key named before {}, key named after {}, key deleted {}, thread of another process {}, thread unknown {})",
+                "{} {} ({} events; writes {}, paging {}, no flags {}, no file key {}, key named before {}, key named after {}, key deleted {}, key got a name delete later {}, no longer watched for a name delete (memory limit) {}, thread of another process {}, thread unknown {})",
                 r.process,
                 size(r.bytes),
                 r.events,
@@ -1011,6 +1222,8 @@ fn unnamed_processes_line(rows: &[diskwatch_etw::decode::UnnamedProcess]) -> Str
                 size(k.key_named_before),
                 size(k.key_named_after),
                 size(k.key_deleted),
+                size(k.key_named_by_delete),
+                size(k.key_delete_unwatched),
                 size(k.other_thread),
                 size(k.unknown_thread),
             )
@@ -1027,12 +1240,14 @@ fn name_diag_line(d: diskwatch_etw::session::NameDiag) -> String {
         code => format!("failed ({code})"),
     };
     format!(
-        "[names: {} unnamed ({} events after the name table first dropped names)  name table drops: {}  names in the first 5 s: {}  rundown request: {rundown}  system rundown: {}]\n",
+        "[names: {} unnamed ({} events after the name table first dropped names)  name table drops: {}  names in the first 5 s: {}  rundown request: {rundown}  system rundown: {}  rundown lists: {}  names added by rundown: {}]\n",
         diskwatch_core::fmt::human_bytes(d.unnamed_bytes as f64),
         d.unnamed_after_clear,
         d.table_clears,
         d.startup_names,
         d.system,
+        d.rundown_lists,
+        d.rundown_names_added,
     )
 }
 
@@ -1395,6 +1610,82 @@ fn tui(active_only: bool, cumulative: bool, connect_collector: bool) -> i32 {
 }
 
 #[cfg(windows)]
+/// `diskwatch update`: see `update::check` and `update::install`.
+fn update_command(
+    from: &str,
+    install: bool,
+    approve: &[String],
+    wait_pid: Option<u32>,
+    relaunch_lang: Option<&str>,
+) -> i32 {
+    use diskwatch::update;
+    let fail = |text: &str| {
+        eprintln!("diskwatch update: {text}");
+        1
+    };
+    let folder = match update::usable_folder(from) {
+        Ok(f) => f,
+        Err(e) => return fail(&e),
+    };
+    let Some(dest) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    else {
+        return fail("cannot tell where this program is installed");
+    };
+    if !install {
+        return match update::check(&folder, &dest) {
+            Err(e) => fail(&e),
+            Ok(None) => {
+                println!("no newer build in {}", folder.display());
+                0
+            }
+            Ok(Some(c)) => {
+                println!("a newer build is in {}:", folder.display());
+                for p in &c.parts {
+                    println!("  {} {} {} bytes", p.name, p.sha256, p.bytes);
+                }
+                println!("install it with: diskwatch update --from <folder> --install --approve <name=sha256> ...");
+                0
+            }
+        };
+    }
+    let mut approved = Vec::new();
+    for text in approve {
+        match update::parse_approval(text) {
+            Ok(a) => approved.push(a),
+            Err(e) => return fail(&e),
+        }
+    }
+    #[cfg(windows)]
+    if let Some(pid) = wait_pid {
+        if !update::wait_for_exit(pid, 60_000) {
+            return fail("the running window did not close in time; nothing was changed");
+        }
+    }
+    match update::install(&folder, &dest, &approved) {
+        Err(e) => return fail(&e),
+        Ok(written) => {
+            for p in written {
+                println!("installed {}", p.display());
+            }
+        }
+    }
+    if let Some(lang) = relaunch_lang {
+        let gui = dest.join("diskwatch-gui.exe");
+        if let Err(e) = std::process::Command::new(&gui)
+            .args(["--lang", lang])
+            .spawn()
+        {
+            return fail(&format!(
+                "installed, but {} did not start: {e}",
+                gui.display()
+            ));
+        }
+    }
+    0
+}
+
 fn mcp(
     allow_full_paths: bool,
     hide_process_names: bool,
@@ -1404,6 +1695,7 @@ fn mcp(
 ) -> i32 {
     use diskwatch::bridge_source::ChainSource;
     use diskwatch_mcp::{serve, ServerOptions};
+    stop_traces_on_console_end();
     // stdout carries only protocol messages; anything human goes to stderr.
     let profile = resolve_profile_live(choice);
     eprintln!(
@@ -1411,8 +1703,8 @@ fn mcp(
         profile.name(),
         choice.name()
     );
-    let source = ChainSource::new(!no_bridge, profile)
-        .with_live_options(diskwatch::live::LiveOptions { disk_io });
+    let source =
+        ChainSource::new(!no_bridge, profile).with_live_options(live_options(disk_io, Level::File));
     eprintln!(
         "diskwatch mcp: {}",
         diskwatch_mcp::ReportSource::status(&source)
@@ -1437,6 +1729,26 @@ fn mcp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_gap_line_goes_with_file_level_rows_only() {
+        assert!(shows_gap(true, Level::File));
+        assert!(!shows_gap(true, Level::Disk));
+        assert!(!shows_gap(false, Level::File));
+        assert!(!shows_gap(false, Level::Disk));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_options_follow_the_switch_and_the_level() {
+        for disk_io in [false, true] {
+            for (level, physical) in [(Level::File, false), (Level::Disk, true)] {
+                let o = live_options(disk_io, level);
+                assert_eq!((o.disk_io, o.physical_level), (disk_io, physical));
+            }
+        }
+    }
     use diskwatch_core::profile::Profile;
     #[cfg(windows)]
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1636,8 +1948,10 @@ mod tests {
         s.decode.unnamed_bytes = 2048;
         s.decode.unnamed_after_clear = 1;
         s.decode.startup_names = 40;
+        s.decode.rundown_lists = 3;
+        s.decode.rundown_names_added = 50;
         assert!(stats_line(Some(&s)).ends_with(
-            "[names: 2.0 KB unnamed (1 events after the name table first dropped names)  name table drops: 2  names in the first 5 s: 40  rundown request: accepted  system rundown: off]\n"
+            "[names: 2.0 KB unnamed (1 events after the name table first dropped names)  name table drops: 2  names in the first 5 s: 40  rundown request: accepted  system rundown: off  rundown lists: 3  names added by rundown: 50]\n"
         ));
         s.rundown = Some(87);
         assert!(stats_line(Some(&s)).contains("rundown request: failed (87)  system"));
@@ -1654,12 +1968,14 @@ mod tests {
                 key_named_before: 5,
                 key_named_after: 6,
                 key_deleted: 7,
+                key_named_by_delete: 10,
+                key_delete_unwatched: 11,
                 other_thread: 8,
                 unknown_thread: 9,
             },
         };
         s.unnamed_processes = vec![row("a.exe", 3, 2048), row("b.exe", 1, 10)];
-        let parts = "writes 1 B, paging 2 B, no flags 3 B, no file key 4 B, key named before 5 B, key named after 6 B, key deleted 7 B, thread of another process 8 B, thread unknown 9 B";
+        let parts = "writes 1 B, paging 2 B, no flags 3 B, no file key 4 B, key named before 5 B, key named after 6 B, key deleted 7 B, key got a name delete later 10 B, no longer watched for a name delete (memory limit) 11 B, thread of another process 8 B, thread unknown 9 B";
         assert!(stats_line(Some(&s)).ends_with(&format!(
             "[unnamed by process: a.exe 2.0 KB (3 events; {parts}); b.exe 10 B (1 events; {parts})]\n"
         )));
@@ -1860,6 +2176,114 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_disk_level_that_cannot_start_is_refused_with_the_reason() {
+        use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
+        let gone = DiskStatus::Unavailable(DiskUnavailable::NoFreeLogger);
+        let r = disk_refusal(Level::Disk, false, gone).expect("refused");
+        assert!(r.fatal);
+        assert!(r.text.contains("system logger is in use"), "{}", r.text);
+        assert!(r.text.contains("--level file"), "{}", r.text);
+        // the file level goes on, and says what --disk-io will not get
+        let r = disk_refusal(Level::File, true, gone).expect("told");
+        assert!(!r.fatal);
+        assert!(r.text.contains("sampled"), "{}", r.text);
+        assert!(disk_refusal(Level::File, false, gone).is_none());
+        assert!(disk_refusal(Level::Disk, false, DiskStatus::Off).is_none());
+    }
+
+    /// Counters that saw 10 MB in one second at 20 s.
+    #[cfg(windows)]
+    fn busy_counters() -> diskwatch::reconcile::PdhRecorder {
+        let rec = diskwatch::reconcile::PdhRecorder::offline();
+        rec.feed(
+            20_000,
+            &[diskwatch_pdh::DiskSample {
+                disk: 0,
+                volumes: Vec::new(),
+                read_bytes_per_sec: 0.0,
+                write_bytes_per_sec: 10_000_000.0,
+                queue_length: 0.0,
+                sec_per_transfer: 0.0,
+                active_percent: None,
+            }],
+        );
+        rec
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_disk_footer_counts_the_events_and_warns_about_a_silent_disk_trace() {
+        use diskwatch_etw::session::{DiskActivity, DiskStatus};
+        let quiet = DiskStatus::Running(DiskActivity {
+            started_ms: 1_000,
+            last_event_ms: None,
+            events: 0,
+        });
+        let busy = busy_counters();
+        let text = disk_footer(Level::Disk, quiet, Some(3), Some(&busy), 31_000);
+        assert!(
+            text.starts_with("[disk events: 0  last: never  lost in the disk session: 3]\n"),
+            "{text}"
+        );
+        assert!(text.contains("WARNING"), "{text}");
+        assert!(text.contains("for 30 s"), "{text}");
+        assert!(text.contains("--level file"), "{text}");
+        // the file level with --disk-io: its measured bytes are wrong
+        let text = disk_footer(Level::File, quiet, None, Some(&busy_counters()), 31_000);
+        assert!(text.contains("do not trust"), "{text}");
+        // idle counters, and none at all
+        let idle = diskwatch::reconcile::PdhRecorder::offline();
+        for counters in [Some(&idle), None] {
+            let text = disk_footer(Level::Disk, quiet, None, counters, 31_000);
+            assert!(!text.contains("WARNING"), "{text}");
+        }
+        let live = DiskStatus::Running(DiskActivity {
+            started_ms: 1_000,
+            last_event_ms: Some(29_000),
+            events: 7,
+        });
+        assert_eq!(
+            disk_footer(Level::File, live, None, Some(&busy_counters()), 31_000),
+            "[disk events: 7  last: 2 s ago  lost in the disk session: ?]\n"
+        );
+        assert_eq!(disk_footer(Level::Disk, DiskStatus::Off, None, None, 1), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_disk_footer_says_when_the_disk_trace_ended() {
+        use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
+        let ended = DiskStatus::Unavailable(DiskUnavailable::Stopped);
+        let text = disk_footer(Level::Disk, ended, None, None, 1);
+        assert!(text.starts_with("WARNING"), "{text}");
+        assert!(text.contains("--level file"), "{text}");
+        let text = disk_footer(Level::File, ended, None, None, 1);
+        assert!(text.contains("sampled"), "{text}");
+        let never = DiskStatus::Unavailable(DiskUnavailable::Failed);
+        assert_eq!(disk_footer(Level::File, never, None, None, 1), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_counters_run_for_the_gap_line_and_for_the_disk_level() {
+        assert!(needs_pdh(true, Level::File));
+        assert!(needs_pdh(false, Level::Disk));
+        assert!(!needs_pdh(false, Level::File));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_traces_are_stopped_when_the_console_ends_the_process_only() {
+        // Ctrl+C 0, Ctrl+Break 1, close 2, logoff 5, shutdown 6
+        for (kind, ends) in [(0, false), (1, false), (2, true), (5, true), (6, true)] {
+            let mut stopped = false;
+            on_console_end(kind, || stopped = true);
+            assert_eq!(stopped, ends, "{kind}");
+        }
+    }
+
     #[test]
     fn reconcile_and_disk_io_are_off_by_default() {
         assert_eq!(reconcile_of(&["diskwatch", "top"]).unwrap(), (false, false));
@@ -1892,6 +2316,27 @@ mod tests {
         let e = reconcile_of(&["diskwatch", "disks", "--window", "3"]).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(reconcile_of(&["diskwatch", "disks", "--reconcile", "--window", "3"]).is_ok());
+    }
+
+    #[test]
+    fn update_installs_only_what_is_approved() {
+        let h = "0".repeat(64);
+        let parse = |args: &[&str]| Cli::try_parse_from([&["diskwatch", "update"], args].concat());
+        assert!(parse(&["--from", r"D:uild"]).is_ok());
+        assert!(
+            parse(&["--from", r"D:uild", "--install"]).is_err(),
+            "nothing approved"
+        );
+        let name = format!("diskwatch.exe={h}");
+        assert!(parse(&["--from", r"D:uild", "--install", "--approve", &name]).is_ok());
+        assert!(
+            parse(&["--from", r"D:uild", "--wait-pid", "4"]).is_err(),
+            "needs --install"
+        );
+        assert!(
+            parse(&["--install", "--approve", &name]).is_err(),
+            "needs --from"
+        );
     }
 
     #[test]

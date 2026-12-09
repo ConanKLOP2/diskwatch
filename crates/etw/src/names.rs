@@ -1,6 +1,6 @@
 //! Bounded tables from ETW file identifiers to NT paths.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// One bounded map kept in two generations: names that were set or used since the last turn, and
@@ -47,16 +47,58 @@ impl Aged {
         self.young.contains_key(&id) || self.old.contains_key(&id)
     }
 
-    /// Add `name` only where there is room and no name yet.
-    fn seed(&mut self, id: u64, name: Arc<str>, half: usize) {
+    /// Add `name` only where there is room and no name yet; true when it was added.
+    fn seed(&mut self, id: u64, name: Arc<str>, half: usize) -> bool {
         if self.contains(id) {
-            return;
+            return false;
         }
         if self.young.len() < half {
             self.young.insert(id, name);
         } else if self.old.len() < half {
             self.old.insert(id, name);
+        } else {
+            return false;
         }
+        true
+    }
+}
+
+/// Most deletions remembered for disk events that are named after them (D112).
+const RECENT_DELETIONS: usize = 8192;
+
+/// The names of keys deleted lately, with the time of each deletion. A disk event comes from
+/// another session than the deletion and is named after a delay, so the name its file had when the
+/// transfer was made may be gone by then. Bounded: the oldest deletion goes first.
+#[derive(Debug, Default)]
+struct Deletions {
+    by_key: HashMap<u64, Vec<(i64, Arc<str>)>>,
+    order: VecDeque<u64>,
+}
+
+impl Deletions {
+    fn push(&mut self, key: u64, at: i64, name: Arc<str>, cap: usize) {
+        self.by_key.entry(key).or_default().push((at, name));
+        self.order.push_back(key);
+        while self.order.len() > cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(names) = self.by_key.get_mut(&oldest) {
+                if !names.is_empty() {
+                    names.remove(0);
+                }
+                if names.is_empty() {
+                    self.by_key.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// The name of the first deletion of `key` that was not before `at`.
+    fn after(&self, key: u64, at: i64) -> Option<Arc<str>> {
+        let names = self.by_key.get(&key)?;
+        let (_, name) = names.iter().find(|(deleted, _)| *deleted >= at)?;
+        Some(Arc::clone(name))
     }
 }
 
@@ -67,14 +109,20 @@ impl Aged {
 pub struct NameTable {
     by_key: Aged,
     by_obj: Aged,
-    /// Keys of operations that were named through their file object (D91). Only asked about,
-    /// never used to name anything; dropping from it is not counted in `evictions`.
+    /// Keys of operations that were named through their file object (D91). They name disk
+    /// events only, which carry nothing but the key (D112); file operations are not named from
+    /// it. Dropping from it is not counted in `evictions`.
     keys_by_obj: Aged,
     /// Keys whose name ETW deleted and that no new name arrived for (D93). Bounded like the
     /// others; dropping from it is not counted in `evictions`.
     deleted: Aged,
     /// The part of `deleted` since the running rundown began: its list may still hold them.
     deleted_in_rundown: Aged,
+    /// A marker of `deleted_in_rundown` was dropped: the running rundown's list cannot be
+    /// checked any more, so nothing of it is taken (D98).
+    rundown_overflowed: bool,
+    /// For disk events named after the deletion of their file (D112).
+    deletions: Deletions,
     half: usize,
     evictions: u64,
 }
@@ -87,6 +135,8 @@ impl NameTable {
             keys_by_obj: Aged::default(),
             deleted: Aged::default(),
             deleted_in_rundown: Aged::default(),
+            rundown_overflowed: false,
+            deletions: Deletions::default(),
             half: (cap / 2).max(1),
             evictions: 0,
         }
@@ -101,6 +151,8 @@ impl NameTable {
     pub fn set_key(&mut self, key: u64, name: Arc<str>) {
         self.deleted.remove(key);
         self.deleted_in_rundown.remove(key);
+        // a name Windows sends now is newer than what earlier operations showed
+        self.keys_by_obj.remove(key);
         let lost = self.by_key.set(key, name, self.half);
         self.count(lost);
     }
@@ -113,15 +165,23 @@ impl NameTable {
     /// A rundown is about to list the open files: it will know about every earlier deletion.
     pub fn begin_rundown(&mut self) {
         self.deleted_in_rundown = Aged::default();
+        self.rundown_overflowed = false;
+    }
+
+    /// More keys were deleted since the rundown began than can be remembered (D98).
+    pub fn rundown_overflowed(&self) -> bool {
+        self.rundown_overflowed
     }
 
     /// `set_key` unless the key already has a name or its name was deleted while the rundown
-    /// ran (its list may be older than that), and never dropping anything (D81).
-    pub fn seed_key(&mut self, key: u64, name: Arc<str>) {
-        if !self.deleted_in_rundown.contains(key) {
-            self.deleted.remove(key);
-            self.by_key.seed(key, name, self.half);
+    /// ran (its list may be older than that; after an overflow any key may have been), and never
+    /// dropping anything (D81). True when the name was added.
+    pub fn seed_key(&mut self, key: u64, name: Arc<str>) -> bool {
+        if self.rundown_overflowed || self.deleted_in_rundown.contains(key) {
+            return false;
         }
+        self.deleted.remove(key);
+        self.by_key.seed(key, name, self.half)
     }
 
     /// ETW deleted the name of `key`: the key no longer stands for that file (D93).
@@ -131,7 +191,24 @@ impl NameTable {
         }
         self.by_key.remove(key);
         self.keys_by_obj.remove(key);
-        self.deleted_in_rundown.set(key, Arc::from(""), self.half);
+        self.rundown_overflowed |= self.deleted_in_rundown.set(key, Arc::from(""), self.half);
+    }
+
+    /// `delete_key`, remembering the name the key had, with the time of the deletion (D112).
+    pub fn delete_key_at(&mut self, key: u64, at: i64) {
+        let name = [&self.keys_by_obj, &self.by_key]
+            .into_iter()
+            .find_map(|t| t.young.get(&key).or(t.old.get(&key)));
+        if let Some(name) = name.map(Arc::clone) {
+            let cap = self.half.min(RECENT_DELETIONS);
+            self.deletions.push(key, at, name, cap);
+        }
+        self.delete_key(key);
+    }
+
+    /// The name `key` had at `at`, when it was deleted since (D112).
+    pub fn deleted_after(&self, key: u64, at: i64) -> Option<Arc<str>> {
+        self.deletions.after(key, at)
     }
 
     /// Whether `key` had a name that was deleted, and none arrived since.
@@ -152,6 +229,19 @@ impl NameTable {
         name
     }
 
+    /// The name of the file behind `key`, for a disk event: what the latest operation that
+    /// carried the key was named, else what Windows listed for the key (D112). Windows may send
+    /// neither a name nor its deletion for a key, so the latest operation is the better witness
+    /// of a key that was reused.
+    pub fn name_of_key(&mut self, key: u64) -> Option<Arc<str>> {
+        if let (Some(name), _) = self.keys_by_obj.get(key, self.half) {
+            return Some(name);
+        }
+        let (name, lost) = self.by_key.get(key, self.half);
+        self.count(lost);
+        name
+    }
+
     /// Whether an earlier operation with this file key was named through its file object.
     pub fn key_named_by_object(&self, key: u64) -> bool {
         self.keys_by_obj.contains(key)
@@ -165,6 +255,38 @@ impl NameTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deleted_name_is_still_given_for_a_time_before_the_deletion() {
+        let mut t = NameTable::new(8);
+        t.set_key(1, Arc::from("first"));
+        t.delete_key_at(1, 100);
+        assert_eq!(t.lookup(0, 1), None, "the key stands for nothing now");
+        assert_eq!(t.deleted_after(1, 99).as_deref(), Some("first"));
+        assert_eq!(t.deleted_after(1, 100).as_deref(), Some("first"));
+        assert_eq!(t.deleted_after(1, 101), None, "after the deletion");
+        // the key is reused and deleted again: each time gets the file of its own days
+        t.set_key(1, Arc::from("second"));
+        t.delete_key_at(1, 200);
+        assert_eq!(t.deleted_after(1, 50).as_deref(), Some("first"));
+        assert_eq!(t.deleted_after(1, 150).as_deref(), Some("second"));
+        // a key without a name leaves nothing behind
+        t.delete_key_at(2, 300);
+        assert_eq!(t.deleted_after(2, 0), None);
+    }
+
+    #[test]
+    fn the_remembered_deletions_are_bounded_and_the_oldest_goes_first() {
+        let mut t = NameTable::new(4); // room for two deletions
+        for (key, at) in [(1, 10), (2, 20), (3, 30)] {
+            t.set_key(key, Arc::from("n"));
+            t.delete_key_at(key, at);
+        }
+        assert_eq!(t.deleted_after(1, 0), None);
+        assert!(t.deleted_after(2, 0).is_some() && t.deleted_after(3, 0).is_some());
+        assert_eq!(t.deletions.order.len(), 2);
+        assert_eq!(t.deletions.by_key.len(), 2);
+    }
 
     #[test]
     fn a_deleted_key_loses_its_name_until_a_new_one_arrives() {
@@ -202,6 +324,40 @@ mod tests {
     }
 
     #[test]
+    fn a_rundown_with_more_deletions_than_can_be_remembered_names_nothing() {
+        let mut t = NameTable::new(8);
+        t.set_key(1, Arc::from("a"));
+        t.begin_rundown();
+        t.delete_key(1);
+        for key in 100..108 {
+            t.delete_key(key);
+        }
+        // the marker of key 1 is gone: nothing in this list can be trusted any more
+        t.seed_key(1, Arc::from("a"));
+        t.seed_key(2, Arc::from("open"));
+        assert_eq!(t.lookup(0, 1), None);
+        assert_eq!(t.lookup(0, 2), None);
+        // the next rundown lists what is open then
+        t.begin_rundown();
+        t.seed_key(2, Arc::from("open"));
+        assert_eq!(t.lookup(0, 2).as_deref(), Some("open"));
+    }
+
+    #[test]
+    fn a_rundown_whose_deletions_all_fit_is_still_applied() {
+        let mut t = NameTable::new(8);
+        t.begin_rundown();
+        // as many as the two halves hold, the last one twice
+        for key in (100..108).chain([107]) {
+            t.delete_key(key);
+        }
+        t.seed_key(100, Arc::from("old"));
+        t.seed_key(2, Arc::from("open"));
+        assert_eq!(t.lookup(0, 100), None);
+        assert_eq!(t.lookup(0, 2).as_deref(), Some("open"));
+    }
+
+    #[test]
     fn object_wins_over_key_and_falls_back() {
         let mut t = NameTable::new(10);
         t.set_key(1, Arc::from("k"));
@@ -222,6 +378,26 @@ mod tests {
         assert_eq!(t.lookup(0, 2).as_deref(), Some("seeded"));
         assert_eq!(t.lookup(0, 3), None);
         assert_eq!(t.evictions(), 0);
+    }
+
+    #[test]
+    fn seeding_tells_whether_the_name_was_added() {
+        let mut t = NameTable::new(4);
+        t.set_key(1, Arc::from("traced"));
+        assert!(!t.seed_key(1, Arc::from("old")), "already named");
+        // one in each half, then there is no room
+        assert!(t.seed_key(2, Arc::from("a")));
+        assert!(t.seed_key(3, Arc::from("b")));
+        assert!(t.seed_key(4, Arc::from("c")));
+        assert!(!t.seed_key(5, Arc::from("over the cap")));
+        t.begin_rundown();
+        t.delete_key(2);
+        assert!(!t.seed_key(2, Arc::from("a")), "deleted during the rundown");
+        for key in 100..105 {
+            t.delete_key(key);
+        }
+        assert!(t.rundown_overflowed());
+        assert!(!t.seed_key(6, Arc::from("open")), "list refused");
     }
 
     #[test]

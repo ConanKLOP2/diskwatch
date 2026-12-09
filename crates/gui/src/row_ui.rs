@@ -244,6 +244,12 @@ pub fn hide_label(lang: Lang, image: &str) -> String {
     fill(t(lang, Text::RowHide), &[image])
 }
 
+/// "Copy PID"; none for a row of no known process.
+fn copy_pid(lang: Lang, pid: u32) -> Option<Entry> {
+    diskwatch_core::known_pid(pid)
+        .map(|pid| Entry::new(t(lang, Text::RowCopyPid), Choice::Copy(pid.to_string())))
+}
+
 /// The entries of the menu of `m`, in order.
 fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
     let copy_row =
@@ -273,10 +279,7 @@ fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
             ));
             v.push(hide(&p.image));
             v.push(Entry::new(t(lang, Text::RowCopyName), Choice::Copy(p.image.clone())).rule());
-            v.push(Entry::new(
-                t(lang, Text::RowCopyPid),
-                Choice::Copy(p.pid.to_string()),
-            ));
+            v.extend(copy_pid(lang, p.pid));
             v.push(copy_row);
             v.push(copy_table);
             v.push(ignore(&p.image));
@@ -298,10 +301,7 @@ fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
                 )
                 .rule(),
             );
-            v.push(Entry::new(
-                t(lang, Text::RowCopyPid),
-                Choice::Copy(file.pid.to_string()),
-            ));
+            v.extend(copy_pid(lang, file.pid));
             v.push(Entry::new(
                 t(lang, Text::RowCopyPath),
                 Choice::Copy(file.path.clone()),
@@ -350,11 +350,48 @@ pub fn step_cursor(enabled: &[bool], cur: Option<usize>, delta: i32) -> Option<u
     }
 }
 
-/// One quiet line under the filter box (D64): what the bar and the tint on a row mean and how
-/// to open the row menu from the keyboard; the tooltip has the whole key list.
-pub fn hint(ui: &mut Ui, lang: Lang) {
-    ui.add(egui::Label::new(secondary(ui, t(lang, Text::RowHint)).size(11.0)).wrap())
-        .on_hover_text(t(lang, Text::RowHintTip));
+/// Side of the "(?)" button.
+pub const HELP_SIZE: f32 = 20.0;
+
+/// What the "(?)" of the tables says: the line about the bar, the tint and the row menu, then the
+/// longer explanation with the keys.
+pub fn help_text(lang: Lang) -> String {
+    format!(
+        "{}\n\n{}",
+        t(lang, Text::RowHint),
+        t(lang, Text::RowHintTip)
+    )
+}
+
+/// The "(?)" beside the table heading (D96): the text is the tooltip and the accessible name; a
+/// click, or Enter / Space while it has the keyboard focus, shows it in a popup.
+pub fn help(ui: &mut Ui, lang: Lang) {
+    let text = help_text(lang);
+    let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(HELP_SIZE), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &text));
+    let p = pal(ui);
+    let look = ui.style().interact(&r);
+    let (fill, color) = (look.weak_bg_fill, look.text_color());
+    let radius = HELP_SIZE / 2.0 - 2.0;
+    ui.painter().circle(
+        rect.center(),
+        radius,
+        fill,
+        egui::Stroke::new(1.0_f32, p.muted),
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "?",
+        egui::FontId::proportional(12.0),
+        color,
+    );
+    crate::settings_ui::focus_ring(ui, &p, &r, rect, HELP_SIZE / 2.0);
+    let r = r.on_hover_text(&text);
+    egui::Popup::menu(&r).show(|ui| {
+        ui.set_max_width(380.0);
+        ui.add(egui::Label::new(&text).wrap());
+    });
 }
 
 /// The right-click menu (one per disk's panel), drawn at the pointer where the click happened
@@ -518,6 +555,8 @@ fn process_of(f: &FileId, tables: Option<&DiskTables>) -> Option<String> {
         })
 }
 
+/// The caller does not run this while an egui popup (the "(?)", the menu of the banner) is or was
+/// open in the frame: its keys, Esc first, are its own.
 /// Up / Down, Ctrl+C, Ctrl+G, Shift+F10 and Esc for the panel last used. They stay out of the way of the
 /// filter box (a text field that has the focus keeps every key; the Esc that clears the filter
 /// does not also clear the selection), of an open menu (Esc closes it first) and of the
@@ -655,5 +694,12 @@ mod tests {
     fn a_menu_with_nothing_to_choose_has_no_cursor() {
         assert_eq!(step_cursor(&[], None, 1), None);
         assert_eq!(step_cursor(&[false, false], Some(0), 1), None);
+    }
+
+    #[test]
+    fn copy_pid_is_offered_only_for_a_known_process() {
+        assert!(copy_pid(Lang::En, diskwatch_core::NO_PID).is_none());
+        let entry = copy_pid(Lang::En, 12).unwrap();
+        assert!(matches!(entry.choice, Choice::Copy(ref t) if t == "12"));
     }
 }

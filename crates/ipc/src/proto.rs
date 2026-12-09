@@ -2,9 +2,10 @@
 //! is shared by the server and tested without one. The ceiling is applied HERE, on every
 //! response, whatever the request contains.
 
-use crate::limit::limit_alerts;
+use crate::limit::{limit_alerts_numbered, ProcessNumbers};
 use crate::wire::{
-    alerts_to_json, report_to_json, MAX_ALERTS, MAX_DISKS, MAX_HISTORY, MAX_ROWS, MAX_VOLUMES,
+    alerts_to_json, report_to_json, update_info_to_json, MAX_ALERTS, MAX_DISKS, MAX_HISTORY,
+    MAX_ROWS, MAX_VOLUMES,
 };
 use crate::{BridgeLimits, BridgeProvider, MAX_LINE_BYTES};
 use diskwatch_core::report::{redact, PathDetail, Redaction, Report};
@@ -157,6 +158,7 @@ fn report_response(report: &Report, paths: PathDetail) -> Vec<u8> {
 
 pub(crate) fn alerts_response(mut alerts: Vec<diskwatch_core::watch::Alert>) -> Vec<u8> {
     alerts.truncate(MAX_ALERTS);
+    let mut files_dropped = false;
     loop {
         let b = encode(&json!({"ok": true, "data": alerts_to_json(&alerts)}));
         if b.len() <= MAX_LINE_BYTES {
@@ -164,6 +166,15 @@ pub(crate) fn alerts_response(mut alerts: Vec<diskwatch_core::watch::Alert>) -> 
         }
         if alerts.is_empty() {
             return error_line("response too large");
+        }
+        // The file lists are extra detail: they go before any alert does.
+        if !files_dropped {
+            files_dropped = true;
+            for a in &mut alerts {
+                a.top_files.clear();
+                a.top_files_secs = 0;
+            }
+            continue;
         }
         let keep = alerts.len() / 2;
         alerts.truncate(keep);
@@ -192,11 +203,37 @@ fn current(limits: &Mutex<BridgeLimits>) -> BridgeLimits {
     *limits.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Answer one request line (without its newline). Always returns exactly one line.
+/// `respond_numbered` for a single request, with numbers of its own.
+#[cfg(test)]
 pub(crate) fn respond(
     line: &[u8],
     provider: &dyn BridgeProvider,
     limits: &Mutex<BridgeLimits>,
+) -> Vec<u8> {
+    respond_numbered(line, provider, limits, &Mutex::default())
+}
+
+/// An alert list under the current ceiling, as a response line.
+fn alert_list_response(
+    alerts: Vec<diskwatch_core::watch::Alert>,
+    limits: &Mutex<BridgeLimits>,
+    numbers: &Mutex<ProcessNumbers>,
+) -> Vec<u8> {
+    let mut numbers = numbers.lock().unwrap_or_else(|e| e.into_inner());
+    alerts_response(limit_alerts_numbered(
+        &alerts,
+        current(limits),
+        &mut numbers,
+    ))
+}
+
+/// Answer one request line (without its newline). Always returns exactly one line. `numbers`
+/// belongs to the server: hidden process names keep their number across requests.
+pub(crate) fn respond_numbered(
+    line: &[u8],
+    provider: &dyn BridgeProvider,
+    limits: &Mutex<BridgeLimits>,
+    numbers: &Mutex<ProcessNumbers>,
 ) -> Vec<u8> {
     let Ok(req) = serde_json::from_slice::<Value>(line) else {
         return error_line("bad json");
@@ -231,7 +268,19 @@ pub(crate) fn respond(
             }
         }
         "alerts" => match catch_unwind(AssertUnwindSafe(|| provider.alerts())) {
-            Ok(a) => alerts_response(limit_alerts(&a, current(limits))),
+            Ok(a) => alert_list_response(a, limits, numbers),
+            Err(_) => error_line("internal error"),
+        },
+        "ended_alerts" => match catch_unwind(AssertUnwindSafe(|| provider.ended_alerts())) {
+            Ok(a) => alert_list_response(a, limits, numbers),
+            Err(_) => error_line("internal error"),
+        },
+        "update" => match catch_unwind(AssertUnwindSafe(|| provider.update_info())) {
+            Ok(info) => ok_data(update_info_to_json(&info.unwrap_or_default())),
+            Err(_) => error_line("internal error"),
+        },
+        "update_request" => match catch_unwind(AssertUnwindSafe(|| provider.request_update())) {
+            Ok(answer) => ok_data(json!({"answer": answer.word()})),
             Err(_) => error_line("internal error"),
         },
         "status" => match catch_unwind(AssertUnwindSafe(|| provider.status())) {

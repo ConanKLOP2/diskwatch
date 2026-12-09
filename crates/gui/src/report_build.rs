@@ -339,6 +339,7 @@ mod tests {
                     kind: diskwatch_core::VolumeKind::Removable,
                     spans: 2,
                 },
+                graph: Default::default(),
             },
             crate::volumes::VolumeInfo {
                 letter: "D:".into(),
@@ -348,6 +349,7 @@ mod tests {
                 latency_ms: Some(3.0),
                 space: None,
                 note: diskwatch_core::VolumeNote::default(),
+                graph: Default::default(),
             },
         ];
         let mut snap = snap(EtwState::Running, HashMap::new());
@@ -380,6 +382,8 @@ mod tests {
             startup_names: 5,
             rundown: 6,
             system: diskwatch_etw::rundown::SystemRundown::Done(7),
+            rundown_lists: 8,
+            rundown_names_added: 9,
         };
         let mut s = snap(EtwState::Running, HashMap::new());
         assert!(!basis_for(Lang::En, 5, &s).text.contains("Names:"));

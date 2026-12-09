@@ -209,6 +209,9 @@ pub fn range_button_name(lang: Lang, span: Span) -> String {
 
 /// The accessible name of the graph itself (it takes the keyboard focus).
 pub fn graph_name(lang: Lang, disk: u32) -> String {
+    if let Some((_, letter)) = crate::volume_tabs::parts(disk) {
+        return format!("{} {letter}:", t(lang, Text::HistoryGraph));
+    }
     format!("{} {disk}", t(lang, Text::HistoryGraph))
 }
 
