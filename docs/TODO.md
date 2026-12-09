@@ -43,10 +43,10 @@ Things known but not done. Remove a line when the change that settles it lands; 
 - Not checked on a real machine: `get_alerts` through the bridge after a real burst, showing `ended`
   with `top_files` (D106).
 
-## Disk events from the system logger (D109)
+## Disk events from the system logger (D110)
 An elevated run showed rows, 0 lost events in the disk session and no session left behind; it also
-showed 36% to 58% of the bytes under `<unknown>` in some refreshes, fixed by point (7) of D109,
-which is not verified on an elevated run. The commands are in D109.
+showed 36% to 58% of the bytes under `<unknown>` in some refreshes, fixed by point (7) of D110,
+which is not verified on an elevated run. The commands are in D110.
 - The share of disk-level bytes under `<unknown>` or `pid N` with the thread and process events
   (`diskwatch top --level disk --by process --interval 5s --iterations 12` during real work). A
   high share is a bug, not a limit.
@@ -60,8 +60,11 @@ which is not verified on an elevated run. The commands are in D109.
   loses no event while many threads start and stop (a build).
 - The numbers of the disk level against PDH. The cause of the Kernel-Disk provider's silence is
   unknown.
+- Seen elevated: a file that a program had already opened and kept writing through stayed
+  `<unknown>` at the disk level, while files opened during the trace were named. Cause unknown;
+  not compared with the file level or an older build on the same file.
 - The share of disk-level rows without a file name. A key reused by a file that no traced operation named (mapped
-  writes only) keeps the name of the earlier file when Windows reports no deletion (D109 point 8).
+  writes only) keeps the name of the earlier file when Windows reports no deletion (D110 point 8).
 - That `HighResResponseTime` gives plausible response times, and that `ByteOffset` still splits two
   volumes of one disk.
 - That the name rundown still brings names while the disk session runs, also on its reseed.

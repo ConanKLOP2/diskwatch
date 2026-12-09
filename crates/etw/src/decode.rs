@@ -18,6 +18,63 @@ pub const EVENT_READ: u16 = 15;
 pub const EVENT_WRITE: u16 = 16;
 pub const EVENT_OP_END: u16 = 24;
 
+/// Read, Write and OperationEnd taken straight from the event payload (D109). These
+/// are nearly all of the events, and asking ETW for the schema and looking each field up by name
+/// cost so much that a busy machine lost events. `None` for any other event, a version that was
+/// not checked, or a short payload: the caller then reads it through the schema as before.
+///
+/// Layouts, `P` = the pointer size of the event:
+/// - Read/Write version 1: ByteOffset u64, Irp P, FileObject P, FileKey P, IssuingThreadId u32,
+///   IOSize u32, IOFlags u32, ...
+/// - OperationEnd version 0 and 1: Irp P, ExtraInformation P, Status u32
+pub fn decode_hot(
+    id: u16,
+    version: u8,
+    ptr_size: usize,
+    data: &[u8],
+    pid: u32,
+) -> Option<RawEvent> {
+    fn bytes<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
+        data.get(at..at.checked_add(N)?)?.try_into().ok()
+    }
+    let u32_at = |at: usize| bytes::<4>(data, at).map(u32::from_le_bytes);
+    let ptr_at = |at: usize| match ptr_size {
+        8 => bytes::<8>(data, at).map(u64::from_le_bytes),
+        4 => u32_at(at).map(u64::from),
+        _ => None,
+    };
+    match id {
+        EVENT_OP_END if version <= 1 => Some(RawEvent::OpEnd {
+            irp: ptr_at(0)?,
+            extra: Some(ptr_at(ptr_size)?),
+            status: Some(u32_at(ptr_size.checked_mul(2)?)?),
+        }),
+        EVENT_READ | EVENT_WRITE if version == 1 => {
+            let irp_at = 8usize;
+            let object_at = irp_at.checked_add(ptr_size)?;
+            let key_at = object_at.checked_add(ptr_size)?;
+            let thread_at = key_at.checked_add(ptr_size)?;
+            let size_at = thread_at.checked_add(4)?;
+            let flags_at = size_at.checked_add(4)?;
+            Some(RawEvent::Io {
+                kind: if id == EVENT_READ {
+                    IoKind::Read
+                } else {
+                    IoKind::Write
+                },
+                pid,
+                file_object: ptr_at(object_at)?,
+                file_key: ptr_at(key_at)?,
+                size: u32_at(size_at)?,
+                flags: Some(u32_at(flags_at)?),
+                thread: Some(u32_at(thread_at)?),
+                irp: ptr_at(irp_at)?,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Pending operations kept at most; beyond this everything pending is flushed without latency.
 const PENDING_CAP: usize = 100_000;
 /// An operation without an end event is flushed after this many seconds.
@@ -654,6 +711,80 @@ fn actual_bytes(requested: u64, extra: Option<u64>, status: Option<u32>) -> Opti
 
 #[cfg(test)]
 mod tests {
+    fn payload(ptr: usize, ptrs: &[u64], head: &[u8], tail: &[u32]) -> Vec<u8> {
+        let mut out = head.to_vec();
+        for p in ptrs {
+            out.extend_from_slice(&p.to_le_bytes()[..ptr]);
+        }
+        for v in tail {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn read_and_write_are_taken_from_the_payload_at_both_pointer_sizes() {
+        for ptr in [8usize, 4] {
+            let data = payload(ptr, &[11, 22, 33], &[0; 8], &[44, 4096, 0x43, 0]);
+            for (id, want) in [(super::EVENT_READ, "Read"), (super::EVENT_WRITE, "Write")] {
+                let got = super::decode_hot(id, 1, ptr, &data, 7).expect("decoded");
+                let super::RawEvent::Io {
+                    kind,
+                    pid,
+                    file_object,
+                    file_key,
+                    size,
+                    flags,
+                    thread,
+                    irp,
+                } = got
+                else {
+                    panic!("not an I/O: {got:?}");
+                };
+                assert_eq!(format!("{kind:?}"), want);
+                assert_eq!((pid, irp, file_object, file_key), (7, 11, 22, 33));
+                assert_eq!((thread, size, flags), (Some(44), 4096, Some(0x43)));
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_of_an_operation_is_taken_from_the_payload() {
+        for ptr in [8usize, 4] {
+            let data = payload(ptr, &[11, 512], &[], &[0xC000_0001]);
+            for version in [0, 1] {
+                let got = super::decode_hot(super::EVENT_OP_END, version, ptr, &data, 7);
+                assert!(
+                    matches!(
+                        got,
+                        Some(super::RawEvent::OpEnd {
+                            irp: 11,
+                            extra: Some(512),
+                            status: Some(0xC000_0001),
+                        })
+                    ),
+                    "{ptr} {version}: {got:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_not_checked_is_left_to_the_schema() {
+        let data = [0u8; 64];
+        let hot = |id, version, ptr, len: usize| {
+            super::decode_hot(id, version, ptr, &data[..len], 1).is_some()
+        };
+        assert!(hot(super::EVENT_READ, 1, 8, 44));
+        assert!(!hot(super::EVENT_READ, 1, 8, 43), "short");
+        assert!(!hot(super::EVENT_READ, 0, 8, 64), "old version");
+        assert!(!hot(super::EVENT_WRITE, 2, 8, 64), "new version");
+        assert!(!hot(super::EVENT_OP_END, 1, 8, 19), "short");
+        assert!(!hot(super::EVENT_OP_END, 2, 8, 64), "new version");
+        assert!(!hot(super::EVENT_READ, 1, 2, 64), "pointer size");
+        assert!(!hot(super::EVENT_CREATE, 1, 8, 64), "another event");
+    }
+
     use super::*;
     use diskwatch_core::{Tally, VolumeKind};
 

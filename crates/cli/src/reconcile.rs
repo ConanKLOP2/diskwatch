@@ -128,7 +128,7 @@ impl PdhRecorder {
     }
 
     /// Whether the counters saw traffic that the disk trace, quiet since `quiet_since_ms`,
-    /// should have reported (D109).
+    /// should have reported (D110).
     pub fn events_missing(&self, now_ms: u64, quiet_since_ms: u64) -> bool {
         self.traffic
             .lock()
