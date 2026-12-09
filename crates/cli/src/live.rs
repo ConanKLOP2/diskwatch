@@ -47,6 +47,14 @@ pub struct LiveOptions {
     pub physical_level: bool,
 }
 
+/// What the trace itself has to deliver: the disk events also when only the physical level was
+/// asked for.
+fn collector_options(options: LiveOptions) -> CollectorOptions {
+    CollectorOptions {
+        disk_io: options.disk_io || options.physical_level,
+    }
+}
+
 /// A second consumer of the events, see `Live::start_observed`.
 pub type Observer = Box<dyn FnMut(&IoEvent) + Send>;
 
@@ -222,9 +230,7 @@ impl Live {
         let collector = Collector::start_split(
             build_volume_map(),
             tx,
-            CollectorOptions {
-                disk_io: options.disk_io || options.physical_level,
-            },
+            collector_options(options),
             phys_channel.as_ref().map(|(tx, _)| tx.clone()),
         )?;
         let history_secs = cfg.history_secs;
@@ -646,6 +652,32 @@ impl Live {
 mod tests {
     use super::*;
     use diskwatch_core::{Filter, IoKind, SortBy};
+
+    #[test]
+    fn the_physical_level_needs_the_disk_events() {
+        for (disk_io, physical_level, traced) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let o = LiveOptions {
+                disk_io,
+                physical_level,
+            };
+            assert_eq!(collector_options(o).disk_io, traced, "{o:?}");
+        }
+    }
+
+    #[test]
+    fn the_physical_rows_are_there_only_when_they_are_kept() {
+        let mut live = Live::offline(Vec::new());
+        assert!(!live.has_physical());
+        assert_eq!(live.with_physical(|_, _| 1), None);
+        live.phys = Some(Arc::new(Mutex::new(Aggregator::new(Config::default()))));
+        assert!(live.has_physical());
+        assert_eq!(live.with_physical(|_, _| 1), Some(1));
+    }
 
     #[test]
     fn physical_events_are_recorded_and_shown_to_the_observer() {
