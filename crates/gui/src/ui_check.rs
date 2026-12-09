@@ -1892,7 +1892,7 @@ fn assert_notice_above_the_tables(h: &H, lang: Lang, size: (f32, f32), key: Text
     );
 }
 
-/// D110: a disk level that delivers nothing while the disks are busy says so above the tables,
+/// D111: a disk level that delivers nothing while the disks are busy says so above the tables,
 /// and not right after the start, on an idle disk, after an event or at the file level.
 #[test]
 fn a_silent_disk_level_is_said_above_the_tables_and_only_then() {
@@ -1932,7 +1932,7 @@ fn disk_gone() -> diskwatch_etw::session::DiskStatus {
     DiskStatus::Unavailable(DiskUnavailable::Stopped)
 }
 
-/// D110: a disk trace that ended, and `--disk-io` without its events, are said above the tables.
+/// D111: a disk trace that ended, and `--disk-io` without its events, are said above the tables.
 #[test]
 fn an_ended_disk_trace_and_sampled_disk_bytes_are_said_above_the_tables() {
     for lang in Lang::ALL {
@@ -1948,7 +1948,7 @@ fn an_ended_disk_trace_and_sampled_disk_bytes_are_said_above_the_tables() {
     }
 }
 
-/// D110: a disk level that could not be started says why above the tables.
+/// D111: a disk level that could not be started says why above the tables.
 #[test]
 fn a_disk_level_that_could_not_start_says_why_above_the_tables() {
     use diskwatch_etw::session::DiskUnavailable;
@@ -1967,7 +1967,7 @@ fn a_disk_level_that_could_not_start_says_why_above_the_tables() {
     }
 }
 
-/// D110: a disk in a window of its own says it too.
+/// D111: a disk in a window of its own says it too.
 #[test]
 fn a_disk_window_shows_the_silent_disk_notice() {
     let mut h = crowded(Lang::En, (760.0, 640.0), Crowded::Window);

@@ -40,7 +40,7 @@ fn refresh_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
 /// What a live session collects beyond the default (D67). Everything is off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LiveOptions {
-    /// Also trace the disk events (D110): the measured physical bytes for the reconcile view.
+    /// Also trace the disk events (D111): the measured physical bytes for the reconcile view.
     pub disk_io: bool,
     /// Also keep what reaches the physical disk as events of its own, in a second aggregator
     /// (`Live::with_physical`, D100). Implies `disk_io`.

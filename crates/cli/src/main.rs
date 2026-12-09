@@ -879,13 +879,13 @@ fn disk_refusal(
     }
 }
 
-/// The PDH sampler runs for the gap line, and to notice a silent disk level (D110).
+/// The PDH sampler runs for the gap line, and to notice a silent disk level (D111).
 #[cfg(windows)]
 fn needs_pdh(reconcile: bool, level: Level) -> bool {
     reconcile || level == Level::Disk
 }
 
-/// What the disk trace delivered, and a warning when it is silent or gone (D110). `counters` are
+/// What the disk trace delivered, and a warning when it is silent or gone (D111). `counters` are
 /// the performance counters the silence is judged by. Empty without a disk trace.
 #[cfg(windows)]
 fn disk_footer(

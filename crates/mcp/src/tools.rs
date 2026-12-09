@@ -79,8 +79,18 @@ fn schema(properties: Value, required: &[&str]) -> Value {
         "additionalProperties": false})
 }
 
+/// What `top_files` shows when the agent does not say: full paths once the user allowed them
+/// (they asked for that when they started the server), else drive and extension.
+fn default_paths(options: &ServerOptions) -> &'static str {
+    if options.allow_full_paths {
+        "full"
+    } else {
+        "extension"
+    }
+}
+
 /// The `tools/list` entries.
-pub(crate) fn definitions() -> Value {
+pub(crate) fn definitions(options: &ServerOptions) -> Value {
     json!([
         {
             "name": "get_status",
@@ -151,8 +161,9 @@ pub(crate) fn definitions() -> Value {
     per second), iops (operations per second), \
     avg_latency_ms (FILE-LEVEL response time in milliseconds, not the physical disk latency). Needs \
     ETW, i.e. administrator rights; otherwise empty. File names reveal what the user does, so by \
-    default paths are reduced to drive and extension (`C:\\*.mkv`); `none` returns no file rows; \
-    `full` is refused unless the user started the server with full-path permission.",
+    default paths are reduced to drive and extension (`C:\\*.mkv`) unless the user started the \
+    server with full-path permission, then the default is `full`; `none` returns no file rows; \
+    `full` is refused without that permission.",
             "inputSchema": schema(json!({
                 "disk": disk_prop(),
                 "volume": volume_prop(),
@@ -161,8 +172,8 @@ pub(crate) fn definitions() -> Value {
                 "sort_by": sort_prop(),
                 "filter": filter_prop("the files (pid, pname, path)"),
                 "paths": {"type": "string", "enum": ["none", "extension", "full"],
-                    "default": "extension",
-                    "description": "How much of each path to reveal. Default `extension`."}
+                    "default": default_paths(options),
+                    "description": "How much of each path to reveal; see `default`."}
             }), &["disk"])
         },
         {
@@ -707,7 +718,12 @@ pub(crate) fn call(
                 &["bytes", "iops", "latency"],
                 "bytes",
             )?);
-            let word = enum_arg(args, "paths", &["none", "extension", "full"], "extension")?;
+            let word = enum_arg(
+                args,
+                "paths",
+                &["none", "extension", "full"],
+                default_paths(options),
+            )?;
             let paths = PathDetail::from_word(word).unwrap_or(PathDetail::Extension);
             Ok(top_files(
                 src,

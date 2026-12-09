@@ -63,7 +63,7 @@ impl Aged {
     }
 }
 
-/// Most deletions remembered for disk events that are named after them (D110).
+/// Most deletions remembered for disk events that are named after them (D111).
 const RECENT_DELETIONS: usize = 8192;
 
 /// The names of keys deleted lately, with the time of each deletion. A disk event comes from
@@ -110,7 +110,7 @@ pub struct NameTable {
     by_key: Aged,
     by_obj: Aged,
     /// Keys of operations that were named through their file object (D91). They name disk
-    /// events only, which carry nothing but the key (D110); file operations are not named from
+    /// events only, which carry nothing but the key (D111); file operations are not named from
     /// it. Dropping from it is not counted in `evictions`.
     keys_by_obj: Aged,
     /// Keys whose name ETW deleted and that no new name arrived for (D93). Bounded like the
@@ -121,7 +121,7 @@ pub struct NameTable {
     /// A marker of `deleted_in_rundown` was dropped: the running rundown's list cannot be
     /// checked any more, so nothing of it is taken (D98).
     rundown_overflowed: bool,
-    /// For disk events named after the deletion of their file (D110).
+    /// For disk events named after the deletion of their file (D111).
     deletions: Deletions,
     half: usize,
     evictions: u64,
@@ -194,7 +194,7 @@ impl NameTable {
         self.rundown_overflowed |= self.deleted_in_rundown.set(key, Arc::from(""), self.half);
     }
 
-    /// `delete_key`, remembering the name the key had, with the time of the deletion (D110).
+    /// `delete_key`, remembering the name the key had, with the time of the deletion (D111).
     pub fn delete_key_at(&mut self, key: u64, at: i64) {
         let name = [&self.keys_by_obj, &self.by_key]
             .into_iter()
@@ -206,7 +206,7 @@ impl NameTable {
         self.delete_key(key);
     }
 
-    /// The name `key` had at `at`, when it was deleted since (D110).
+    /// The name `key` had at `at`, when it was deleted since (D111).
     pub fn deleted_after(&self, key: u64, at: i64) -> Option<Arc<str>> {
         self.deletions.after(key, at)
     }
@@ -230,7 +230,7 @@ impl NameTable {
     }
 
     /// The name of the file behind `key`, for a disk event: what the latest operation that
-    /// carried the key was named, else what Windows listed for the key (D110). Windows may send
+    /// carried the key was named, else what Windows listed for the key (D111). Windows may send
     /// neither a name nor its deletion for a key, so the latest operation is the better witness
     /// of a key that was reused.
     pub fn name_of_key(&mut self, key: u64) -> Option<Arc<str>> {

@@ -529,7 +529,7 @@ pub(crate) struct PdhShared {
     /// Kind and span per drive letter (D70), from the volume map; refreshed by the space thread.
     vol_notes: VolumeNotes,
     error: Option<String>,
-    /// Traffic of all disks, to notice a silent disk level (D110).
+    /// Traffic of all disks, to notice a silent disk level (D111).
     traffic: DiskTraffic,
 }
 
@@ -585,7 +585,7 @@ fn history_export_options(now_ms: u64, include_paths: bool) -> export::ExportOpt
 /// What the live source collects beyond the default (D67). Everything is off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SourceOptions {
-    /// Also trace the disk events (D110) so the physical bytes are measured, not sampled.
+    /// Also trace the disk events (D111) so the physical bytes are measured, not sampled.
     pub disk_io: bool,
     /// Keep what reaches the physical disk (D100): the default level of the GUI.
     pub physical_level: bool,
@@ -817,7 +817,7 @@ impl Source {
         }
     }
 
-    /// What to say above the tables about the disk level (D110).
+    /// What to say above the tables about the disk level (D111).
     pub fn disk_notice(&self) -> Option<DiskNotice> {
         let unavailable = self.level.lock().ok()?.unavailable;
         // Cheap enough for every frame: no question to ETW.

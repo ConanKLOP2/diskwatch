@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-/// The `pid` of I/O whose process could not be told (D110): what a classic disk event header
+/// The `pid` of I/O whose process could not be told (D111): what a classic disk event header
 /// carries then. It is no process id, so nothing prints it, matches it or counts it as one.
 pub const NO_PID: u32 = u32::MAX;
 

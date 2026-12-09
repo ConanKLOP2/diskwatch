@@ -1,4 +1,4 @@
-//! The long-lived kernel system logger session that delivers the `DiskIo` events (D110), and for
+//! The long-lived kernel system logger session that delivers the `DiskIo` events (D111), and for
 //! the disk level the `Thread` and `Process` events that say who issued them.
 //!
 //! It is a second trace session next to the Kernel-File one, named like it (D105), so the clean-up
