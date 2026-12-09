@@ -3255,6 +3255,57 @@ fn a_long_list_of_cleared_alerts_gets_at_most_half_of_the_answer() {
 }
 
 #[test]
+fn an_unknown_process_has_a_null_pid() {
+    let mut r = report();
+    let none = diskwatch_core::NO_PID;
+    r.disks[0].top_processes = vec![proc_row(none, "<unknown>", counters(9, 9, 1, 0))];
+    r.disks[0].top_files = vec![file_row(
+        r"C:\u.bin",
+        none,
+        "<unknown>",
+        counters(9, 9, 1, 0),
+    )];
+    let src = Fake { report: r };
+    for (tool, list) in [("top_processes", "processes"), ("top_files", "files")] {
+        let resp = call_with(&src, &ServerOptions::default(), tool, json!({"disk": 0}));
+        let v = tool_json(&resp);
+        assert_eq!(v[list][0]["process"], "<unknown>", "{v}");
+        assert_eq!(v[list][0]["pid"], Value::Null, "{v}");
+    }
+}
+
+#[test]
+fn findings_and_alerts_of_an_unknown_process_have_a_null_pid() {
+    let none = diskwatch_core::NO_PID;
+    let mut alert = sustained_alert();
+    alert.pid = none;
+    let src = alert_src(vec![alert]);
+    let r = tool_json(&call_with(
+        &src,
+        &opts(false, true),
+        "get_alerts",
+        json!({}),
+    ));
+    assert_eq!(r["alerts"][0]["pid"], Value::Null, "{r}");
+
+    // one process of no known pid does almost all the disk's work
+    let mut rep = report();
+    rep.disks[0].read_bps = 50.0 * 1024.0 * 1024.0;
+    rep.disks[0].top_processes = vec![proc_row(
+        none,
+        "<unknown>",
+        counters(500 * 1024 * 1024, 0, 10, 0),
+    )];
+    let src = Fake { report: rep };
+    let o = opts(false, true);
+    let v = tool_json(&call_with(&src, &o, "find_anomalies", json!({})));
+    let text = v.to_string();
+    assert!(text.contains("\"kind\":\"dominant_process\""), "{text}");
+    assert!(text.contains("\"pid\":null"), "{text}");
+    assert!(!text.contains("4294967295"), "{text}");
+}
+
+#[test]
 fn top_files_defaults_to_full_paths_only_once_the_user_allowed_them() {
     let mut rep = report();
     rep.disks[0].top_files = vec![file_row(

@@ -6,7 +6,7 @@
 //! rows are left out entirely (a row without its name would only be noise). Process names stay.
 //! The pure functions here serve the `export` command and the GUI's "Export history..." action.
 
-use diskwatch_core::{Aggregator, Counters, Filter, SortBy};
+use diskwatch_core::{known_pid, Aggregator, Counters, Filter, SortBy};
 use serde_json::{json, Value};
 
 pub struct ExportOptions {
@@ -89,7 +89,7 @@ pub fn to_json(agg: &Aggregator, o: &ExportOptions) -> String {
                 None => agg.top_processes(d, o.now_ms, o.secs, o.by, o.top, &o.filter),
             }
             .iter()
-                .map(|r| json!({"pid": r.pid, "process": &*r.process, "counters": counters_json(&r.counters)}))
+                .map(|r| json!({"pid": known_pid(r.pid), "process": &*r.process, "counters": counters_json(&r.counters)}))
                 .collect();
             let files: Vec<Value> = if !o.include_paths {
                 Vec::new()
@@ -99,7 +99,7 @@ pub fn to_json(agg: &Aggregator, o: &ExportOptions) -> String {
                     None => agg.top_files(d, o.now_ms, o.secs, o.by, o.top, &o.filter),
                 }
                 .iter()
-                .map(|r| json!({"path": &*r.path, "pid": r.pid, "process": &*r.process, "counters": counters_json(&r.counters)}))
+                .map(|r| json!({"path": &*r.path, "pid": known_pid(r.pid), "process": &*r.process, "counters": counters_json(&r.counters)}))
                 .collect()
             };
             let history: Vec<Value> = if o.summary {
@@ -172,8 +172,10 @@ fn csv_row(
 ) {
     // `volume` is the last column so readers that index the older columns keep working.
     out.push_str(&format!(
-        "{disk},{kind},{},{pid},{},{},{},{},{},{},{}\n",
+        "{disk},{kind},{},{},{},{},{},{},{},{},{}\n",
         csv_field(name),
+        // an unknown process leaves the field empty
+        known_pid(pid).map(|p| p.to_string()).unwrap_or_default(),
         csv_field(proc_),
         c.read_bytes,
         c.write_bytes,
@@ -743,5 +745,28 @@ mod tests {
         );
         assert_eq!(ExportFormat::Csv.extension(), "csv");
         assert_eq!(ExportFormat::Json.extension(), "json");
+    }
+
+    #[test]
+    fn an_unknown_process_is_exported_without_a_pid() {
+        let mut a = Aggregator::new(Config::default());
+        a.record(&IoEvent {
+            volume: None,
+            latency_us: None,
+            ts_ms: 2000,
+            disk: 1,
+            pid: diskwatch_core::NO_PID,
+            process: Arc::from("<unknown>"),
+            file: Some(Arc::from("C:\\u.bin")),
+            kind: IoKind::Write,
+            bytes: 100,
+        });
+        let json: Value = serde_json::from_str(&to_json(&a, &opts())).unwrap();
+        assert_eq!(json["disks"][0]["processes"][0]["pid"], Value::Null);
+        assert_eq!(json["disks"][0]["files"][0]["pid"], Value::Null);
+        let csv = to_csv(&a, &opts());
+        assert!(csv.contains("1,process,<unknown>,,<unknown>,"), "{csv}");
+        assert!(csv.contains("1,file,C:\\u.bin,,<unknown>,"), "{csv}");
+        assert!(!csv.contains("4294967295"));
     }
 }

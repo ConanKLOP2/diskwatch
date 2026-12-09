@@ -110,6 +110,24 @@ fn demo(lang: Lang, size: (f32, f32), preset: Preset) -> H {
     h
 }
 
+#[test]
+fn the_tables_show_a_dash_for_the_pid_of_an_unknown_process() {
+    let mut h = demo(Lang::En, (1296.0, 839.0), Preset::Tabs);
+    h.state_mut().paused = true;
+    {
+        let t = h.state_mut().snap.tables.get_mut(&0).expect("disk 0");
+        for r in &mut t.procs {
+            r.pid = diskwatch_core::NO_PID;
+        }
+        for r in &mut t.files {
+            r.pid = diskwatch_core::NO_PID;
+        }
+    }
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label_contains("4294967295").count(), 0);
+    assert!(h.query_all_by_label("-").count() >= 2);
+}
+
 /// Move the injected clock forward by `secs`, one frame per 5 s so the watchdog sees every step.
 fn pass_time(h: &mut H, secs: u64) {
     for _ in 0..secs.div_ceil(5).max(1) {
@@ -702,7 +720,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
 }
 
 /// Every scene, by name.
-const SCENES: [&str; 59] = [
+const SCENES: [&str; 63] = [
     "cjk-names",
     "volume-panels",
     "storage-banner",
@@ -762,6 +780,10 @@ const SCENES: [&str; 59] = [
     "help-open",
     "alerts-reread",
     "alerts-reread-grouped",
+    "disk-silent",
+    "disk-no-logger",
+    "disk-stopped",
+    "disk-sampled",
 ];
 
 /// Render a scene to a PNG file. `size` is the window size.
@@ -789,6 +811,35 @@ fn scene(name: &str, lang: Lang, size: (f32, f32)) -> H {
             h
         }
         "volume-panels" => demo(lang, size, Preset::SideBySide),
+        "disk-silent" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            h.state()
+                .source
+                .set_disk_quiet_since(crate::clock::now_ms());
+            disk_traffic(&mut h, 20);
+            h
+        }
+        "disk-no-logger" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            h.state()
+                .source
+                .set_disk_unavailable(diskwatch_etw::session::DiskUnavailable::NoFreeLogger);
+            h.run_steps(3);
+            h
+        }
+        "disk-stopped" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            h.state().source.set_disk_status(disk_gone());
+            h.run_steps(3);
+            h
+        }
+        "disk-sampled" => {
+            let mut h = demo(lang, size, Preset::Tabs);
+            h.state().source.set_disk_io_without_events();
+            h.state_mut().level = crate::level::Level::File;
+            h.run_steps(3);
+            h
+        }
         "cache-badge" => {
             let mut h = cache_badge(lang, size);
             scroll_findings(&mut h, size, 360.0);
@@ -1804,6 +1855,129 @@ fn drag_by(h: &mut H, from: egui::Pos2, dy: f32) {
     let end = from + egui::vec2(0.0, dy);
     h.input_mut().events.push(button_event(end, false));
     h.run_steps(3);
+}
+
+/// `secs` seconds of counter traffic on the demo's disks, a MiB each second.
+fn disk_traffic(h: &mut H, secs: u32) {
+    for _ in 0..secs {
+        crate::clock::advance(1000);
+        h.state().source.add_disk_traffic(1048576.0);
+    }
+    h.run_steps(3);
+}
+
+/// The notice is drawn whole, inside the window and above the tables.
+fn assert_notice_above_the_tables(h: &H, lang: Lang, size: (f32, f32), key: Text) {
+    let text = t(lang, key);
+    let found: Vec<egui::Rect> = h
+        .query_all_by_label_contains(text)
+        .filter_map(|n| rect_of(&n))
+        .collect();
+    assert_eq!(found.len(), 1, "{lang:?} {size:?}: the notice once");
+    let notice = found[0];
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0, size.1));
+    assert!(
+        window.contains_rect(notice),
+        "{lang:?} {size:?}: {notice:?} outside the window"
+    );
+    // the filter box stands on the heading row of the process table
+    let heading = h
+        .query_all_by_label_contains(t(lang, Text::ActiveOnly))
+        .filter_map(|n| rect_of(&n))
+        .map(|r| r.top())
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        heading.is_finite() && notice.bottom() <= heading,
+        "{lang:?} {size:?}: notice {notice:?}, tables at {heading}"
+    );
+}
+
+/// D112: a disk level that delivers nothing while the disks are busy says so above the tables,
+/// and not right after the start, on an idle disk, after an event or at the file level.
+#[test]
+fn a_silent_disk_level_is_said_above_the_tables_and_only_then() {
+    use crate::level::Level;
+    for lang in Lang::ALL {
+        for size in [BIG, MID] {
+            let mut h = demo(lang, size, Preset::Tabs);
+            let notice = t(lang, Text::DiskSilentNotice);
+            h.state()
+                .source
+                .set_disk_quiet_since(crate::clock::now_ms());
+            disk_traffic(&mut h, 10);
+            assert_eq!(count_contains(&h, notice), 0, "right after the start");
+            disk_traffic(&mut h, 10);
+            assert_notice_above_the_tables(&h, lang, size, Text::DiskSilentNotice);
+            // an event arrives
+            h.state()
+                .source
+                .set_disk_quiet_since(crate::clock::now_ms());
+            h.run_steps(3);
+            assert_eq!(count_contains(&h, notice), 0, "events arrive again");
+            // idle: a long quiet without traffic
+            crate::clock::advance(600_000);
+            h.run_steps(3);
+            assert_eq!(count_contains(&h, notice), 0, "an idle disk");
+            disk_traffic(&mut h, 20);
+            assert_eq!(count_contains(&h, notice), 1);
+            h.state_mut().level = Level::File;
+            h.run_steps(3);
+            assert_eq!(count_contains(&h, notice), 0, "the file level");
+        }
+    }
+}
+
+fn disk_gone() -> diskwatch_etw::session::DiskStatus {
+    use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
+    DiskStatus::Unavailable(DiskUnavailable::Stopped)
+}
+
+/// D112: a disk trace that ended, and `--disk-io` without its events, are said above the tables.
+#[test]
+fn an_ended_disk_trace_and_sampled_disk_bytes_are_said_above_the_tables() {
+    for lang in Lang::ALL {
+        for size in [BIG, MID] {
+            for (name, key) in [
+                ("disk-stopped", Text::DiskStoppedNotice),
+                ("disk-sampled", Text::DiskSampledNotice),
+            ] {
+                let h = scene(name, lang, size);
+                assert_notice_above_the_tables(&h, lang, size, key);
+            }
+        }
+    }
+}
+
+/// D112: a disk level that could not be started says why above the tables.
+#[test]
+fn a_disk_level_that_could_not_start_says_why_above_the_tables() {
+    use diskwatch_etw::session::DiskUnavailable;
+    for lang in Lang::ALL {
+        for size in [BIG, MID] {
+            for (why, key) in [
+                (DiskUnavailable::NoFreeLogger, Text::DiskNoLoggerNotice),
+                (DiskUnavailable::Failed, Text::DiskFailedNotice),
+            ] {
+                let mut h = demo(lang, size, Preset::Tabs);
+                h.state().source.set_disk_unavailable(why);
+                h.run_steps(3);
+                assert_notice_above_the_tables(&h, lang, size, key);
+            }
+        }
+    }
+}
+
+/// D112: a disk in a window of its own says it too.
+#[test]
+fn a_disk_window_shows_the_silent_disk_notice() {
+    let mut h = crowded(Lang::En, (760.0, 640.0), Crowded::Window);
+    let notice = t(Lang::En, Text::DiskSilentNotice);
+    assert_eq!(count_contains(&h, notice), 0);
+    h.state()
+        .source
+        .set_disk_quiet_since(crate::clock::now_ms());
+    disk_traffic(&mut h, 20);
+    assert_eq!(count_contains(&h, notice), 1);
 }
 
 /// D100: one measurement level for every disk, in Settings; the physical disk is the default.

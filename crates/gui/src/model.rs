@@ -172,6 +172,13 @@ fn latency_cell(c: &diskwatch_core::Counters) -> String {
     latency_key(c).map(|v| v.to_string()).unwrap_or_default()
 }
 
+/// The PID of a copied row; empty, like an unmeasured latency, when unknown.
+fn pid_cell(pid: u32) -> String {
+    diskwatch_core::known_pid(pid)
+        .map(|p| p.to_string())
+        .unwrap_or_default()
+}
+
 const PROC_HEADER: &str = "process\tpid\tread_bytes\twrite_bytes\ttotal_bytes\tavg_latency_us\tops";
 const FILE_HEADER: &str =
     "file\tprocess\tpid\tread_bytes\twrite_bytes\ttotal_bytes\tavg_latency_us\tops";
@@ -181,7 +188,7 @@ pub fn process_row_tsv(r: &ProcessRow) -> String {
     format!(
         "{}\t{}\t{}\t{}\t{}\t{}\t{}",
         tsv_field(&r.process),
-        r.pid,
+        pid_cell(r.pid),
         r.counters.read_bytes,
         r.counters.write_bytes,
         r.counters.bytes(),
@@ -196,7 +203,7 @@ pub fn file_row_tsv(r: &FileRow) -> String {
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         tsv_field(&r.path),
         tsv_field(&r.process),
-        r.pid,
+        pid_cell(r.pid),
         r.counters.read_bytes,
         r.counters.write_bytes,
         r.counters.bytes(),
@@ -587,5 +594,14 @@ mod tests {
         );
         // empty table: header only
         assert_eq!(process_table_tsv(&[]).split('\n').count(), 1);
+    }
+
+    #[test]
+    fn a_copied_row_of_an_unknown_process_has_an_empty_pid() {
+        let none = diskwatch_core::NO_PID;
+        let row = process_row_tsv(&p(none, "<unknown>", 1, 2));
+        assert_eq!(row.split('\t').nth(1), Some(""), "{row}");
+        let row = file_row_tsv(&f("C:\\a", "<unknown>", none, 1, 2));
+        assert_eq!(row.split('\t').nth(2), Some(""), "{row}");
     }
 }

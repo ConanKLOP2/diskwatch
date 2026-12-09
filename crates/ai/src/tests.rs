@@ -1105,3 +1105,13 @@ fn tiny_cap_keeps_text_that_fits_exactly() {
     let one = user_message_capped(&r, &[], lines[0].len() + 1);
     assert_eq!(one, format!("{}\n", lines[0]));
 }
+
+#[test]
+fn an_unknown_process_is_sent_without_a_pid_number() {
+    let mut r = report(vec![disk(0, 1, 0)]);
+    r.disks[0].top_processes[0].pid = diskwatch_core::NO_PID;
+    r.disks[0].top_files[0].pid = diskwatch_core::NO_PID;
+    let text = prompt::user_message(&r, &[]);
+    assert_eq!(text.matches("pid=- ").count(), 2, "{text}");
+    assert!(!text.contains("4294967295"));
+}

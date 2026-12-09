@@ -466,6 +466,24 @@ fn wait_ready(ready: impl Fn() -> bool, limit: Duration, step: Duration, failed:
 }
 
 #[cfg(test)]
+mod status_tests {
+    use super::running_status;
+    use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
+
+    #[test]
+    fn the_status_says_why_the_disk_events_are_missing() {
+        let plain = running_status(DiskStatus::Off);
+        assert!(!plain.contains("--disk-io"), "{plain}");
+        for why in [DiskUnavailable::NoFreeLogger, DiskUnavailable::Stopped] {
+            let text = running_status(DiskStatus::Unavailable(why));
+            assert!(text.starts_with(&plain), "{text}");
+            assert!(text.contains(&why.to_string()), "{text}");
+            assert!(text.contains("sampled"), "{text}");
+        }
+    }
+}
+
+#[cfg(test)]
 impl LiveSource {
     /// A source over `live`, without sampling threads and so without disks.
     pub(crate) fn over(live: Live) -> Self {
@@ -645,10 +663,23 @@ impl ReportSource for LiveSource {
 
     fn status(&self) -> String {
         match &self.live {
-            Ok(_) => "ETW running: per-disk totals plus process and file data".to_string(),
+            Ok(l) => running_status(l.disk_status()),
             Err(e) => e.clone(),
         }
     }
+}
+
+/// The status of a running trace. With `--disk-io` and no disk events, say why: the reconcile
+/// figures then come from the counters and nothing else would tell.
+fn running_status(disk: diskwatch_etw::session::DiskStatus) -> String {
+    let mut text = "ETW running: per-disk totals plus process and file data".to_string();
+    if let diskwatch_etw::session::DiskStatus::Unavailable(why) = disk {
+        text.push_str(&format!(
+            "; --disk-io has no effect: {why}; the disk bytes are sampled from the performance \
+             counters"
+        ));
+    }
+    text
 }
 
 fn watch_loop(

@@ -284,6 +284,7 @@ impl AlertParams {
                 process_count,
                 ..
             } => {
+                let pid = crate::model::pid_text(pid);
                 let mut who_text = match label {
                     Some(l) => format!("{image} ({l}, pid {pid})"),
                     None => format!("{image} (pid {pid})"),
@@ -409,6 +410,10 @@ impl Series {
     /// Remember that process `pid` read the file in second `sec`. When `MAX_SERIES_PIDS` are
     /// remembered a new one is not added: the count is a lower bound anyway.
     fn saw_pid(&mut self, pid: u32, sec: u64) {
+        // I/O of no known process is not one more process.
+        if pid == crate::model::NO_PID {
+            return;
+        }
         if self.pids.len() < MAX_SERIES_PIDS || self.pids.contains_key(&pid) {
             self.pids.insert(pid, sec);
         }
@@ -3956,5 +3961,13 @@ mod tests {
         r.run(QUIET, &[]);
         assert_eq!(r.wd.ended.len(), MAX_ENDED_ALERTS);
         assert_eq!(r.wd.ended_alerts().len(), MAX_ENDED_ALERTS);
+    }
+
+    #[test]
+    fn io_of_no_known_process_is_no_pid_and_no_extra_process() {
+        let a = font_reads(|_| vec![10, crate::model::NO_PID]);
+        assert_eq!(flags(&a).1, Some(1), "{}", a.detail);
+        let a = font_reads(|_| vec![crate::model::NO_PID, crate::model::NO_PID]);
+        assert!(a.detail.starts_with("t.exe (pid -) read "), "{}", a.detail);
     }
 }

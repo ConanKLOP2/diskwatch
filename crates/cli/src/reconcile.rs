@@ -1,8 +1,8 @@
 //! Glue between the live collectors and `core::reconcile` (D67): how long the file-level events
 //! have been collected, and the gap of one disk computed from the aggregator, the PDH history
-//! and the optional Kernel-Disk history.
+//! and the optional disk event history.
 
-use diskwatch_core::reconcile::{disk_gap, DiskGap, PhysicalHistory};
+use diskwatch_core::reconcile::{disk_gap, DiskGap, DiskTraffic, PhysicalHistory};
 use diskwatch_core::Aggregator;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
@@ -53,6 +53,7 @@ pub fn next_sample_at(due: std::time::Instant, now: std::time::Instant) -> std::
 /// the commands that have no GUI or MCP source of their own (`top --reconcile`).
 #[cfg(windows)]
 pub struct PdhRecorder {
+    traffic: std::sync::Arc<Mutex<DiskTraffic>>,
     hist: std::sync::Arc<Mutex<RateHistory>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -65,6 +66,8 @@ impl PdhRecorder {
         use std::sync::Arc;
         use std::time::Duration;
         let hist = Arc::new(Mutex::new(RateHistory::new()));
+        let traffic = Arc::new(Mutex::new(DiskTraffic::default()));
+        let log = Arc::clone(&traffic);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (h, s) = (Arc::clone(&hist), Arc::clone(&stop));
         let thread = std::thread::spawn(move || {
@@ -74,6 +77,7 @@ impl PdhRecorder {
             let mut due = std::time::Instant::now();
             while !s.load(Ordering::Relaxed) {
                 if let Ok(rows) = sampler.sample() {
+                    log_traffic(&log, diskwatch_core::clock::now_ms(), &rows);
                     if let Ok(mut g) = h.lock() {
                         for r in &rows {
                             push_sample(
@@ -100,10 +104,35 @@ impl PdhRecorder {
             }
         });
         Self {
+            traffic,
             hist,
             stop,
             thread: Some(thread),
         }
+    }
+
+    /// A recorder that samples nothing: tests give it the samples with `feed`.
+    #[doc(hidden)]
+    pub fn offline() -> Self {
+        Self {
+            traffic: Default::default(),
+            hist: std::sync::Arc::new(Mutex::new(RateHistory::new())),
+            stop: Default::default(),
+            thread: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn feed(&self, at_ms: u64, rows: &[diskwatch_pdh::DiskSample]) {
+        log_traffic(&self.traffic, at_ms, rows);
+    }
+
+    /// Whether the counters saw traffic that the disk trace, quiet since `quiet_since_ms`,
+    /// should have reported (D112).
+    pub fn events_missing(&self, now_ms: u64, quiet_since_ms: u64) -> bool {
+        self.traffic
+            .lock()
+            .is_ok_and(|mut t| t.events_missing(now_ms, quiet_since_ms))
     }
 
     /// The rate history of `disk`, oldest first.
@@ -126,13 +155,28 @@ impl Drop for PdhRecorder {
     }
 }
 
+/// Keep one counter sample for the silence check; an empty one says nothing about the disks.
+#[cfg(windows)]
+fn log_traffic(log: &Mutex<DiskTraffic>, at_ms: u64, rows: &[diskwatch_pdh::DiskSample]) {
+    if rows.is_empty() {
+        return;
+    }
+    if let Ok(mut t) = log.lock() {
+        t.push(
+            at_ms,
+            rows.iter()
+                .map(|r| (r.read_bytes_per_sec, r.write_bytes_per_sec)),
+        );
+    }
+}
+
 /// Seconds of file-level events the aggregator can answer for: the time since collection started,
 /// never more than the history it keeps.
 pub fn covered_secs(started_ms: u64, now_ms: u64, history_secs: u64) -> u64 {
     (now_ms.saturating_sub(started_ms) / 1000).min(history_secs)
 }
 
-/// The gap of `disk` at `now_ms`. `disk_io` is the Kernel-Disk history when the user opted in;
+/// The gap of `disk` at `now_ms`. `disk_io` is the disk event history when the user opted in;
 /// its lock is taken only for the call, never while another lock of ours is waited for.
 #[allow(clippy::too_many_arguments)]
 pub fn gap_at(
@@ -242,6 +286,26 @@ mod tests {
         // a cap of zero keeps nothing
         push_sample(&mut h, 2, 1.0, 1.0, 0);
         assert!(h[&2].is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_recorder_judges_the_silence_by_the_samples_it_took() {
+        let rec = PdhRecorder::offline();
+        let half = (diskwatch_core::reconcile::SILENT_MIN_BYTES / 2) as f64;
+        rec.feed(20_000, &[]);
+        assert!(!rec.events_missing(40_000, 0));
+        let row = |disk, read, write| diskwatch_pdh::DiskSample {
+            disk,
+            volumes: Vec::new(),
+            read_bytes_per_sec: read,
+            write_bytes_per_sec: write,
+            queue_length: 0.0,
+            sec_per_transfer: 0.0,
+            active_percent: None,
+        };
+        rec.feed(20_000, &[row(0, half, 0.0), row(1, 0.0, half)]);
+        assert!(rec.events_missing(40_000, 0));
     }
 
     #[test]
