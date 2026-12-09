@@ -34,35 +34,145 @@ const NARROW: (f32, f32) = (520.0, 670.0);
 // building blocks
 // ---------------------------------------------------------------------------------------------
 
-/// One wgpu instance, adapter, device and queue for the whole test process. Every harness gets
-/// its own fresh `RenderState` (renderer and textures) on top of them, so creating a harness
-/// creates no device: many harnesses in one process (and several test threads) stay well
-/// inside the limits of the software adapter.
+/// The wgpu instance, adapter, device and queue of this test thread, borrowed from a small pool.
+/// Every harness gets its own fresh `RenderState` (renderer and textures) on top of them.
+///
+/// Why not one device for the whole process: on the software Direct3D 12 adapter of Windows 10,
+/// building a harness on a device blanks the pictures of every other harness already built on it
+/// (they stay fully transparent for good), so tests running in parallel failed at random. Why
+/// not one device per harness: a device of the software adapter costs memory, and about 150 of
+/// them (or 24 test threads with an unbounded pool) ran it out. So a thread keeps one device
+/// until it ends, at most `MAX_DEVICES` exist, and a thread that finds none free waits.
 ///
 /// The instance has Direct3D 12 only (WARP is always there). Every harness enumerates the
-/// adapters of the shared instance, and the OpenGL backend takes a per-instance lock there that
-/// panics after 1 s ("Could not lock adapter context") when many test threads wait for it.
+/// adapters of the instance, and the OpenGL backend takes a per-instance lock there that panics
+/// after 1 s ("Could not lock adapter context") when many test threads wait for it.
 fn shared_wgpu() -> eframe::egui_wgpu::WgpuSetup {
+    use eframe::egui_wgpu::WgpuSetupExisting;
+    use std::sync::{Condvar, Mutex, PoisonError};
+
+    const MAX_DEVICES: usize = 8;
+    struct Pool {
+        idle: Vec<WgpuSetupExisting>,
+        made: usize,
+    }
+    static POOL: Mutex<Pool> = Mutex::new(Pool {
+        idle: Vec::new(),
+        made: 0,
+    });
+    static FREED: Condvar = Condvar::new();
+
+    struct Lease(WgpuSetupExisting);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            // the pool keeps a handle, so nothing of wgpu is torn down while the thread exits
+            let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
+            pool.idle.push(self.0.clone());
+            FREED.notify_one();
+        }
+    }
+    thread_local! {
+        static LEASE: std::cell::OnceCell<Lease> = const { std::cell::OnceCell::new() };
+    }
+    LEASE.with(|lease| {
+        lease
+            .get_or_init(|| {
+                let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(setup) = pool.idle.pop() {
+                        return Lease(setup);
+                    }
+                    if pool.made < MAX_DEVICES {
+                        // the lock is held while creating: one adapter search at a time. The
+                        // count follows the device, so a failed creation leaves no slot lost.
+                        let setup = new_wgpu();
+                        pool.made += 1;
+                        return Lease(setup);
+                    }
+                    pool = FREED.wait(pool).unwrap_or_else(PoisonError::into_inner);
+                }
+            })
+            .0
+            .clone()
+            .into()
+    })
+}
+
+/// A new device on the Direct3D 12 adapter `egui_kittest` prefers (the software one when there
+/// is one).
+fn new_wgpu() -> eframe::egui_wgpu::WgpuSetupExisting {
     use eframe::egui_wgpu::{wgpu, WgpuSetup, WgpuSetupExisting};
-    static SHARED: std::sync::OnceLock<WgpuSetupExisting> = std::sync::OnceLock::new();
-    SHARED
-        .get_or_init(|| {
-            let mut setup = egui_kittest::wgpu::default_wgpu_setup();
-            let WgpuSetup::CreateNew(new) = &mut setup else {
-                unreachable!("the default test setup creates its own instance")
-            };
-            new.instance_descriptor.backends = wgpu::Backends::DX12;
-            let instance = wgpu::Instance::new(&new.instance_descriptor);
-            let first = egui_kittest::wgpu::create_render_state(setup);
-            WgpuSetupExisting {
-                instance,
-                adapter: first.adapter.clone(),
-                device: first.device.clone(),
-                queue: first.queue.clone(),
-            }
+    let mut setup = egui_kittest::wgpu::default_wgpu_setup();
+    let WgpuSetup::CreateNew(new) = &mut setup else {
+        unreachable!("the default test setup creates its own instance")
+    };
+    new.instance_descriptor.backends = wgpu::Backends::DX12;
+    let instance = wgpu::Instance::new(&new.instance_descriptor);
+    let first = egui_kittest::wgpu::create_render_state(setup);
+    WgpuSetupExisting {
+        instance,
+        adapter: first.adapter.clone(),
+        device: first.device.clone(),
+        queue: first.queue.clone(),
+    }
+}
+
+/// `h.render()`, but a picture with nothing painted at all is an error: checks that look for
+/// the absence of a colour would otherwise pass on a blank picture.
+macro_rules! rendered {
+    ($h:expr) => {{
+        let img = $h.render();
+        if let Ok(i) = &img {
+            assert!(
+                i.pixels().any(|p| p.0[3] != 0),
+                "the picture is fully transparent: a device shared with another harness?"
+            );
+        }
+        img
+    }};
+}
+
+/// A small harness that paints everything red, one frame in.
+fn red_harness() -> Harness<'static> {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(64.0, 64.0))
+        .wgpu_setup(shared_wgpu())
+        .build_ui(|ui| {
+            ui.painter()
+                .rect_filled(ui.ctx().screen_rect(), 0.0, egui::Color32::RED);
+        });
+    h.step();
+    h
+}
+
+/// What tests running in parallel do to each other: another one builds a harness between this
+/// one's frame and its picture.
+#[test]
+fn a_harness_built_on_another_thread_does_not_blank_this_ones_picture() {
+    let mut mine = red_harness();
+    std::thread::spawn(|| drop(red_harness()))
+        .join()
+        .expect("the other thread");
+    let img = rendered!(mine).expect("render");
+    assert_eq!(img.get_pixel(32, 32).0, [255, 0, 0, 255]);
+}
+
+/// Many threads at once need more harnesses than there are devices: they wait for a free one
+/// instead of creating more, and none of them gets a blank picture.
+#[test]
+fn more_threads_than_devices_wait_their_turn() {
+    let threads: Vec<_> = (0..20)
+        .map(|_| {
+            std::thread::spawn(|| {
+                let mut h = red_harness();
+                let img = rendered!(h).expect("render");
+                assert_eq!(img.get_pixel(32, 32).0, [255, 0, 0, 255]);
+            })
         })
-        .clone()
-        .into()
+        .collect();
+    for t in threads {
+        t.join().expect("a thread");
+    }
 }
 
 #[test]
@@ -713,7 +823,7 @@ fn save_idle_disk(lang: Lang, (w, hgt): (f32, f32), path: &std::path::Path) {
     // font set applies from the next frame
     install_fonts(&h.ctx);
     h.run_steps(3);
-    h.render()
+    rendered!(h)
         .expect("render")
         .save(path)
         .expect("save the PNG");
@@ -793,7 +903,7 @@ fn save_scene(name: &str, lang: Lang, size: (f32, f32), path: &std::path::Path) 
     }
     let mut h = scene(name, lang, size);
     h.step();
-    h.render()
+    rendered!(h)
         .unwrap_or_else(|e| panic!("render {name}: {e}"))
         .save(path)
         .expect("save the PNG");
@@ -3699,7 +3809,7 @@ fn row_sample(label: egui::Rect) -> (u32, u32) {
 
 /// What the panel paints just after the name of a row (where only the row background shows).
 fn row_color(h: &mut H, label: egui::Rect) -> [u8; 4] {
-    let img = h.render().expect("render");
+    let img = rendered!(h).expect("render");
     let (x, y) = row_sample(label);
     img.get_pixel(x, y).0
 }
@@ -3992,7 +4102,7 @@ fn the_menu_entry_chosen_with_the_keyboard_is_filled() {
     let chosen = entry(&h, &crate::row_ui::hide_label(Lang::En, "chrome.exe"));
     let other = entry(&h, t(Lang::En, Text::RowCopyName));
     let fill = selection_fill(&h);
-    let img = h.render().expect("render");
+    let img = rendered!(h).expect("render");
     // near the right end of an entry, where there is no text
     let at = |r: egui::Rect| {
         img.get_pixel((r.right() - 6.0) as u32, r.center().y as u32)
@@ -4767,7 +4877,7 @@ fn rects_of_filter(h: &H) -> egui::Rect {
 /// True when the render has a pixel of `color` in the strip up to 40 px left of `label`, with
 /// what was read for the message of a failed check.
 fn bar_before(h: &mut H, label: egui::Rect, color: egui::Color32) -> (bool, String) {
-    let img = h.render().expect("render");
+    let img = rendered!(h).expect("render");
     let y = label.center().y as u32;
     let (from, to) = (
         (label.left() as u32).saturating_sub(40),
@@ -5613,14 +5723,14 @@ fn a_scrolled_settings_sheet_never_paints_over_its_header() {
             let mut h = settings_scene(Lang::En, size, look, 0.0);
             click_exact(&mut h, t(Lang::En, Text::ProfDetailsRow));
             h.run_steps(3);
-            h.render().expect("render")
+            rendered!(h).expect("render")
         };
         let moved = {
             let mut h = settings_scene(Lang::En, size, look, 0.0);
             click_exact(&mut h, t(Lang::En, Text::ProfDetailsRow));
             h.run_steps(3);
             scroll_sheet(&mut h, size, 420.0);
-            h.render().expect("render")
+            rendered!(h).expect("render")
         };
         // the header strip of the sheet (56 points, plus its hairline), the same in both
         let w = crate::settings_ui::sheet_width(size.0);

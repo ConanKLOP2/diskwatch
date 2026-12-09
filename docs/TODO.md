@@ -85,9 +85,3 @@ Known limits, not planned:
 - Not verified on a live elevated machine (D105): start the GUI as administrator, rename its exe
   while it runs, start a new copy; `logman query -ets` must show both sessions, and none after both
   are closed.
-
-## Tests
-- On one Windows 10 PC, six row selection checks in `ui_check` fail when run in parallel (also on
-  unchanged `master`, d6d7c84) and pass with `--test-threads=1`; CI is green. Cause unknown. Seen
-  with egui 0.31 / wgpu 24, not re-checked since; a failure now prints the colour read, its position
-  and the adapter.

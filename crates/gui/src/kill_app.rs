@@ -1826,7 +1826,7 @@ fn kill_the_row_bar_the_section_heights_the_header_cells_and_the_open_button() {
     let mut h = disk0(Lang::En);
     click_proc(&mut h, "chrome.exe");
     let label = proc_label(&h, "chrome.exe");
-    let img = h.render().expect("render");
+    let img = rendered!(h).expect("render");
     let accent = crate::theme::Palette::of(h.ctx.style().visuals.dark_mode).accent;
     let y = label.center().y as u32;
     let xs: Vec<u32> = (0..=label.left() as u32)
