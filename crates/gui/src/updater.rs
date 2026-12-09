@@ -187,23 +187,57 @@ impl Drop for Watch {
     }
 }
 
+/// How the four files that decide an update look from outside: file time (ms since 1970) and size,
+/// `None` for a file that is not there. Reads no contents.
+pub type Stamp = Vec<Option<(u64, u64)>>;
+
+pub fn stamp(folder: &str, installed_dir: &Path) -> Stamp {
+    let folder = PathBuf::from(folder.trim());
+    update::FILES
+        .iter()
+        .flat_map(|name| [folder.join(name), installed_dir.join(name)])
+        .map(|path| {
+            let meta = std::fs::metadata(path).ok()?;
+            let ms = meta
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?;
+            Some((u64::try_from(ms.as_millis()).ok()?, meta.len()))
+        })
+        .collect()
+}
+
+/// Whether the files still look as they did at the last look, so that their contents need not be
+/// read and hashed again. A folder the user just changed is always looked at.
+pub fn unchanged(seen: Option<&(String, Stamp)>, folder: &str, now: &Stamp, forced: bool) -> bool {
+    !forced && seen.is_some_and(|(f, st)| f == folder && st == now)
+}
+
 fn run(shared: &Mutex<Shared>, stop: &AtomicBool, installed_dir: &Path) {
     let mut last = Instant::now()
         .checked_sub(CHECK_EVERY)
         .unwrap_or_else(Instant::now);
+    let mut seen: Option<(String, Stamp)> = None;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
-        let folder = {
+        let (folder, forced) = {
             let Ok(mut s) = shared.lock() else {
                 return;
             };
-            let due = std::mem::take(&mut s.due) || last.elapsed() >= CHECK_EVERY;
+            let forced = std::mem::take(&mut s.due);
+            let due = forced || last.elapsed() >= CHECK_EVERY;
             if !due || s.folder.trim().is_empty() {
                 continue;
             }
-            s.folder.clone()
+            (s.folder.clone(), forced)
         };
         last = Instant::now();
+        let now = stamp(&folder, installed_dir);
+        if unchanged(seen.as_ref(), &folder, &now, forced) {
+            continue;
+        }
+        seen = Some((folder.clone(), now));
         let found = look(&folder, installed_dir);
         if let Ok(mut s) = shared.lock() {
             // the folder may have changed while the look was running: that look is for the next turn
@@ -434,6 +468,57 @@ mod tests {
             UpdateAnswer::Asked,
             "a new request after the decision"
         );
+    }
+
+    #[test]
+    fn contents_are_read_again_only_when_a_file_time_or_size_changed() {
+        let (build, installed) = (Dir::new(), Dir::new());
+        let folder = build.0.to_string_lossy().into_owned();
+        let missing = stamp(&folder, &installed.0);
+        assert_eq!(missing.len(), 4);
+        assert!(missing.iter().all(Option::is_none), "nothing there yet");
+        for name in update::FILES {
+            installed.put(name, b"MZ old", 1000);
+            build.put(name, b"MZ new", 10);
+        }
+        let first = stamp(&folder, &installed.0);
+        assert!(first.iter().all(Option::is_some));
+        assert_eq!(
+            first,
+            stamp(&folder, &installed.0),
+            "asking twice changes nothing"
+        );
+        let seen = (folder.clone(), first.clone());
+        assert!(unchanged(Some(&seen), &folder, &first, false));
+        // a folder the user just typed is looked at whatever the files say
+        assert!(!unchanged(Some(&seen), &folder, &first, true));
+        assert!(!unchanged(None, &folder, &first, false));
+        assert!(!unchanged(Some(&seen), "other", &first, false));
+        // a rebuilt file (another time) or a longer one is a change
+        build.put("diskwatch.exe", b"MZ new", 5);
+        assert!(!unchanged(
+            Some(&seen),
+            &folder,
+            &stamp(&folder, &installed.0),
+            false
+        ));
+        let seen = (folder.clone(), stamp(&folder, &installed.0));
+        build.put("diskwatch.exe", b"MZ new and longer", 5);
+        assert!(!unchanged(
+            Some(&seen),
+            &folder,
+            &stamp(&folder, &installed.0),
+            false
+        ));
+        // so is a change of the installed file
+        let seen = (folder.clone(), stamp(&folder, &installed.0));
+        installed.put("diskwatch-gui.exe", b"MZ other", 3);
+        assert!(!unchanged(
+            Some(&seen),
+            &folder,
+            &stamp(&folder, &installed.0),
+            false
+        ));
     }
 
     #[test]
