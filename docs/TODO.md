@@ -23,16 +23,17 @@ Things known but not done. Remove a line when the change that settles it lands; 
   - A rundown at the end listed the keys of about 58% of the unnamed bytes; with keys named only
     later by NameCreate or NameDelete about 67%; about 33% no source named. Upper bounds: a key
     address can be reused.
-  - NameDelete (event 11) arrives under the same keyword; the measured build ignored it (D93
-    now takes the name away, without learning the name the event carries). 305 MB of unnamed
-    events had a key named later by NameCreate or NameDelete and by no product rundown.
-    D93 also lets a rundown that begins after a deletion name the key again.
-  - Ideas, none tried: run the system rundown again now and then; learn from NameDelete; credit
-    unnamed bytes when the name arrives later. Attribution to `IssuingThreadId` was not measured (D93 counts it).
+  - NameDelete (event 11) was ignored in the measured build (D93 takes the name away; D122
+    learns the name it carries). Since D121 the file session no longer asks for the keyword
+    that delivers events 10 and 11, so they do not arrive on the machine measured. 305 MB of
+    unnamed events had a key named later by NameCreate or NameDelete and by no product
+    rundown. D93 also lets a rundown that begins after a deletion name the key again.
+  - Attribution to `IssuingThreadId` was not measured (D93 counts it).
 - One session of 91 minutes with builds reached 5 million unnamed events. A full name table is the
   suspect, not confirmed. With D87 installed, read the counters after a long session with builds.
-- D121 learns the name from `NameDelete` (credited bytes in `credited_by_delete`): check on an
-  elevated run with builds that `clippy-driver.exe` and `System` bytes now show up under files.
+- D122 learns the name from `NameDelete` (credited bytes in `credited_by_delete`), but D121
+  stopped events 10 and 11 from arriving here: expect 0 unless another Windows build delivers
+  them; check once on an elevated run.
   The bytes of `claude.exe` (about 127 MB in one report) had no key named later by anything:
   measure them first (open before the trace, not in the rundown?).
 - D105 added counters to measure the NameDelete idea and the rundown: in an elevated run with

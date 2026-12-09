@@ -162,7 +162,7 @@ Tên file cho biết bạn đang làm gì, nên dữ liệu chỉ nằm trong b�
 ## Giới hạn (nói thẳng)
 - I/O mức file gồm cả cache; I/O vật lý của disk thì không. Số theo file có thể lớn hơn số của disk (so với `diskwatch disks`). Dòng đối chiếu (D67) đặt hai số cạnh nhau; số Disk của nó là PDH lấy mẫu mỗi giây trừ khi bật `--disk-io`.
 - File đã mở **trước khi** diskwatch bắt đầu: lúc khởi động, diskwatch mở thêm một phiên trace hệ thống ngắn để Windows liệt kê tên các file đang mở (D81, bật mặc định, tắt bằng `--no-name-rundown`); file nào vẫn chưa có tên thì không được tính vào disk và hiện ở dòng trạng thái (`unnamed`). Khi có sự kiện không tên, dòng thống kê CLI và báo cáo sao chép từ GUI kèm số liệu chẩn đoán (byte không tên, số lần xóa bảng tên, tên nhận lúc khởi động, kết quả rundown; D80).
-- Volume trải trên nhiều disk (Storage Spaces, RAID động) được gán cho disk của extent đầu tiên. Ổ mạng không ánh xạ được (`unmapped`).
+- Volume trải trên nhiều disk (Storage Spaces, RAID động) được gán cho disk của extent đầu tiên. Ổ mạng, ổ ảo (RAM disk, VHD) và ổ rời không gán được cho ổ vật lý nào: được đếm riêng theo loại (`not attributable: network ...`) và không cộng vào ổ nào (D70).
 - ETW có thể mất event khi tải rất nặng; số event mất hiển thị ở dòng trạng thái.
 - Tên process lấy theo PID tại lần đầu thấy; PID bị tái sử dụng có thể hiện tên cũ.
 
