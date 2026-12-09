@@ -6,6 +6,7 @@
 //! each file that was shown, while this window closes and is started again.
 
 use diskwatch::update::{self, Candidate};
+use diskwatch_core::update_info::{UpdateAnswer, UpdateInfo};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -60,6 +61,8 @@ pub struct Ui {
     pub confirming: bool,
     /// An agent asked for the update through MCP (D115): the same confirmation shows, saying so.
     pub asked_by_agent: bool,
+    /// That request was already shown to the user (so it is shown once).
+    pub agent_seen: bool,
     /// The last install attempt failed to start: shown under the button.
     pub failed: Option<String>,
 }
@@ -69,6 +72,8 @@ struct Shared {
     found: Found,
     /// A look is wanted now (the folder changed).
     due: bool,
+    /// An agent asked for the update and the user has not decided yet (D115).
+    asked: bool,
 }
 
 /// The thread that looks, and what it found.
@@ -83,6 +88,7 @@ impl Watch {
             folder: String::new(),
             found: Found::Off,
             due: false,
+            asked: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (s, st) = (Arc::clone(&shared), Arc::clone(&stop));
@@ -106,11 +112,72 @@ impl Watch {
         }
     }
 
+    /// What the bridge reads and writes, for the pipe threads.
+    pub fn handle(&self) -> Handle {
+        Handle(Arc::clone(&self.shared))
+    }
+
+    /// Whether an agent's request waits for the user.
+    pub fn asked(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.asked)
+    }
+
+    /// The user decided (installed or cancelled): the request is over.
+    pub fn clear_asked(&self) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.asked = false;
+        }
+    }
+
     pub fn found(&self) -> Found {
         self.shared
             .lock()
             .map(|s| s.found.clone())
             .unwrap_or_default()
+    }
+}
+
+/// The part of the watch an agent can reach through the bridge (D115): the state, in words, and
+/// a request that only makes the window ask the user.
+#[derive(Clone)]
+pub struct Handle(Arc<Mutex<Shared>>);
+
+impl Handle {
+    pub fn info(&self) -> UpdateInfo {
+        let Ok(s) = self.0.lock() else {
+            return UpdateInfo::off();
+        };
+        let (state, files) = match &s.found {
+            Found::Off => ("off", Vec::new()),
+            Found::Checking => ("checking", Vec::new()),
+            Found::Nothing => ("none", Vec::new()),
+            Found::Newer(c) => (
+                "newer",
+                c.parts.iter().map(|p| p.name.to_string()).collect(),
+            ),
+            Found::Error(_) => ("error", Vec::new()),
+        };
+        UpdateInfo {
+            state: state.to_string(),
+            files,
+            asked: s.asked,
+        }
+    }
+
+    /// An agent asks: only a newer build can be asked about, and only once until the user decides.
+    pub fn ask(&self) -> UpdateAnswer {
+        let Ok(mut s) = self.0.lock() else {
+            return UpdateAnswer::Off;
+        };
+        match &s.found {
+            Found::Off => UpdateAnswer::Off,
+            Found::Newer(_) if s.asked => UpdateAnswer::AlreadyAsked,
+            Found::Newer(_) => {
+                s.asked = true;
+                UpdateAnswer::Asked
+            }
+            Found::Checking | Found::Nothing | Found::Error(_) => UpdateAnswer::NothingNewer,
+        }
     }
 }
 
@@ -319,6 +386,54 @@ mod tests {
         }
         watch.set_folder("");
         assert_eq!(watch.found(), Found::Off);
+    }
+
+    #[test]
+    fn an_agent_can_ask_only_about_a_newer_build_and_only_once() {
+        let (build, installed) = (Dir::new(), Dir::new());
+        let watch = Watch::start(installed.0.clone());
+        let handle = watch.handle();
+        assert_eq!(handle.info().state, "off");
+        assert_eq!(handle.ask(), UpdateAnswer::Off);
+        for name in update::FILES {
+            installed.put(name, b"MZ same", 1000);
+            build.put(name, b"MZ same", 10);
+        }
+        watch.set_folder(&build.0.to_string_lossy());
+        assert_eq!(handle.info().state, "checking");
+        let start = Instant::now();
+        while handle.info().state == "checking" {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // the same bytes are not newer
+        assert_eq!(handle.info().state, "none");
+        assert_eq!(handle.ask(), UpdateAnswer::NothingNewer);
+        assert!(!watch.asked());
+        // a newer one
+        build.put("diskwatch-gui.exe", b"MZ newer", 5);
+        // a changed text of the folder is looked at at once (the trailing space is ignored)
+        watch.set_folder(&format!("{} ", build.0.display()));
+        let start = Instant::now();
+        while handle.info().state != "newer" {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{:?}",
+                handle.info()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(handle.info().files, ["diskwatch-gui.exe"]);
+        assert_eq!(handle.ask(), UpdateAnswer::Asked);
+        assert_eq!(handle.ask(), UpdateAnswer::AlreadyAsked);
+        assert!(watch.asked() && handle.info().asked);
+        watch.clear_asked();
+        assert!(!watch.asked());
+        assert_eq!(
+            handle.ask(),
+            UpdateAnswer::Asked,
+            "a new request after the decision"
+        );
     }
 
     #[test]

@@ -94,7 +94,14 @@ mod tests {
         let long = "x".repeat(500);
         let info = UpdateInfo {
             state: "newer".into(),
-            files: vec![long, "a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
+            files: vec![
+                long,
+                "a".into(),
+                "b".into(),
+                "c".into(),
+                "d".into(),
+                "e".into(),
+            ],
             asked: true,
         }
         .clamped();

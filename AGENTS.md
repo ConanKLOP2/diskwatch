@@ -11,7 +11,7 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 | `crates/pdh` | PDH per-disk counters (M2) |
 | `crates/cli` | `diskwatch` binary and library (tables, export, live collector, TUI) |
 | `crates/ipc` | named-pipe bridge: the elevated app serves its data to an unprivileged `diskwatch mcp` (opt-in, ceiling enforced by the server) |
-| `crates/mcp` | MCP server over stdio (`diskwatch mcp`): JSON-RPC, seven read-only tools (`get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`), privacy enforced by `core::report::redact` |
+| `crates/mcp` | MCP server over stdio (`diskwatch mcp`): JSON-RPC, seven read-only tools (`get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`) and two update tools (`get_update` reads, `request_update` only asks the user; D115), privacy enforced by `core::report::redact` |
 | `crates/ai` | Anthropic Messages API client: request building, preview, parsing, rate limit, key never logged |
 | `crates/gui` | `diskwatch-gui` (egui): one panel per disk, tabs / side by side / own window, texts in `i18n.rs` (English default, vi, zh, ja) |
 

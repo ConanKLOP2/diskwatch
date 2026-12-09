@@ -5,6 +5,7 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::model::Counters;
 use diskwatch_core::profile::Profile;
 use diskwatch_core::report::{DiskReport, PathDetail, Severity};
+use diskwatch_core::update_info::{UpdateAnswer, UpdateInfo};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -180,10 +181,12 @@ fn full_conversation() {
             "top_processes",
             "top_files",
             "find_anomalies",
-            "get_alerts"
+            "get_alerts",
+            "get_update",
+            "request_update"
         ]
     );
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 9);
     assert!(instr.contains("get_alerts"));
     for t in tools {
         assert!(t["description"].as_str().unwrap().len() > 40);
@@ -393,6 +396,8 @@ fn parameter_validation() {
         ("find_anomalies", json!({"window_secs": 0})),
         ("find_anomalies", json!({"disk": 0})),
         ("get_alerts", json!({"disk": 0})),
+        ("get_update", json!({"disk": 0})),
+        ("request_update", json!({"now": true})),
     ];
     for (tool, args) in bad {
         let r = call(tool, args.clone());
@@ -3338,4 +3343,60 @@ fn top_files_defaults_to_full_paths_only_once_the_user_allowed_them() {
             default
         );
     }
+}
+
+struct Updating {
+    info: UpdateInfo,
+    asked: std::cell::Cell<u32>,
+}
+
+impl ReportSource for Updating {
+    fn report(&self, _window_secs: u64) -> Report {
+        Report::default()
+    }
+    fn status(&self) -> String {
+        "updating".to_string()
+    }
+    fn update_info(&self) -> UpdateInfo {
+        self.info.clone()
+    }
+    fn request_update(&self) -> UpdateAnswer {
+        self.asked.set(self.asked.get() + 1);
+        UpdateAnswer::Asked
+    }
+}
+
+#[test]
+fn an_agent_can_ask_for_an_update_but_not_install_one() {
+    // a source that offers no update: off, and a request that nobody hears
+    let r = tool_json(&call("get_update", json!({})));
+    assert_eq!(r["state"], "off");
+    assert_eq!(
+        tool_json(&call("request_update", json!({})))["answer"],
+        "off"
+    );
+    let src = Updating {
+        info: UpdateInfo {
+            state: "newer".into(),
+            files: vec!["diskwatch.exe".into(), "diskwatch-gui.exe".into()],
+            asked: false,
+        },
+        asked: std::cell::Cell::new(0),
+    };
+    let o = ServerOptions::default();
+    let r = tool_json(&call_with(&src, &o, "get_update", json!({})));
+    assert_eq!(r["state"], "newer");
+    assert_eq!(r["files"], json!(["diskwatch.exe", "diskwatch-gui.exe"]));
+    assert_eq!(src.asked.get(), 0, "looking asks nobody");
+    let r = tool_json(&call_with(&src, &o, "request_update", json!({})));
+    assert_eq!(r["answer"], "asked");
+    assert!(r["note"].as_str().unwrap().contains("press Install"), "{r}");
+    assert_eq!(src.asked.get(), 1);
+    // nothing in either answer can be a path
+    let all = format!(
+        "{}{}",
+        tool_json(&call_with(&src, &o, "get_update", json!({}))),
+        r
+    );
+    assert!(!all.contains('\\'), "{all}");
 }

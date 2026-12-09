@@ -52,6 +52,8 @@ mod test_child;
 mod tests;
 
 pub use limit::limit_alerts;
+#[cfg(windows)]
+use wire::update_info_from_json;
 pub use wire::{
     alerts_from_json, alerts_to_json, finding_params_to_json, findings_from_json, findings_to_json,
     report_from_json, report_to_json, MAX_ALERTS, MAX_DISKS, MAX_FINDINGS, MAX_HISTORY, MAX_ROWS,
@@ -59,6 +61,7 @@ pub use wire::{
 };
 
 use diskwatch_core::report::{PathDetail, Report};
+use diskwatch_core::update_info::{UpdateAnswer, UpdateInfo};
 use diskwatch_core::watch::Alert;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -95,6 +98,15 @@ pub trait BridgeProvider: Send + Sync {
     }
     /// Short human text, e.g. "ETW running".
     fn status(&self) -> String;
+    /// Where an update stands (D115); `None` when this app offers none.
+    fn update_info(&self) -> Option<UpdateInfo> {
+        None
+    }
+    /// An agent asks the user to install the newer build. Nothing is installed by this: the app
+    /// shows its confirmation and the user decides.
+    fn request_update(&self) -> UpdateAnswer {
+        UpdateAnswer::Off
+    }
 }
 
 /// Server timing. The defaults are the product values; tests shorten them.
@@ -280,6 +292,40 @@ impl BridgeClient {
         #[cfg(not(windows))]
         {
             let _ = request;
+            Err(BridgeError::Io("the bridge needs Windows".into()))
+        }
+    }
+
+    /// Where an update stands in the app (D115). An app that predates this answers
+    /// `BridgeError::Server` and the connection stays usable.
+    pub fn update_info(&mut self) -> Result<UpdateInfo, BridgeError> {
+        #[cfg(windows)]
+        {
+            let resp = self.inner.call("{\"op\":\"update\"}")?;
+            let data = resp
+                .get("data")
+                .ok_or_else(|| BridgeError::Io("missing field data".into()))?;
+            update_info_from_json(data).map_err(BridgeError::Io)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(BridgeError::Io("the bridge needs Windows".into()))
+        }
+    }
+
+    /// Ask the user, through the app, to install the newer build.
+    pub fn request_update(&mut self) -> Result<UpdateAnswer, BridgeError> {
+        #[cfg(windows)]
+        {
+            let resp = self.inner.call("{\"op\":\"update_request\"}")?;
+            resp.get("data")
+                .and_then(|d| d.get("answer"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(UpdateAnswer::from_word)
+                .ok_or_else(|| BridgeError::Io("missing or unknown answer".to_string()))
+        }
+        #[cfg(not(windows))]
+        {
             Err(BridgeError::Io("the bridge needs Windows".into()))
         }
     }

@@ -4,7 +4,8 @@
 
 use crate::limit::{limit_alerts_numbered, ProcessNumbers};
 use crate::wire::{
-    alerts_to_json, report_to_json, MAX_ALERTS, MAX_DISKS, MAX_HISTORY, MAX_ROWS, MAX_VOLUMES,
+    alerts_to_json, report_to_json, update_info_to_json, MAX_ALERTS, MAX_DISKS, MAX_HISTORY,
+    MAX_ROWS, MAX_VOLUMES,
 };
 use crate::{BridgeLimits, BridgeProvider, MAX_LINE_BYTES};
 use diskwatch_core::report::{redact, PathDetail, Redaction, Report};
@@ -272,6 +273,14 @@ pub(crate) fn respond_numbered(
         },
         "ended_alerts" => match catch_unwind(AssertUnwindSafe(|| provider.ended_alerts())) {
             Ok(a) => alert_list_response(a, limits, numbers),
+            Err(_) => error_line("internal error"),
+        },
+        "update" => match catch_unwind(AssertUnwindSafe(|| provider.update_info())) {
+            Ok(info) => ok_data(update_info_to_json(&info.unwrap_or_default())),
+            Err(_) => error_line("internal error"),
+        },
+        "update_request" => match catch_unwind(AssertUnwindSafe(|| provider.request_update())) {
+            Ok(answer) => ok_data(json!({"answer": answer.word()})),
             Err(_) => error_line("internal error"),
         },
         "status" => match catch_unwind(AssertUnwindSafe(|| provider.status())) {

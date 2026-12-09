@@ -13,6 +13,7 @@ mod tests;
 
 use diskwatch_core::profile::Profile;
 use diskwatch_core::report::Report;
+use diskwatch_core::update_info::{UpdateAnswer, UpdateInfo};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
 
@@ -41,6 +42,14 @@ pub trait ReportSource {
     /// one (the running app, through the bridge).
     fn source_path_ceiling(&self) -> Option<diskwatch_core::report::PathDetail> {
         None
+    }
+    /// Where an update stands in the running app (D115); off for a source that offers none.
+    fn update_info(&self) -> UpdateInfo {
+        UpdateInfo::off()
+    }
+    /// Ask the user, through the running app, to install the newer build. This never installs.
+    fn request_update(&self) -> UpdateAnswer {
+        UpdateAnswer::Off
     }
     /// Short human text about the data source, e.g. "ETW running" or
     /// "not elevated: per-disk totals only".
@@ -110,7 +119,9 @@ File-level response time is measured per request at the file system and is not t
 physical disk response time. File paths are withheld by default; the user decides what is \
 shared. get_alerts returns the long-term watchdog alerts (a process or service that keeps \
 reading or writing for minutes, or re-reads the same file), and under `ended` the ones that \
-cleared; check it after find_anomalies. \
+cleared; check it after find_anomalies. get_update says whether a newer diskwatch build waits \
+in the update folder the user chose; request_update asks the USER to install it (the user must \
+press Install in the app: you cannot install anything). \
 Start with get_status, then list_disks, find_anomalies and get_alerts.";
 
 /// Per-connection state: the negotiated protocol version decides whether JSON-RPC batches are

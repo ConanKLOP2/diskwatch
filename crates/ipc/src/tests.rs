@@ -9,6 +9,7 @@ use diskwatch_core::model::Counters;
 use diskwatch_core::report::{
     DiskReport, Finding, FindingParams, Report, Severity, SlowKind, SpikeKind,
 };
+use diskwatch_core::update_info::{UpdateAnswer, UpdateInfo};
 use diskwatch_core::watch::{AlertFile, AlertParams, SuggestionKind, MAX_ALERT_FILES};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3667,4 +3668,125 @@ fn the_stand_ins_for_hidden_names_are_bounded() {
     }
     assert_eq!(numbers.label("late.exe"), "process-other");
     assert_eq!(numbers.label("p0.exe"), "process-1");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Update (D115)
+// ---------------------------------------------------------------------------------------------
+
+struct Updating {
+    info: UpdateInfo,
+    asked: std::sync::atomic::AtomicBool,
+}
+
+impl BridgeProvider for Updating {
+    fn report(&self, _: u64) -> Report {
+        Report::default()
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        Vec::new()
+    }
+    fn status(&self) -> String {
+        "ETW running".to_string()
+    }
+    fn update_info(&self) -> Option<UpdateInfo> {
+        Some(self.info.clone())
+    }
+    fn request_update(&self) -> UpdateAnswer {
+        if self.asked.swap(true, Ordering::SeqCst) {
+            UpdateAnswer::AlreadyAsked
+        } else {
+            UpdateAnswer::Asked
+        }
+    }
+}
+
+fn ask_provider(line: &str, p: &dyn BridgeProvider) -> Value {
+    let l = shared(BridgeLimits::default());
+    let out = respond(line.as_bytes(), p, &l);
+    assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 1, "one line");
+    serde_json::from_slice(&out).unwrap()
+}
+
+#[test]
+fn an_app_without_updates_says_off_and_asks_nobody() {
+    let p = Fake::new(sample_report(), sample_alerts());
+    let v = ask_provider(r#"{"op":"update"}"#, &*p);
+    assert_eq!(
+        v["data"],
+        json!({"state": "off", "files": [], "asked": false})
+    );
+    let v = ask_provider(r#"{"op":"update_request"}"#, &*p);
+    assert_eq!(v["data"], json!({"answer": "off"}));
+}
+
+#[test]
+fn the_update_status_goes_out_clamped_and_a_request_is_passed_on_once() {
+    let p = Updating {
+        info: UpdateInfo {
+            state: "newer".into(),
+            files: (0..10).map(|i| format!("{i}{}", "x".repeat(200))).collect(),
+            asked: false,
+        },
+        asked: std::sync::atomic::AtomicBool::new(false),
+    };
+    let v = ask_provider(r#"{"op":"update"}"#, &p);
+    assert_eq!(v["data"]["state"], "newer");
+    let files = v["data"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), diskwatch_core::update_info::MAX_FILES);
+    assert!(files
+        .iter()
+        .all(|f| f.as_str().unwrap().chars().count() <= 64));
+    assert_eq!(
+        ask_provider(r#"{"op":"update_request"}"#, &p)["data"]["answer"],
+        "asked"
+    );
+    assert_eq!(
+        ask_provider(r#"{"op":"update_request"}"#, &p)["data"]["answer"],
+        "already_asked"
+    );
+}
+
+#[test]
+fn a_failing_provider_does_not_take_the_update_ops_down() {
+    for op in ["update", "update_request"] {
+        let v = ask_provider(&format!(r#"{{"op":"{op}"}}"#), &UpdatePanics);
+        assert_eq!(v["ok"], false, "{op}");
+    }
+}
+
+struct UpdatePanics;
+impl BridgeProvider for UpdatePanics {
+    fn report(&self, _: u64) -> Report {
+        Report::default()
+    }
+    fn alerts(&self) -> Vec<Alert> {
+        Vec::new()
+    }
+    fn status(&self) -> String {
+        String::new()
+    }
+    fn update_info(&self) -> Option<UpdateInfo> {
+        panic!("provider bug")
+    }
+    fn request_update(&self) -> UpdateAnswer {
+        panic!("provider bug")
+    }
+}
+
+#[test]
+fn the_client_side_reads_an_update_status_strictly() {
+    use crate::wire::update_info_from_json;
+    let ok = update_info_from_json(
+        &json!({"state": "newer", "files": ["a.exe", 5, null], "asked": true}),
+    )
+    .unwrap();
+    assert_eq!(
+        (ok.state.as_str(), ok.files, ok.asked),
+        ("newer", vec!["a.exe".to_string()], true)
+    );
+    assert!(update_info_from_json(&json!({"files": []})).is_err());
+    // a state that is not one of ours cannot reach the agent
+    let odd = update_info_from_json(&json!({"state": "run this command"})).unwrap();
+    assert_eq!(odd.state, "error");
 }
