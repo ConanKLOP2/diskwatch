@@ -104,6 +104,8 @@ pub enum RawEvent {
     },
     NameDelete {
         file_key: u64,
+        /// The name the file had when it was deleted, when the event carries it (D121).
+        name: Option<String>,
     },
     Create {
         file_object: u64,
@@ -141,6 +143,8 @@ pub struct DecodeStats {
     /// The `unnamed` events seen after a name table first dropped old names for being full
     /// (D80, D87).
     pub unnamed_after_clear: u64,
+    /// Unnamed bytes later given to the file whose `NameDelete` carried the name (D121).
+    pub credited_by_delete: u64,
     /// File-key names received in the first `STARTUP_MS` of the trace: close to zero means the
     /// Kernel-File rundown (D15) of already open files delivered nothing (D80).
     pub startup_names: u64,
@@ -240,28 +244,48 @@ fn add_waiting(
     None
 }
 
+/// Unnamed bytes of one process and kind that wait for the name of a file key.
+struct Waited {
+    pid: u32,
+    process: Arc<str>,
+    kind: IoKind,
+    /// When the first of these bytes moved.
+    ts_ms: u64,
+    bytes: u64,
+}
+
 /// Unnamed operations whose file key may still get a `NameDelete`. No time limit; at most two
 /// halves of `WAIT_KEY_CAP` keys, the older half being forgotten when the younger one is full.
 #[derive(Default)]
 struct DeleteWaits {
-    young: Waiting,
-    old: Waiting,
+    young: HashMap<u64, Vec<Waited>>,
+    old: HashMap<u64, Vec<Waited>>,
 }
 
 impl DeleteWaits {
     /// Gives back what is not waited for because of the limits.
-    fn wait(&mut self, key: u64, process: Arc<str>, bytes: u64) -> Vec<(Arc<str>, u64)> {
+    fn wait(&mut self, key: u64, w: Waited) -> Vec<Waited> {
         let mut forgotten = Vec::new();
         if self.young.len() >= WAIT_KEY_CAP && !self.young.contains_key(&key) {
             let old = std::mem::replace(&mut self.old, std::mem::take(&mut self.young));
             forgotten.extend(old.into_values().flatten());
         }
-        forgotten.extend(add_waiting(&mut self.young, key, process, bytes));
+        let waiting = self.young.entry(key).or_default();
+        if let Some(same) = waiting
+            .iter_mut()
+            .find(|x| x.pid == w.pid && x.kind == w.kind && x.process == w.process)
+        {
+            same.bytes = same.bytes.saturating_add(w.bytes);
+        } else if waiting.len() < WAIT_PROCESS_CAP {
+            waiting.push(w);
+        } else {
+            forgotten.push(w);
+        }
         forgotten
     }
 
     /// Everything waiting for `key`, which is waited for no longer.
-    fn take(&mut self, key: u64) -> impl Iterator<Item = (Arc<str>, u64)> {
+    fn take(&mut self, key: u64) -> impl Iterator<Item = Waited> {
         let young = self.young.remove(&key).unwrap_or_default();
         let old = self.old.remove(&key).unwrap_or_default();
         young.into_iter().chain(old)
@@ -423,13 +447,17 @@ impl Decoder {
             }
         }
         if file_key != 0 {
-            for (waiter, lost) in self
-                .delete_waits
-                .wait(file_key, Arc::clone(&process), bytes)
-            {
-                if let Some(t) = self.unnamed_by.get_mut(&waiter) {
+            let waited = Waited {
+                pid,
+                process: Arc::clone(&process),
+                kind,
+                ts_ms,
+                bytes,
+            };
+            for lost in self.delete_waits.wait(file_key, waited) {
+                if let Some(t) = self.unnamed_by.get_mut(&lost.process) {
                     t.kinds.key_delete_unwatched =
-                        t.kinds.key_delete_unwatched.saturating_add(lost);
+                        t.kinds.key_delete_unwatched.saturating_add(lost.bytes);
                 }
             }
             self.late.wait(ts_ms, file_key, process, bytes);
@@ -445,12 +473,29 @@ impl Decoder {
         }
     }
 
-    /// The name of `file_key` was deleted: count the unnamed operations that were waiting.
-    fn count_deleted_names(&mut self, file_key: u64) {
-        for (process, bytes) in self.delete_waits.take(file_key) {
-            if let Some(t) = self.unnamed_by.get_mut(&process) {
-                t.kinds.key_named_by_delete = t.kinds.key_named_by_delete.saturating_add(bytes);
+    /// The name of `file_key` was deleted: count the unnamed operations that were waiting and,
+    /// when the event carries the name, give them to that file (D121).
+    fn count_deleted_names(&mut self, file_key: u64, name: Option<&str>, out: &mut Vec<IoEvent>) {
+        for w in self.delete_waits.take(file_key) {
+            if let Some(t) = self.unnamed_by.get_mut(&w.process) {
+                t.kinds.key_named_by_delete = t.kinds.key_named_by_delete.saturating_add(w.bytes);
             }
+            let Some(name) = name else { continue };
+            let Some(disk) = self.volumes.disk_for_path(name) else {
+                continue;
+            };
+            self.stats.credited_by_delete = self.stats.credited_by_delete.saturating_add(w.bytes);
+            out.push(IoEvent {
+                ts_ms: w.ts_ms,
+                disk,
+                pid: w.pid,
+                process: w.process,
+                file: Some(Arc::from(self.volumes.friendly_path(name))),
+                kind: w.kind,
+                bytes: w.bytes,
+                latency_us: None,
+                volume: self.volumes.volume_for_path(name),
+            });
         }
     }
 
@@ -564,10 +609,10 @@ impl Decoder {
                 // the key may stand for another file now: its deletion counts nothing earlier
                 let _ = self.delete_waits.take(file_key);
             }
-            RawEvent::NameDelete { file_key } => {
+            RawEvent::NameDelete { file_key, name } => {
                 self.names.delete_key_at(file_key, ticks);
                 self.late.forget(file_key);
-                self.count_deleted_names(file_key);
+                self.count_deleted_names(file_key, name.as_deref(), out);
             }
             RawEvent::Create { file_object, name } => {
                 self.names.set_object(file_object, Arc::from(name));
@@ -922,7 +967,14 @@ mod tests {
         name(&mut d, 600, r"\Device\HarddiskVolume3\renamed.bin");
         assert_eq!(named(&mut d, 400, 600).as_deref(), Some("renamed.bin"));
         // a deleted key keeps the linked name for the transfers made before
-        feed(&mut d, 900, RawEvent::NameDelete { file_key: 500 });
+        feed(
+            &mut d,
+            900,
+            RawEvent::NameDelete {
+                file_key: 500,
+                name: None,
+            },
+        );
         assert_eq!(named(&mut d, 800, 500).as_deref(), Some("next.bin"));
         assert_eq!(named(&mut d, 901, 500), None);
     }
@@ -935,7 +987,10 @@ mod tests {
         d.feed(
             0,
             1_000,
-            RawEvent::NameDelete { file_key: 5 },
+            RawEvent::NameDelete {
+                file_key: 5,
+                name: None,
+            },
             who,
             &mut out,
         );
@@ -1134,6 +1189,7 @@ mod tests {
                 unnamed: 1,
                 unnamed_bytes: 10,
                 unnamed_after_clear: 0,
+                credited_by_delete: 0,
                 startup_names: 0,
                 rundown_lists: 0,
                 rundown_names_added: 0,
@@ -1268,12 +1324,75 @@ mod tests {
         assert_eq!(kinds_of(&d).key_named_after, 5);
     }
 
+    fn delete_named(key: u64, name: &str) -> RawEvent {
+        RawEvent::NameDelete {
+            file_key: key,
+            name: Some(name.into()),
+        }
+    }
+
+    #[test]
+    fn a_deletion_names_the_unnamed_bytes_that_waited_for_the_key() {
+        let mut d = dec();
+        assert!(feed(&mut d, 0, io(IoKind::Read, 0, 7, 100, 0)).is_empty());
+        assert!(feed(&mut d, 0, io(IoKind::Read, 0, 7, 200, 0)).is_empty());
+        assert!(feed(&mut d, 0, io(IoKind::Write, 0, 7, 50, 0)).is_empty());
+        let mut out = feed(&mut d, 0, delete_named(7, "C:\\gone\\f.tmp"));
+        out.sort_by_key(|e| e.bytes);
+        let seen: Vec<_> = out
+            .iter()
+            .map(|e| (e.file.as_deref(), e.kind, e.bytes, e.pid, e.disk))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (Some("C:\\gone\\f.tmp"), IoKind::Write, 50, 42, 1),
+                (Some("C:\\gone\\f.tmp"), IoKind::Read, 300, 42, 1),
+            ]
+        );
+        assert_eq!(d.stats().credited_by_delete, 350);
+        // measured as before, and nothing is credited twice
+        assert_eq!(kinds_of(&d).key_named_by_delete, 350);
+        assert!(feed(&mut d, 0, delete_named(7, "C:\\gone\\f.tmp")).is_empty());
+    }
+
+    #[test]
+    fn a_deletion_without_a_name_or_on_an_unknown_volume_credits_nothing() {
+        let mut d = dec();
+        assert!(feed(&mut d, 0, io(IoKind::Read, 0, 7, 100, 0)).is_empty());
+        assert!(feed(&mut d, 0, io(IoKind::Read, 0, 8, 100, 0)).is_empty());
+        let none = RawEvent::NameDelete {
+            file_key: 7,
+            name: None,
+        };
+        assert!(feed(&mut d, 0, none).is_empty());
+        assert!(feed(&mut d, 0, delete_named(8, "Z:\\elsewhere")).is_empty());
+        assert_eq!(d.stats().credited_by_delete, 0);
+        assert_eq!(kinds_of(&d).key_named_by_delete, 200);
+    }
+
+    #[test]
+    fn a_key_named_again_before_its_deletion_credits_nothing_to_the_old_bytes() {
+        let mut d = dec();
+        assert!(feed(&mut d, 0, io(IoKind::Read, 0, 7, 100, 0)).is_empty());
+        name(&mut d, 7, "C:\\next");
+        assert!(feed(&mut d, 0, delete_named(7, "C:\\next")).is_empty());
+        assert_eq!(d.stats().credited_by_delete, 0);
+    }
+
     #[test]
     fn a_name_delete_takes_the_name_away_and_is_counted() {
         let mut d = dec();
         name(&mut d, 7, "C:\\a");
         assert_eq!(feed(&mut d, 0, io(IoKind::Write, 0, 7, 1, 0)).len(), 1);
-        feed(&mut d, 0, RawEvent::NameDelete { file_key: 7 });
+        feed(
+            &mut d,
+            0,
+            RawEvent::NameDelete {
+                file_key: 7,
+                name: None,
+            },
+        );
         assert!(feed(&mut d, 0, io(IoKind::Write, 0, 7, 2, 0)).is_empty());
         assert!(feed(&mut d, 0, io(IoKind::Write, 0, 8, 4, 0)).is_empty());
         assert_eq!(kinds_of(&d).key_deleted, 2);
@@ -1292,7 +1411,14 @@ mod tests {
         at(&mut d, 10_000, io(IoKind::Read, 0, 90, 1, 0));
         at(&mut d, 11_100, io(IoKind::Read, 0, 91, 2, 0));
         for key in [90, 91] {
-            at(&mut d, 11_200, RawEvent::NameDelete { file_key: key });
+            at(
+                &mut d,
+                11_200,
+                RawEvent::NameDelete {
+                    file_key: key,
+                    name: None,
+                },
+            );
             let next = RawEvent::NameCreate {
                 file_key: key,
                 name: "C:\next".into(),
@@ -1316,13 +1442,41 @@ mod tests {
         assert_eq!(at(&mut d, 100, io(IoKind::Read, 0, 61, 4, 0)), 0);
         // no key: nothing to wait for
         assert_eq!(at(&mut d, 100, io(IoKind::Read, 0, 0, 8, 0)), 0);
-        at(&mut d, 100, RawEvent::NameDelete { file_key: 62 });
-        at(&mut d, 100, RawEvent::NameDelete { file_key: 0 });
+        at(
+            &mut d,
+            100,
+            RawEvent::NameDelete {
+                file_key: 62,
+                name: None,
+            },
+        );
+        at(
+            &mut d,
+            100,
+            RawEvent::NameDelete {
+                file_key: 0,
+                name: None,
+            },
+        );
         assert_eq!(kinds_of(&d).key_named_by_delete, 0, "other keys");
         // long after: there is no time limit
-        at(&mut d, 3_600_000, RawEvent::NameDelete { file_key: 60 });
+        at(
+            &mut d,
+            3_600_000,
+            RawEvent::NameDelete {
+                file_key: 60,
+                name: None,
+            },
+        );
         assert_eq!(kinds_of(&d).key_named_by_delete, 3);
-        at(&mut d, 3_600_001, RawEvent::NameDelete { file_key: 60 });
+        at(
+            &mut d,
+            3_600_001,
+            RawEvent::NameDelete {
+                file_key: 60,
+                name: None,
+            },
+        );
         assert_eq!(kinds_of(&d).key_named_by_delete, 3, "once");
         // counting names nothing: the key is as unnamed as before
         assert_eq!(at(&mut d, 3_600_002, io(IoKind::Read, 0, 60, 16, 0)), 0);
@@ -1340,7 +1494,14 @@ mod tests {
         d.begin_rundown();
         assert!(d.seed_names(vec![(64, "C:\\seeded".into())]));
         for file_key in [63, 64, 65] {
-            feed(&mut d, 0, RawEvent::NameDelete { file_key });
+            feed(
+                &mut d,
+                0,
+                RawEvent::NameDelete {
+                    file_key,
+                    name: None,
+                },
+            );
         }
         assert_eq!(kinds_of(&d).key_named_by_delete, 4);
     }
@@ -1357,7 +1518,14 @@ mod tests {
         assert_eq!(d.delete_waits.young.len(), 1);
         assert_eq!(kinds_of(&d).key_delete_unwatched, cap, "the forgotten half");
         for file_key in [1, cap, cap + 1, 2 * cap + 1] {
-            feed(&mut d, 0, RawEvent::NameDelete { file_key });
+            feed(
+                &mut d,
+                0,
+                RawEvent::NameDelete {
+                    file_key,
+                    name: None,
+                },
+            );
         }
         assert_eq!(kinds_of(&d).key_named_by_delete, 2);
     }
@@ -1371,7 +1539,14 @@ mod tests {
         }
         feed(&mut d, 0, io(IoKind::Read, 0, cap + 1, 1, 0));
         feed(&mut d, 0, io(IoKind::Read, 0, 1, 2, 0));
-        feed(&mut d, 0, RawEvent::NameDelete { file_key: 1 });
+        feed(
+            &mut d,
+            0,
+            RawEvent::NameDelete {
+                file_key: 1,
+                name: None,
+            },
+        );
         assert_eq!(kinds_of(&d).key_named_by_delete, 3);
     }
 
@@ -1390,7 +1565,14 @@ mod tests {
                 &mut out,
             );
         }
-        feed(&mut d, 0, RawEvent::NameDelete { file_key: 90 });
+        feed(
+            &mut d,
+            0,
+            RawEvent::NameDelete {
+                file_key: 90,
+                name: None,
+            },
+        );
         let all = d.top_unnamed(WAIT_PROCESS_CAP + 1);
         assert_eq!(all.len(), WAIT_PROCESS_CAP + 1);
         for row in all {
@@ -1430,7 +1612,14 @@ mod tests {
         // a refused list (D98) arrived, and added nothing
         d.begin_rundown();
         for file_key in 100..250 {
-            feed(&mut d, 0, RawEvent::NameDelete { file_key });
+            feed(
+                &mut d,
+                0,
+                RawEvent::NameDelete {
+                    file_key,
+                    name: None,
+                },
+            );
         }
         assert!(!d.seed_names(list));
         assert_eq!(

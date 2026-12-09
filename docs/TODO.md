@@ -31,6 +31,10 @@ Things known but not done. Remove a line when the change that settles it lands; 
     unnamed bytes when the name arrives later. Attribution to `IssuingThreadId` was not measured (D93 counts it).
 - One session of 91 minutes with builds reached 5 million unnamed events. A full name table is the
   suspect, not confirmed. With D87 installed, read the counters after a long session with builds.
+- D121 learns the name from `NameDelete` (credited bytes in `credited_by_delete`): check on an
+  elevated run with builds that `clippy-driver.exe` and `System` bytes now show up under files.
+  The bytes of `claude.exe` (about 127 MB in one report) had no key named later by anything:
+  measure them first (open before the trace, not in the rundown?).
 - D105 added counters to measure the NameDelete idea and the rundown: in an elevated run with
   builds, read `key got a name delete later` with `no longer watched for a name delete`, and the
   rundown lists and names they added.
