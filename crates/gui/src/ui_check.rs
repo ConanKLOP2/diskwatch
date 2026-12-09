@@ -29,26 +29,85 @@ const SMALL: (f32, f32) = (760.0, 700.0);
 // building blocks
 // ---------------------------------------------------------------------------------------------
 
-/// One wgpu instance, adapter, device and queue for the whole test process. Every harness gets
-/// its own fresh `RenderState` (renderer and textures) on top of them, so creating a harness
-/// creates no device: many harnesses in one process (and several test threads) stay well
-/// inside the limits of the software adapter.
+/// The wgpu instance, adapter, device and queue of this test thread, borrowed from a pool. Every
+/// harness gets its own fresh `RenderState` (renderer and textures) on top of them. A thread gives
+/// them back when it ends, so the process creates about one device per test running at once, not
+/// one per harness, and never uses one from two tests at the same time. That matters: on the
+/// software DX12 adapter of Windows 10, a harness built on the same device between another
+/// harness's frames and its first picture can leave that picture fully transparent.
 fn shared_wgpu() -> eframe::egui_wgpu::WgpuSetup {
-    use eframe::egui_wgpu::{wgpu, WgpuSetupExisting};
-    static SHARED: std::sync::OnceLock<WgpuSetupExisting> = std::sync::OnceLock::new();
-    SHARED
-        .get_or_init(|| {
-            let first =
-                egui_kittest::wgpu::create_render_state(egui_kittest::wgpu::default_wgpu_setup());
-            WgpuSetupExisting {
-                instance: wgpu::Instance::default(),
-                adapter: first.adapter.clone(),
-                device: first.device.clone(),
-                queue: first.queue.clone(),
-            }
-        })
-        .clone()
-        .into()
+    use eframe::egui_wgpu::WgpuSetupExisting;
+    use std::sync::{Mutex, PoisonError};
+    static IDLE: Mutex<Vec<WgpuSetupExisting>> = Mutex::new(Vec::new());
+
+    struct Lease(WgpuSetupExisting);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            // the pool keeps a handle, so nothing of wgpu is torn down while the thread exits
+            let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
+            idle.push(self.0.clone());
+        }
+    }
+    thread_local! {
+        static LEASE: std::cell::OnceCell<Lease> = const { std::cell::OnceCell::new() };
+    }
+    LEASE.with(|lease| {
+        lease
+            .get_or_init(|| {
+                // the lock is held while creating: one adapter search at a time
+                let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
+                Lease(idle.pop().unwrap_or_else(new_wgpu))
+            })
+            .0
+            .clone()
+            .into()
+    })
+}
+
+/// A new device on the adapter `egui_kittest` prefers (a software one when there is one). GL is
+/// left out: it is never the one picked, and its context lock can panic under load.
+fn new_wgpu() -> eframe::egui_wgpu::WgpuSetupExisting {
+    use eframe::egui_wgpu::{wgpu, WgpuSetup, WgpuSetupExisting};
+    let mut setup = egui_kittest::wgpu::default_wgpu_setup();
+    if let WgpuSetup::CreateNew(new) = &mut setup {
+        new.instance_descriptor.backends.remove(wgpu::Backends::GL);
+    }
+    let first = egui_kittest::wgpu::create_render_state(setup);
+    WgpuSetupExisting {
+        // not used with an existing device, but the setup asks for one
+        instance: wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all().difference(wgpu::Backends::GL),
+            ..Default::default()
+        }),
+        adapter: first.adapter.clone(),
+        device: first.device.clone(),
+        queue: first.queue.clone(),
+    }
+}
+
+/// A small harness that paints everything red, one frame in.
+fn red_harness() -> Harness<'static> {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(64.0, 64.0))
+        .wgpu_setup(shared_wgpu())
+        .build_ui(|ui| {
+            ui.painter()
+                .rect_filled(ui.ctx().screen_rect(), 0.0, egui::Color32::RED);
+        });
+    h.step();
+    h
+}
+
+/// What tests running in parallel do to each other: another one builds a harness between this
+/// one's frame and its picture.
+#[test]
+fn a_harness_built_on_another_thread_does_not_blank_this_ones_picture() {
+    let mut mine = red_harness();
+    std::thread::spawn(|| drop(red_harness()))
+        .join()
+        .expect("the other thread");
+    let img = mine.render().expect("render");
+    assert_eq!(img.get_pixel(32, 32).0, [255, 0, 0, 255]);
 }
 
 fn harness_for(app: App, (w, h): (f32, f32)) -> H {
