@@ -14,18 +14,22 @@ use crate::diskio::{
 };
 use crate::disktrace::{begin_kernel, DiskTrace, EndTrace, StopFn};
 use crate::elevation::is_elevated;
+use crate::lifetimes::{
+    decode_thread, At, Lifetimes, OPCODE_END, OPCODE_RUNNING, OPCODE_START, PROCESS_CAP,
+    PROCESS_GUID, THREAD_CAP, THREAD_GUID,
+};
 use crate::rundown::{Failure, SystemRundown};
 use crate::sessions::{
     cleanup_stale_sessions, next_session_name, process_image, release_session_name,
     stop_owned_sessions,
 };
 use diskwatch_core::reconcile::PhysicalHistory;
-use diskwatch_core::{IoEvent, IoKind, VolumeMap, VolumeNotes};
+use diskwatch_core::{IoEvent, IoKind, VolumeMap, VolumeNotes, NO_PID};
 use ferrisetw::parser::{Parser, Pointer};
 use ferrisetw::provider::Provider;
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::{stop_trace_by_name, TraceProperties, TraceTrait, UserTrace};
-use ferrisetw::EventRecord;
+use ferrisetw::{EventRecord, GUID};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender, SyncSender};
@@ -108,6 +112,8 @@ struct Shared {
     disk_tx: Option<SyncSender<IoEvent>>,
     /// Thread id to the pid that owns it, with the time it was asked (ms).
     threads: Mutex<HashMap<u32, (Option<u32>, u64)>>,
+    /// Who had each thread and process id, from the events of the disk trace (D109).
+    lives: Mutex<Lives>,
     /// Disk transfers waiting for their file's name (D109), oldest first.
     held: Mutex<VecDeque<Held>>,
     /// Disk transfers decoded so far, and when the last one arrived (ms, 0 = never).
@@ -321,6 +327,7 @@ impl Collector {
                 .then(|| Arc::new(Mutex::new(PhysicalHistory::new(now_ms())))),
             disk_tx: disk_tx.filter(|_| options.disk_io),
             threads: Mutex::default(),
+            lives: Mutex::default(),
             held: Mutex::default(),
             disk_events: AtomicU64::new(0),
             disk_last_ms: AtomicU64::new(0),
@@ -353,12 +360,13 @@ impl Collector {
             Some(history) => {
                 let hz = qpc_frequency();
                 let disk_shared = Arc::clone(&shared);
+                let attribute = shared.disk_tx.is_some();
                 disk_outcome(DiskTrace::start(
                     next_session_name(),
                     Box::new(real_stop),
                     move |session, ended| {
-                        begin_kernel(session, ended, move |rec| {
-                            on_disk_record(&disk_shared, &history, rec, hz)
+                        begin_kernel(session, ended, attribute, move |rec, loc| {
+                            on_trace_record(&disk_shared, &history, rec, loc, hz)
                         })
                     },
                 ))
@@ -783,6 +791,84 @@ fn disk_outcome(
     }
 }
 
+/// Callback of the disk trace: the record's class says what it is.
+fn on_trace_record(
+    shared: &Shared,
+    history: &Mutex<PhysicalHistory>,
+    rec: &EventRecord,
+    loc: &SchemaLocator,
+    ticks_per_sec: u64,
+) {
+    let class = rec.provider_id();
+    if class == GUID::from(THREAD_GUID) {
+        on_thread_record(shared, rec);
+    } else if class == GUID::from(PROCESS_GUID) {
+        on_process_record(shared, rec, loc);
+    } else {
+        on_disk_record(shared, history, rec, ticks_per_sec);
+    }
+}
+
+/// Remember who has a thread id (D109). Frequent: no system call, no schema.
+fn on_thread_record(shared: &Shared, rec: &EventRecord) {
+    let opcode = rec.opcode();
+    if !matches!(opcode, OPCODE_START | OPCODE_END | OPCODE_RUNNING) {
+        return;
+    }
+    let (payload, _) = payload_of(rec);
+    let Some((pid, tid)) = decode_thread(rec.version(), payload) else {
+        return;
+    };
+    // Thread 0 is the idle thread of every processor: no I/O is attributed through it.
+    if tid == 0 || pid == NO_PID {
+        return;
+    }
+    if let Ok(mut lives) = shared.lives.lock() {
+        note(&mut lives.threads, opcode, tid, rec.raw_timestamp(), pid);
+    }
+}
+
+/// Remember the image name of a process while the kernel still tells it (D109). Only the process
+/// id and the image file name are read: not the command line or the user that the event carries.
+fn on_process_record(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
+    let opcode = rec.opcode();
+    if !matches!(opcode, OPCODE_START | OPCODE_END | OPCODE_RUNNING) {
+        return;
+    }
+    let Ok(schema) = loc.event_schema(rec) else {
+        return;
+    };
+    let p = Parser::create(rec, &schema);
+    let (Ok(pid), Ok(image)) = (
+        p.try_parse::<u32>("ProcessId"),
+        p.try_parse::<String>("ImageFileName"),
+    ) else {
+        return;
+    };
+    let name = image.rsplit('\\').next().unwrap_or_default();
+    if name.is_empty() || pid == NO_PID {
+        return;
+    }
+    // A new holder of the pid: a name cached for the one before is not its name.
+    if opcode == OPCODE_START {
+        if let Ok(mut cache) = shared.procs.lock() {
+            cache.map.remove(&pid);
+        }
+    }
+    if let Ok(mut lives) = shared.lives.lock() {
+        let name: Arc<str> = Arc::from(name);
+        note(&mut lives.processes, opcode, pid, rec.raw_timestamp(), name);
+    }
+}
+
+fn note<V: Clone + PartialEq>(lives: &mut Lifetimes<V>, opcode: u8, id: u32, at: i64, value: V) {
+    match opcode {
+        OPCODE_START => lives.start(id, at, value),
+        OPCODE_END => lives.end(id, at, value),
+        _ => lives.running(id, at, value),
+    }
+}
+
 /// Callback of the disk trace: count a Read or Write, then pass it on as an event (D100).
 fn on_disk_record(
     shared: &Shared,
@@ -808,8 +894,6 @@ fn on_disk_event(history: &Mutex<PhysicalHistory>, rec: &EventRecord, ticks_per_
     record_disk_io(history, opcode, ptr_size, payload, ticks_per_sec, now_ms())
 }
 
-/// The process id a classic event header carries when it names no process.
-const NO_PID: u32 = u32::MAX;
 /// How long the owner of a thread id is believed (ms): ids are reused.
 const THREAD_OWNER_TTL_MS: u64 = 5_000;
 /// Thread ids remembered; the table starts over when it is full.
@@ -823,14 +907,80 @@ const NAME_POLL: Duration = Duration::from_millis(200);
 /// Most transfers held; beyond it the oldest is named at once.
 const HELD_CAP: usize = 100_000;
 
-/// A disk transfer whose process is known and whose file is not looked up yet.
+/// A disk transfer whose process and file are not settled yet.
 struct Held {
     event: DiskIoEvent,
-    /// The record's timestamp, on the clock the file events carry too.
+    /// The record's timestamp, on the clock the file, thread and process events carry too.
     ticks: i64,
     at_ms: u64,
-    pid: u32,
-    process: Arc<str>,
+    /// The process of the event header, often `NO_PID`.
+    header_pid: u32,
+    /// The best answer when it arrived, asked while its thread and process may still have run.
+    asked: (u32, ResolvedName),
+}
+
+/// Who had each id (D109), filled by the thread and process events of the disk trace.
+struct Lives {
+    threads: Lifetimes<u32>,
+    processes: Lifetimes<Arc<str>>,
+}
+
+impl Default for Lives {
+    fn default() -> Self {
+        Self {
+            threads: Lifetimes::new(THREAD_CAP),
+            processes: Lifetimes::new(PROCESS_CAP),
+        }
+    }
+}
+
+/// What the thread events say about the thread that issued `e` at `ticks`.
+fn issuer(shared: &Shared, e: &DiskIoEvent, ticks: i64) -> At<u32> {
+    match (e.thread, shared.lives.lock()) {
+        (Some(tid), Ok(lives)) => lives.threads.at(tid, ticks),
+        _ => At::Unknown,
+    }
+}
+
+/// The process of a held transfer, decided when the events that followed it have arrived: the
+/// thread events first; else what was asked on arrival (the thread's owner, or the header). When
+/// the thread id is known to have been someone else's since, that owner is not believed.
+fn settle(shared: &Shared, h: &Held) -> (u32, Arc<str>) {
+    let pid = match issuer(shared, &h.event, h.ticks) {
+        At::Known { value, .. } => value,
+        At::Reused => h.header_pid,
+        At::Unknown => h.asked.0,
+    };
+    let known = match shared.lives.lock() {
+        Ok(lives) => lives.processes.at(pid, h.ticks),
+        Err(_) => At::Unknown,
+    };
+    let asked = || {
+        if h.asked.0 == pid {
+            h.asked.1.clone()
+        } else {
+            resolved_process(shared, pid)
+        }
+    };
+    let name = match known {
+        // it is gone: the pid may name another process by now
+        At::Known { value, ended: true } => value,
+        // running: the full image name Windows gives, as at the file level
+        At::Known {
+            value,
+            ended: false,
+        } => {
+            let r = asked();
+            if r.fallback {
+                value
+            } else {
+                r.name
+            }
+        }
+        At::Reused => resolve_name(pid, |_| None).name,
+        At::Unknown => asked().name,
+    };
+    (pid, name)
 }
 
 /// Name and send the transfers that have waited `NAME_HOLD_MS` at `now`.
@@ -855,8 +1005,9 @@ fn release_held(shared: &Shared, now: u64) {
         let Some(h) = next else {
             return;
         };
+        let (pid, process) = settle(shared, &h);
         let ev = match shared.decoder.lock() {
-            Ok(mut d) => d.physical_event(h.at_ms, h.ticks, &h.event, h.pid, h.process),
+            Ok(mut d) => d.physical_event(h.at_ms, h.ticks, &h.event, pid, process),
             Err(_) => return,
         };
         if tx.try_send(ev).is_err() {
@@ -876,11 +1027,12 @@ fn spawn_namer(shared: Arc<Shared>, poll: Duration) -> Worker {
     Worker { stop, thread }
 }
 
-/// Callback part of the physical level (D100): turn a Read or Write into an event of the process
-/// that issued it. The thread that issued the I/O is asked first, since the process of the event
-/// header is often the one that happened to be running; the header's is the fallback. A classic
-/// header may name no process at all (`NO_PID`), which is shown as `<unknown>`. The process is
-/// asked at once (its thread may be gone later); the file is named by `release_held`.
+/// Callback part of the physical level (D100): hold a Read or Write until it can be given to the
+/// process that issued it. The thread that issued the I/O decides, since the process of the event
+/// header is often the one that happened to be running (and a classic header may name none,
+/// `NO_PID`, shown as `<unknown>`). Its owner and name are asked at once unless the thread events
+/// already tell the owner; `settle` decides when the later events have arrived, and
+/// `release_held` names the file.
 fn on_physical_io(shared: &Shared, rec: &EventRecord, ticks_per_sec: u64) {
     if shared.disk_tx.is_none() {
         return;
@@ -892,19 +1044,25 @@ fn on_physical_io(shared: &Shared, rec: &EventRecord, ticks_per_sec: u64) {
     if e.bytes == 0 {
         return;
     }
-    let pid = e
-        .thread
-        .and_then(|t| owner_of_thread(shared, t, now_ms(), thread_owner))
-        .unwrap_or_else(|| rec.process_id());
-    let process = process_name(shared, pid);
+    let ticks = rec.raw_timestamp();
+    let owner = match issuer(shared, &e, ticks) {
+        At::Known { value, .. } => Some(value),
+        At::Reused => None,
+        At::Unknown => e
+            .thread
+            .and_then(|t| owner_of_thread(shared, t, now_ms(), thread_owner)),
+    };
+    let header_pid = rec.process_id();
+    let pid = owner.unwrap_or(header_pid);
+    let asked = (pid, resolved_process(shared, pid));
     let now = now_ms();
     if let Ok(mut held) = shared.held.lock() {
         held.push_back(Held {
             event: e,
-            ticks: rec.raw_timestamp(),
+            ticks,
             at_ms: now,
-            pid,
-            process,
+            header_pid,
+            asked,
         });
     }
     release_held(shared, now);
@@ -954,17 +1112,22 @@ fn thread_owner(tid: u32) -> Option<u32> {
 }
 
 fn process_name(shared: &Shared, pid: u32) -> Arc<str> {
+    resolved_process(shared, pid).name
+}
+
+/// `process_name`, with whether it is only the `pid N` stand-in.
+fn resolved_process(shared: &Shared, pid: u32) -> ResolvedName {
     let now = now_ms();
     if let Ok(cache) = shared.procs.lock() {
-        if let Some(n) = cache.fresh(pid, now) {
-            return n;
+        if let Some(r) = cache.fresh(pid, now) {
+            return r;
         }
     }
     let name = resolve_name(pid, image_name);
     if let Ok(mut cache) = shared.procs.lock() {
         cache.insert(pid, now, name.clone());
     }
-    name.name
+    name
 }
 
 /// A resolved process name; `fallback` means the image name could not be read.
@@ -987,8 +1150,9 @@ fn resolve_name(pid: u32, resolver: impl FnOnce(u32) -> Option<String>) -> Resol
     }
 }
 
-/// Pid to name cache. The session does not receive process start/stop events, so entries expire
-/// by age instead: a fallback name quickly, a resolved name after `PROCESS_NAME_TTL_MS`.
+/// Pid to name cache. The file session does not receive process start/stop events, so entries
+/// expire by age: a fallback name quickly, a resolved name after `PROCESS_NAME_TTL_MS`. A process
+/// start seen by the disk trace also removes the entry of its pid.
 struct ProcCache {
     map: HashMap<u32, (ResolvedName, u64)>,
     cap: usize,
@@ -1003,14 +1167,14 @@ impl ProcCache {
     }
 
     /// The cached name if it is still fresh at `now` (ms).
-    fn fresh(&self, pid: u32, now: u64) -> Option<Arc<str>> {
+    fn fresh(&self, pid: u32, now: u64) -> Option<ResolvedName> {
         let (r, at) = self.map.get(&pid)?;
         let ttl = if r.fallback {
             PROCESS_FALLBACK_TTL_MS
         } else {
             PROCESS_NAME_TTL_MS
         };
-        (now.saturating_sub(*at) < ttl).then(|| Arc::clone(&r.name))
+        (now.saturating_sub(*at) < ttl).then(|| r.clone())
     }
 
     fn insert(&mut self, pid: u32, now: u64, r: ResolvedName) {
@@ -1138,6 +1302,7 @@ mod tests {
                 physical: None,
                 disk_tx: None,
                 threads: Mutex::default(),
+                lives: Mutex::default(),
                 held: Mutex::default(),
                 disk_events: AtomicU64::new(0),
                 disk_last_ms: AtomicU64::new(0),
@@ -1495,12 +1660,12 @@ mod tests {
         let mut c = ProcCache::new(8);
         c.insert(7, 1_000, resolve_name(7, |_| Some("old.exe".into())));
         assert_eq!(
-            &*c.fresh(7, 1_000 + PROCESS_NAME_TTL_MS - 1).unwrap(),
+            &*c.fresh(7, 1_000 + PROCESS_NAME_TTL_MS - 1).unwrap().name,
             "old.exe"
         );
         assert!(c.fresh(7, 1_000 + PROCESS_NAME_TTL_MS).is_none());
         c.insert(7, 40_000, resolve_name(7, |_| Some("new.exe".into())));
-        assert_eq!(&*c.fresh(7, 40_001).unwrap(), "new.exe");
+        assert_eq!(&*c.fresh(7, 40_001).unwrap().name, "new.exe");
     }
 
     #[test]
@@ -1509,7 +1674,7 @@ mod tests {
         let r = resolve_name(9, |_| None);
         assert!(r.fallback);
         c.insert(9, 5_000, r);
-        assert_eq!(&*c.fresh(9, 5_000).unwrap(), "pid 9");
+        assert_eq!(&*c.fresh(9, 5_000).unwrap().name, "pid 9");
         assert!(c.fresh(9, 5_000 + PROCESS_FALLBACK_TTL_MS).is_none());
         const { assert!(PROCESS_FALLBACK_TTL_MS < PROCESS_NAME_TTL_MS) };
     }
@@ -1787,8 +1952,8 @@ mod tests {
             event: decode_disk_io(10, 8, &disk_payload(0, 512), 1).unwrap(),
             ticks: 0,
             at_ms: 0,
-            pid: 1,
-            process: Arc::from("p.exe"),
+            header_pid: NO_PID,
+            asked: (1, resolve_name(1, |_| Some("p.exe".into()))),
         });
         let namer = spawn_namer(Arc::new(shared), Duration::from_millis(1));
         let got = rx.recv_timeout(Duration::from_secs(30)).expect("released");
@@ -1856,6 +2021,212 @@ mod tests {
         assert!(shared.threads.lock().unwrap().len() <= THREAD_OWNER_CAP);
     }
 
+    // ---- who issued a transfer (D109) ----
+
+    /// A record of the classic class `guid` (64-bit) at time `at`.
+    fn classic(guid: &str, opcode: u8, at: i64, data: &[u8]) -> EVENT_RECORD {
+        const FLAG_64_CLASSIC: u16 = 0x40 | 0x100;
+        let len = u16::try_from(data.len()).unwrap();
+        let mut r = raw_record(0, FLAG_64_CLASSIC, data, len);
+        let guid = GUID::from(guid);
+        r.EventHeader.ProviderId =
+            windows::core::GUID::from_values(guid.data1, guid.data2, guid.data3, guid.data4);
+        r.EventHeader.EventDescriptor.Opcode = opcode;
+        r.EventHeader.EventDescriptor.Version = 3;
+        r.EventHeader.TimeStamp = at;
+        r.EventHeader.ProcessId = NO_PID;
+        r
+    }
+
+    /// Hand the disk trace a thread event: thread `tid` of process `pid`.
+    fn thread_event(shared: &Shared, opcode: u8, at: i64, pid: u32, tid: u32) {
+        let mut d = Vec::new();
+        words(&mut d, &[pid, tid]);
+        d.resize(48, 0);
+        trace_record(shared, &classic(THREAD_GUID, opcode, at, &d));
+    }
+
+    /// Hand the disk trace a `Process_TypeGroup1` version 3 event without a user SID.
+    fn process_event(shared: &Shared, opcode: u8, at: i64, pid: u32, image: &str) {
+        let mut d = pointers(&[0xFFFF_8000_0000_2000]); // UniqueProcessKey
+        words(&mut d, &[pid, 4, 1, 0]); // ProcessId, ParentId, SessionId, ExitStatus
+        d.extend(pointers(&[0x1000])); // DirectoryTableBase
+        words(&mut d, &[0]); // UserSID: none
+        d.extend_from_slice(image.as_bytes());
+        d.push(0);
+        wide(&mut d, "command line that is not read");
+        trace_record(shared, &classic(PROCESS_GUID, opcode, at, &d));
+    }
+
+    fn trace_record(shared: &Shared, r: &EVENT_RECORD) {
+        let history = shared
+            .physical
+            .clone()
+            .unwrap_or_else(|| Arc::new(Mutex::new(PhysicalHistory::new(0))));
+        on_trace_record(
+            shared,
+            &history,
+            as_event(r),
+            &SchemaLocator::default(),
+            10_000_000,
+        );
+    }
+
+    /// A disk read at time `at` issued by thread `tid`.
+    fn disk_read(shared: &Shared, at: i64, tid: u32) {
+        let mut pl = disk_payload(0, 4096);
+        pl.resize(52, 0); // response time, then IssuingThreadId
+        pl[48..52].copy_from_slice(&tid.to_le_bytes());
+        let mut r = disk_record(10, &pl);
+        r.EventHeader.Flags = 0x40;
+        r.EventHeader.TimeStamp = at;
+        trace_record(shared, &r);
+    }
+
+    fn disk_shared() -> (Shared, std::sync::mpsc::Receiver<IoEvent>) {
+        let (mut shared, _file_rx) = file_shared(1);
+        let (tx, rx) = sync_channel(16);
+        shared.disk_tx = Some(tx);
+        (shared, rx)
+    }
+
+    /// Release everything held: `(pid, process)` of each.
+    fn released(shared: &Shared, rx: &std::sync::mpsc::Receiver<IoEvent>) -> Vec<(u32, String)> {
+        release_held(shared, now_ms().saturating_add(NAME_HOLD_MS));
+        rx.try_iter()
+            .map(|e| (e.pid, e.process.to_string()))
+            .collect()
+    }
+
+    // Thread and process ids no Windows process has: nothing can be asked about them.
+    const TID: u32 = u32::MAX - 11;
+    const PID: u32 = u32::MAX - 21;
+    const PID2: u32 = u32::MAX - 31;
+
+    #[test]
+    fn a_transfer_of_a_thread_that_is_gone_goes_to_its_process() {
+        let (shared, rx) = disk_shared();
+        process_event(&shared, OPCODE_START, 10, PID, "short.exe");
+        thread_event(&shared, OPCODE_START, 11, PID, TID);
+        thread_event(&shared, OPCODE_END, 20, PID, TID);
+        process_event(&shared, OPCODE_END, 21, PID, "short.exe");
+        disk_read(&shared, 15, TID);
+        assert_eq!(released(&shared, &rx), [(PID, "short.exe".to_string())]);
+        // thread and process events are no disk events
+        assert_eq!(shared.disk_events.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn the_events_that_follow_a_transfer_still_attribute_it() {
+        // a thread that ran before the trace and was never listed: only its end tells, and that
+        // is delivered after the transfer
+        let (shared, rx) = disk_shared();
+        disk_read(&shared, 15, TID);
+        thread_event(&shared, OPCODE_END, 20, PID, TID);
+        process_event(&shared, OPCODE_END, 21, PID, "old.exe");
+        assert_eq!(released(&shared, &rx), [(PID, "old.exe".to_string())]);
+    }
+
+    #[test]
+    fn the_listing_at_the_start_attributes_threads_that_already_ran() {
+        let (shared, rx) = disk_shared();
+        process_event(&shared, OPCODE_RUNNING, 100, PID, "svc.exe");
+        thread_event(&shared, OPCODE_RUNNING, 100, PID, TID);
+        disk_read(&shared, 90, TID);
+        assert_eq!(released(&shared, &rx), [(PID, "svc.exe".to_string())]);
+    }
+
+    #[test]
+    fn a_reused_thread_id_gives_each_transfer_the_process_of_its_time() {
+        let (shared, rx) = disk_shared();
+        process_event(&shared, OPCODE_START, 1, PID, "a.exe");
+        process_event(&shared, OPCODE_START, 2, PID2, "b.exe");
+        thread_event(&shared, OPCODE_START, 10, PID, TID);
+        thread_event(&shared, OPCODE_END, 20, PID, TID);
+        thread_event(&shared, OPCODE_START, 30, PID2, TID);
+        disk_read(&shared, 15, TID);
+        disk_read(&shared, 35, TID);
+        assert_eq!(
+            released(&shared, &rx),
+            [(PID, "a.exe".to_string()), (PID2, "b.exe".to_string())]
+        );
+    }
+
+    #[test]
+    fn an_owner_asked_before_the_id_changed_hands_is_not_believed() {
+        let (shared, rx) = disk_shared();
+        // what OpenThread would answer when the id already belongs to a newer thread
+        shared
+            .threads
+            .lock()
+            .unwrap()
+            .insert(TID, (Some(PID2), now_ms()));
+        disk_read(&shared, 15, TID);
+        thread_event(&shared, OPCODE_START, 30, PID2, TID);
+        assert_eq!(released(&shared, &rx), [(NO_PID, "<unknown>".to_string())]);
+        // without any event about the thread the asked owner stands
+        disk_read(&shared, 15, TID + 1);
+        assert_eq!(released(&shared, &rx), [(NO_PID, "<unknown>".to_string())]);
+        shared
+            .threads
+            .lock()
+            .unwrap()
+            .insert(TID + 1, (Some(PID), now_ms()));
+        disk_read(&shared, 15, TID + 1);
+        assert_eq!(released(&shared, &rx), [(PID, format!("pid {PID}"))]);
+    }
+
+    #[test]
+    fn a_running_process_keeps_the_name_windows_gives_and_a_gone_one_its_traced_name() {
+        let me = std::process::id();
+        let own = image_name(me).unwrap();
+        let (shared, rx) = disk_shared();
+        thread_event(&shared, OPCODE_RUNNING, 1, me, TID);
+        process_event(&shared, OPCODE_RUNNING, 1, me, "short");
+        disk_read(&shared, 5, TID);
+        assert_eq!(released(&shared, &rx), [(me, own)]);
+        // the same pid once its process has ended: whatever has it now is not asked
+        process_event(&shared, OPCODE_END, 9, me, "short");
+        disk_read(&shared, 5, TID);
+        assert_eq!(released(&shared, &rx), [(me, "short".to_string())]);
+        // and before a process that started later, the pid was someone not known
+        process_event(&shared, OPCODE_START, 50, PID, "later.exe");
+        thread_event(&shared, OPCODE_RUNNING, 60, PID, TID + 1);
+        disk_read(&shared, 40, TID + 1);
+        assert_eq!(released(&shared, &rx), [(PID, format!("pid {PID}"))]);
+    }
+
+    #[test]
+    fn a_process_start_drops_the_name_cached_for_the_pid() {
+        let (shared, _rx) = disk_shared();
+        let cached = || shared.procs.lock().unwrap().fresh(PID, now_ms());
+        let put = || {
+            shared.procs.lock().unwrap().insert(
+                PID,
+                now_ms(),
+                resolve_name(PID, |_| Some("before.exe".into())),
+            )
+        };
+        put();
+        process_event(&shared, OPCODE_END, 5, PID, "before.exe");
+        assert!(cached().is_some());
+        process_event(&shared, OPCODE_START, 9, PID, "after.exe");
+        assert!(cached().is_none());
+    }
+
+    #[test]
+    fn other_opcodes_and_the_idle_thread_leave_nothing() {
+        let (shared, _rx) = disk_shared();
+        thread_event(&shared, 4, 1, PID, TID); // DCEnd
+        thread_event(&shared, 36, 1, PID, TID); // context switch
+        thread_event(&shared, OPCODE_START, 1, 0, 0);
+        process_event(&shared, 4, 1, PID, "x.exe");
+        process_event(&shared, 39, 1, PID, "x.exe"); // Defunct
+        process_event(&shared, OPCODE_START, 1, PID, "");
+        let lives = shared.lives.lock().unwrap();
+        assert!(lives.threads.is_empty() && lives.processes.is_empty());
+    }
+
     #[test]
     fn physical_io_becomes_an_event_only_when_asked_for() {
         let pl = disk_payload(3, 4096);
@@ -1914,6 +2285,7 @@ mod tests {
             physical: Some(Arc::clone(&h)),
             disk_tx: None,
             threads: Mutex::default(),
+            lives: Mutex::default(),
             held: Mutex::default(),
             disk_events: AtomicU64::new(0),
             disk_last_ms: AtomicU64::new(0),
@@ -2078,6 +2450,7 @@ mod tests {
             physical: None,
             disk_tx: None,
             threads: Mutex::default(),
+            lives: Mutex::default(),
             held: Mutex::default(),
             disk_events: AtomicU64::new(0),
             disk_last_ms: AtomicU64::new(0),

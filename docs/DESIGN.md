@@ -1,7 +1,7 @@
 # diskwatch design
 
 ## Data sources
-1. **ETW** (admin): `Microsoft-Windows-Kernel-File` gives file name, read/write size, file object, process. The kernel `DiskIo` events of a system logger session (D109; before it the `Microsoft-Windows-Kernel-Disk` provider) give DiskNumber, bytes, service time; this second, long-lived session only exists for the disk level (D100) and `--disk-io`. File events carry no disk number: map path -> volume -> disk with `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`.
+1. **ETW** (admin): `Microsoft-Windows-Kernel-File` gives file name, read/write size, file object, process. The kernel `DiskIo` events of a system logger session (D109; before it the `Microsoft-Windows-Kernel-Disk` provider) give DiskNumber, bytes, service time; this second, long-lived session only exists for the disk level (D100) and `--disk-io`. For the disk level it also takes the kernel thread and process events: a disk event is given to the process of its issuing thread, kept in bounded tables by event time so that a thread or process that has ended is still known (D109). File events carry no disk number: map path -> volume -> disk with `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`.
 2. **PDH** (no admin): `PhysicalDisk(*)\Disk Read Bytes/sec`, `Disk Write Bytes/sec`, `Avg. Disk Queue Length`, `Avg. Disk sec/Transfer`. Per-disk totals and a cross-check for ETW.
 
 ## ETW crate choice

@@ -1,4 +1,5 @@
-//! The long-lived kernel system logger session that delivers the `DiskIo` events (D109).
+//! The long-lived kernel system logger session that delivers the `DiskIo` events (D109), and for
+//! the disk level the `Thread` and `Process` events that say who issued them.
 //!
 //! It is a second trace session next to the Kernel-File one, named like it (D105), so the clean-up
 //! of dead owners and `stop_own_sessions` cover it without knowing about it. Windows runs at most
@@ -6,6 +7,9 @@
 //! The name rundown (D81) uses a system logger of its own, under another name, for half a second.
 
 use crate::diskio::{DISK_IO_GUID, EVENT_TRACE_FLAG_DISK_IO};
+use crate::lifetimes::{
+    EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_FLAG_THREAD, PROCESS_GUID, THREAD_GUID,
+};
 use crate::rundown::{start_failure, Failure};
 use crate::sessions::release_session_name;
 use ferrisetw::provider::kernel_providers::KernelProvider;
@@ -92,23 +96,45 @@ impl Drop for DiskTrace {
     }
 }
 
+/// The event classes the session asks for, each with its enable flag. `attribute` (the disk
+/// level) adds the thread and process events that say who issued a transfer; the reconciliation
+/// alone only needs the transfers.
+pub(crate) fn sources(attribute: bool) -> &'static [(&'static str, u32)] {
+    const ALL: [(&str, u32); 3] = [
+        (DISK_IO_GUID, EVENT_TRACE_FLAG_DISK_IO),
+        (THREAD_GUID, EVENT_TRACE_FLAG_THREAD),
+        (PROCESS_GUID, EVENT_TRACE_FLAG_PROCESS),
+    ];
+    if attribute {
+        &ALL
+    } else {
+        &ALL[..1]
+    }
+}
+
 /// Start the real system logger session `name` and process it on a thread of its own, handing
-/// every `DiskIo` record to `on_record`. `ended` is set when that thread is done: ETW returns
-/// from it once the session is stopped, by anyone.
+/// every record of `sources(attribute)` to `on_record`. `ended` is set when that thread is done:
+/// ETW returns from it once the session is stopped, by anyone.
 pub(crate) fn begin_kernel(
     name: &str,
     ended: Arc<AtomicBool>,
-    mut on_record: impl FnMut(&EventRecord) + Send + Sync + 'static,
+    attribute: bool,
+    on_record: impl Fn(&EventRecord, &SchemaLocator) + Send + Sync + 'static,
 ) -> Result<EndTrace, TraceError> {
-    let kernel = KernelProvider::new(GUID::from(DISK_IO_GUID), EVENT_TRACE_FLAG_DISK_IO);
-    let provider = Provider::kernel(&kernel)
-        .add_callback(move |rec: &EventRecord, _: &SchemaLocator| on_record(rec))
-        .build();
-    let (trace, handle) = KernelTrace::new()
+    let on_record = Arc::new(on_record);
+    let mut builder = KernelTrace::new()
         .named(name.to_string())
-        .set_trace_properties(properties())
-        .enable(provider)
-        .start()?;
+        .set_trace_properties(properties());
+    // ferrisetw hands a record to the provider whose GUID it carries: one for each class.
+    for (guid, flag) in sources(attribute) {
+        let kernel = KernelProvider::new(GUID::from(*guid), *flag);
+        let on_record = Arc::clone(&on_record);
+        let provider = Provider::kernel(&kernel)
+            .add_callback(move |rec: &EventRecord, loc: &SchemaLocator| on_record(rec, loc))
+            .build();
+        builder = builder.enable(provider);
+    }
+    let (trace, handle) = builder.start()?;
     std::thread::spawn(move || {
         let _ = KernelTrace::process_from_handle(handle);
         ended.store(true, Ordering::SeqCst);
@@ -173,6 +199,17 @@ mod tests {
             assert_eq!(*log.lock().unwrap(), [format!("stop {name}")]);
             assert!(!is_owned_session(&name));
         }
+    }
+
+    #[test]
+    fn threads_and_processes_are_traced_only_to_attribute_transfers() {
+        let flags = |on| sources(on).iter().fold(0, |all, (_, flag)| all | flag);
+        assert_eq!(flags(false), 0x100, "disk transfers alone");
+        assert_eq!(flags(true), 0x103, "plus process 0x1 and thread 0x2");
+        assert_eq!(
+            sources(true).iter().map(|(g, _)| *g).collect::<Vec<_>>(),
+            [DISK_IO_GUID, THREAD_GUID, PROCESS_GUID]
+        );
     }
 
     #[test]

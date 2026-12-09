@@ -44,12 +44,22 @@ Things known but not done. Remove a line when the change that settles it lands; 
   with `top_files` (D106).
 
 ## Disk events from the system logger (D109)
-Not verified on an elevated run; the commands are in D109.
-- That the events arrive at all through diskwatch's own session on the machine where the
-  Kernel-Disk provider went silent, and with what numbers against PDH. The cause of that silence is
+An elevated run showed rows, 0 lost events in the disk session and no session left behind; it also
+showed 36% to 58% of the bytes under `<unknown>` in some refreshes, fixed by point (7) of D109,
+which is not verified on an elevated run. The commands are in D109.
+- The share of disk-level bytes under `<unknown>` or `pid N` with the thread and process events
+  (`diskwatch top --level disk --by process --interval 5s --iterations 12` during real work). A
+  high share is a bug, not a limit.
+- That diskwatch's own system logger delivers the DCStart listing of running threads and processes
+  (Microsoft documents it for "the kernel session"). The design does not need it: running threads
+  are asked with `OpenThread`, and an exiting one is told by its End event.
+- That `ImageFileName` of the process events is the whole file name (not cut short) and agrees with
+  the names of the file level; a name that is not UTF-8 is skipped.
+- What the thread and process events add in CPU and buffer use, and that the disk session still
+  loses no event while many threads start and stop (a build).
+- The numbers of the disk level against PDH. The cause of the Kernel-Disk provider's silence is
   unknown.
-- The share of disk-level rows without a file name, and of rows under `<unknown>` or `pid N` (a
-  classic event header may name no process; the issuing thread may be gone when asked).
+- The share of disk-level rows without a file name.
 - That `HighResResponseTime` gives plausible response times, and that `ByteOffset` still splits two
   volumes of one disk.
 - That the name rundown still brings names while the disk session runs, also on its reseed.
