@@ -56,7 +56,7 @@ fn parse_profile_arg(args: &[String]) -> Result<Option<ProfileChoice>, ()> {
         .ok_or(())
 }
 
-/// `--disk-io`: opt in to the disk events (D67, D111); absent means off.
+/// `--disk-io`: opt in to the disk events (D67, D112); absent means off.
 fn parse_disk_io_arg(args: &[String]) -> bool {
     args.iter().any(|a| a == "--disk-io")
 }

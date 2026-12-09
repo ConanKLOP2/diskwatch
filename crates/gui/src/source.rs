@@ -529,7 +529,7 @@ pub(crate) struct PdhShared {
     /// Kind and span per drive letter (D70), from the volume map; refreshed by the space thread.
     vol_notes: VolumeNotes,
     error: Option<String>,
-    /// Traffic of all disks, to notice a silent disk level (D111).
+    /// Traffic of all disks, to notice a silent disk level (D112).
     traffic: DiskTraffic,
 }
 
@@ -585,7 +585,7 @@ fn history_export_options(now_ms: u64, include_paths: bool) -> export::ExportOpt
 /// What the live source collects beyond the default (D67). Everything is off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SourceOptions {
-    /// Also trace the disk events (D111) so the physical bytes are measured, not sampled.
+    /// Also trace the disk events (D112) so the physical bytes are measured, not sampled.
     pub disk_io: bool,
     /// Keep what reaches the physical disk (D100): the default level of the GUI.
     pub physical_level: bool,
@@ -817,7 +817,7 @@ impl Source {
         }
     }
 
-    /// What to say above the tables about the disk level (D111).
+    /// What to say above the tables about the disk level (D112).
     pub fn disk_notice(&self) -> Option<DiskNotice> {
         let unavailable = self.level.lock().ok()?.unavailable;
         // Cheap enough for every frame: no question to ETW.
@@ -2287,6 +2287,27 @@ mod tests {
         assert_eq!((v[1].letter.as_str(), v[1].note), ("E:", note));
         // without a collector nothing is counted as not attributable
         assert_eq!(snap.not_attributable, KindTally::default());
+    }
+
+    #[test]
+    fn each_drive_letter_keeps_its_own_graph_history() {
+        let mut g = PdhShared::default();
+        let sample = |l: &str, read: f64| {
+            let mut s = diskwatch_pdh::VolumeSample::new(l.to_string());
+            s.read_bytes_per_sec = read;
+            s.write_bytes_per_sec = read * 2.0;
+            s
+        };
+        assert!(g.store_volume_samples::<()>(Ok(vec![sample("c:", 1.0), sample("D:", 3.0)]), false));
+        assert!(g.store_volume_samples::<()>(Ok(vec![sample("C:", 2.0)]), false));
+        // an empty answer and an error add nothing
+        assert!(g.store_volume_samples::<()>(Ok(vec![]), false));
+        assert!(!g.store_volume_samples(Err(()), false));
+        let of = |g: &PdhShared, l: &str| g.vol_hist[l].iter().copied().collect::<Vec<_>>();
+        assert_eq!(of(&g, "C:"), [(1.0, 2.0), (2.0, 4.0)]);
+        assert_eq!(of(&g, "D:"), [(3.0, 6.0)]);
+        g.clear_stale();
+        assert!(g.vol_hist.is_empty());
     }
 
     #[test]

@@ -40,7 +40,7 @@ fn refresh_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
 /// What a live session collects beyond the default (D67). Everything is off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LiveOptions {
-    /// Also trace the disk events (D111): the measured physical bytes for the reconcile view.
+    /// Also trace the disk events (D112): the measured physical bytes for the reconcile view.
     pub disk_io: bool,
     /// Also keep what reaches the physical disk as events of its own, in a second aggregator
     /// (`Live::with_physical`, D100). Implies `disk_io`.
@@ -645,6 +645,39 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diskwatch_core::{Filter, IoKind, SortBy};
+
+    #[test]
+    fn physical_events_are_recorded_and_shown_to_the_observer() {
+        let (tx, rx) = sync_channel(8);
+        for bytes in [10, 20] {
+            tx.send(IoEvent {
+                ts_ms: 5_000,
+                disk: 0,
+                pid: 1,
+                process: Arc::from("p"),
+                file: None,
+                kind: IoKind::Read,
+                bytes,
+                latency_us: None,
+                volume: None,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let agg = Mutex::new(Aggregator::new(Config::default()));
+        let (seen_tx, seen) = channel();
+        let observer: Observer = Box::new(move |e| seen_tx.send(e.bytes).unwrap());
+        // ends by itself: nothing can arrive any more
+        drain_physical(&rx, &AtomicBool::new(false), &agg, observer);
+        assert_eq!(seen.iter().collect::<Vec<_>>(), [10, 20]);
+        let rows =
+            agg.lock()
+                .unwrap()
+                .top_processes(0, 5_000, 5, SortBy::Bytes, 9, &Filter::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].counters.read_bytes, 30);
+    }
 
     #[test]
     fn the_physical_level_is_dropped_when_there_are_no_disk_events() {

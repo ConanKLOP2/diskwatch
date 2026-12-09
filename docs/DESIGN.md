@@ -1,7 +1,7 @@
 # diskwatch design
 
 ## Data sources
-1. **ETW** (admin): `Microsoft-Windows-Kernel-File` gives file name, read/write size, file object, process. The kernel `DiskIo` events of a system logger session (D111; before it the `Microsoft-Windows-Kernel-Disk` provider) give DiskNumber, bytes, service time; this second, long-lived session only exists for the disk level (D100) and `--disk-io`. For the disk level it also takes the kernel thread and process events: a disk event is given to the process of its issuing thread, kept in bounded tables by event time so that a thread or process that has ended is still known (D111). File events carry no disk number: map path -> volume -> disk with `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`.
+1. **ETW** (admin): `Microsoft-Windows-Kernel-File` gives file name, read/write size, file object, process. The kernel `DiskIo` events of a system logger session (D112; before it the `Microsoft-Windows-Kernel-Disk` provider) give DiskNumber, bytes, service time; this second, long-lived session only exists for the disk level (D100) and `--disk-io`. For the disk level it also takes the kernel thread and process events: a disk event is given to the process of its issuing thread, kept in bounded tables by event time so that a thread or process that has ended is still known (D112). File events carry no disk number: map path -> volume -> disk with `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`.
 2. **PDH** (no admin): `PhysicalDisk(*)\Disk Read Bytes/sec`, `Disk Write Bytes/sec`, `Avg. Disk Queue Length`, `Avg. Disk sec/Transfer`. Per-disk totals and a cross-check for ETW.
 
 ## ETW crate choice
@@ -16,7 +16,7 @@ D3: the whole tool runs elevated for ETW; without admin it prints a clear error 
 | Crate | Role |
 |---|---|
 | `core` | `IoEvent`; `Aggregator` = per-disk ring buffer of one-second buckets (default 300 s) with per-process and per-file counters and a key cap (overflow folds into an "other" entry, D5); `top_*` queries; `VolumeMap` (drive letter / `\Device\HarddiskVolumeN` -> disk numbers); lost/unnamed/unmapped counters; `report`, `watch`, `cache`, `profile`, `alert_log`, `error_log`, `fmt`, `buildinfo` |
-| `etw` | Kernel-File collector (`ferrisetw`), response time from OperationEnd (D23), rundown request (D15) and system logger name rundown (D81), disk events from a system logger session (D111), volume map refresh (D41), service labels for `svchost.exe` (D30); `unsafe` is confined to Windows glue (`etw`, `pdh`, `ipc`, and a few spots in `cli` and `gui`) |
+| `etw` | Kernel-File collector (`ferrisetw`), response time from OperationEnd (D23), rundown request (D15) and system logger name rundown (D81), disk events from a system logger session (D112), volume map refresh (D41), service labels for `svchost.exe` (D30); `unsafe` is confined to Windows glue (`etw`, `pdh`, `ipc`, and a few spots in `cli` and `gui`) |
 | `pdh` | per-disk PDH counters (bytes/s, queue, latency, idle time), no admin |
 | `cli` | `disks`, `top`, `export`, `tui`, `watch`, `run`, `compare`, `mcp`, `collector`, `version` and the end-to-end tests that run the real binary |
 | `ipc` | named-pipe bridge: DACL for the current user, one first instance, size caps, opt-in; the server enforces the privacy ceiling (D33). `ipc::collector` (D75): the protocol, pure state machine, identity checks, server and client of the elevated collector; the delta buffer it drains is `core::delta` |

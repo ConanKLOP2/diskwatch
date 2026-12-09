@@ -103,6 +103,27 @@ mod tests {
     use crate::volumes::VolumeInfo;
 
     #[test]
+    fn the_rows_of_a_volume_are_found_inside_the_tables_of_its_disk() {
+        let named = |n: &str| (Arc::<str>::from(n), Arc::new(DiskTables::default()));
+        let mut tables = HashMap::from([(
+            0,
+            DiskTables {
+                volumes: vec![named("C:"), named("D:")],
+                ..DiskTables::default()
+            },
+        )]);
+        let d = id(0, "D:").unwrap();
+        rows_mut(&mut tables, d).expect("D:").totals = Some(Default::default());
+        assert!(tables[&0].volumes[0].1.totals.is_none());
+        assert!(tables[&0].volumes[1].1.totals.is_some());
+        assert!(tables[&0].totals.is_none());
+        // a disk number, a letter the disk has not, and a disk that is not there
+        assert!(rows_mut(&mut tables, 0).is_none());
+        assert!(rows_mut(&mut tables, id(0, "E:").unwrap()).is_none());
+        assert!(rows_mut(&mut tables, id(1, "C:").unwrap()).is_none());
+    }
+
+    #[test]
     fn a_volume_number_gives_back_its_disk_and_letter() {
         let c = id(0, "C:").unwrap();
         let d = id(3, "d:").unwrap();

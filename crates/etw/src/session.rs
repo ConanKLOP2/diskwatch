@@ -2,7 +2,7 @@
 //!
 //! Each `Collector` owns a session named `diskwatch-kernel-file-<pid>-<n>-<created>` (see `sessions`), so
 //! several collectors and processes coexist. With `disk_io` it also owns a system logger session
-//! named the same way for the disk events (`disktrace`, D111). Stale sessions of dead owners
+//! named the same way for the disk events (`disktrace`, D112). Stale sessions of dead owners
 //! (left by a crash) are stopped before starting, and both are stopped when `Collector` is dropped.
 
 use crate::decode::decode_hot;
@@ -113,9 +113,9 @@ struct Shared {
     disk_tx: Option<SyncSender<IoEvent>>,
     /// Thread id to the pid that owns it, with the time it was asked (ms).
     threads: Mutex<HashMap<u32, (Option<u32>, u64)>>,
-    /// Who had each thread and process id, from the events of the disk trace (D111).
+    /// Who had each thread and process id, from the events of the disk trace (D112).
     lives: Mutex<Lives>,
-    /// Disk transfers waiting for their file's name (D111), oldest first.
+    /// Disk transfers waiting for their file's name (D112), oldest first.
     held: Mutex<VecDeque<Held>>,
     /// Disk transfers decoded so far, and when the last one arrived (ms, 0 = never).
     disk_events: AtomicU64,
@@ -126,7 +126,7 @@ struct Shared {
 /// session is exactly the Kernel-File one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CollectorOptions {
-    /// Also trace the kernel's disk events (a system logger session, D111) and count the bytes
+    /// Also trace the kernel's disk events (a system logger session, D112) and count the bytes
     /// that reach each physical disk (`Collector::physical`). Administrator only, like the rest.
     /// When it cannot be started the file trace runs all the same, see `disk_status`.
     pub disk_io: bool,
@@ -257,7 +257,7 @@ pub struct Collector {
     /// Collects and seeds the names of open files (D81); joined on stop, so its session never
     /// outlives the collector.
     seeder: Option<Worker>,
-    /// The disk events' own session (D111); stopped on drop.
+    /// The disk events' own session (D112); stopped on drop.
     disk: Option<DiskTrace>,
     /// Names the held disk transfers when their time has come; joined on stop.
     namer: Option<Worker>,
@@ -293,7 +293,7 @@ impl Collector {
     }
 
     /// `start` with options. With `disk_io` a system logger session for the disk events starts
-    /// too (D111); it is stopped with the collector. Its failure does not fail the start.
+    /// too (D112); it is stopped with the collector. Its failure does not fail the start.
     pub fn start_with(
         volumes: VolumeMap,
         tx: SyncSender<IoEvent>,
@@ -821,7 +821,7 @@ fn on_trace_record(
     }
 }
 
-/// Remember who has a thread id (D111). Frequent: no system call, no schema.
+/// Remember who has a thread id (D112). Frequent: no system call, no schema.
 fn on_thread_record(shared: &Shared, rec: &EventRecord) {
     let opcode = rec.opcode();
     if !matches!(opcode, OPCODE_START | OPCODE_END | OPCODE_RUNNING) {
@@ -840,7 +840,7 @@ fn on_thread_record(shared: &Shared, rec: &EventRecord) {
     }
 }
 
-/// Remember the image name of a process while the kernel still tells it (D111). Only the process
+/// Remember the image name of a process while the kernel still tells it (D112). Only the process
 /// id and the image file name are read: not the command line or the user that the event carries.
 fn on_process_record(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
     let opcode = rec.opcode();
@@ -921,7 +921,7 @@ const THREAD_OWNER_TTL_MS: u64 = 5_000;
 /// Thread ids remembered; the table starts over when it is full.
 const THREAD_OWNER_CAP: usize = 4096;
 
-/// How long a disk transfer waits before its file is named (D111). The names come from the other
+/// How long a disk transfer waits before its file is named (D112). The names come from the other
 /// session, which is flushed on a timer of its own (1 s), so they may arrive after the transfer.
 const NAME_HOLD_MS: u64 = 2_000;
 /// How often the namer looks for transfers that waited long enough.
@@ -944,7 +944,7 @@ struct Held {
     successor: Option<u32>,
 }
 
-/// Who had each id (D111), filled by the thread and process events of the disk trace.
+/// Who had each id (D112), filled by the thread and process events of the disk trace.
 struct Lives {
     threads: Lifetimes<u32>,
     processes: Lifetimes<Arc<str>>,
@@ -2070,7 +2070,7 @@ mod tests {
         assert!(shared.threads.lock().unwrap().len() <= THREAD_OWNER_CAP);
     }
 
-    // ---- who issued a transfer (D111) ----
+    // ---- who issued a transfer (D112) ----
 
     /// A record of the classic class `guid` (64-bit) at time `at`.
     fn classic(guid: &str, opcode: u8, at: i64, data: &[u8]) -> EVENT_RECORD {

@@ -1567,7 +1567,7 @@ impl eframe::App for App {
                 undo_pressed = undo_strip_ui(ui, self.lang, u);
             });
         }
-        // A disk level that delivers nothing is said above the tables, not left empty (D111).
+        // A disk level that delivers nothing is said above the tables, not left empty (D112).
         if let Some(notice) = self.source.disk_notice() {
             egui::TopBottomPanel::top("disk_notice")
                 .show(ctx, |ui| disk_notice_ui(ui, self.lang, notice));
@@ -1583,7 +1583,6 @@ impl eframe::App for App {
             self.lang,
             &self.build,
             crate::clock::started_ms(),
-            now_ms(),
             diskwatch::localtime::offset_secs,
         );
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {

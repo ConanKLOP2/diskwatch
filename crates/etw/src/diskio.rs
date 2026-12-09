@@ -1,4 +1,4 @@
-//! Decoder of the kernel system logger's `DiskIo` events (D67, source changed by D111).
+//! Decoder of the kernel system logger's `DiskIo` events (D67, source changed by D112).
 //!
 //! They report what reaches the physical disk: the disk number, the transfer size, the direction
 //! and the service time. File events carry no disk number and include reads the cache answered;
@@ -24,7 +24,7 @@
 //! | 24 + 2P + 8 | `IssuingThreadId`    | u32     |
 //!
 //! `P` is the pointer size of the event (4 or 8). It is, field for field, the layout of the
-//! `Microsoft-Windows-Kernel-Disk` manifest template that was read before D111; the documentation
+//! `Microsoft-Windows-Kernel-Disk` manifest template that was read before D112; the documentation
 //! types `ByteOffset` as signed (it is never negative, so it is read as unsigned). Per the
 //! documentation: `ByteOffset` is from the start of the physical disk, `FileObject` matches the
 //! one of a `FileIo_Name` event (the file key of D81 and D102), and `HighResResponseTime` is in

@@ -6,7 +6,7 @@ use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
 /// The measurement level of the process and file tables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Level {
-    /// I/O that reaches the physical disk (the kernel's disk events, D111): no reads the cache
+    /// I/O that reaches the physical disk (the kernel's disk events, D112): no reads the cache
     /// answered. By process, and by file where the name is known.
     #[default]
     Disk,
@@ -46,7 +46,7 @@ pub struct LevelStatus {
     pub available: bool,
 }
 
-/// Why the tables do not show what the disk level promises (D111): said above them.
+/// Why the tables do not show what the disk level promises (D112): said above them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskNotice {
     /// The disk level is on and the disks are busy, but no disk event arrives.

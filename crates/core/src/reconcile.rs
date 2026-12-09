@@ -267,7 +267,7 @@ fn to_bytes(rate: f64) -> u64 {
     }
 }
 
-/// How long the disk trace must have delivered nothing before it can be called silent (D111).
+/// How long the disk trace must have delivered nothing before it can be called silent (D112).
 pub const SILENT_AFTER_MS: u64 = 15_000;
 /// Traffic this close to the last event (or the start) or to now says nothing: events reach the
 /// consumer a second or two after the transfer, and the counters are sampled once a second.
