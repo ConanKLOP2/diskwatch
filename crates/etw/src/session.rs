@@ -4,6 +4,7 @@
 //! several collectors and processes coexist. Stale sessions of dead owners (left by a crash) are
 //! stopped before starting, and the session is stopped when `Collector` is dropped.
 
+use crate::decode::decode_hot;
 use crate::decode::{
     DecodeStats, Decoder, RawEvent, UnnamedProcess, EVENT_CREATE, EVENT_NAME_CREATE,
     EVENT_NAME_DELETE, EVENT_OP_END, EVENT_READ, EVENT_WRITE,
@@ -538,6 +539,12 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
     ) {
         return;
     }
+    // the frequent events are read from the payload; the rest, and any layout not checked,
+    // through the schema
+    let (payload, ptr_size) = payload_of(rec);
+    if let Some(raw) = decode_hot(id, rec.version(), ptr_size, payload, rec.process_id()) {
+        return deliver(shared, rec, raw);
+    }
     let Ok(schema) = loc.event_schema(rec) else {
         return;
     };
@@ -588,6 +595,11 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
             }
         }
     };
+    deliver(shared, rec, raw);
+}
+
+/// Hand one decoded event to the decoder and send what it finished.
+fn deliver(shared: &Shared, rec: &EventRecord, raw: RawEvent) {
     let mut finished = Vec::new();
     {
         let Ok(mut dec) = shared.decoder.lock() else {
