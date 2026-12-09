@@ -700,7 +700,11 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
             _ => return,
         },
         EVENT_NAME_DELETE => match ptr("FileKey") {
-            Some(file_key) => RawEvent::NameDelete { file_key },
+            // the name the file had when it went away (D121); the event may lack it
+            Some(file_key) => RawEvent::NameDelete {
+                file_key,
+                name: p.try_parse::<String>("FileName").ok(),
+            },
             None => return,
         },
         EVENT_CREATE => match (ptr("FileObject"), p.try_parse::<String>("FileName")) {
@@ -1492,7 +1496,10 @@ mod tests {
             d.feed(
                 0,
                 0,
-                RawEvent::NameDelete { file_key },
+                RawEvent::NameDelete {
+                    file_key,
+                    name: None,
+                },
                 |_| Arc::from("p"),
                 &mut Vec::new(),
             );
@@ -2705,7 +2712,10 @@ mod tests {
         shared.decoder.lock().unwrap().feed(
             0,
             0,
-            RawEvent::NameDelete { file_key: 7 },
+            RawEvent::NameDelete {
+                file_key: 7,
+                name: None,
+            },
             |_| Arc::from("p"),
             &mut Vec::new(),
         );
