@@ -109,8 +109,9 @@ impl Deletions {
 pub struct NameTable {
     by_key: Aged,
     by_obj: Aged,
-    /// Keys of operations that were named through their file object (D91). Only asked about,
-    /// never used to name anything; dropping from it is not counted in `evictions`.
+    /// Keys of operations that were named through their file object (D91). They name disk
+    /// events only, which carry nothing but the key (D109); file operations are not named from
+    /// it. Dropping from it is not counted in `evictions`.
     keys_by_obj: Aged,
     /// Keys whose name ETW deleted and that no new name arrived for (D93). Bounded like the
     /// others; dropping from it is not counted in `evictions`.
@@ -150,6 +151,8 @@ impl NameTable {
     pub fn set_key(&mut self, key: u64, name: Arc<str>) {
         self.deleted.remove(key);
         self.deleted_in_rundown.remove(key);
+        // a name Windows sends now is newer than what earlier operations showed
+        self.keys_by_obj.remove(key);
         let lost = self.by_key.set(key, name, self.half);
         self.count(lost);
     }
@@ -193,7 +196,9 @@ impl NameTable {
 
     /// `delete_key`, remembering the name the key had, with the time of the deletion (D109).
     pub fn delete_key_at(&mut self, key: u64, at: i64) {
-        let name = self.by_key.young.get(&key).or(self.by_key.old.get(&key));
+        let name = [&self.keys_by_obj, &self.by_key]
+            .into_iter()
+            .find_map(|t| t.young.get(&key).or(t.old.get(&key)));
         if let Some(name) = name.map(Arc::clone) {
             let cap = self.half.min(RECENT_DELETIONS);
             self.deletions.push(key, at, name, cap);
@@ -220,6 +225,19 @@ impl NameTable {
         if name.is_none() {
             (name, lost) = self.by_key.get(key, self.half);
         }
+        self.count(lost);
+        name
+    }
+
+    /// The name of the file behind `key`, for a disk event: what the latest operation that
+    /// carried the key was named, else what Windows listed for the key (D109). Windows may send
+    /// neither a name nor its deletion for a key, so the latest operation is the better witness
+    /// of a key that was reused.
+    pub fn name_of_key(&mut self, key: u64) -> Option<Arc<str>> {
+        if let (Some(name), _) = self.keys_by_obj.get(key, self.half) {
+            return Some(name);
+        }
+        let (name, lost) = self.by_key.get(key, self.half);
         self.count(lost);
         name
     }

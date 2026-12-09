@@ -60,7 +60,8 @@ which is not verified on an elevated run. The commands are in D109.
   loses no event while many threads start and stop (a build).
 - The numbers of the disk level against PDH. The cause of the Kernel-Disk provider's silence is
   unknown.
-- The share of disk-level rows without a file name.
+- The share of disk-level rows without a file name. A key reused by a file that no traced operation named (mapped
+  writes only) keeps the name of the earlier file when Windows reports no deletion (D109 point 8).
 - That `HighResResponseTime` gives plausible response times, and that `ByteOffset` still splits two
   volumes of one disk.
 - That the name rundown still brings names while the disk session runs, also on its reseed.
