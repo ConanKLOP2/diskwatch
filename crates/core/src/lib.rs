@@ -18,6 +18,7 @@ pub mod reconcile;
 pub mod report;
 pub mod sha256;
 pub mod target;
+pub mod update_info;
 #[cfg(test)]
 mod test_child;
 pub mod volume;
