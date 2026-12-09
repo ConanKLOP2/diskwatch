@@ -42,6 +42,17 @@ D100 assumed that Kernel-Disk has no file key, wrote a test that asserted the as
 - A new mode is checked with every option and output it combines with (`--cumulative`, export, MCP, the bridge, alerts), and a probe is only evidence if that command really takes the new path.
 - When the user reports a symptom, reproduce it where they see it (GUI, CLI or MCP) before explaining it. State a cause only when it has been checked; otherwise say it is a guess.
 
+## Spend the machine carefully (the user, 2026-12-09: Rust builds and tests cost too much)
+This is the machine the user is working on. Memory and disk are shared with their own programs.
+- While working, check only what changed: `cargo check -p <crate>`, then `cargo test -p <crate> <filter>`. The whole workspace (`clippy --workspace`, `test --workspace`) runs once, right before the commit. Do not run it again for the same tree; CI runs it too.
+- Docs-only changes: build and test nothing.
+- One heavy cargo job at a time, never two in parallel. Keep the user's machine usable: `CARGO_BUILD_JOBS=4`.
+- Release builds only to install or to measure something real.
+- No extra `CARGO_TARGET_DIR`. If one cannot be avoided, delete it in the same turn.
+- Mutation testing costs hours: ask first with the mutant count, run only the changed code (`--in-diff`), at most `-j 2`, and never while measuring performance or event loss.
+- Real elevated probes: put the questions into one run, as short as they allow; every run also asks the user to click.
+- Screenshots only for the changed scenes (`DW_SHOTS_FILTER`).
+
 ## UI checks without taking over the machine
 The GUI is checked headless by `crates/gui/src/ui_check.rs` (D53): the real `App` runs in `egui_kittest` on the demo source with an injected clock, driven by synthetic egui input, rendered by a software wgpu adapter. No window is ever shown.
 - E2E checks (about a minute in a debug build, part of the normal run): `cargo test -p diskwatch-gui ui_check`
