@@ -16,6 +16,7 @@ pub mod model;
 pub mod profile;
 pub mod reconcile;
 pub mod report;
+pub mod sha256;
 pub mod target;
 #[cfg(test)]
 mod test_child;

@@ -195,6 +195,28 @@ enum Cmd {
         #[command(flatten)]
         filters: Filters,
     },
+    /// Look for a newer build in a folder on this machine and, when asked, install it (D113).
+    /// Nothing is downloaded. Without `--install` it only says what it found.
+    Update {
+        /// The folder holding the newer `diskwatch.exe` and `diskwatch-gui.exe` (an absolute
+        /// path on a local drive)
+        #[arg(long, value_name = "FOLDER")]
+        from: String,
+        /// Replace the installed files (needs rights to write the install folder, so an
+        /// elevated terminal) with the ones approved by `--approve`
+        #[arg(long, requires = "approve")]
+        install: bool,
+        /// `name=sha256` of a file to install, as printed by the check; the install refuses a
+        /// file whose bytes no longer have that hash
+        #[arg(long, value_name = "NAME=SHA256")]
+        approve: Vec<String>,
+        /// With --install: first wait for this process (the running window) to end
+        #[arg(long, value_name = "PID", requires = "install")]
+        wait_pid: Option<u32>,
+        /// With --install: start `diskwatch-gui.exe` again afterwards, with `--lang` as given
+        #[arg(long, value_name = "LANG", requires = "install")]
+        relaunch_lang: Option<String>,
+    },
     /// MCP server on stdin/stdout so an AI agent can query the disks and the watchdog alerts
     /// (local only, no network)
     Mcp {
@@ -497,6 +519,13 @@ fn run(cmd: Cmd) -> i32 {
                 rules,
             )
         }
+        Cmd::Update {
+            from,
+            install,
+            approve,
+            wait_pid,
+            relaunch_lang,
+        } => update_command(&from, install, &approve, wait_pid, relaunch_lang.as_deref()),
         Cmd::Mcp {
             allow_full_paths,
             hide_process_names,
@@ -1581,6 +1610,82 @@ fn tui(active_only: bool, cumulative: bool, connect_collector: bool) -> i32 {
 }
 
 #[cfg(windows)]
+/// `diskwatch update`: see `update::check` and `update::install`.
+fn update_command(
+    from: &str,
+    install: bool,
+    approve: &[String],
+    wait_pid: Option<u32>,
+    relaunch_lang: Option<&str>,
+) -> i32 {
+    use diskwatch::update;
+    let fail = |text: &str| {
+        eprintln!("diskwatch update: {text}");
+        1
+    };
+    let folder = match update::usable_folder(from) {
+        Ok(f) => f,
+        Err(e) => return fail(&e),
+    };
+    let Some(dest) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    else {
+        return fail("cannot tell where this program is installed");
+    };
+    if !install {
+        return match update::check(&folder, &dest) {
+            Err(e) => fail(&e),
+            Ok(None) => {
+                println!("no newer build in {}", folder.display());
+                0
+            }
+            Ok(Some(c)) => {
+                println!("a newer build is in {}:", folder.display());
+                for p in &c.parts {
+                    println!("  {} {} {} bytes", p.name, p.sha256, p.bytes);
+                }
+                println!("install it with: diskwatch update --from <folder> --install --approve <name=sha256> ...");
+                0
+            }
+        };
+    }
+    let mut approved = Vec::new();
+    for text in approve {
+        match update::parse_approval(text) {
+            Ok(a) => approved.push(a),
+            Err(e) => return fail(&e),
+        }
+    }
+    #[cfg(windows)]
+    if let Some(pid) = wait_pid {
+        if !update::wait_for_exit(pid, 60_000) {
+            return fail("the running window did not close in time; nothing was changed");
+        }
+    }
+    match update::install(&folder, &dest, &approved) {
+        Err(e) => return fail(&e),
+        Ok(written) => {
+            for p in written {
+                println!("installed {}", p.display());
+            }
+        }
+    }
+    if let Some(lang) = relaunch_lang {
+        let gui = dest.join("diskwatch-gui.exe");
+        if let Err(e) = std::process::Command::new(&gui)
+            .args(["--lang", lang])
+            .spawn()
+        {
+            return fail(&format!(
+                "installed, but {} did not start: {e}",
+                gui.display()
+            ));
+        }
+    }
+    0
+}
+
 fn mcp(
     allow_full_paths: bool,
     hide_process_names: bool,
@@ -2211,6 +2316,27 @@ mod tests {
         let e = reconcile_of(&["diskwatch", "disks", "--window", "3"]).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(reconcile_of(&["diskwatch", "disks", "--reconcile", "--window", "3"]).is_ok());
+    }
+
+    #[test]
+    fn update_installs_only_what_is_approved() {
+        let h = "0".repeat(64);
+        let parse = |args: &[&str]| Cli::try_parse_from([&["diskwatch", "update"], args].concat());
+        assert!(parse(&["--from", r"D:uild"]).is_ok());
+        assert!(
+            parse(&["--from", r"D:uild", "--install"]).is_err(),
+            "nothing approved"
+        );
+        let name = format!("diskwatch.exe={h}");
+        assert!(parse(&["--from", r"D:uild", "--install", "--approve", &name]).is_ok());
+        assert!(
+            parse(&["--from", r"D:uild", "--wait-pid", "4"]).is_err(),
+            "needs --install"
+        );
+        assert!(
+            parse(&["--install", "--approve", &name]).is_err(),
+            "needs --from"
+        );
     }
 
     #[test]
