@@ -36,6 +36,7 @@ mod source;
 mod states;
 mod theme;
 mod units;
+mod updater;
 mod view_opts;
 mod volume_tabs;
 mod volumes;

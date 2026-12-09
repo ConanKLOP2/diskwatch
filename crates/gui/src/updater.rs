@@ -1,0 +1,353 @@
+//! The window's side of "update from a build folder on this machine" (D114).
+//!
+//! The user names a folder in Settings; a thread looks in it now and then for a newer build
+//! (`diskwatch::update::check`, no network) and the window says so. Installing is a separate act
+//! the user confirms: the installer is the installed `diskwatch.exe`, started with the SHA-256 of
+//! each file that was shown, while this window closes and is started again.
+
+use diskwatch::update::{self, Candidate};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How often the folder is looked at.
+pub const CHECK_EVERY: Duration = Duration::from_secs(30);
+
+/// What the last look found.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum Found {
+    /// No folder was named: the feature is off.
+    #[default]
+    Off,
+    Checking,
+    /// Nothing newer than what is installed.
+    Nothing,
+    Newer(Candidate),
+    Error(String),
+}
+
+/// Where this program is installed: the folder an update replaces files in.
+pub fn installed_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_default()
+}
+
+/// One look: what `folder` (as typed) holds, compared with the install in `installed_dir`.
+pub fn look(folder: &str, installed_dir: &Path) -> Found {
+    if folder.trim().is_empty() {
+        return Found::Off;
+    }
+    let folder = match update::usable_folder(folder) {
+        Ok(f) => f,
+        Err(e) => return Found::Error(e),
+    };
+    match update::check(&folder, installed_dir) {
+        Ok(Some(c)) => Found::Newer(c),
+        Ok(None) => Found::Nothing,
+        Err(e) => Found::Error(e),
+    }
+}
+
+/// What the user typed and chose in the Settings card.
+#[derive(Default, Debug)]
+pub struct Ui {
+    /// The folder, as typed. Empty = off. Saved with "Remember settings".
+    pub folder: String,
+    /// "Install" was pressed once and the confirmation is showing.
+    pub confirming: bool,
+    /// An agent asked for the update through MCP (D115): the same confirmation shows, saying so.
+    pub asked_by_agent: bool,
+    /// The last install attempt failed to start: shown under the button.
+    pub failed: Option<String>,
+}
+
+struct Shared {
+    folder: String,
+    found: Found,
+    /// A look is wanted now (the folder changed).
+    due: bool,
+}
+
+/// The thread that looks, and what it found.
+pub struct Watch {
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Watch {
+    pub fn start(installed_dir: PathBuf) -> Self {
+        let shared = Arc::new(Mutex::new(Shared {
+            folder: String::new(),
+            found: Found::Off,
+            due: false,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s, st) = (Arc::clone(&shared), Arc::clone(&stop));
+        std::thread::spawn(move || run(&s, &st, &installed_dir));
+        Self { shared, stop }
+    }
+
+    /// Tell the thread which folder to look in; a change is looked at at once.
+    pub fn set_folder(&self, folder: &str) {
+        let Ok(mut s) = self.shared.lock() else {
+            return;
+        };
+        if s.folder != folder {
+            s.folder = folder.to_string();
+            s.found = if folder.trim().is_empty() {
+                Found::Off
+            } else {
+                Found::Checking
+            };
+            s.due = true;
+        }
+    }
+
+    pub fn found(&self) -> Found {
+        self.shared
+            .lock()
+            .map(|s| s.found.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn run(shared: &Mutex<Shared>, stop: &AtomicBool, installed_dir: &Path) {
+    let mut last = Instant::now()
+        .checked_sub(CHECK_EVERY)
+        .unwrap_or_else(Instant::now);
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(250));
+        let folder = {
+            let Ok(mut s) = shared.lock() else {
+                return;
+            };
+            let due = std::mem::take(&mut s.due) || last.elapsed() >= CHECK_EVERY;
+            if !due || s.folder.trim().is_empty() {
+                continue;
+            }
+            s.folder.clone()
+        };
+        last = Instant::now();
+        let found = look(&folder, installed_dir);
+        if let Ok(mut s) = shared.lock() {
+            // the folder may have changed while the look was running: that look is for the next turn
+            if s.folder == folder {
+                s.found = found;
+            }
+        }
+    }
+}
+
+/// One argument of a command line, quoted the way Windows splits it again.
+pub fn quote(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut slashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => slashes = slashes.saturating_add(1),
+            '"' => {
+                out.push_str(&"\\".repeat(slashes.saturating_mul(2).saturating_add(1)));
+                out.push('"');
+                slashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(slashes));
+                out.push(c);
+                slashes = 0;
+            }
+        }
+    }
+    // backslashes before the closing quote would escape it
+    out.push_str(&"\\".repeat(slashes.saturating_mul(2)));
+    out.push('"');
+    out
+}
+
+/// The arguments of the installer for `found`, closing this window first (`pid`) and opening it
+/// again afterwards in `lang`.
+pub fn installer_args(folder: &str, found: &Candidate, pid: u32, lang: &str) -> Vec<String> {
+    let mut args = vec![
+        "update".to_string(),
+        "--from".to_string(),
+        folder.trim().trim_end_matches(['\\', '/']).to_string(),
+        "--install".to_string(),
+    ];
+    for approval in found.approvals() {
+        args.push("--approve".to_string());
+        args.push(approval);
+    }
+    args.extend([
+        "--wait-pid".to_string(),
+        pid.to_string(),
+        "--relaunch-lang".to_string(),
+        lang.to_string(),
+    ]);
+    args
+}
+
+/// Start the installer, then the caller closes the window. The installer is the `diskwatch.exe`
+/// next to this program, which is not the folder the files come from. Already elevated: it is
+/// started as it is; otherwise Windows asks the user. Returns why it could not start.
+#[cfg(windows)]
+pub fn start_installer(args: &[String]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .ok_or("cannot tell where this program is")?;
+    let installer = dir.join("diskwatch.exe");
+    if !installer.is_file() {
+        return Err(format!("{} is missing", installer.display()));
+    }
+    if diskwatch_etw::elevation::is_elevated() {
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: it must outlive this window
+        std::process::Command::new(&installer)
+            .args(args)
+            .creation_flags(0x0000_0008 | 0x0000_0200)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else {
+        crate::elevate::run_elevated(
+            &installer,
+            &args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "),
+        )
+    }
+}
+
+#[cfg(not(windows))]
+pub fn start_installer(_args: &[String]) -> Result<(), String> {
+    Err("updating is only available on Windows".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::AtomicU32;
+    use std::time::SystemTime;
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "diskwatch-updater-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Dir(p)
+        }
+        fn put(&self, name: &str, body: &[u8], age_secs: u64) {
+            let path = self.0.join(name);
+            fs::write(&path, body).unwrap();
+            let when = SystemTime::now() - Duration::from_secs(age_secs);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_look_says_off_nothing_newer_or_why_not() {
+        let (build, installed) = (Dir::new(), Dir::new());
+        assert_eq!(look("", &installed.0), Found::Off);
+        assert_eq!(look("   ", &installed.0), Found::Off);
+        assert!(matches!(
+            look(r"relative\folder", &installed.0),
+            Found::Error(_)
+        ));
+        let folder = build.0.to_string_lossy().into_owned();
+        assert!(
+            matches!(look(&folder, &installed.0), Found::Error(e) if e.contains("diskwatch.exe"))
+        );
+        for name in update::FILES {
+            installed.put(name, b"MZ old", 1000);
+            build.put(name, b"MZ old", 10);
+        }
+        assert_eq!(look(&folder, &installed.0), Found::Nothing);
+        build.put("diskwatch-gui.exe", b"MZ new", 10);
+        match look(&folder, &installed.0) {
+            Found::Newer(c) => assert_eq!(c.parts.len(), 1),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_change_of_folder_is_looked_at_and_an_empty_one_switches_off() {
+        let (build, installed) = (Dir::new(), Dir::new());
+        for name in update::FILES {
+            installed.put(name, b"MZ old", 1000);
+            build.put(name, b"MZ new", 10);
+        }
+        let watch = Watch::start(installed.0.clone());
+        assert_eq!(watch.found(), Found::Off);
+        watch.set_folder(&build.0.to_string_lossy());
+        assert_eq!(watch.found(), Found::Checking);
+        let start = Instant::now();
+        loop {
+            if matches!(watch.found(), Found::Newer(_)) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{:?}",
+                watch.found()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        watch.set_folder("");
+        assert_eq!(watch.found(), Found::Off);
+    }
+
+    #[test]
+    fn arguments_are_quoted_for_windows() {
+        assert_eq!(quote("plain"), "plain");
+        assert_eq!(quote(r"C:\Program Files\x"), r#""C:\Program Files\x""#);
+        assert_eq!(quote(""), r#""""#);
+        assert_eq!(quote(r#"a"b"#), r#""a\"b""#);
+        // backslashes at the end must not escape the closing quote
+        assert_eq!(quote(r"D:\my build\"), r#""D:\my build\\""#);
+    }
+
+    #[test]
+    fn the_installer_gets_the_approved_hashes_and_closes_this_window_first() {
+        let (build, installed) = (Dir::new(), Dir::new());
+        for name in update::FILES {
+            installed.put(name, b"MZ old", 1000);
+            build.put(name, b"MZ new", 10);
+        }
+        let Found::Newer(c) = look(&build.0.to_string_lossy(), &installed.0) else {
+            panic!("no update");
+        };
+        let folder = format!(r"{}\", build.0.display());
+        let args = installer_args(&folder, &c, 4242, "vi");
+        assert_eq!(&args[..2], ["update", "--from"]);
+        assert_eq!(args[2], build.0.to_string_lossy(), "no trailing slash");
+        assert_eq!(args.iter().filter(|a| *a == "--approve").count(), 2);
+        assert!(args.contains(&c.approvals()[0]));
+        let tail = &args[args.len() - 4..];
+        assert_eq!(tail, ["--wait-pid", "4242", "--relaunch-lang", "vi"]);
+    }
+}

@@ -639,6 +639,9 @@ pub struct SheetModel<'a> {
     pub units: &'a mut ByteUnits,
     pub level: &'a mut Level,
     pub level_status: LevelStatus,
+    /// The update card (D114): what was typed, and what the last look found.
+    pub update: &'a mut crate::updater::Ui,
+    pub update_found: crate::updater::Found,
     pub same_scale: &'a mut bool,
     pub show_tips: &'a mut bool,
     pub alerts_on: &'a mut bool,
@@ -668,6 +671,8 @@ pub struct SheetOut {
     pub remember: Option<bool>,
     pub open_folder: bool,
     pub copy_about: bool,
+    /// The user confirmed installing the newer build that was found.
+    pub install_update: bool,
     /// The user pressed "Export history..." and the gate was open: write this file.
     pub export_path: Option<std::path::PathBuf>,
 }
@@ -846,6 +851,70 @@ fn level_card(ui: &mut Ui, p: &Palette, lang: Lang, m: &mut SheetModel) {
     footnote(ui, p, t(lang, note));
 }
 
+/// The update card (D114): the folder, what the last look found and the install behind a
+/// confirmation. Nothing here is downloaded.
+fn update_card(ui: &mut Ui, p: &Palette, lang: Lang, m: &mut SheetModel, out: &mut SheetOut) {
+    use crate::updater::Found;
+    card(ui, p, |ui| {
+        let changed = text_row(
+            ui,
+            p,
+            t(lang, Text::UpdateLabel),
+            &mut m.update.folder,
+            t(lang, Text::UpdateFolderHint),
+        );
+        if changed {
+            m.update.confirming = false;
+            m.update.failed = None;
+        }
+        ui.add_space(8.0);
+    });
+    match &m.update_found {
+        Found::Off => {}
+        Found::Checking => footnote(ui, p, t(lang, Text::UpdateChecking)),
+        Found::Nothing => footnote(ui, p, t(lang, Text::UpdateNothing)),
+        Found::Error(e) => footnote(ui, p, &fill(t(lang, Text::UpdateError), &[e])),
+        Found::Newer(c) => {
+            let names: Vec<&str> = c.parts.iter().map(|part| part.name).collect();
+            footnote(
+                ui,
+                p,
+                &fill(t(lang, Text::UpdateFound), &[&names.join(", ")]),
+            );
+            let asked = m.update.asked_by_agent;
+            if m.update.confirming || asked {
+                let text = if asked {
+                    Text::UpdateConfirmAgent
+                } else {
+                    Text::UpdateConfirm
+                };
+                footnote(ui, p, t(lang, text));
+                ui.horizontal(|ui| {
+                    ui.add_space(PAD);
+                    if ui.button(t(lang, Text::UpdateYes)).clicked() {
+                        out.install_update = true;
+                    }
+                    if ui.button(t(lang, Text::UpdateCancel)).clicked() {
+                        m.update.confirming = false;
+                        m.update.asked_by_agent = false;
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add_space(PAD);
+                    if ui.button(t(lang, Text::UpdateInstall)).clicked() {
+                        m.update.confirming = true;
+                    }
+                });
+            }
+        }
+    }
+    if let Some(e) = &m.update.failed {
+        footnote(ui, p, &fill(t(lang, Text::UpdateFailed), &[e]));
+    }
+    footnote(ui, p, t(lang, Text::UpdateNote));
+}
+
 pub(crate) fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut SheetOut) {
     let lang = *m.lang;
     caption(ui, p, t(lang, Text::SecDisplay));
@@ -897,6 +966,7 @@ pub(crate) fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut Sh
     });
     footnote(ui, p, t(lang, Text::NoteDisplay));
     level_card(ui, p, lang, m);
+    update_card(ui, p, lang, m, out);
 
     caption(ui, p, t(lang, Text::SecAlerts));
     card(ui, p, |ui| {

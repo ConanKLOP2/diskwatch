@@ -3166,6 +3166,11 @@ fn sheet_control_labels(lang: Lang) -> Vec<String> {
         Text::UnitsColumn,
         Text::LevelDisk,
         Text::LevelFile,
+        // the update card (D114): the folder box, named by its label, and its buttons
+        Text::UpdateLabel,
+        Text::UpdateInstall,
+        Text::UpdateYes,
+        Text::UpdateCancel,
         Text::SameScale,
         Text::ShowTips,
         Text::AlertsSwitch,
@@ -7989,4 +7994,61 @@ fn a_chinese_or_japanese_start_has_the_fonts_before_the_first_frame() {
         let _ = ctx.run(Default::default(), |_| {});
         assert!(crate::fonts::cjk_loaded(&ctx), "{lang:?}");
     }
+}
+
+#[test]
+fn a_newer_build_in_the_update_folder_is_announced_and_installing_asks_first() {
+    use crate::updater::Found;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "diskwatch-ui-update-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in diskwatch::update::FILES {
+        std::fs::write(dir.join(name), b"MZ newer build").unwrap();
+    }
+    let lang = Lang::En;
+    let mut h = demo(lang, BIG, Preset::Tabs);
+    // off by default: nothing in the bar, nothing found
+    assert_eq!(count_label(&h, t(lang, Text::UpdateStatusBar)), 0);
+    h.state_mut().update.folder = dir.to_string_lossy().into_owned();
+    // the look runs on its own thread: wait for it, bounded
+    let start = std::time::Instant::now();
+    loop {
+        h.run_steps(2);
+        if matches!(h.state().update_watch.found(), Found::Newer(_)) {
+            break;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "no update found"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    h.run_steps(3);
+    assert_eq!(
+        count_label(&h, t(lang, Text::UpdateStatusBar)),
+        1,
+        "the bar says so"
+    );
+    open_settings(&mut h, lang);
+    // installing asks first: the button only opens the confirmation
+    click_exact(&mut h, t(lang, Text::UpdateInstall));
+    assert!(h.state().update.confirming);
+    assert_eq!(count_label(&h, t(lang, Text::UpdateYes)), 1);
+    click_exact(&mut h, t(lang, Text::UpdateCancel));
+    assert!(!h.state().update.confirming);
+    assert_eq!(
+        count_label(&h, t(lang, Text::UpdateInstall)),
+        1,
+        "back to the button"
+    );
+    // clearing the folder switches the feature off again
+    h.state_mut().update.folder.clear();
+    h.run_steps(3);
+    assert_eq!(h.state().update_watch.found(), Found::Off);
+    let _ = std::fs::remove_dir_all(&dir);
 }

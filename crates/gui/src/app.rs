@@ -413,6 +413,9 @@ pub struct App {
     units: ByteUnits,
     /// What the tables count (D100); the source follows it.
     level: Level,
+    /// The update card (D114) and the thread that looks in the folder.
+    update: crate::updater::Ui,
+    update_watch: crate::updater::Watch,
     /// The dragged table columns (D86), as last drawn.
     widths: Widths,
     /// Widths read from the settings file, to be given to the tables.
@@ -607,6 +610,8 @@ impl App {
             appearance: Appearance::System,
             units: ByteUnits::default(),
             level,
+            update: crate::updater::Ui::default(),
+            update_watch: crate::updater::Watch::start(crate::updater::installed_dir()),
             applied_appearance: None,
             widths: Widths::default(),
             load_widths: false,
@@ -705,6 +710,9 @@ impl App {
         }
         if let Some(l) = s.level {
             self.level = l;
+        }
+        if let Some(f) = &s.update_folder {
+            self.update.folder.clone_from(f);
         }
         if let Some(e) = s.proc_columns {
             self.widths.processes = e;
@@ -806,6 +814,7 @@ impl App {
             graph_span: Some(self.view_pref.span),
             active_only: Some(self.view_pref.active_only),
             cumulative: Some(self.view_pref.cumulative),
+            update_folder: Some(self.update.folder.trim().to_string()).filter(|f| !f.is_empty()),
         };
         // a flag fixed this choice for the run: the file keeps its value until it is changed
         if let Some(p) = &self.pins.lang {
@@ -853,6 +862,28 @@ impl App {
             self.narrow_focus = None;
         }
         self.was_narrow = narrow;
+    }
+
+    /// Start the installer for the build that was found, then close this window (D114).
+    fn install_update(&mut self, ctx: &egui::Context, found: &crate::updater::Found) {
+        let crate::updater::Found::Newer(c) = found else {
+            return;
+        };
+        let args = crate::updater::installer_args(
+            &self.update.folder,
+            c,
+            std::process::id(),
+            self.lang.code(),
+        );
+        match crate::updater::start_installer(&args) {
+            Ok(()) => {
+                self.update.failed = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => self.update.failed = Some(e),
+        }
+        self.update.confirming = false;
+        self.update.asked_by_agent = false;
     }
 
     fn disk_ids(&self) -> Vec<u32> {
@@ -1579,6 +1610,9 @@ impl eframe::App for App {
                 );
             });
         }
+        // the folder of the update card, looked at by its own thread (D114)
+        self.update_watch.set_folder(&self.update.folder);
+        let update_found = self.update_watch.found();
         let bline = build_line(
             self.lang,
             &self.build,
@@ -1606,6 +1640,11 @@ impl eframe::App for App {
                 if let Some(text) = level_text {
                     ui.label(secondary(ui, t(self.lang, text)))
                         .on_hover_text(t(self.lang, Text::LevelDiskTip));
+                }
+                if matches!(update_found, crate::updater::Found::Newer(_)) {
+                    ui.label(
+                        RichText::new(t(self.lang, Text::UpdateStatusBar)).color(pal(ui).read),
+                    );
                 }
                 if let Some(e) = self.source.pdh_error() {
                     ui.colored_label(
@@ -1831,6 +1870,8 @@ impl eframe::App for App {
                 units: &mut self.units,
                 level: &mut self.level,
                 level_status,
+                update: &mut self.update,
+                update_found: update_found.clone(),
                 same_scale: &mut self.same_scale,
                 show_tips: &mut tips,
                 alerts_on: &mut self.alerts_on,
@@ -1848,6 +1889,9 @@ impl eframe::App for App {
                 export_has_data,
             };
             let out = settings_ui::sheet(ctx, self.settings_open, &mut model);
+            if out.install_update {
+                self.install_update(ctx, &update_found);
+            }
             self.hint_dismissed = !tips;
             if out.close {
                 self.settings_open = false;
