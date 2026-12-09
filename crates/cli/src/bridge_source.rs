@@ -45,14 +45,18 @@ impl<C> BridgeState<C> {
 
 /// One bridge call with the connection logic, generic over the client and with the clock and
 /// the connector injected so it is unit-testable. A connection attempt is made at most once per
-/// `RECONNECT_EVERY`, whether or not it succeeded.
+/// `RECONNECT_EVERY`, whether or not it succeeded, except that a connection which served an
+/// earlier call and broke (the app was closed or restarted) is looked for again at once: its
+/// call is then answered by the app that is there now, not by the local source, which would
+/// say "no administrator rights" for that one answer.
 fn step<C, R>(
     st: &mut BridgeState<C>,
     now: Instant,
-    connect: impl FnOnce() -> Option<C>,
-    f: impl FnOnce(&mut C) -> Result<R, BridgeError>,
+    mut connect: impl FnMut() -> Option<C>,
+    mut f: impl FnMut(&mut C) -> Result<R, BridgeError>,
 ) -> Outcome<R> {
-    if st.client.is_none() {
+    let served_before = st.client.is_some();
+    if !served_before {
         let due = st
             .last_try
             .is_none_or(|t| now.saturating_duration_since(t) >= RECONNECT_EVERY);
@@ -62,6 +66,20 @@ fn step<C, R>(
         st.last_try = Some(now);
         st.client = connect();
     }
+    let outcome = call(st, &mut f);
+    if served_before && matches!(outcome, Outcome::Local) {
+        st.last_try = Some(now);
+        st.client = connect();
+        return call(st, &mut f);
+    }
+    outcome
+}
+
+/// `f` on the client, dropping the client when its connection broke.
+fn call<C, R>(
+    st: &mut BridgeState<C>,
+    f: &mut impl FnMut(&mut C) -> Result<R, BridgeError>,
+) -> Outcome<R> {
     let Some(client) = st.client.as_mut() else {
         return Outcome::Local;
     };
@@ -103,7 +121,7 @@ impl ChainSource {
     /// local ETW session is started, since that would compete with the app's own.
     fn with_bridge<R>(
         &self,
-        f: impl FnOnce(&mut BridgeClient) -> Result<R, BridgeError>,
+        f: impl FnMut(&mut BridgeClient) -> Result<R, BridgeError>,
     ) -> Outcome<R> {
         if !self.use_bridge {
             return Outcome::Local;
@@ -342,6 +360,77 @@ mod tests {
             call_ok,
         );
         assert_eq!(o, Outcome::Ok(11));
+    }
+
+    #[test]
+    fn a_connection_that_broke_is_replaced_at_once_when_the_app_is_still_there() {
+        let t0 = Instant::now();
+        let mut st = BridgeState::<Fake>::new();
+        // served before, then the pipe died: `calls == 0` stands for a dead connection
+        st.client = Some(Fake { calls: 0 });
+        st.last_try = Some(t0);
+        let later = t0 + RECONNECT_EVERY * 4;
+        let o = step(
+            &mut st,
+            later,
+            || Some(Fake { calls: 100 }),
+            |c| {
+                if c.calls == 0 {
+                    return Err(BridgeError::Io("closed".into()));
+                }
+                call_ok(c)
+            },
+        );
+        assert_eq!(o, Outcome::Ok(101), "the app's answer, not the local one");
+        assert!(st.client.is_some());
+    }
+
+    #[test]
+    fn a_broken_connection_with_no_app_left_goes_local_and_waits_before_trying_again() {
+        let t0 = Instant::now();
+        let mut st = BridgeState::<Fake>::new();
+        st.client = Some(Fake { calls: 0 });
+        let tries = std::cell::Cell::new(0);
+        let dead = |c: &mut Fake| {
+            let _ = c;
+            Err::<u32, _>(BridgeError::Io("closed".into()))
+        };
+        let o = step(
+            &mut st,
+            t0,
+            || {
+                tries.set(tries.get() + 1);
+                None
+            },
+            dead,
+        );
+        assert_eq!((o, tries.get()), (Outcome::Local, 1));
+        assert!(st.client.is_none());
+        // the look just made counts for the throttle
+        let o = step(
+            &mut st,
+            t0 + Duration::from_secs(1),
+            || panic!("throttled"),
+            dead,
+        );
+        assert_eq!(o, Outcome::Local);
+    }
+
+    #[test]
+    fn a_connection_made_for_this_call_is_not_retried() {
+        let t0 = Instant::now();
+        let mut st = BridgeState::<Fake>::new();
+        let tries = std::cell::Cell::new(0);
+        let o = step(
+            &mut st,
+            t0,
+            || {
+                tries.set(tries.get() + 1);
+                Some(Fake { calls: 0 })
+            },
+            |_| Err::<u32, _>(BridgeError::Io("closed".into())),
+        );
+        assert_eq!((o, tries.get()), (Outcome::Local, 1));
     }
 
     #[test]
