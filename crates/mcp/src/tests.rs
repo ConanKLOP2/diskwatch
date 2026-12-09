@@ -792,8 +792,11 @@ fn full_paths_honoured_with_permission() {
         .map(|f| f["path"].as_str().unwrap())
         .collect();
     assert!(paths.contains(&SECRET_PATH), "{paths:?}");
-    // The permission does not widen the default.
+    // With the permission the default is full (D110), and asking for less still gives less.
     let d = tool_json(&call_with(&fake(), &o, "top_files", json!({"disk": 0})));
+    assert!(d.to_string().contains("alice"));
+    let less = json!({"disk": 0, "paths": "extension"});
+    let d = tool_json(&call_with(&fake(), &o, "top_files", less));
     assert!(!d.to_string().contains("alice"));
 }
 
@@ -3249,4 +3252,39 @@ fn a_long_list_of_cleared_alerts_gets_at_most_half_of_the_answer() {
     assert_eq!(v["ended_truncated"], true);
     let size: usize = ended.iter().map(|a| a.to_string().len()).sum();
     assert!(size <= MAX_TOOL_OUTPUT_BYTES / 2, "{size}");
+}
+
+#[test]
+fn top_files_defaults_to_full_paths_only_once_the_user_allowed_them() {
+    let mut rep = report();
+    rep.disks[0].top_files = vec![file_row(
+        r"C:\salary-2026.xlsx",
+        2,
+        "big.exe",
+        counters(1, 1, 1, 1),
+    )];
+    let src = Fake { report: rep };
+    for (allowed, default, shown) in [(true, "full", true), (false, "extension", false)] {
+        let o = opts(allowed, true);
+        let answer = tool_json(&call_with(&src, &o, "top_files", json!({"disk": 0})));
+        assert_eq!(answer["paths"], default);
+        assert_eq!(answer.to_string().contains("salary"), shown, "{answer}");
+        // asking for less is still honoured
+        let less = json!({"disk": 0, "paths": "extension"});
+        let answer = tool_json(&call_with(&src, &o, "top_files", less));
+        assert!(!answer.to_string().contains("salary"), "{answer}");
+        // and the tool list says which default is in force
+        let list = send(
+            &src,
+            &o,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let files = tools.iter().find(|t| t["name"] == "top_files").unwrap();
+        assert_eq!(
+            files["inputSchema"]["properties"]["paths"]["default"],
+            default
+        );
+    }
 }

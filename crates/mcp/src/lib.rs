@@ -300,7 +300,7 @@ fn dispatch(
     match method {
         "initialize" => initialize(params),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tools::definitions()})),
+        "tools/list" => Ok(json!({"tools": tools::definitions(options)})),
         "tools/call" => {
             let p = object_params(params)?;
             let name = p
