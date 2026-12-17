@@ -457,7 +457,11 @@ impl AiState {
                     ui.label(t(lang, Text::AiModel));
                     ui.add(egui::TextEdit::singleline(&mut self.model).desired_width(170.0));
                     ui.label(t(lang, Text::AiMaxTokens));
-                    ui.add(egui::DragValue::new(&mut self.max_tokens).range(1..=MAX_OUTPUT_TOKENS));
+                    ui.add(
+                        egui::DragValue::new(&mut self.max_tokens)
+                            .range(1..=MAX_OUTPUT_TOKENS)
+                            .speed(64.0),
+                    );
                 });
                 ui.separator();
                 ui.label(RichText::new(t(lang, Text::AiPrivacy)).strong());
