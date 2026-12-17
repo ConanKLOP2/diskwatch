@@ -42,7 +42,7 @@ impl ApiConfig {
             // A ceiling, not a target: the model's thinking counts against it too (D124).
             max_tokens: 8192,
             // The answer arrives in one piece, so this covers writing all of `MAX_OUTPUT_TOKENS`.
-            timeout: Duration::from_secs(600),
+            timeout: Duration::from_secs(1800),
             base_url: "https://api.anthropic.com".to_string(),
         }
     }
@@ -62,7 +62,7 @@ impl ApiConfig {
 }
 
 /// Largest `max_tokens` accepted by `ApiConfig::validate`.
-pub const MAX_OUTPUT_TOKENS: u32 = 32_000;
+pub const MAX_OUTPUT_TOKENS: u32 = 128_000;
 
 /// The API key from `ANTHROPIC_API_KEY`, trimmed; `None` when unset or empty.
 pub fn api_key_from_env() -> Option<String> {
@@ -370,7 +370,7 @@ fn scrub_headers(mut m: String, headers: &[(String, String)]) -> String {
 }
 
 /// Largest response body read, in bytes.
-const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The real HTTP transport: https through rustls, no redirects, bounded response.
 pub struct UreqTransport;

@@ -469,7 +469,7 @@ impl AiState {
                     ui.add(
                         egui::DragValue::new(&mut self.max_tokens)
                             .range(1..=MAX_OUTPUT_TOKENS)
-                            .speed(64.0),
+                            .speed(256.0),
                     );
                 });
                 ui.separator();
