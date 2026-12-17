@@ -6,11 +6,13 @@
 //! never written to disk by this crate.
 
 mod prompt;
+mod sse;
 
 pub use prompt::{language_name, system_prompt, MAX_HISTORY_POINTS, MAX_USER_BYTES};
 
 use diskwatch_core::report::{Finding, Report};
 use serde_json::{json, Value};
+use std::io::Read;
 use std::time::Duration;
 
 /// Connection settings. `Debug` must not print the key.
@@ -111,6 +113,21 @@ pub trait Transport {
         body: &str,
         timeout: Duration,
     ) -> Result<(u16, String), String>;
+
+    /// Like `post`, but hands the response body to `on_chunk` as it arrives. The default hands
+    /// it over in one piece, after the whole answer.
+    fn post_streaming(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &str,
+        timeout: Duration,
+        on_chunk: &mut dyn FnMut(&[u8]),
+    ) -> Result<(u16, String), String> {
+        let (status, text) = self.post(url, headers, body, timeout)?;
+        on_chunk(text.as_bytes());
+        Ok((status, text))
+    }
 }
 
 /// The Messages API URL for a base URL (a trailing slash is ignored).
@@ -159,6 +176,7 @@ pub fn build_request(cfg: &ApiConfig, report: &Report, findings: &[Finding], lan
     json!({
         "model": cfg.model,
         "max_tokens": cfg.max_tokens,
+        "stream": true,
         "system": prompt::system_prompt(lang),
         "messages": [{
             "role": "user",
@@ -202,8 +220,11 @@ fn api_error_message(v: &Value) -> Option<String> {
     }
 }
 
-/// The assistant text of a Messages API response body.
+/// The assistant text of a Messages API response body: a streamed one or one JSON document.
 pub fn parse_response(body: &str) -> Result<String, AiError> {
+    if sse::is_stream(body) {
+        return parse_stream(body);
+    }
     let v: Value = serde_json::from_str(body)
         .map_err(|_| AiError::BadResponse("the answer is not valid JSON".to_string()))?;
     if v["type"].as_str() == Some("error") {
@@ -221,7 +242,37 @@ pub fn parse_response(body: &str) -> Result<String, AiError> {
             }
         }
     }
-    let cut = v["stop_reason"].as_str() == Some("max_tokens");
+    finish_answer(text, v["stop_reason"].as_str() == Some("max_tokens"))
+}
+
+fn parse_stream(body: &str) -> Result<String, AiError> {
+    let mut text = String::new();
+    let (mut cut, mut complete) = (false, false);
+    for v in body.lines().filter_map(sse::event) {
+        if let Some(t) = sse::text_delta(&v) {
+            text.push_str(t);
+        }
+        match v["type"].as_str() {
+            Some("error") => {
+                let message = api_error_message(&v).unwrap_or_else(|| "unknown error".to_string());
+                return Err(AiError::Api { status: 0, message });
+            }
+            Some("message_delta") => {
+                cut |= v["delta"]["stop_reason"].as_str() == Some("max_tokens");
+            }
+            Some("message_stop") => complete = true,
+            _ => {}
+        }
+    }
+    if !complete {
+        return Err(AiError::BadResponse(
+            "the stream ended before the answer was complete".to_string(),
+        ));
+    }
+    finish_answer(text, cut)
+}
+
+fn finish_answer(mut text: String, cut: bool) -> Result<String, AiError> {
     if text.trim().is_empty() {
         let why = if cut {
             "max_tokens reached before any answer text"
@@ -307,10 +358,23 @@ pub fn analyze(
     findings: &[Finding],
     lang: &str,
 ) -> Result<String, AiError> {
+    analyze_streaming(cfg, transport, report, findings, lang, &mut |_| {})
+}
+
+/// `analyze` that also hands each piece of the answer to `on_text` as it arrives. The pieces are
+/// for showing progress: the returned text (or error) is the result.
+pub fn analyze_streaming(
+    cfg: &ApiConfig,
+    transport: &dyn Transport,
+    report: &Report,
+    findings: &[Finding],
+    lang: &str,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<String, AiError> {
     if cfg.api_key.trim().is_empty() {
         return Err(AiError::NoKey);
     }
-    let run = || -> Result<String, AiError> {
+    let mut run = || -> Result<String, AiError> {
         cfg.validate()
             .map_err(|m| AiError::Transport(format!("invalid settings: {m}")))?;
         let url = endpoint(&cfg.base_url);
@@ -321,8 +385,11 @@ pub fn analyze(
         }
         let body = build_request(cfg, report, findings, lang).to_string();
         let headers = request_headers(&cfg.api_key);
+        let mut live = sse::LiveText::default();
         let (status, text) = transport
-            .post(&url, &headers, &body, cfg.timeout)
+            .post_streaming(&url, &headers, &body, cfg.timeout, &mut |chunk| {
+                live.feed(chunk, &mut |t| on_text(&scrub(t, &cfg.api_key)));
+            })
             .map_err(AiError::Transport)?;
         // Scrub BEFORE `server_message` truncates, or a key cut at the limit would no longer match.
         map_status(status, &scrub(&text, &cfg.api_key))
@@ -370,7 +437,7 @@ fn scrub_headers(mut m: String, headers: &[(String, String)]) -> String {
 }
 
 /// Largest response body read, in bytes.
-const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The real HTTP transport: https through rustls, no redirects, bounded response.
 pub struct UreqTransport;
@@ -382,6 +449,17 @@ impl Transport for UreqTransport {
         headers: &[(String, String)],
         body: &str,
         timeout: Duration,
+    ) -> Result<(u16, String), String> {
+        self.post_streaming(url, headers, body, timeout, &mut |_| {})
+    }
+
+    fn post_streaming(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &str,
+        timeout: Duration,
+        on_chunk: &mut dyn FnMut(&[u8]),
     ) -> Result<(u16, String), String> {
         let fail = |e: ureq::Error| scrub_headers(e.to_string(), headers);
         if !url_allowed(url) {
@@ -399,13 +477,25 @@ impl Transport for UreqTransport {
         }
         let mut resp = req.send(body).map_err(fail)?;
         let status = resp.status().as_u16();
-        let text = resp
+        let mut reader = resp
             .body_mut()
             .with_config()
             .limit(MAX_RESPONSE_BYTES)
-            .lossy_utf8(true)
-            .read_to_string()
-            .map_err(fail)?;
+            .reader();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(scrub_headers(e.to_string(), headers)),
+            };
+            let chunk = buf.get(..n).unwrap_or_default();
+            got.extend_from_slice(chunk);
+            on_chunk(chunk);
+        }
+        let text = String::from_utf8_lossy(&got).into_owned();
         Ok((status, text))
     }
 }

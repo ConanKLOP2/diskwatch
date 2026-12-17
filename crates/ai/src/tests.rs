@@ -126,6 +126,7 @@ fn request_has_the_messages_api_shape() {
     let v = build_request(&cfg(), &r, &[finding(1)], "en");
     assert_eq!(v["model"], "claude-sonnet-5-5");
     assert_eq!(v["max_tokens"], 8192);
+    assert_eq!(v["stream"], true);
     assert!(v["system"].as_str().unwrap().contains("ONLY the data"));
     let m = v["messages"].as_array().unwrap();
     assert_eq!(m.len(), 1);
@@ -788,16 +789,16 @@ fn real_transport_bounds_the_response_size() {
     let (url, h) = serve_once(http_response(
         "200 OK",
         "",
-        &vec![b'a'; 4 * 1024 * 1024 + 1],
+        &vec![b'a'; 32 * 1024 * 1024 + 1],
     ));
     assert!(real_post(&url).is_err());
     h.join().unwrap();
 
     // Exactly at the limit is still accepted.
-    let (url, h) = serve_once(http_response("200 OK", "", &vec![b'a'; 4 * 1024 * 1024]));
+    let (url, h) = serve_once(http_response("200 OK", "", &vec![b'a'; 32 * 1024 * 1024]));
     assert_eq!(
         real_post(&url).map(|(s, t)| (s, t.len())),
-        Ok((200, 4 * 1024 * 1024))
+        Ok((200, 32 * 1024 * 1024))
     );
     h.join().unwrap();
 }
@@ -1129,4 +1130,110 @@ fn an_unknown_process_is_sent_without_a_pid_number() {
     let text = prompt::user_message(&r, &[]);
     assert_eq!(text.matches("pid=- ").count(), 2, "{text}");
     assert!(!text.contains("4294967295"));
+}
+
+// ---- streaming ----
+
+fn sse_delta(text: &str) -> String {
+    let data = serde_json::json!({
+        "type": "content_block_delta",
+        "delta": {"type": "text_delta", "text": text},
+    });
+    format!("event: content_block_delta\ndata: {data}\n\n")
+}
+
+fn sse_end(stop_reason: &str) -> String {
+    format!(
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"}}}}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+#[test]
+fn a_streamed_answer_is_its_text_deltas_without_the_thinking() {
+    let thinking = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n";
+    let body = format!(
+        "{thinking}{}{}{}",
+        sse_delta("Xin "),
+        sse_delta("chào"),
+        sse_end("end_turn")
+    );
+    assert_eq!(parse_response(&body), Ok("Xin chào".to_string()));
+    let cut = format!("{}{}", sse_delta("Part"), sse_end("max_tokens"));
+    assert_eq!(
+        parse_response(&cut),
+        Ok("Part\n\n[answer truncated: max_tokens reached]".to_string())
+    );
+}
+
+#[test]
+fn a_stream_that_stops_early_or_reports_an_error_fails() {
+    assert!(matches!(
+        parse_response(&sse_delta("half")),
+        Err(AiError::BadResponse(_))
+    ));
+    let error = format!(
+        "{}event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"overloaded_error\",\"message\":\"busy\"}}}}\n\n",
+        sse_delta("half")
+    );
+    assert_eq!(
+        parse_response(&error),
+        Err(AiError::Api {
+            status: 0,
+            message: "overloaded_error: busy".to_string()
+        })
+    );
+}
+
+#[test]
+fn live_text_waits_for_the_end_of_a_cut_line() {
+    let body = sse_delta("chào");
+    let mut live = sse::LiveText::default();
+    let mut got = Vec::new();
+    // one byte at a time: the two bytes of the accented letter arrive apart
+    for b in body.as_bytes() {
+        live.feed(&[*b], &mut |t| got.push(t.to_string()));
+    }
+    assert_eq!(got, ["chào"]);
+}
+
+#[test]
+fn real_transport_hands_out_text_before_the_answer_is_complete() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let mut s = accept_within(&l, Duration::from_secs(10));
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 65536];
+        let _ = s.read(&mut buf);
+        let head = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n";
+        s.write_all(format!("{head}{}", sse_delta("first ")).as_bytes())
+            .unwrap();
+        // The rest is sent only after the client has shown the first piece.
+        let live = seen_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let _ = s.write_all(format!("{}{}", sse_delta("second"), sse_end("end_turn")).as_bytes());
+        // Take what is left of the request, so that closing does not reset the connection.
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+        live
+    });
+    let mut c = cfg();
+    c.base_url = base;
+    let mut pieces = Vec::new();
+    let out = analyze_streaming(
+        &c,
+        &UreqTransport,
+        &report(Vec::new()),
+        &[],
+        "en",
+        &mut |t| {
+            pieces.push(t.to_string());
+            let _ = seen_tx.send(());
+        },
+    );
+    assert_eq!(out, Ok("first second".to_string()));
+    assert_eq!(pieces, ["first ", "second"]);
+    assert!(server.join().unwrap(), "the first piece was held back");
 }

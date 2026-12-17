@@ -12,7 +12,7 @@ use diskwatch_core::report::{
 };
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Minimum time between two requests, manual or automatic.
@@ -135,11 +135,22 @@ struct Job {
 
 impl Job {
     /// The whole request path: findings on the redacted report, request, send, parse.
-    fn run(&self, transport: &dyn Transport) -> Result<String, String> {
+    fn run(
+        &self,
+        transport: &dyn Transport,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
         // The report is already redacted, so the findings quote nothing that was removed.
         let findings = analyze_with(&self.report, &self.thresholds);
-        diskwatch_ai::analyze(&self.cfg, transport, &self.report, &findings, &self.lang)
-            .map_err(|e| e.to_string())
+        diskwatch_ai::analyze_streaming(
+            &self.cfg,
+            transport,
+            &self.report,
+            &findings,
+            &self.lang,
+            on_text,
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -191,6 +202,8 @@ pub struct AiState {
     epoch: Instant,
     transport: SharedTransport,
     rx: Option<Receiver<Outcome>>,
+    /// The text of the running request as far as it has arrived.
+    live: Arc<Mutex<String>>,
 }
 
 impl std::fmt::Debug for AiState {
@@ -242,6 +255,7 @@ impl AiState {
             epoch,
             transport,
             rx: None,
+            live: Arc::default(),
         }
     }
 
@@ -358,24 +372,44 @@ impl AiState {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.status = Status::Running;
+        // A new one for each request: an old worker cannot write into this answer.
+        self.live = Arc::default();
+        let live = Arc::clone(&self.live);
         std::thread::spawn(move || {
             // The receiver may be gone (state dropped): nothing to do then.
-            let _ = tx.send(job.run(transport.as_ref()));
+            let out = job.run(transport.as_ref(), &mut |t| {
+                live.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_str(t);
+            });
+            let _ = tx.send(out);
         });
         true
     }
 
-    /// Collect a finished request without blocking.
+    /// Show what has arrived and collect a finished request, without blocking.
     pub fn poll(&mut self, now: Instant) {
         let Some(rx) = &self.rx else {
             return;
         };
-        let out = match rx.try_recv() {
+        let out = rx.try_recv();
+        // After the receive, so that a finished request has all of its text here.
+        self.show_live();
+        let out = match out {
             Ok(r) => r,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("the worker stopped unexpectedly".to_string()),
         };
         self.finish(out, now);
+    }
+
+    /// The answer box follows the running request. Until its first text arrives the previous
+    /// answer stays; after a failure the part that arrived stays.
+    fn show_live(&mut self) {
+        let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if !live.is_empty() {
+            self.answer = scrub_key(&live, &self.api_key);
+        }
     }
 
     fn finish(&mut self, out: Outcome, now: Instant) {
@@ -705,6 +739,58 @@ mod tests {
                 .push((url.to_string(), headers.to_vec(), body.to_string()));
             self.reply.clone()
         }
+    }
+
+    /// Streams one piece, then waits to be told to go on, then loses the connection.
+    struct Halfway(Mutex<Receiver<()>>, std::sync::mpsc::Sender<()>);
+
+    impl Transport for Halfway {
+        fn post(
+            &self,
+            _url: &str,
+            _headers: &[(String, String)],
+            _body: &str,
+            _timeout: Duration,
+        ) -> Result<(u16, String), String> {
+            Err("only streaming is used".to_string())
+        }
+
+        fn post_streaming(
+            &self,
+            _url: &str,
+            _headers: &[(String, String)],
+            _body: &str,
+            _timeout: Duration,
+            on_chunk: &mut dyn FnMut(&[u8]),
+        ) -> Result<(u16, String), String> {
+            on_chunk(
+                b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n",
+            );
+            self.1.send(()).unwrap();
+            self.0.lock().unwrap().recv().unwrap();
+            Err("connection lost".to_string())
+        }
+    }
+
+    #[test]
+    fn the_answer_shows_while_it_arrives_and_stays_after_a_failure() {
+        let (go, wait_go) = channel();
+        let (sent, wait_sent) = channel();
+        let t0 = Instant::now();
+        let transport: SharedTransport = Arc::new(Halfway(Mutex::new(wait_go), sent));
+        let mut s = AiState::with_transport(transport, t0);
+        s.api_key = KEY.to_string();
+        s.consent = true;
+        s.answer = "previous".into();
+        assert!(s.start(&report(), "en", t0));
+        wait_sent.recv_timeout(Duration::from_secs(10)).unwrap();
+        s.poll(t0);
+        assert!(s.busy());
+        assert_eq!(s.answer, "half");
+        go.send(()).unwrap();
+        wait(&mut s, t0);
+        assert_eq!(s.answer, "half");
+        assert!(matches!(s.status, Status::Failed(_)));
     }
 
     fn report() -> Report {
