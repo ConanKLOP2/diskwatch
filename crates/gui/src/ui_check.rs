@@ -2911,10 +2911,11 @@ fn remember_off_writes_nothing_and_on_writes_and_off_deletes() {
 
     click_exact(&mut h, t(Lang::Ja, Text::RememberLabel));
     assert!(!h.state().remember.is_on());
-    assert_eq!(entries(&dir), 0, "turning it off deletes the file at once");
+    assert_eq!(entries(&dir), 1, "only the note that it is off is left");
+    assert!(dir.join(crate::settings::OFF_NAME).is_file());
     click_exact(&mut h, Lang::En.name());
     pass_time(&mut h, 20);
-    assert_eq!(entries(&dir), 0, "and nothing is written afterwards");
+    assert_eq!(entries(&dir), 1, "and nothing is written afterwards");
     let _ = std::fs::remove_dir_all(dir);
 }
 

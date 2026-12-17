@@ -687,6 +687,13 @@ impl App {
         self
     }
 
+    /// "Remember settings" is on unless the user turned it off (D128). Call after
+    /// `with_settings`; never for the demo, which must not leave a file behind.
+    pub fn remembering_by_default(mut self) -> Self {
+        self.remember.on_by_default();
+        self
+    }
+
     /// Put the saved choices in place. Every field is optional and already validated.
     fn apply_saved(&mut self, s: &Saved, given: Given) {
         if given.lang {
