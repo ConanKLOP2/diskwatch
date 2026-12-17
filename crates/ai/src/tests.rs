@@ -125,7 +125,7 @@ fn request_has_the_messages_api_shape() {
     let r = report(vec![disk(0, 2, 5)]);
     let v = build_request(&cfg(), &r, &[finding(1)], "en");
     assert_eq!(v["model"], "claude-sonnet-5-5");
-    assert_eq!(v["max_tokens"], 1500);
+    assert_eq!(v["max_tokens"], 8192);
     assert!(v["system"].as_str().unwrap().contains("ONLY the data"));
     let m = v["messages"].as_array().unwrap();
     assert_eq!(m.len(), 1);
@@ -162,7 +162,7 @@ fn analyze_sends_the_documented_headers_and_url() {
     let sent = t.sent.borrow();
     let (url, headers, body, timeout) = &sent[0];
     assert_eq!(url, "https://example.test/v1/messages");
-    assert_eq!(*timeout, Duration::from_secs(60));
+    assert_eq!(*timeout, Duration::from_secs(1800));
     let h = |n: &str| {
         headers
             .iter()
@@ -371,9 +371,9 @@ fn validate_checks_tokens_and_model() {
     assert!(c.validate().is_err());
     c.max_tokens = 1;
     assert!(c.validate().is_ok());
-    c.max_tokens = 8192;
+    c.max_tokens = 128_000;
     assert!(c.validate().is_ok());
-    c.max_tokens = 8193;
+    c.max_tokens = 128_001;
     assert!(c.validate().is_err());
     let mut c = cfg();
     c.model = "  ".to_string();
@@ -785,15 +785,19 @@ fn real_transport_returns_error_statuses_with_their_body() {
 
 #[test]
 fn real_transport_bounds_the_response_size() {
-    let (url, h) = serve_once(http_response("200 OK", "", &vec![b'a'; 1024 * 1024 + 1]));
+    let (url, h) = serve_once(http_response(
+        "200 OK",
+        "",
+        &vec![b'a'; 4 * 1024 * 1024 + 1],
+    ));
     assert!(real_post(&url).is_err());
     h.join().unwrap();
 
     // Exactly at the limit is still accepted.
-    let (url, h) = serve_once(http_response("200 OK", "", &vec![b'a'; 1024 * 1024]));
+    let (url, h) = serve_once(http_response("200 OK", "", &vec![b'a'; 4 * 1024 * 1024]));
     assert_eq!(
         real_post(&url).map(|(s, t)| (s, t.len())),
-        Ok((200, 1024 * 1024))
+        Ok((200, 4 * 1024 * 1024))
     );
     h.join().unwrap();
 }
@@ -859,6 +863,17 @@ fn parse_rejects_empty_and_malformed() {
             "{b}"
         );
     }
+}
+
+#[test]
+fn a_cut_answer_without_text_says_that_max_tokens_was_reached() {
+    let b = r#"{"content":[{"type":"thinking","thinking":""}],"stop_reason":"max_tokens"}"#;
+    assert_eq!(
+        parse_response(b),
+        Err(AiError::BadResponse(
+            "max_tokens reached before any answer text".to_string()
+        ))
+    );
 }
 
 // ---- rate limiter ----
