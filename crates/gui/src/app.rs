@@ -355,7 +355,7 @@ pub struct App {
     /// This run was started with `--disk-io` (D67): the elevated copy is started with it too.
     disk_io: bool,
     /// Starts the elevated copy; a field so that tests never raise a UAC prompt.
-    elevate: fn(bool) -> Relaunch,
+    elevate: fn(bool, Lang) -> Relaunch,
     /// Makes the plan for the elevated helper (D75). Only `main` gives the real one, whose
     /// launcher raises the Windows prompt; without it nothing can be started.
     helper_plan: HelperMaker,
@@ -950,7 +950,7 @@ impl App {
     /// Ask Windows for an elevated copy. On success this window closes; otherwise the reason is
     /// kept for a while and shown next to the buttons (toolbar and table area).
     fn relaunch(&mut self, ctx: &egui::Context) {
-        let outcome = (self.elevate)(self.disk_io);
+        let outcome = (self.elevate)(self.disk_io, self.lang);
         if outcome == Relaunch::Started {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
@@ -5579,9 +5579,10 @@ mod tests {
     }
 
     #[test]
-    fn the_relaunch_asks_for_disk_io_only_when_this_run_has_it() {
+    fn the_relaunch_carries_disk_io_and_the_language_of_this_run() {
         // a stand-in for the UAC prompt whose outcome shows what it was asked for
-        fn fake(disk_io: bool) -> Relaunch {
+        fn fake(disk_io: bool, lang: Lang) -> Relaunch {
+            assert_eq!(lang, Lang::Vi);
             if disk_io {
                 Relaunch::Cancelled
             } else {
@@ -5596,7 +5597,7 @@ mod tests {
                 true,
                 Preset::Tabs,
                 Vec::new(),
-                Lang::En,
+                Lang::Vi,
                 ProfileChoice::Auto,
                 crate::source::SourceOptions {
                     disk_io,

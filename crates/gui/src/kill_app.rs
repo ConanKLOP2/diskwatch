@@ -2162,7 +2162,7 @@ fn kill_the_toolbar_has_separators_between_its_groups_and_follows_the_language()
 static ELEVATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Stands in for the real launcher: counts the requests and never raises a UAC prompt.
-fn counting_elevate(_disk_io: bool) -> crate::elevate::Relaunch {
+fn counting_elevate(_disk_io: bool, _lang: Lang) -> crate::elevate::Relaunch {
     ELEVATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     crate::elevate::Relaunch::Cancelled
 }

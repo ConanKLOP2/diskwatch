@@ -1,6 +1,6 @@
 //! Relaunch the GUI with administrator rights (UAC prompt), needed for ETW.
 
-use crate::i18n::Text;
+use crate::i18n::{Lang, Text};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -43,11 +43,14 @@ pub fn feedback_text(r: Relaunch) -> Option<Text> {
     }
 }
 
-/// The command line of the elevated copy, NUL-terminated UTF-16; `None` for no arguments. Only
-/// the fixed flag of an option this run already parsed is carried over, never text from the
-/// command line: `--disk-io` (D67) matters exactly in the elevated copy.
-fn relaunch_params(disk_io: bool) -> Option<Vec<u16>> {
-    disk_io.then(|| "--disk-io".encode_utf16().chain([0]).collect())
+/// The command line of the elevated copy, NUL-terminated UTF-16. Only fixed words for what this
+/// run already holds are carried over, never text from the command line: the language shown now
+/// (the new copy would else start in English unless settings are remembered) and `--disk-io`
+/// (D67), which matters exactly in the elevated copy.
+fn relaunch_params(disk_io: bool, lang: Lang) -> Vec<u16> {
+    let disk_io = if disk_io { " --disk-io" } else { "" };
+    let line = format!("--lang {}{disk_io}", lang.code());
+    line.encode_utf16().chain([0]).collect()
 }
 
 /// Start `exe` elevated with `params` (one command line, already quoted). Windows asks the user;
@@ -76,19 +79,16 @@ pub fn run_elevated(exe: &std::path::Path, params: &str) -> Result<(), String> {
     }
 }
 
-/// Start this executable elevated, keeping `--disk-io` when this run has it. `Started` means the
+/// Start this executable elevated, keeping the language and `--disk-io`. `Started` means the
 /// user approved the UAC prompt and the caller should close this instance; `Cancelled` and
 /// `Failed` leave it running.
-pub fn relaunch_as_admin(disk_io: bool) -> Relaunch {
+pub fn relaunch_as_admin(disk_io: bool, lang: Lang) -> Relaunch {
     let Ok(exe) = std::env::current_exe() else {
         return Relaunch::Failed;
     };
     let mut path: Vec<u16> = exe.to_string_lossy().encode_utf16().collect();
     path.push(0);
-    let params = relaunch_params(disk_io);
-    let params = params
-        .as_ref()
-        .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr()));
+    let params = relaunch_params(disk_io, lang);
     // SAFETY: every non-null string is NUL-terminated and its buffer (`path`, the vector behind
     // `params`, a static literal) outlives the call; no window handle is passed.
     let result = unsafe {
@@ -96,7 +96,7 @@ pub fn relaunch_as_admin(disk_io: bool) -> Relaunch {
             None,
             w!("runas"),
             PCWSTR(path.as_ptr()),
-            params,
+            PCWSTR(params.as_ptr()),
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
@@ -121,11 +121,16 @@ mod tests {
     }
 
     #[test]
-    fn the_elevated_copy_keeps_disk_io_and_gets_nothing_else() {
-        assert_eq!(relaunch_params(false), None);
-        let p = relaunch_params(true).expect("--disk-io is carried over");
-        assert_eq!(p.last(), Some(&0), "NUL-terminated");
-        assert_eq!(String::from_utf16_lossy(&p[..p.len() - 1]), "--disk-io");
+    fn the_elevated_copy_keeps_the_language_and_disk_io_and_gets_nothing_else() {
+        let line = |disk_io, lang| {
+            let p = relaunch_params(disk_io, lang);
+            assert_eq!(p.last(), Some(&0), "NUL-terminated");
+            String::from_utf16_lossy(&p[..p.len() - 1])
+        };
+        assert_eq!(line(false, Lang::Vi), "--lang vi");
+        assert_eq!(line(true, Lang::En), "--lang en --disk-io");
+        assert_eq!(line(false, Lang::Zh), "--lang zh");
+        assert_eq!(line(true, Lang::Ja), "--lang ja --disk-io");
     }
 
     #[test]
