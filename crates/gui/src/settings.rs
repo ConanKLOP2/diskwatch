@@ -1,12 +1,15 @@
-//! "Remember settings" (D59): the one opt-in place where diskwatch writes a settings file.
+//! "Remember settings" (D59, on by default since D128): the settings file of the window.
 //!
-//! Off by default and then NOTHING is written. When the user turns the switch on, the UI choices
-//! below are saved in `settings.json` next to the alert log (`%LOCALAPPDATA%\diskwatch`); turning
-//! it off deletes the file at once. The file holds a version number and a closed whitelist of
-//! choices (enums, numbers and switches). There is no field that could hold a process name, a
-//! path, an alert or a filter, and the writer only ever sees the typed `Saved` struct.
+//! The window turns it on by itself unless the user turned it off (the demo never does). While
+//! on, the UI choices below are saved in `settings.json` next to the alert log
+//! (`%LOCALAPPDATA%\diskwatch`). Turning it off deletes the file at once and leaves an empty
+//! `settings.off`, so that the next start does not turn it on again. The file holds a version
+//! number and a closed whitelist of choices (enums, numbers and switches, and the update folder
+//! the user typed). There is no field that could hold a process name, an alert or a filter, and
+//! the writer only ever sees the typed `Saved` struct.
 //!
-//! The file existing IS the switch: it is on at the next start exactly when the file is there.
+//! At the next start the switch is on when the file is there, or (by default) when there is no
+//! `settings.off`.
 //! Reading is defensive: size cap, unknown fields ignored, every bad or unknown value falls back
 //! to its default field by field, never a crash. Writing is atomic (temp file, then rename).
 //! Everything takes the folder as an argument, so tests only ever use temp folders.
@@ -31,6 +34,8 @@ pub const MAX_BYTES: u64 = 64 * 1024;
 pub const DEBOUNCE_MS: u64 = 600;
 /// File name inside the diskwatch folder.
 pub const FILE_NAME: &str = "settings.json";
+/// An empty file: the user turned "Remember settings" off.
+pub const OFF_NAME: &str = "settings.off";
 /// Largest section height accepted from a file (px): anything else is ignored.
 const MAX_HEIGHT: f64 = 4000.0;
 
@@ -258,6 +263,10 @@ impl Store {
         self.dir.join(format!("{FILE_NAME}.tmp"))
     }
 
+    fn off_path(&self) -> PathBuf {
+        self.dir.join(OFF_NAME)
+    }
+
     pub fn load(&self) -> Loaded {
         let Ok(file) = std::fs::File::open(self.path()) else {
             return Loaded::Absent;
@@ -352,6 +361,9 @@ impl Remember {
     pub fn enable(&mut self, current: &Saved) {
         let Some(store) = &self.store else { return };
         let result = store.save(current);
+        if result.is_ok() {
+            let _ = std::fs::remove_file(store.off_path());
+        }
         self.failed = result.is_err();
         // A failed write leaves the switch off: on must mean "the file is there".
         self.on = result.is_ok();
@@ -359,10 +371,21 @@ impl Remember {
         self.dirty_since = None;
     }
 
-    /// Turn the switch off and delete the file now.
+    /// Turn the switch on without a file yet, unless the user turned it off (D128). The first
+    /// `tick` writes the file.
+    pub fn on_by_default(&mut self) {
+        if let Some(store) = &self.store {
+            self.on = self.on || !store.off_path().exists();
+        }
+    }
+
+    /// Turn the switch off, delete the file now and note that it is off.
     pub fn disable(&mut self) {
         if let Some(store) = &self.store {
-            self.failed = store.remove().is_err();
+            let removed = store.remove();
+            let noted = std::fs::create_dir_all(&store.dir)
+                .and_then(|()| std::fs::write(store.off_path(), b""));
+            self.failed = removed.is_err() || noted.is_err();
         }
         self.on = false;
         self.last = None;
@@ -648,10 +671,11 @@ mod tests {
         assert_eq!(Store::in_dir(dir.clone()).load(), Loaded::Present(full()));
         r.disable();
         assert!(!r.is_on());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "file is gone");
+        assert!(!dir.join(FILE_NAME).exists(), "file is gone");
+        assert!(dir.join(OFF_NAME).is_file(), "and it is noted");
         // off again: still nothing, and a change writes nothing
         r.tick(&Saved::default(), 1_000_000);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -710,7 +734,36 @@ mod tests {
     }
 
     #[test]
+    fn on_by_default_writes_the_file_and_off_stays_off_at_the_next_start() {
+        let dir = temp_dir("default");
+        let start = || {
+            let mut r = Remember::new(Some(Store::in_dir(dir.clone())));
+            r.load();
+            r.on_by_default();
+            r
+        };
+        let mut r = start();
+        assert!(r.is_on());
+        r.tick(&full(), 0);
+        r.tick(&full(), DEBOUNCE_MS);
+        assert_eq!(Store::in_dir(dir.clone()).load(), Loaded::Present(full()));
+        r.disable();
+        let mut r = start();
+        assert!(!r.is_on(), "turned off by the user");
+        r.tick(&full(), 0);
+        r.tick(&full(), DEBOUNCE_MS);
+        assert!(!dir.join(FILE_NAME).exists());
+        r.enable(&full());
+        assert!(!dir.join(OFF_NAME).exists());
+        assert!(start().is_on());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn no_folder_means_the_switch_cannot_be_turned_on() {
+        let mut none = Remember::new(None);
+        none.on_by_default();
+        assert!(!none.is_on());
         let mut r = Remember::new(None);
         assert!(!r.available());
         r.enable(&full());

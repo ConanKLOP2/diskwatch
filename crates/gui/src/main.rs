@@ -205,6 +205,9 @@ fn main() -> eframe::Result {
             .with_settings(settings::Store::default_dir(), given)
             // The only place that can raise the helper's prompt.
             .with_helper(Box::new(diskwatch::live::HelperPlan::elevated));
+            if !demo {
+                app = app.remembering_by_default();
+            }
             // after the settings file: it can choose the language
             app.preload_fonts(&cc.egui_ctx);
             if connect {
