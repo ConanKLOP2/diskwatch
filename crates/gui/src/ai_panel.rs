@@ -569,7 +569,9 @@ impl AiState {
                             ui.add(
                                 egui::TextEdit::multiline(&mut p.as_str())
                                     .font(egui::TextStyle::Monospace)
-                                    .desired_width(f32::INFINITY),
+                                    .desired_width(f32::INFINITY)
+                                    // the frame is the box that is resized, also around short text
+                                    .min_size(egui::vec2(0.0, self.preview_h)),
                             );
                         });
                     let drag = size_handle(ui, t(lang, Text::AiPreviewTitle));
@@ -594,7 +596,9 @@ impl AiState {
                         .show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.answer.as_str())
-                                    .desired_width(f32::INFINITY),
+                                    .id(egui::Id::new(ANSWER_ID))
+                                    .desired_width(f32::INFINITY)
+                                    .min_size(egui::vec2(0.0, height)),
                             );
                         });
                     let drag = size_handle(ui, t(lang, Text::AiAnswer));
@@ -613,6 +617,7 @@ const BOX_MIN: f32 = 60.0;
 const BOX_MAX: f32 = 2000.0;
 const ANSWER_MIN: f32 = 240.0;
 const HANDLE_H: f32 = 12.0;
+const ANSWER_ID: &str = "ai-answer-text";
 
 /// What happened to a box's handle.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -649,12 +654,17 @@ fn size_handle(ui: &mut Ui, name: &str) -> Drag {
         ui.allocate_exact_size(egui::vec2(width, HANDLE_H), egui::Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name));
     let visuals = ui.style().interact(&resp);
-    for dx in [-6.0, 0.0, 6.0] {
-        ui.painter().circle_filled(
-            rect.center() + egui::vec2(dx, 0.0),
-            2.0,
-            visuals.fg_stroke.color,
-        );
+    // a line across the pane with a grip on it: the dots alone were not seen
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, visuals.fg_stroke);
+    ui.painter().rect_filled(
+        egui::Rect::from_center_size(rect.center(), egui::vec2(48.0, 6.0)),
+        3.0,
+        visuals.fg_stroke.color,
+    );
+    if resp.dragged() && resp.drag_delta().y > 0.0 {
+        // the pane follows, else the strip leaves the visible area as the box grows
+        ui.scroll_to_rect(rect, None);
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
     if resp.double_clicked() {
@@ -678,6 +688,32 @@ mod tests {
         assert_eq!(answer_height(None, f32::INFINITY), ANSWER_MIN);
         assert_eq!(answer_height(Some(80.0), 500.0), 80.0);
         assert_eq!(answer_height(Some(1.0), 500.0), BOX_MIN);
+    }
+
+    #[test]
+    fn the_frame_around_a_short_answer_has_the_height_of_the_box() {
+        let ctx = egui::Context::default();
+        let mut s = AiState {
+            answer: "ok".into(),
+            answer_h: Some(400.0),
+            ..AiState::default()
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let _ = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| s.ui(ui, Lang::En, &Report::default));
+            });
+        }
+        let frame = ctx
+            .read_response(egui::Id::new(ANSWER_ID))
+            .expect("the answer box is drawn");
+        assert!(frame.rect.height() >= 399.0, "{:?}", frame.rect);
     }
 
     #[test]
