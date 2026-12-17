@@ -173,6 +173,10 @@ pub struct AiState {
     pub status: Status,
     pub answer: String,
     pub preview: Option<String>,
+    /// Height of the box with what will be sent, as dragged (D123; memory only).
+    preview_h: f32,
+    /// Height of the answer box once dragged; `None` = it fills the room left in the pane.
+    answer_h: Option<f32>,
     /// Settings the stored preview was built under.
     preview_key: Option<PreviewKey>,
     /// Shown when "Use ANTHROPIC_API_KEY" finds nothing.
@@ -227,6 +231,8 @@ impl AiState {
             status: Status::Idle,
             answer: String::new(),
             preview: None,
+            preview_h: PREVIEW_H,
+            answer_h: None,
             preview_key: None,
             env_missing: false,
             last_ok: None,
@@ -432,9 +438,12 @@ impl AiState {
     pub fn ui(&mut self, ui: &mut Ui, lang: Lang, report: &dyn Fn() -> Report) {
         let now = Instant::now();
         let code = lang.code();
+        // the height of the pane itself: what the answer box can fill
+        let viewport = ui.available_height();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let content_top = ui.cursor().top();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(t(lang, Text::AiKey));
                     ui.add(
@@ -519,7 +528,9 @@ impl AiState {
                     ui.label(RichText::new(t(lang, Text::AiPreviewTitle)).strong());
                     egui::ScrollArea::vertical()
                         .id_salt("ai-preview")
-                        .max_height(220.0)
+                        .max_height(self.preview_h)
+                        .min_scrolled_height(self.preview_h)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut p.as_str())
@@ -527,6 +538,8 @@ impl AiState {
                                     .desired_width(f32::INFINITY),
                             );
                         });
+                    let drag = size_handle(ui, t(lang, Text::AiPreviewTitle));
+                    self.preview_h = dragged(self.preview_h, drag).unwrap_or(PREVIEW_H);
                 }
                 if show_answer(&self.answer) {
                     ui.separator();
@@ -536,23 +549,111 @@ impl AiState {
                             ui.ctx().copy_text(self.answer.clone());
                         }
                     });
+                    // measured from the top of the content, so scrolling does not change it
+                    let used = ui.cursor().top() - content_top;
+                    let height = answer_height(self.answer_h, viewport - used - HANDLE_H * 2.0);
                     egui::ScrollArea::vertical()
                         .id_salt("ai-answer")
-                        .max_height(360.0)
+                        .max_height(height)
+                        .min_scrolled_height(height)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.answer.as_str())
                                     .desired_width(f32::INFINITY),
                             );
                         });
+                    let drag = size_handle(ui, t(lang, Text::AiAnswer));
+                    if drag != Drag::None {
+                        self.answer_h = dragged(height, drag);
+                    }
                 }
             });
+    }
+}
+
+/// Heights of the two text boxes (D123): the preview's start, the least and most either can be,
+/// the least the answer gets when it fills the pane, and the strip that is dragged.
+const PREVIEW_H: f32 = 150.0;
+const BOX_MIN: f32 = 60.0;
+const BOX_MAX: f32 = 2000.0;
+const ANSWER_MIN: f32 = 240.0;
+const HANDLE_H: f32 = 12.0;
+
+/// What happened to a box's handle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Drag {
+    None,
+    By(f32),
+    /// A double click: back to the automatic height.
+    Reset,
+}
+
+/// The height after `drag`; `None` = back to the automatic one.
+fn dragged(height: f32, drag: Drag) -> Option<f32> {
+    match drag {
+        Drag::None => Some(height),
+        Drag::By(dy) => Some((height + dy).clamp(BOX_MIN, BOX_MAX)),
+        Drag::Reset => None,
+    }
+}
+
+/// The answer box: what the user dragged it to, else the room left in the pane (never less than
+/// `ANSWER_MIN`: a short pane scrolls instead).
+fn answer_height(over: Option<f32>, room: f32) -> f32 {
+    match over {
+        Some(h) => h.clamp(BOX_MIN, BOX_MAX),
+        None if room.is_finite() => room.clamp(ANSWER_MIN, BOX_MAX),
+        None => ANSWER_MIN,
+    }
+}
+
+/// The strip under a box that is dragged to change its height. `name` says which box.
+fn size_handle(ui: &mut Ui, name: &str) -> Drag {
+    let width = ui.available_width().clamp(8.0, BOX_MAX);
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(width, HANDLE_H), egui::Sense::click_and_drag());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name));
+    let visuals = ui.style().interact(&resp);
+    for dx in [-6.0, 0.0, 6.0] {
+        ui.painter().circle_filled(
+            rect.center() + egui::vec2(dx, 0.0),
+            2.0,
+            visuals.fg_stroke.color,
+        );
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    if resp.double_clicked() {
+        Drag::Reset
+    } else if resp.dragged() && resp.drag_delta().y != 0.0 {
+        Drag::By(resp.drag_delta().y)
+    } else {
+        Drag::None
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_answer_fills_the_pane_until_it_is_dragged() {
+        assert_eq!(answer_height(None, 500.0), 500.0);
+        assert_eq!(answer_height(None, 30.0), ANSWER_MIN);
+        assert_eq!(answer_height(None, -100.0), ANSWER_MIN);
+        assert_eq!(answer_height(None, f32::INFINITY), ANSWER_MIN);
+        assert_eq!(answer_height(Some(80.0), 500.0), 80.0);
+        assert_eq!(answer_height(Some(1.0), 500.0), BOX_MIN);
+    }
+
+    #[test]
+    fn a_drag_changes_the_height_within_bounds_and_a_double_click_resets() {
+        assert_eq!(dragged(150.0, Drag::None), Some(150.0));
+        assert_eq!(dragged(150.0, Drag::By(40.0)), Some(190.0));
+        assert_eq!(dragged(150.0, Drag::By(-500.0)), Some(BOX_MIN));
+        assert_eq!(dragged(1990.0, Drag::By(500.0)), Some(BOX_MAX));
+        assert_eq!(dragged(150.0, Drag::Reset), None);
+    }
     use diskwatch_core::aggregate::{FileRow, ProcessRow};
     use diskwatch_core::report::DiskReport;
     use diskwatch_core::Counters;
