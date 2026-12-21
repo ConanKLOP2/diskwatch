@@ -3404,6 +3404,52 @@ fn an_agent_can_ask_for_an_update_but_not_install_one() {
     assert!(!all.contains('\\'), "{all}");
 }
 
+#[test]
+fn every_tool_says_it_only_reads_except_the_one_that_asks_the_user() {
+    let tools = crate::tools::definitions(&ServerOptions::default());
+    for t in tools.as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        let a = &t["annotations"];
+        assert_eq!(a["readOnlyHint"], name != "request_update", "{name}");
+        assert_eq!(a["destructiveHint"], false, "{name}");
+        assert_eq!(
+            a["openWorldHint"], false,
+            "{name}: nothing leaves the machine"
+        );
+        assert_eq!(a["title"], t["title"], "{name}");
+        assert!(!t["title"].as_str().unwrap().contains('_'), "{name}");
+    }
+}
+
+#[test]
+fn only_the_long_answers_ask_to_be_kept_up_to_the_size_cap() {
+    let tools = crate::tools::definitions(&ServerOptions::default());
+    let mut large: Vec<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["_meta"]["anthropic/maxResultSizeChars"] == MAX_TOOL_OUTPUT_BYTES)
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    large.sort_unstable();
+    assert_eq!(
+        large,
+        [
+            "find_anomalies",
+            "get_alerts",
+            "list_disks",
+            "top_files",
+            "top_processes"
+        ]
+    );
+    for t in tools.as_array().unwrap() {
+        assert!(
+            t["_meta"].is_null() || t["_meta"].as_object().is_some_and(|m| m.len() == 1),
+            "{t}"
+        );
+    }
+}
+
 fn prompt_text(r: &Value) -> String {
     r["result"]["messages"][0]["content"]["text"]
         .as_str()
