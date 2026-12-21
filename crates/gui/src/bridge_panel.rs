@@ -398,6 +398,26 @@ impl BridgeState {
     }
 }
 
+/// How long a copy button says "Copied" (seconds of egui time).
+const COPIED_SECS: f64 = 2.0;
+
+/// One button that puts `text` on the clipboard and says so for a moment.
+fn copy_button(ui: &mut Ui, lang: Lang, label: Text, text: &str) {
+    let id = ui.id().with(("bridge-copied", label as usize));
+    let now = ui.input(|i| i.time);
+    let at: Option<f64> = ui.data(|d| d.get_temp(id));
+    let recent = at.is_some_and(|t| now >= t && now - t < COPIED_SECS);
+    let shown = if recent { Text::Copied } else { label };
+    if ui.button(t(lang, shown)).clicked() {
+        ui.ctx().copy_text(text.to_string());
+        ui.data_mut(|d| d.insert_temp(id, now));
+    }
+    if recent {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+    }
+}
+
 /// The bridge pane.
 pub fn bridge_ui(ui: &mut Ui, lang: Lang, st: &mut BridgeState) {
     let mut on = st.enabled();
@@ -462,6 +482,23 @@ pub fn bridge_ui(ui: &mut Ui, lang: Lang, st: &mut BridgeState) {
             ui.label(secondary(ui, t(lang, Text::BridgeErrorHint)));
         }
     }
+    ui.separator();
+    ui.label(t(lang, Text::BridgeSetup));
+    let exe = crate::mcp_setup::server_exe();
+    ui.horizontal_wrapped(|ui| {
+        copy_button(
+            ui,
+            lang,
+            Text::BridgeCopyCode,
+            &crate::mcp_setup::claude_code_command(&exe),
+        );
+        copy_button(
+            ui,
+            lang,
+            Text::BridgeCopyDesktop,
+            &crate::mcp_setup::claude_desktop_config(&exe),
+        );
+    });
 }
 
 #[cfg(test)]

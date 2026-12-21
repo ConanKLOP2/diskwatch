@@ -6,6 +6,7 @@
 //! Privacy is enforced in one place: every tool that returns process or file data runs the
 //! report through `diskwatch_core::report::redact` first.
 
+mod prompts;
 mod tools;
 
 #[cfg(test)]
@@ -312,6 +313,20 @@ fn dispatch(
         "initialize" => initialize(params),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools::definitions(options)})),
+        "prompts/list" => Ok(json!({"prompts": prompts::definitions()})),
+        "prompts/get" => {
+            let p = object_params(params)?;
+            let name = p
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("name must be a string"))?;
+            let args = match p.get("arguments") {
+                None => Map::new(),
+                Some(Value::Object(m)) => m.clone(),
+                Some(_) => return Err(RpcError::invalid_params("arguments must be an object")),
+            };
+            prompts::get(name, &args)
+        }
         "tools/call" => {
             let p = object_params(params)?;
             let name = p
@@ -352,7 +367,7 @@ fn initialize(params: Option<&Value>) -> Result<Value, RpcError> {
     };
     Ok(json!({
         "protocolVersion": version,
-        "capabilities": {"tools": {}},
+        "capabilities": {"tools": {}, "prompts": {}},
         "serverInfo": {"name": "diskwatch", "version": env!("CARGO_PKG_VERSION")},
         "instructions": INSTRUCTIONS,
     }))
