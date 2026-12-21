@@ -91,7 +91,7 @@ fn default_paths(options: &ServerOptions) -> &'static str {
 
 /// The `tools/list` entries.
 pub(crate) fn definitions(options: &ServerOptions) -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "get_status",
             "description": "Overall state of the diskwatch data source: whether per-process and \
@@ -235,7 +235,48 @@ pub(crate) fn definitions(options: &ServerOptions) -> Value {
     or no app running). It does not wait for the decision: call get_update later to see.",
             "inputSchema": schema(json!({}), &[])
         }
-    ])
+    ]);
+    decorate(&mut tools);
+    tools
+}
+
+/// The one tool that is not a pure read: it asks the user a question in the app (D115).
+const ASKING_TOOL: &str = "request_update";
+
+/// The tools whose answer can be long: the client may keep up to the size cap of this server in
+/// the conversation instead of saving it to a file (`anthropic/maxResultSizeChars`, Claude Code).
+const LARGE_ANSWER: [&str; 5] = [
+    "get_alerts",
+    "top_files",
+    "top_processes",
+    "list_disks",
+    "find_anomalies",
+];
+
+/// A title (for a person), hints for a client (never a security boundary: the server enforces
+/// the privacy options itself) and, for long answers, the size the client may keep (D129).
+fn decorate(tools: &mut Value) {
+    let Some(list) = tools.as_array_mut() else {
+        return;
+    };
+    for tool in list {
+        let name = tool["name"].as_str().unwrap_or_default().to_string();
+        let title = name.replace('_', " ");
+        let title = title[..1].to_uppercase() + &title[1..];
+        // Asking again while a request waits only answers `already_asked`: nothing changes.
+        let read_only = name != ASKING_TOOL;
+        tool["title"] = json!(title);
+        tool["annotations"] = json!({
+            "title": title,
+            "readOnlyHint": read_only,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+        });
+        if LARGE_ANSWER.contains(&name.as_str()) {
+            tool["_meta"] = json!({"anthropic/maxResultSizeChars": MAX_TOOL_OUTPUT_BYTES});
+        }
+    }
 }
 
 // ---------------------------------------------------------------- arguments
