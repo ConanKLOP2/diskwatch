@@ -3555,3 +3555,20 @@ fn the_disk_argument_is_a_number_and_nothing_else_reaches_the_text() {
     let r = send(&src, &o, &rpc("prompts/get", json!({}))).unwrap();
     assert_eq!(r["error"]["code"], -32602);
 }
+
+#[test]
+fn prompts_list_works_without_params_and_inside_a_batch() {
+    let src = fake();
+    let o = ServerOptions::default();
+    let bare = r#"{"jsonrpc":"2.0","id":2,"method":"prompts/list"}"#;
+    let r = send(&src, &o, bare).unwrap();
+    assert_eq!(r["result"]["prompts"].as_array().unwrap().len(), 3);
+    let batch = format!(
+        "[{bare},{}]",
+        rpc("prompts/get", json!({"name": "explain_alerts"}))
+    );
+    let out = batch_after_init("2025-03-26", &batch);
+    let arr = out[1].as_array().expect("a batch answer");
+    assert_eq!(arr.len(), 2);
+    assert!(arr.iter().all(|a| a.get("result").is_some()), "{arr:?}");
+}

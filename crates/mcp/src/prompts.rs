@@ -115,7 +115,7 @@ process or service is behind it, and what the user can try."
         }
         "explain_alerts" => "Explain the watchdog alerts. Call get_alerts. For each active alert \
 say what it means in plain words, how long it has lasted, which process or service and disk are \
-involved, whether the file may have changed between reads (`modified_between_reads`), and what \
+involved, whether the file may have changed between reads (`params.modified_between_reads`), and what \
 the user can do (use its `suggestion`). Then say in a line what the alerts under `ended` were. \
 If there are no alerts, say so, and check whether `watching` is false (the watchdog needs \
 ETW and administrator rights)."
