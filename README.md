@@ -125,13 +125,21 @@ Cảnh báo `sustained_io` giữ kèm tối đa 10 tệp mà tiến trình đó 
 
 ## Cho AI agent dùng (MCP)
 
-`diskwatch mcp` là một MCP server chạy qua stdin/stdout (không mở cổng mạng, không gửi gì ra ngoài). Agent của bạn (Claude Code, Claude Desktop...) hỏi được ổ nào đang bận, process và file nào đang dùng ổ đó, và các bất thường. Công cụ: `get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`.
+`diskwatch mcp` là một MCP server chạy qua stdin/stdout (không mở cổng mạng, không gửi gì ra ngoài). Agent của bạn (Claude Code, Claude Desktop...) hỏi được ổ nào đang bận, process và file nào đang dùng ổ đó, và các bất thường. Công cụ: `get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`, và hai công cụ cập nhật `get_update`, `request_update` (xem bên dưới). Mọi công cụ đều ghi rõ là chỉ đọc, trừ `request_update` chỉ hỏi người dùng (D129).
+
+Claude Code:
 
 ```
-claude mcp add diskwatch -- C:\đường\dẫn\diskwatch.exe mcp
+claude mcp add diskwatch -- "C:\Program Files\diskwatch\diskwatch.exe" mcp
 ```
 
-Hoặc trong file cấu hình MCP của agent: `{"mcpServers":{"diskwatch":{"command":"C:\đường\dẫn\diskwatch.exe","args":["mcp"]}}}`.
+Claude Desktop (và agent khác đọc file cấu hình MCP; với Claude Desktop là `%APPDATA%\Claude\claude_desktop_config.json`, sửa xong thoát hẳn Claude Desktop rồi mở lại). Trong JSON phải viết hai dấu `\` hoặc dùng `/`:
+
+```
+{"mcpServers":{"diskwatch":{"command":"C:\\Program Files\\diskwatch\\diskwatch.exe","args":["mcp"]}}}
+```
+
+Đổi đường dẫn nếu bạn cài diskwatch ở chỗ khác.
 
 - Muốn có process và file thì tiến trình phải chạy bằng quyền Administrator (chạy agent hoặc terminal elevated). Không có quyền thì vẫn có số liệu theo ổ và `get_status` nói rõ lý do.
 - `top_processes`, `top_files` và `find_anomalies` có tham số tùy chọn `filter` (cùng cú pháp như trên, D69). Lọc chạy trên đúng dữ liệu mà câu trả lời được phép hiện, nên không bao giờ lộ thêm: với mức đuôi file thì `path~` chỉ thấy `C:\*.mkv` (đường dẫn thật có hay không cũng cho cùng một câu trả lời); với mức không có đường dẫn thì tham số `filter` không đổi gì; tên process bị ẩn thì chỉ khớp `process-N` (pid cũng đã bị xóa). Giới hạn: `top_processes` và `top_files` chỉ lọc trong các hàng mà nguồn dữ liệu đã xếp đầu theo byte (khoảng 50 mỗi bảng khi thu cục bộ, 20 khi lấy từ app đang chạy), nên kết quả rỗng không chứng minh là không có hoạt động; câu trả lời có `filter` kèm `note` nói rõ điều này.
