@@ -24,6 +24,7 @@ mod graph_zoom;
 mod i18n;
 mod layout;
 mod level;
+mod mcp_setup;
 mod model;
 mod profile_ui;
 mod report_build;

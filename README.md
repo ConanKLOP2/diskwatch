@@ -139,7 +139,11 @@ Claude Desktop (và agent khác đọc file cấu hình MCP; với Claude Deskto
 {"mcpServers":{"diskwatch":{"command":"C:\\Program Files\\diskwatch\\diskwatch.exe","args":["mcp"]}}}
 ```
 
-Đổi đường dẫn nếu bạn cài diskwatch ở chỗ khác.
+Đổi đường dẫn nếu bạn cài diskwatch ở chỗ khác. Trong cửa sổ diskwatch, panel **MCP bridge** có hai nút **Sao chép lệnh cho Claude Code** và **Sao chép mục cho Claude Desktop**: chúng đặt đúng văn bản ở trên (với đường dẫn thật của `diskwatch.exe` đang chạy) vào clipboard khi bạn bấm; diskwatch không đọc hay sửa file cấu hình của agent, bạn tự dán (D130).
+
+**Gói cài một lần cho Claude Desktop (.mcpb)**: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-mcpb.ps1` tạo `dist\diskwatch-<phiên bản>.mcpb` (một file zip, không cần Node); mở file đó bằng Claude Desktop để cài. Gói mang bản `diskwatch.exe` riêng, cập nhật của cửa sổ không đụng tới nó, nên tạo gói mới sau mỗi bản phát hành. Gói không có cờ riêng tư nào, tức là dùng mặc định an toàn. Chưa thử trên Claude Desktop thật (D130).
+
+**Lệnh gợi ý sẵn (MCP prompts, D130)**: server có ba prompt, `why_is_my_disk_busy` (tham số tùy chọn `disk`), `explain_alerts` và `disk_health_check`. Claude Code liệt kê chúng như lệnh `/mcp__diskwatch__<tên>`. Prompt chỉ là đoạn văn cố định bảo agent gọi công cụ nào, không chứa dữ liệu của máy, nên các tùy chọn riêng tư vẫn do công cụ áp dụng.
 
 - Muốn có process và file thì tiến trình phải chạy bằng quyền Administrator (chạy agent hoặc terminal elevated). Không có quyền thì vẫn có số liệu theo ổ và `get_status` nói rõ lý do.
 - `top_processes`, `top_files` và `find_anomalies` có tham số tùy chọn `filter` (cùng cú pháp như trên, D69). Lọc chạy trên đúng dữ liệu mà câu trả lời được phép hiện, nên không bao giờ lộ thêm: với mức đuôi file thì `path~` chỉ thấy `C:\*.mkv` (đường dẫn thật có hay không cũng cho cùng một câu trả lời); với mức không có đường dẫn thì tham số `filter` không đổi gì; tên process bị ẩn thì chỉ khớp `process-N` (pid cũng đã bị xóa). Giới hạn: `top_processes` và `top_files` chỉ lọc trong các hàng mà nguồn dữ liệu đã xếp đầu theo byte (khoảng 50 mỗi bảng khi thu cục bộ, 20 khi lấy từ app đang chạy), nên kết quả rỗng không chứng minh là không có hoạt động; câu trả lời có `filter` kèm `note` nói rõ điều này.
