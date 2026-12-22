@@ -48,6 +48,55 @@ pub fn extra_from(values: &[f64]) -> Option<Extra> {
     Some(e)
 }
 
+/// The columns the user hid, one bit per `Col` (D133). The first column (name or path) cannot be
+/// hidden. Shared by every table of a kind, like the widths, and saved only with Remember settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hidden(pub u8);
+
+impl Hidden {
+    /// Every bit that names a column.
+    const ALL: u8 = (1 << COLS) - 1;
+
+    fn bit(c: Col) -> u8 {
+        1 << (c as u8)
+    }
+
+    pub fn hides(self, c: Col) -> bool {
+        self.0 & Self::bit(c) != 0
+    }
+
+    pub fn shows(self, c: Col) -> bool {
+        !self.hides(c)
+    }
+
+    /// With `c` shown (`true`) or hidden (`false`).
+    pub fn with(self, c: Col, shown: bool) -> Self {
+        if shown {
+            Self(self.0 & !Self::bit(c))
+        } else {
+            Self(self.0 | Self::bit(c))
+        }
+    }
+
+    /// The saved form of a choice, if it is one: no bit that names no column.
+    pub fn from_saved(n: u64) -> Option<Self> {
+        u8::try_from(n)
+            .ok()
+            .filter(|b| b & !Self::ALL == 0)
+            .map(Self)
+    }
+}
+
+/// The columns of this kind of table that the user hid.
+pub fn hidden(ctx: &egui::Context, table: Table) -> Hidden {
+    ctx.data(|d| d.get_temp(table.hidden_id()))
+        .unwrap_or_default()
+}
+
+pub fn set_hidden(ctx: &egui::Context, table: Table, h: Hidden) {
+    ctx.data_mut(|d| d.insert_temp(table.hidden_id(), h));
+}
+
 /// The two kinds of table that have widths of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Table {
@@ -59,6 +108,10 @@ impl Table {
     fn id(self) -> Id {
         Id::new(("column-widths", self == Table::Files))
     }
+
+    fn hidden_id(self) -> Id {
+        Id::new(("hidden-columns", self == Table::Files))
+    }
 }
 
 /// The widths of both kinds of table, as kept and saved. All zero = the defaults.
@@ -66,6 +119,8 @@ impl Table {
 pub struct Widths {
     pub processes: Extra,
     pub files: Extra,
+    pub hidden_processes: Hidden,
+    pub hidden_files: Hidden,
 }
 
 impl Widths {
@@ -75,6 +130,8 @@ impl Widths {
         Self {
             processes: get(Table::Processes),
             files: get(Table::Files),
+            hidden_processes: hidden(ctx, Table::Processes),
+            hidden_files: hidden(ctx, Table::Files),
         }
     }
 
@@ -83,6 +140,8 @@ impl Widths {
         ctx.data_mut(|d| {
             d.insert_temp(Table::Processes.id(), self.processes);
             d.insert_temp(Table::Files.id(), self.files);
+            d.insert_temp(Table::Processes.hidden_id(), self.hidden_processes);
+            d.insert_temp(Table::Files.hidden_id(), self.hidden_files);
         });
     }
 }
@@ -223,6 +282,18 @@ mod tests {
     use super::*;
 
     const SHOWN: [(Col, f32); 2] = [(Col::Read, 80.0), (Col::Write, 80.0)];
+
+    #[test]
+    fn hidden_columns_toggle_one_bit_each_and_a_saved_choice_must_name_columns() {
+        let h = Hidden::default().with(Col::Read, false);
+        assert!(h.hides(Col::Read) && h.shows(Col::Write));
+        assert_eq!(h.with(Col::Read, true), Hidden::default());
+        assert_eq!(h.with(Col::Read, false), h, "hiding twice changes nothing");
+        assert_eq!(Hidden::from_saved(0b101), Some(Hidden(0b101)));
+        assert_eq!(Hidden::from_saved(127), Some(Hidden(127)), "all seven");
+        assert_eq!(Hidden::from_saved(128), None, "a bit that is no column");
+        assert_eq!(Hidden::from_saved(256), None);
+    }
 
     fn extra(read: f32, write: f32) -> Extra {
         let mut e = Extra::default();
