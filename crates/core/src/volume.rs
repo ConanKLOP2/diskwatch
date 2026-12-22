@@ -8,10 +8,21 @@ use std::sync::Arc;
 /// `C:\a\b` -> (`C:`, `\a\b`); `\Device\HarddiskVolume3\a` -> (`\device\harddiskvolume3`, `\a`).
 /// Returns `None` for paths without a recognisable volume (UNC, relative, empty).
 pub fn split_volume(path: &str) -> Option<(String, &str)> {
+    let (key, rest) = split_raw(path)?;
+    let key = if key.starts_with('\\') {
+        key.to_ascii_lowercase()
+    } else {
+        key.to_ascii_uppercase()
+    };
+    Some((key, rest))
+}
+
+/// `split_volume` with the key as written in the path, so that a lookup (run for every file
+/// event) converts its case only once.
+fn split_raw(path: &str) -> Option<(&str, &str)> {
     let b = path.as_bytes();
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        let key = path[..2].to_ascii_uppercase();
-        return Some((key, &path[2..]));
+        return Some((&path[..2], &path[2..]));
     }
     const DEV: &str = "\\Device\\";
     if path.len() >= DEV.len()
@@ -24,7 +35,7 @@ pub fn split_volume(path: &str) -> Option<(String, &str)> {
             return None;
         }
         let key_len = DEV.len().checked_add(end)?;
-        return Some((path[..key_len].to_ascii_lowercase(), &path[key_len..]));
+        return Some((&path[..key_len], &path[key_len..]));
     }
     None
 }
@@ -142,8 +153,8 @@ impl VolumeMap {
     /// Volume name of a path: the drive letter (`C:`), or the device key when the device has no
     /// known letter. `None` for UNC, relative, empty or unmapped paths (they stay disk-level).
     pub fn volume_for_path(&self, path: &str) -> Option<Arc<str>> {
-        let (key, _) = split_volume(path)?;
-        let key = normalise(&key);
+        let (key, _) = split_raw(path)?;
+        let key = normalise(key);
         if !self.map.contains_key(&key) {
             return None;
         }
@@ -153,9 +164,9 @@ impl VolumeMap {
     /// `\Device\HarddiskVolume3\a.txt` -> `C:\a.txt` when the drive letter is known;
     /// any other path is returned unchanged.
     pub fn friendly_path(&self, path: &str) -> String {
-        if let Some((key, rest)) = split_volume(path) {
+        if let Some((key, rest)) = split_raw(path) {
             if key.starts_with('\\') {
-                if let Some(letter) = self.letters.get(&normalise(&key)) {
+                if let Some(letter) = self.letters.get(&normalise(key)) {
                     return format!("{letter}{rest}");
                 }
             }
@@ -165,15 +176,15 @@ impl VolumeMap {
 
     /// Disk for a path: the first extent's disk (D4). `None` if unknown or no extents.
     pub fn disk_for_path(&self, path: &str) -> Option<u32> {
-        let (key, _) = split_volume(path)?;
-        self.map.get(&normalise(&key))?.first().copied()
+        let (key, _) = split_raw(path)?;
+        self.map.get(&normalise(key))?.first().copied()
     }
 
     /// Kind and attribution of the target of `path`: a mapped volume gives its recorded kind
     /// (`Local` when none was recorded); a drive letter marked unattributed gives its kind;
     /// anything else is judged by the form of the path alone (UNC, redirector, RAM disk).
     pub fn target(&self, path: &str) -> Target {
-        let key = split_volume(path).map(|(k, _)| normalise(&k));
+        let key = split_raw(path).map(|(k, _)| normalise(k));
         if let Some(k) = &key {
             if self.map.get(k).is_some_and(|d| !d.is_empty()) {
                 return Target {

@@ -1,7 +1,9 @@
-//! PDH per-disk counters (M2): cheap, no administrator rights.
+//! PDH disk counters (M2): cheap, no administrator rights.
 //!
-//! `PhysicalDisk(*)` read/write bytes per second, average queue length and
-//! seconds per transfer. Used for per-disk totals and as a cross-check of ETW.
+//! Physical disks (`PhysicalDisk(*)`: read/write bytes per second, average queue length, seconds
+//! per transfer, active time) and drive letters (`LogicalDisk(*)`, including free space), plus
+//! `volume_space` and NVMe detection. The per-disk values are used for per-disk totals and as a
+//! cross-check of ETW.
 
 /// One physical disk at one sampling instant.
 #[derive(Debug, Clone, PartialEq)]
@@ -154,11 +156,7 @@ impl VolumeSample {
 }
 
 fn finite_rate(v: f64) -> f64 {
-    if v.is_finite() && v >= 0.0 {
-        v
-    } else {
-        0.0
-    }
+    finite_rate_opt(v).unwrap_or(0.0)
 }
 
 fn finite_rate_opt(v: f64) -> Option<f64> {
@@ -204,6 +202,7 @@ pub fn sum_space(volumes: &[Option<(u64, u64)>]) -> Option<(u64, u64)> {
 mod bus;
 #[cfg(windows)]
 mod logical;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 mod space;
@@ -213,6 +212,7 @@ pub use bus::detect_nvme;
 pub use logical::VolumeSampler;
 #[cfg(windows)]
 pub use sampler::{PdhError, Sampler};
+#[cfg(windows)]
 pub use space::volume_space;
 
 #[cfg(test)]

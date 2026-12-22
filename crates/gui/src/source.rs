@@ -974,22 +974,35 @@ impl Source {
     /// The demo source: synthetic data, the demo's short watchdog thresholds and the demo
     /// labeler. `make` builds the engine from those thresholds.
     pub(crate) fn demo(make: impl FnOnce(WatchConfig) -> Box<dyn AlertEngine + Send>) -> Self {
+        Self::idle(
+            Mode::Demo(Box::new(Mutex::new(Demo::new()))),
+            make(demo_watch_config()),
+            Box::new(DemoLabeler),
+        )
+    }
+
+    /// A source with no collector threads and nothing collected yet.
+    fn idle(
+        mode: Mode,
+        watch: Box<dyn AlertEngine + Send>,
+        labeler: Box<dyn ProcessLabeler + Send + Sync>,
+    ) -> Self {
         Self {
             pdh: Arc::new(Mutex::new(PdhShared::default())),
             reads: Arc::new(Mutex::new(DiskReadHistory::new())),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             labels: HashMap::new(),
-            mode: Arc::new(RwLock::new(Mode::Demo(Box::new(Mutex::new(Demo::new()))))),
+            mode: Arc::new(RwLock::new(mode)),
             options: SourceOptions::default(),
             level: Arc::default(),
             helper: Mutex::default(),
             #[cfg(test)]
             demo_disk: Mutex::default(),
-            watch: Mutex::new(make(demo_watch_config())),
+            watch: Mutex::new(watch),
             restarted: Arc::default(),
             sizes: Arc::new(Mutex::new(SizeBook::default())),
-            labeler: Box::new(DemoLabeler),
+            labeler,
             totals: Arc::default(),
         }
     }
@@ -1016,24 +1029,13 @@ impl Source {
             latest: disks,
             ..PdhShared::default()
         };
-        Self {
-            pdh: Arc::new(Mutex::new(pdh)),
-            reads: Arc::new(Mutex::new(DiskReadHistory::new())),
-            stop: Arc::new(AtomicBool::new(false)),
-            thread: None,
-            labels: HashMap::new(),
-            mode: Arc::new(RwLock::new(Mode::Real(Box::new(Err(state))))),
-            options: SourceOptions::default(),
-            level: Arc::default(),
-            helper: Mutex::default(),
-            #[cfg(test)]
-            demo_disk: Mutex::default(),
-            watch: Mutex::new(make(WatchConfig::default())),
-            restarted: Arc::default(),
-            sizes: Arc::new(Mutex::new(SizeBook::default())),
-            labeler: Box::new(DemoLabeler),
-            totals: Arc::default(),
-        }
+        let mut source = Self::idle(
+            Mode::Real(Box::new(Err(state))),
+            make(WatchConfig::default()),
+            Box::new(DemoLabeler),
+        );
+        source.pdh = Arc::new(Mutex::new(pdh));
+        source
     }
 
     /// Pretend the PDH thread failed with `error` (UI checks only).
@@ -1090,7 +1092,6 @@ impl Source {
         }
     }
 
-    /// What the collector is doing, without taking a snapshot.
     /// Counters about events without a file name (D80), for a trace of this process.
     pub fn name_diag(&self) -> Option<diskwatch_etw::session::NameDiag> {
         match &*self.mode() {
@@ -1099,6 +1100,7 @@ impl Source {
         }
     }
 
+    /// What the collector is doing, without taking a snapshot.
     pub fn etw_state(&self) -> EtwState {
         match &*self.mode() {
             Mode::Demo(_) => EtwState::Demo,
@@ -1261,25 +1263,14 @@ impl Source {
                         None,
                     );
                 }
-                let mut tables = all_tables(&d.agg, &disks, now, window);
-                if tick {
-                    self.add_totals(&mut tables, &d.agg, now, 0);
-                }
+                let tables = self.tables_of(&d.agg, &disks, now, window, tick, 0);
                 let (alerts, new_alerts) = self.alerts_for(&d.agg, now, tick);
                 Snapshot {
                     disks,
                     tables,
-                    etw: EtwState::Demo,
-                    stats: None,
-                    lost_events: 0,
-                    unnamed_events: 0,
-                    unmapped_events: 0,
-                    not_attributable: KindTally::default(),
-                    name_diag: None,
-                    unnamed_processes: Vec::new(),
-                    helper_late: 0,
                     alerts,
                     new_alerts,
+                    ..empty(EtwState::Demo)
                 }
             }
             Mode::Real(live) => {
@@ -1325,20 +1316,8 @@ impl Source {
                 }
                 // Lock order: the file aggregator, then the physical one.
                 let tables = l
-                    .with_physical(|p, pn| {
-                        let mut t = all_tables(p, &disks, pn, window);
-                        if tick {
-                            self.add_totals(&mut t, p, pn, helper_late);
-                        }
-                        t
-                    })
-                    .unwrap_or_else(|| {
-                        let mut t = all_tables(agg, &disks, n, window);
-                        if tick {
-                            self.add_totals(&mut t, agg, n, helper_late);
-                        }
-                        t
-                    });
+                    .with_physical(|p, pn| self.tables_of(p, &disks, pn, window, tick, helper_late))
+                    .unwrap_or_else(|| self.tables_of(agg, &disks, n, window, tick, helper_late));
                 (tables, a, na)
             })
             .unwrap_or_default();
@@ -1378,6 +1357,23 @@ impl Source {
             alerts,
             new_alerts,
         }
+    }
+
+    /// The tables of every disk; `tick` also brings the switched-on totals up to date.
+    fn tables_of(
+        &self,
+        agg: &Aggregator,
+        disks: &[DiskInfo],
+        now: u64,
+        window: u64,
+        tick: bool,
+        helper_late: u64,
+    ) -> HashMap<u32, DiskTables> {
+        let mut tables = all_tables(agg, disks, now, window);
+        if tick {
+            self.add_totals(&mut tables, agg, now, helper_late);
+        }
+        tables
     }
 
     /// `tick` runs the watchdog; otherwise only the active alerts are read (no new ones).
@@ -1744,12 +1740,7 @@ pub(crate) fn pdh_loop(
         if sampler.is_none() {
             match Sampler::new() {
                 Ok(s) => sampler = Some(s),
-                Err(e) => {
-                    diskwatch_core::error_log::log_error("gui-pdh", &e.to_string());
-                    if let Ok(mut g) = shared.lock() {
-                        g.error = Some(e.to_string());
-                    }
-                }
+                Err(e) => report_pdh_error(&shared, &e),
             }
         }
         if let Some(sm) = sampler.as_mut() {
@@ -1777,12 +1768,10 @@ pub(crate) fn pdh_loop(
                 }
                 Err(e) => {
                     // Repeats every second while it lasts; the error log de-duplicates.
-                    diskwatch_core::error_log::log_error("gui-pdh", &e.to_string());
-                    if let Ok(mut g) = shared.lock() {
-                        g.error = Some(e.to_string());
-                    }
+                    report_pdh_error(&shared, &e);
                     if recovery.on_result(false) == PdhAction::Recreate {
                         sampler = None;
+                        // This path empties the read history first.
                         if let Ok(mut r) = reads.lock() {
                             r.clear();
                         }
@@ -1801,6 +1790,14 @@ pub(crate) fn pdh_loop(
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+/// Log a PDH failure and keep it for the UI.
+fn report_pdh_error(shared: &Mutex<PdhShared>, e: &impl std::fmt::Display) {
+    diskwatch_core::error_log::log_error("gui-pdh", &e.to_string());
+    if let Ok(mut g) = shared.lock() {
+        g.error = Some(e.to_string());
     }
 }
 
@@ -1866,8 +1863,7 @@ pub(crate) fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
             Err(_) => return,
         };
         let owned = diskwatch_pdh::owned_letters(volumes.iter().map(|(d, v)| (*d, v.as_slice())));
-        for (disk, _) in volumes {
-            let vols = owned.get(&disk).cloned().unwrap_or_default();
+        for (disk, vols) in owned {
             let each: Vec<Option<(u64, u64)>> = vols
                 .iter()
                 .map(|v| diskwatch_pdh::volume_space(v))

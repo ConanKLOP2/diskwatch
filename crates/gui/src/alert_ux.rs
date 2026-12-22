@@ -4,7 +4,10 @@
 //! the watchdog finds or what is logged.
 
 use crate::alert_history::{local_time, HistoryEntry};
-use crate::alerts::{copy_all_text, fill, more_text, recovery_btn, who, AlertAction};
+use crate::alert_text::file_base;
+use crate::alerts::{
+    copy_all_text, fill, history_alerts, more_text, recovery_btn, who, AlertAction,
+};
 use crate::i18n::{t, Lang, Text};
 use crate::source::DiskInfo;
 use diskwatch_core::report::Finding;
@@ -101,11 +104,7 @@ fn hidden_items(keys: &[String], active: &[Alert]) -> Vec<HiddenItem> {
             items.push(HiddenItem {
                 subject: who(a),
                 files: n,
-                file: a
-                    .file
-                    .as_deref()
-                    .and_then(|f| f.rsplit(['\\', '/']).next())
-                    .map(str::to_string),
+                file: a.file.as_deref().map(|f| file_base(f).to_string()),
             });
         } else {
             items.push(HiddenItem {
@@ -328,15 +327,7 @@ pub fn redacted_alerts(alerts: &[Alert]) -> Vec<Alert> {
 
 /// The finished alerts under the same redaction (each with its peak severity, times and reason).
 pub fn redacted_history(ended: &[&HistoryEntry]) -> Vec<HistoryEntry> {
-    let alerts: Vec<Alert> = ended
-        .iter()
-        .map(|e| {
-            let mut a = e.alert.clone();
-            a.severity = e.peak;
-            a
-        })
-        .collect();
-    limit_alerts(&alerts, BridgeLimits::default())
+    limit_alerts(&history_alerts(ended), BridgeLimits::default())
         .into_iter()
         .zip(ended)
         .map(|(alert, e)| HistoryEntry {

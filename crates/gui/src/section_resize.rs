@@ -262,7 +262,7 @@ pub fn has_focus(ctx: &egui::Context) -> bool {
 }
 
 /// The handle strip below section `s` (currently `shown` px tall): a thin line with grip dots in
-/// a 22 px tall hit area, a background on hover and focus. Drag, or Up / Down when focused
+/// a `HANDLE_H` tall hit area, a background on hover and focus. Drag, or Up / Down when focused
 /// (Shift for bigger steps), to resize; double-click, Home or Enter reset every section; the
 /// context menu offers "Fit to content" (`fit`) and "Reset heights". While dragging, a label
 /// with the section name and height replaces the tooltip.
@@ -288,11 +288,7 @@ pub fn handle(ui: &mut Ui, lang: Lang, s: Section, shown: f32, fit: bool) -> Spl
     let dragging = resp.dragged();
     let mut resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
     if !dragging {
-        resp = resp.on_hover_text(format!(
-            "{name}
-{}",
-            t(lang, Text::ResizeHint)
-        ));
+        resp = resp.on_hover_text(format!("{name}\n{}", t(lang, Text::ResizeHint)));
     }
     let mut split = Split::None;
     resp.context_menu(|ui| {

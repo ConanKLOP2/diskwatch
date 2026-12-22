@@ -8,7 +8,7 @@
 //! (`FindingParams::limited`) reads `a process` / `a file` and never carries a path.
 
 use crate::alert_text::fill_n;
-use crate::findings::disk_name;
+use crate::findings::{disk_label, disk_name};
 use crate::i18n::{t, Lang, Text};
 use crate::source::DiskInfo;
 use diskwatch_core::pid_text;
@@ -206,10 +206,7 @@ fn title_disk(lang: Lang, disk: Option<u32>, disks: &[DiskInfo]) -> String {
     let Some(n) = disk else {
         return disk_name(lang, None, disks);
     };
-    let label = disks
-        .iter()
-        .find(|d| d.disk == n)
-        .map_or("", |d| d.label.as_str());
+    let label = disk_label(n, disks);
     let word = t(lang, Text::ColDisk);
     if label.is_empty() {
         format!("{word} {n}")

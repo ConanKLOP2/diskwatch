@@ -5,6 +5,7 @@ use crate::i18n::{t, Lang, Text};
 use crate::layout::graph_scale;
 use crate::source::{DiskInfo, HISTORY_SECS};
 use crate::theme::pal;
+use crate::view_opts::amount;
 use diskwatch::render::human_bytes;
 use eframe::egui::{self, Color32, Sense, Shape, Stroke, Ui};
 
@@ -59,15 +60,10 @@ impl Span {
 /// `30 s`, `2 min` (`30秒`, `2分` where no space is written).
 pub fn span_label(lang: Lang, span: Span) -> String {
     let secs = span.secs();
-    let sep = if matches!(lang, Lang::Zh | Lang::Ja) {
-        ""
-    } else {
-        " "
-    };
     if secs < HISTORY_SECS {
-        format!("{secs}{sep}{}", t(lang, Text::Seconds))
+        amount(lang, secs, Text::Seconds)
     } else {
-        format!("{}{sep}{}", secs / 60, t(lang, Text::Minutes))
+        amount(lang, secs / 60, Text::Minutes)
     }
 }
 
@@ -115,19 +111,26 @@ pub fn visible_samples(
     recent: &[(f64, f64)],
     span: usize,
 ) -> Vec<(f64, f64)> {
+    visible(older, recent, span).collect()
+}
+
+/// `visible_samples` without the copy.
+fn visible<'a>(
+    older: &'a [(f64, f64)],
+    recent: &'a [(f64, f64)],
+    span: usize,
+) -> impl Iterator<Item = (f64, f64)> + 'a {
     let from_recent = recent.len().min(span);
     let from_older = older.len().min(span - from_recent);
     older[older.len() - from_older..]
         .iter()
         .chain(&recent[recent.len() - from_recent..])
         .copied()
-        .collect()
 }
 
 /// The highest read or write rate of the newest `span` seconds of a disk.
 pub fn visible_peak(disk: &DiskInfo, span: Span) -> f64 {
-    visible_samples(&disk.older, &disk.history, span.secs())
-        .iter()
+    visible(&disk.older, &disk.history, span.secs())
         .flat_map(|h| [h.0, h.1])
         .filter(|v| v.is_finite())
         .fold(0.0, f64::max)

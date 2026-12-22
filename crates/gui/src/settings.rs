@@ -220,7 +220,8 @@ impl Saved {
 /// What reading the settings folder found.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Loaded {
-    /// No settings file: the user never turned "Remember settings" on (or turned it off).
+    /// No settings file: a first start, or the user turned "Remember settings" off (then
+    /// `settings.off` is there).
     Absent,
     /// The file is there: "Remember settings" is on. Unreadable parts are already defaults.
     Present(Saved),
@@ -316,7 +317,8 @@ impl Store {
 pub struct Remember {
     store: Option<Store>,
     on: bool,
-    /// What the file holds now (`Some` while on).
+    /// What was last read or handed to a write (`None` while off, and until the first write after
+    /// `on_by_default`).
     last: Option<Saved>,
     /// Since when `last` differs from the current choices (ms on the app clock).
     dirty_since: Option<u64>,

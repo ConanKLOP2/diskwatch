@@ -399,8 +399,9 @@ impl PresetWatch {
             None
         };
         let calm = s.active.is_some() && value < CLEAR_FRACTION * limit.warn;
-        let average = s.samples.iter().map(|(_, v)| v).sum::<f64>() / s.samples.len().max(1) as f64;
         let severity = s.step(now, calm)?;
+        // After `step`, which drops samples only when it returns `None`.
+        let average = s.samples.iter().map(|(_, v)| v).sum::<f64>() / s.samples.len().max(1) as f64;
         let (title, detail, advice) = match rule {
             Hot::Queue => (
                 format!("Disk {disk} has a long queue"),

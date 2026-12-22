@@ -121,12 +121,6 @@ impl AppProvider {
         }
     }
 
-    /// Let an agent see and ask about the update of this window.
-    pub fn with_update(mut self, update: crate::updater::Handle) -> Self {
-        self.update = Some(update);
-        self
-    }
-
     fn fresh(&self, window: u64) -> Option<Report> {
         let now = (self.clock)();
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -274,15 +268,6 @@ impl Running for BridgeServer {
 pub type StartFn =
     Box<dyn Fn(Arc<dyn BridgeProvider>, Arc<Mutex<BridgeLimits>>) -> io::Result<Box<dyn Running>>>;
 
-/// Start a real bridge server on the named pipe `name` (`\\.\pipe\...`).
-pub fn start_server(
-    name: &str,
-    provider: Arc<dyn BridgeProvider>,
-    limits: Arc<Mutex<BridgeLimits>>,
-) -> io::Result<BridgeServer> {
-    BridgeServer::start_named(name, provider, limits)
-}
-
 /// The start function of the product (`PIPE_NAME`).
 pub fn real_start() -> StartFn {
     real_start_named(PIPE_NAME.to_string())
@@ -291,7 +276,7 @@ pub fn real_start() -> StartFn {
 /// Like `real_start` on another pipe name, so tests never touch the real one.
 pub fn real_start_named(name: String) -> StartFn {
     Box::new(move |provider, limits| {
-        start_server(&name, provider, limits).map(|s| Box::new(s) as Box<dyn Running>)
+        BridgeServer::start_named(&name, provider, limits).map(|s| Box::new(s) as Box<dyn Running>)
     })
 }
 
@@ -323,9 +308,7 @@ impl BridgeState {
         self.update = Some(update);
         self
     }
-}
 
-impl BridgeState {
     pub fn new(source: Arc<dyn BridgeSource>, start: StartFn) -> Self {
         let settings = BridgeSettings::default();
         Self {
@@ -368,10 +351,9 @@ impl BridgeState {
             return;
         }
         self.sync_limits();
-        let provider: Arc<dyn BridgeProvider> = Arc::new(match &self.update {
-            Some(u) => AppProvider::new(Arc::clone(&self.source)).with_update(u.clone()),
-            None => AppProvider::new(Arc::clone(&self.source)),
-        });
+        let mut provider = AppProvider::new(Arc::clone(&self.source));
+        provider.update = self.update.clone();
+        let provider: Arc<dyn BridgeProvider> = Arc::new(provider);
         match (self.start)(provider, Arc::clone(&self.limits)) {
             Ok(s) => self.server = Some(s),
             Err(e) => self.error = Some(e.to_string()),
@@ -401,20 +383,20 @@ impl BridgeState {
 /// How long a copy button says "Copied" (seconds of egui time).
 const COPIED_SECS: f64 = 2.0;
 
-/// One button that puts `text` on the clipboard and says so for a moment.
-fn copy_button(ui: &mut Ui, lang: Lang, label: Text, text: &str) {
+/// One button that puts `text` on the clipboard and says so for a moment. `text` is only built
+/// when the button is pressed.
+fn copy_button(ui: &mut Ui, lang: Lang, label: Text, text: impl FnOnce() -> String) {
     let id = ui.id().with(("bridge-copied", label as usize));
     let now = ui.input(|i| i.time);
     let at: Option<f64> = ui.data(|d| d.get_temp(id));
     let recent = at.is_some_and(|t| now >= t && now - t < COPIED_SECS);
     let shown = if recent { Text::Copied } else { label };
     if ui.button(t(lang, shown)).clicked() {
-        ui.ctx().copy_text(text.to_string());
+        ui.ctx().copy_text(text());
         ui.data_mut(|d| d.insert_temp(id, now));
     }
     if recent {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(250));
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
 }
 
@@ -484,20 +466,14 @@ pub fn bridge_ui(ui: &mut Ui, lang: Lang, st: &mut BridgeState) {
     }
     ui.separator();
     ui.label(t(lang, Text::BridgeSetup));
-    let exe = crate::mcp_setup::server_exe();
     ui.horizontal_wrapped(|ui| {
-        copy_button(
-            ui,
-            lang,
-            Text::BridgeCopyCode,
-            &crate::mcp_setup::claude_code_command(&exe),
-        );
-        copy_button(
-            ui,
-            lang,
-            Text::BridgeCopyDesktop,
-            &crate::mcp_setup::claude_desktop_config(&exe),
-        );
+        use crate::mcp_setup::{claude_code_command, claude_desktop_config, server_exe};
+        copy_button(ui, lang, Text::BridgeCopyCode, || {
+            claude_code_command(&server_exe())
+        });
+        copy_button(ui, lang, Text::BridgeCopyDesktop, || {
+            claude_desktop_config(&server_exe())
+        });
     });
 }
 

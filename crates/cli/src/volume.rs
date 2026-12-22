@@ -36,10 +36,10 @@ fn volume_lines_with(
 ) -> String {
     let mut out = String::new();
     for v in agg.volumes_of_disk(disk) {
-        let t = agg.volume_totals(&v, now_ms, window);
         if active_only && !volume_is_active(agg, &v, now_ms) {
             continue;
         }
+        let t = agg.volume_totals(&v, now_ms, window);
         out.push_str(&format!(
             "   {v}  read {}/s write {}/s {:.0} IOPS\n",
             human_bytes(per_sec(t.counters.read_bytes, window)),
@@ -132,10 +132,10 @@ pub fn top_text(
         if v.disk.is_some_and(|x| x != d) {
             continue;
         }
-        let t = agg.disk_totals(d, now_ms, w);
         if v.active_only && !disk_is_active(agg, d, now_ms) {
             continue;
         }
+        let t = agg.disk_totals(d, now_ms, w);
         out.push_str(&format!(
             "== Disk {d} ({}) read {}/s write {}/s {:.0} IOPS (last {w}s)\n",
             labels.get(&d).map(String::as_str).unwrap_or("?"),
@@ -144,11 +144,7 @@ pub fn top_text(
             t.iops()
         ));
         if let Some(g) = v.gap.and_then(|f| f(d)) {
-            out.push_str(&format!(
-                "   {}
-",
-                crate::render::reconcile_line(&g)
-            ));
+            out.push_str(&format!("   {}\n", crate::render::reconcile_line(&g)));
         }
         out.push_str(&volume_lines_with(agg, d, now_ms, w, v.active_only));
         out.push_str(&rate_table(agg, Scope::Disk(d), now_ms, v));
@@ -312,13 +308,11 @@ pub fn volume_reports(
     notes: &VolumeNotes,
     tables: impl Fn(&str) -> (Vec<ProcessRow>, Vec<FileRow>),
 ) -> Vec<VolumeReport> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut out = Vec::new();
+    let mut out: Vec<VolumeReport> = Vec::new();
     for letter in letters.iter().filter_map(|l| parse_volume_arg(l)) {
-        if seen.contains(&letter) {
+        if out.iter().any(|r| r.volume == letter) {
             continue;
         }
-        seen.push(letter.clone());
         let s = samples
             .iter()
             .find(|s| s.volume.eq_ignore_ascii_case(&letter));

@@ -4,12 +4,16 @@ pub use crate::filter::Filter;
 use crate::model::{Counters, DeltaRow, IoEvent, Totals};
 use crate::volume::{canonical_volume, is_canonical_volume};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Name used when an event has no file name.
 pub const UNKNOWN_FILE: &str = "<unknown>";
 /// Name used when a bucket hit its key cap (D5).
 pub const OTHER: &str = "<other>";
+
+// Shared keys, so that recording an event does not allocate for these two names.
+static UNKNOWN_FILE_KEY: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(UNKNOWN_FILE));
+static OTHER_KEY: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(OTHER));
 
 /// Aggregator limits.
 #[derive(Debug, Clone)]
@@ -351,19 +355,19 @@ impl Aggregator {
         n: usize,
         filter: &Filter,
     ) -> Vec<ProcessRow> {
-        let mut acc: HashMap<ProcKey, Counters> = HashMap::new();
+        let mut acc: HashMap<&ProcKey, Counters> = HashMap::new();
         for b in self.window(scope, now_ms, secs) {
             for (k, c) in &b.procs {
-                if filter.matches_process(k.0, &k.1) {
-                    acc.entry(k.clone()).or_default().merge(c);
-                }
+                acc.entry(k).or_default().merge(c);
             }
         }
+        // The filter depends on the key only, so it runs once per key, not once per bucket.
         let mut rows: Vec<ProcessRow> = acc
             .into_iter()
+            .filter(|(k, _)| filter.matches_process(k.0, &k.1))
             .map(|((pid, process), counters)| ProcessRow {
-                pid,
-                process,
+                pid: *pid,
+                process: process.clone(),
                 counters,
             })
             .collect();
@@ -399,20 +403,19 @@ impl Aggregator {
         n: usize,
         filter: &Filter,
     ) -> Vec<FileRow> {
-        let mut acc: HashMap<FileKey, Counters> = HashMap::new();
+        let mut acc: HashMap<&FileKey, Counters> = HashMap::new();
         for b in self.window(scope, now_ms, secs) {
             for (k, c) in &b.files {
-                if filter.matches_file(&k.0, k.1, &k.2) {
-                    acc.entry(k.clone()).or_default().merge(c);
-                }
+                acc.entry(k).or_default().merge(c);
             }
         }
         let mut rows: Vec<FileRow> = acc
             .into_iter()
+            .filter(|(k, _)| filter.matches_file(&k.0, k.1, &k.2))
             .map(|((path, pid, process), counters)| FileRow {
-                path,
-                pid,
-                process,
+                path: path.clone(),
+                pid: *pid,
+                process: process.clone(),
                 counters,
             })
             .collect();
@@ -513,16 +516,16 @@ fn add_to_bucket(b: &mut Bucket, ev: &DeltaRow, cap: usize) {
     let pk = if b.procs.contains_key(&pk) || b.procs.len() < cap {
         pk
     } else {
-        (0, Arc::from(OTHER))
+        (0, OTHER_KEY.clone())
     };
     b.procs.entry(pk).or_default().merge(&ev.counters);
 
-    let path: Arc<str> = ev.file.clone().unwrap_or_else(|| Arc::from(UNKNOWN_FILE));
+    let path: Arc<str> = ev.file.clone().unwrap_or_else(|| UNKNOWN_FILE_KEY.clone());
     let fk: FileKey = (path, ev.pid, ev.process.clone());
     let fk = if b.files.contains_key(&fk) || b.files.len() < cap {
         fk
     } else {
-        (Arc::from(OTHER), 0, Arc::from(OTHER))
+        (OTHER_KEY.clone(), 0, OTHER_KEY.clone())
     };
     b.files.entry(fk).or_default().merge(&ev.counters);
 }

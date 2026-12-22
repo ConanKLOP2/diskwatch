@@ -35,10 +35,6 @@ fn opt_num(v: Option<f64>) -> Value {
     v.map_or(Value::Null, num)
 }
 
-fn opt_u64(v: Option<u64>) -> Value {
-    v.map_or(Value::Null, Value::from)
-}
-
 fn counters_into(m: &mut Map<String, Value>, c: &Counters) {
     m.insert("read_bytes".into(), Value::from(c.read_bytes));
     m.insert("write_bytes".into(), Value::from(c.write_bytes));
@@ -72,8 +68,8 @@ fn volume_to_json(v: &VolumeReport) -> Value {
     m.insert("write_bps".into(), num(v.write_bps));
     m.insert("queue".into(), opt_num(v.queue));
     m.insert("latency_ms".into(), opt_num(v.latency_ms));
-    m.insert("free_bytes".into(), opt_u64(v.free_bytes));
-    m.insert("total_bytes".into(), opt_u64(v.total_bytes));
+    m.insert("free_bytes".into(), Value::from(v.free_bytes));
+    m.insert("total_bytes".into(), Value::from(v.total_bytes));
     m.insert("note".into(), note_to_json(&v.note));
     m.insert(
         "top_processes".into(),
@@ -108,8 +104,8 @@ fn disk_to_json(d: &DiskReport) -> Value {
     m.insert("queue".into(), num(d.queue));
     m.insert("latency_ms".into(), num(d.latency_ms));
     m.insert("active_percent".into(), opt_num(d.active_percent));
-    m.insert("free_bytes".into(), opt_u64(d.free_bytes));
-    m.insert("total_bytes".into(), opt_u64(d.total_bytes));
+    m.insert("free_bytes".into(), Value::from(d.free_bytes));
+    m.insert("total_bytes".into(), Value::from(d.total_bytes));
     m.insert(
         "history".into(),
         Value::Array(
@@ -192,7 +188,7 @@ pub fn params_to_json(p: &AlertParams) -> Value {
             m.insert("window_secs".into(), num(*window_secs));
             m.insert(
                 "hosted_services".into(),
-                hosted_services.as_deref().map_or(Value::Null, Value::from),
+                Value::from(hosted_services.as_deref()),
             );
             m.insert(
                 "suggestion".into(),
@@ -211,16 +207,13 @@ pub fn params_to_json(p: &AlertParams) -> Value {
             m.insert("kind".into(), Value::from("repeated_read"));
             m.insert("read_bytes".into(), Value::from(*read_bytes));
             m.insert("window_secs".into(), num(*window_secs));
-            m.insert("file_size".into(), opt_u64(*file_size));
+            m.insert("file_size".into(), Value::from(*file_size));
             m.insert("ratio".into(), opt_num(*ratio));
             m.insert(
                 "modified_between_reads".into(),
                 Value::from(*modified_between_reads),
             );
-            m.insert(
-                "process_count".into(),
-                process_count.map_or(Value::Null, Value::from),
-            );
+            m.insert("process_count".into(), Value::from(*process_count));
             m.insert(
                 "suggestion".into(),
                 suggestion.as_ref().map_or(Value::Null, suggestion_to_json),
@@ -238,7 +231,6 @@ fn alert_file_to_json(f: &AlertFile) -> Value {
     })
 }
 
-/// `Alert`s -> a JSON array.
 /// An update status as it goes on the wire (D115): a state word, a few file names, a flag.
 pub fn update_info_to_json(info: &UpdateInfo) -> Value {
     let info = info.clone().clamped();
@@ -271,6 +263,7 @@ pub fn update_info_from_json(v: &Value) -> Result<UpdateInfo, String> {
     .clamped())
 }
 
+/// `Alert`s -> a JSON array.
 pub fn alerts_to_json(a: &[Alert]) -> Value {
     Value::Array(
         a.iter()
@@ -282,20 +275,11 @@ pub fn alerts_to_json(a: &[Alert]) -> Value {
                 m.insert("disk".into(), Value::from(x.disk));
                 m.insert("process".into(), Value::from(x.process.as_str()));
                 m.insert("pid".into(), Value::from(x.pid));
-                m.insert(
-                    "label".into(),
-                    x.label.as_deref().map_or(Value::Null, Value::from),
-                );
-                m.insert(
-                    "file".into(),
-                    x.file.as_deref().map_or(Value::Null, Value::from),
-                );
+                m.insert("label".into(), Value::from(x.label.as_deref()));
+                m.insert("file".into(), Value::from(x.file.as_deref()));
                 m.insert("title".into(), Value::from(x.title.as_str()));
                 m.insert("detail".into(), Value::from(x.detail.as_str()));
-                m.insert(
-                    "suggestion".into(),
-                    x.suggestion.as_deref().map_or(Value::Null, Value::from),
-                );
+                m.insert("suggestion".into(), Value::from(x.suggestion.as_deref()));
                 m.insert("first_seen_ms".into(), Value::from(x.first_seen_ms));
                 m.insert("last_seen_ms".into(), Value::from(x.last_seen_ms));
                 // Additive (D49): absent when unknown, so older readers see the same JSON.
@@ -768,7 +752,8 @@ pub fn alerts_from_json(v: &Value) -> Result<Vec<Alert>, String> {
     a.iter().map(alert_from).collect()
 }
 
-/// Most findings in one list.
+/// Most findings in one list. No bridge op sends findings yet: the format below (D63) has no
+/// caller in the product.
 pub const MAX_FINDINGS: usize = 500;
 
 /// `FindingParams` -> JSON (D63): `kind` is the finding's code. Non-finite numbers become
@@ -776,7 +761,6 @@ pub const MAX_FINDINGS: usize = 500;
 pub fn finding_params_to_json(p: &FindingParams) -> Value {
     let mut m = Map::new();
     m.insert("kind".into(), Value::from(p.code()));
-    let name = |v: &Option<String>| v.as_deref().map_or(Value::Null, Value::from);
     match p {
         FindingParams::HighActiveTime {
             percent,
@@ -836,7 +820,7 @@ pub fn finding_params_to_json(p: &FindingParams) -> Value {
             disk_bps,
             window_secs,
         } => {
-            m.insert("process".into(), name(process));
+            m.insert("process".into(), Value::from(process.as_deref()));
             m.insert("pid".into(), Value::from(*pid));
             m.insert("share_percent".into(), Value::from(*share_percent));
             m.insert("disk_bps".into(), num(*disk_bps));
@@ -851,7 +835,7 @@ pub fn finding_params_to_json(p: &FindingParams) -> Value {
             threshold_ms,
         } => {
             m.insert("what".into(), Value::from(kind.as_str()));
-            m.insert("name".into(), name(n));
+            m.insert("name".into(), Value::from(n.as_deref()));
             m.insert("pid".into(), Value::from(*pid));
             m.insert("avg_ms".into(), num(*avg_ms));
             m.insert("ops".into(), Value::from(*ops));
@@ -879,7 +863,7 @@ pub fn findings_to_json(f: &[Finding]) -> Value {
             .map(|x| {
                 let mut m = Map::new();
                 m.insert("severity".into(), Value::from(x.severity.as_str()));
-                m.insert("disk".into(), x.disk.map_or(Value::Null, Value::from));
+                m.insert("disk".into(), Value::from(x.disk));
                 m.insert("code".into(), Value::from(x.code));
                 m.insert("title".into(), Value::from(x.title.as_str()));
                 m.insert("detail".into(), Value::from(x.detail.as_str()));

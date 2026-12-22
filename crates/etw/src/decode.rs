@@ -34,15 +34,8 @@ pub fn decode_hot(
     data: &[u8],
     pid: u32,
 ) -> Option<RawEvent> {
-    fn bytes<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
-        data.get(at..at.checked_add(N)?)?.try_into().ok()
-    }
-    let u32_at = |at: usize| bytes::<4>(data, at).map(u32::from_le_bytes);
-    let ptr_at = |at: usize| match ptr_size {
-        8 => bytes::<8>(data, at).map(u64::from_le_bytes),
-        4 => u32_at(at).map(u64::from),
-        _ => None,
-    };
+    let u32_at = |at: usize| crate::diskio::u32_at(data, at);
+    let ptr_at = |at: usize| crate::diskio::uint_at(data, at, ptr_size);
     match id {
         EVENT_OP_END if version <= 1 => Some(RawEvent::OpEnd {
             irp: ptr_at(0)?,
@@ -225,25 +218,6 @@ struct UnnamedTally {
 /// Unnamed operations by file key: key -> (process, bytes).
 type Waiting = HashMap<u64, Vec<(Arc<str>, u64)>>;
 
-/// Add `bytes` of `process` to what waits for `key`, for at most `WAIT_PROCESS_CAP` processes.
-/// Gives back what was not taken.
-fn add_waiting(
-    map: &mut Waiting,
-    key: u64,
-    process: Arc<str>,
-    bytes: u64,
-) -> Option<(Arc<str>, u64)> {
-    let waiting = map.entry(key).or_default();
-    if let Some((_, sum)) = waiting.iter_mut().find(|(p, _)| *p == process) {
-        *sum = sum.saturating_add(bytes);
-    } else if waiting.len() < WAIT_PROCESS_CAP {
-        waiting.push((process, bytes));
-    } else {
-        return Some((process, bytes));
-    }
-    None
-}
-
 /// Unnamed bytes of one process and kind that wait for the name of a file key.
 struct Waited {
     pid: u32,
@@ -318,8 +292,13 @@ impl LateNames {
         if self.current.len() >= WAIT_KEY_CAP && !self.current.contains_key(&key) {
             return;
         }
-        // processes over the limit are left out of this count (D91)
-        let _ = add_waiting(&mut self.current, key, process, bytes);
+        let waiting = self.current.entry(key).or_default();
+        if let Some((_, sum)) = waiting.iter_mut().find(|(p, _)| *p == process) {
+            *sum = sum.saturating_add(bytes);
+        } else if waiting.len() < WAIT_PROCESS_CAP {
+            // processes over the limit are left out of this count (D91)
+            waiting.push((process, bytes));
+        }
     }
 
     /// The key no longer stands for the file that was waited for.
@@ -707,8 +686,7 @@ impl Decoder {
     /// Microseconds between two tick values; `None` if the clock went backwards or overflows.
     fn latency_us(&self, start: i64, end: i64) -> Option<u64> {
         let dt = u64::try_from(end.checked_sub(start)?).ok()?;
-        let us = u128::from(dt).checked_mul(1_000_000)? / u128::from(self.ticks_per_sec);
-        u64::try_from(us).ok()
+        crate::diskio::ticks_to_us(dt, self.ticks_per_sec)
     }
 
     /// Flush operations whose end event is overdue, without a latency.

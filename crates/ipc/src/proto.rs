@@ -9,7 +9,7 @@ use crate::wire::{
 };
 use crate::{BridgeLimits, BridgeProvider, MAX_LINE_BYTES};
 use diskwatch_core::report::{redact, PathDetail, Redaction, Report};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
 
@@ -32,8 +32,16 @@ pub(crate) fn error_line(msg: &str) -> Vec<u8> {
     encode(&json!({"ok": false, "error": msg}))
 }
 
+/// The success envelope around `data`, which is moved in rather than serialised twice.
+fn ok_line(data: Value) -> Vec<u8> {
+    let mut m = Map::new();
+    m.insert("ok".into(), Value::Bool(true));
+    m.insert("data".into(), data);
+    encode(&Value::Object(m))
+}
+
 pub(crate) fn ok_data(data: Value) -> Vec<u8> {
-    let b = encode(&json!({"ok": true, "data": data}));
+    let b = ok_line(data);
     if b.len() > MAX_LINE_BYTES {
         return error_line("response too large");
     }
@@ -132,8 +140,7 @@ pub(crate) fn shrink(r: &mut Report) -> bool {
 
 /// The response for a (already redacted) report: caps applied, rows dropped until it fits, and
 /// `"truncated": true` inside `data` when anything was dropped.
-fn report_response(report: &Report, paths: PathDetail) -> Vec<u8> {
-    let mut r = report.clone();
+fn report_response(mut r: Report, paths: PathDetail) -> Vec<u8> {
     let mut truncated = clamp_caps(&mut r);
     loop {
         let mut data = report_to_json(&r);
@@ -145,7 +152,7 @@ fn report_response(report: &Report, paths: PathDetail) -> Vec<u8> {
                 o.insert("truncated".into(), Value::Bool(true));
             }
         }
-        let b = encode(&json!({"ok": true, "data": data}));
+        let b = ok_line(data);
         if b.len() <= MAX_LINE_BYTES {
             return b;
         }
@@ -160,7 +167,7 @@ pub(crate) fn alerts_response(mut alerts: Vec<diskwatch_core::watch::Alert>) -> 
     alerts.truncate(MAX_ALERTS);
     let mut files_dropped = false;
     loop {
-        let b = encode(&json!({"ok": true, "data": alerts_to_json(&alerts)}));
+        let b = ok_line(alerts_to_json(&alerts));
         if b.len() <= MAX_LINE_BYTES {
             return b;
         }
@@ -227,6 +234,15 @@ fn alert_list_response(
     ))
 }
 
+/// Run one provider call and answer with its result, or "internal error" when it panics.
+/// `answer` runs only after the provider has returned.
+fn guarded<T>(provider: impl FnOnce() -> T, answer: impl FnOnce(T) -> Vec<u8>) -> Vec<u8> {
+    match catch_unwind(AssertUnwindSafe(provider)) {
+        Ok(x) => answer(x),
+        Err(_) => error_line("internal error"),
+    }
+}
+
 /// Answer one request line (without its newline). Always returns exactly one line. `numbers`
 /// belongs to the server: hidden process names keep their number across requests.
 pub(crate) fn respond_numbered(
@@ -250,43 +266,38 @@ pub(crate) fn respond_numbered(
                 Ok(s) => s,
                 Err(e) => return error_line(e),
             };
-            match catch_unwind(AssertUnwindSafe(|| provider.report(secs))) {
-                Ok(r) => {
+            guarded(
+                || provider.report(secs),
+                |r| {
                     let lim = current(limits);
-                    report_response(
-                        &redact(
-                            &r,
-                            Redaction {
-                                paths: lim.paths,
-                                process_names: lim.process_names,
-                            },
-                        ),
-                        lim.paths,
-                    )
-                }
-                Err(_) => error_line("internal error"),
-            }
+                    let redaction = Redaction {
+                        paths: lim.paths,
+                        process_names: lim.process_names,
+                    };
+                    report_response(redact(&r, redaction), lim.paths)
+                },
+            )
         }
-        "alerts" => match catch_unwind(AssertUnwindSafe(|| provider.alerts())) {
-            Ok(a) => alert_list_response(a, limits, numbers),
-            Err(_) => error_line("internal error"),
-        },
-        "ended_alerts" => match catch_unwind(AssertUnwindSafe(|| provider.ended_alerts())) {
-            Ok(a) => alert_list_response(a, limits, numbers),
-            Err(_) => error_line("internal error"),
-        },
-        "update" => match catch_unwind(AssertUnwindSafe(|| provider.update_info())) {
-            Ok(info) => ok_data(update_info_to_json(&info.unwrap_or_default())),
-            Err(_) => error_line("internal error"),
-        },
-        "update_request" => match catch_unwind(AssertUnwindSafe(|| provider.request_update())) {
-            Ok(answer) => ok_data(json!({"answer": answer.word()})),
-            Err(_) => error_line("internal error"),
-        },
-        "status" => match catch_unwind(AssertUnwindSafe(|| provider.status())) {
-            Ok(s) => ok_data(json!({"text": clean_status(&s)})),
-            Err(_) => error_line("internal error"),
-        },
+        "alerts" => guarded(
+            || provider.alerts(),
+            |a| alert_list_response(a, limits, numbers),
+        ),
+        "ended_alerts" => guarded(
+            || provider.ended_alerts(),
+            |a| alert_list_response(a, limits, numbers),
+        ),
+        "update" => guarded(
+            || provider.update_info(),
+            |info| ok_data(update_info_to_json(&info.unwrap_or_default())),
+        ),
+        "update_request" => guarded(
+            || provider.request_update(),
+            |answer| ok_data(json!({"answer": answer.word()})),
+        ),
+        "status" => guarded(
+            || provider.status(),
+            |s| ok_data(json!({"text": clean_status(&s)})),
+        ),
         _ => error_line("unknown op"),
     }
 }

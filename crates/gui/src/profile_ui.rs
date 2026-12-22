@@ -1,7 +1,7 @@
 //! The threshold profile in the window: which profile is in force (the user's choice resolved
 //! against the detected disk types), its texts and the `?` explanation (the choice itself is a
-//! list in the Settings sheet). Chosen at start-up (`--profile`, default Auto); remembered only
-//! when the user turns on "Remember settings" (D59), otherwise nothing is written to disk.
+//! list in the Settings sheet). Chosen at start-up (`--profile`, default Auto); remembered while
+//! "Remember settings" is on (D59; on by default since D128); with it off nothing of it is written.
 
 use crate::i18n::{disk_title, t, Lang, Text};
 use crate::states::fill;
@@ -106,6 +106,7 @@ pub struct Detection {
 pub fn explanation(lang: Lang, c: ProfileChoice, det: &Detection) -> String {
     let mut s = t(lang, Text::ProfileTipAuto).to_string();
     s.push_str("\n\n");
+    let flags: Vec<Option<bool>> = det.disks.iter().map(|(_, d)| *d).collect();
     let verdict = if det.demo {
         s.push_str(t(lang, Text::ProfDetDemo));
         None
@@ -126,7 +127,6 @@ pub fn explanation(lang: Lang, c: ProfileChoice, det: &Detection) -> String {
             })
             .collect();
         s.push_str(&fill(t(lang, Text::ProfDetList), &[&list.join(", ")]));
-        let flags: Vec<Option<bool>> = det.disks.iter().map(|(_, d)| *d).collect();
         Some(if Profile::auto(&flags) == Profile::Nvme {
             Text::ProfWhyNvme
         } else if flags.iter().any(Option::is_none) {
@@ -143,7 +143,6 @@ pub fn explanation(lang: Lang, c: ProfileChoice, det: &Detection) -> String {
         let auto = if det.demo {
             Profile::Standard
         } else {
-            let flags: Vec<Option<bool>> = det.disks.iter().map(|(_, d)| *d).collect();
             Profile::auto(&flags)
         };
         s.push('\n');

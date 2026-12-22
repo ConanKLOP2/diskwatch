@@ -8,7 +8,7 @@ use super::peer::{random_bytes, same_path, session_of, Process};
 use super::StopSignal;
 use crate::win::io::{connect, raw, write_all, IoEnd, LineReader, ReadErr};
 use crate::win::sec::{collector_sddl, current_user_sid_string, PipeSecurity};
-use crate::win::server::{wide, PIPE_MODE};
+use crate::win::server::{wide, BUFFER_BYTES, PIPE_MODE};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
@@ -25,7 +25,6 @@ use windows::Win32::System::Pipes::{CreateNamedPipeW, GetNamedPipeClientProcessI
 /// The longest a wait runs before the stop signal, the client process and the deadlines are
 /// looked at again.
 const SLICE: Duration = Duration::from_millis(200);
-const BUFFER_BYTES: u32 = 64 * 1024;
 /// `SECURITY_MANDATORY_MEDIUM_RID`.
 const MEDIUM_RID: u32 = 0x2000;
 

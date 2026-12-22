@@ -1,5 +1,6 @@
 //! Data source of `diskwatch mcp`: a PDH sampling thread (per-disk numbers, history, no admin)
-//! plus, when elevated, the ETW collector (process and file tables).
+//! plus, when elevated, the ETW collector (process and file tables). Also holds the watchdog tick
+//! and the file-size cache that `diskwatch watch` uses.
 
 use crate::live::{Live, LiveOptions};
 use crate::reconcile::push_sample;
@@ -153,7 +154,8 @@ impl SizeCache {
     }
 
     /// The size of `path`, or `None` when it is not a plain drive-letter path or cannot be read.
-    pub fn get(&self, path: &str) -> Option<u64> {
+    #[cfg(test)]
+    fn get(&self, path: &str) -> Option<u64> {
         self.facts(path, diskwatch_core::clock::now_ms()).len
     }
 
@@ -297,25 +299,14 @@ fn is_drive_path(path: &str) -> bool {
 
 /// Feed the watchdog one tick from the live aggregator.
 pub fn watch_tick(live: &Live, wd: &mut Watchdog, labeler: &dyn ProcessLabeler, sizes: &SizeCache) {
-    watch_tick_with_reads(live, wd, labeler, sizes, &|_, _| None);
-}
-
-/// `watch_tick` plus the physical read bytes of a disk over the last N seconds (D49). Only
-/// feeds the alerts' cache flag. `disk_reads` runs while the aggregator is locked: it must take
-/// no lock that is ever held while waiting for the aggregator.
-pub fn watch_tick_with_reads(
-    live: &Live,
-    wd: &mut Watchdog,
-    labeler: &dyn ProcessLabeler,
-    sizes: &SizeCache,
-    disk_reads: &dyn Fn(u32, u64) -> Option<u64>,
-) {
-    observe_tick(live, wd, labeler, sizes, disk_reads);
+    observe_tick(live, wd, labeler, sizes, &|_, _| None);
     sizes.refresh_changed();
 }
 
-/// `watch_tick_with_reads` for a shared watchdog: the queued files are handed on after it is let
-/// go.
+/// `watch_tick` for a shared watchdog (the queued files are handed on after it is let go), plus
+/// the physical read bytes of a disk over the last N seconds (D49), which only feed the alerts'
+/// cache flag. `disk_reads` runs while the aggregator is locked: it must take no lock that is ever
+/// held while waiting for the aggregator.
 fn watch_tick_shared(
     live: &Live,
     watchdog: &Mutex<Watchdog>,

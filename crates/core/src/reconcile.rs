@@ -129,7 +129,7 @@ pub struct PhysWindow {
 const MAX_DISKS: usize = 64;
 const MAX_BUCKETS: u64 = 3700;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Bucket {
     sec: u64,
     read: u64,
@@ -170,26 +170,16 @@ impl PhysicalHistory {
         // Events arrive in time order; a late one lands in its own (older) bucket if it is kept.
         let idx = match ring.iter().rposition(|b| b.sec <= sec) {
             Some(i) if ring[i].sec == sec => i,
-            Some(i) => {
+            older => {
+                let at = older.map_or(0, |i| i + 1);
                 ring.insert(
-                    i + 1,
+                    at,
                     Bucket {
                         sec,
-                        read: 0,
-                        write: 0,
-                        no_file: 0,
+                        ..Bucket::default()
                     },
                 );
-                i + 1
-            }
-            None => {
-                ring.push_front(Bucket {
-                    sec,
-                    read: 0,
-                    write: 0,
-                    no_file: 0,
-                });
-                0
+                at
             }
         };
         let b = &mut ring[idx];

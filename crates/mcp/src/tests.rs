@@ -2856,13 +2856,7 @@ fn findings_fake() -> Fake {
 }
 
 fn finding_codes(src: &Fake, opts: &ServerOptions, args: Value) -> Vec<String> {
-    let r = tool_json(&call_with(src, opts, "find_anomalies", args));
-    r["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["code"].as_str().unwrap().to_string())
-        .collect()
+    codes(&tool_json(&call_with(src, opts, "find_anomalies", args)))
 }
 
 #[test]

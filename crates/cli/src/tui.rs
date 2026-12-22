@@ -124,6 +124,7 @@ pub struct DiskView {
     pub read_bps: f64,
     pub write_bps: f64,
     pub iops: f64,
+    /// Like the rows, filled only for the disk on screen.
     pub history: Vec<u64>,
     pub procs: Vec<ProcessRow>,
     pub files: Vec<FileRow>,
@@ -163,24 +164,33 @@ pub fn build_snapshot_with(
         Some(c) => c.disks(),
         None => agg.disks(),
     };
-    let disks = numbers
+    let numbers: Vec<u32> = numbers
         .into_iter()
         // The selected tab stays while idle, so the screen does not jump away from it.
         .filter(|d| !app.active_only || app.selected == Some(*d) || disk_is_active(agg, *d, now_ms))
+        .collect();
+    // Only the disk `draw` shows gets rows and history: this runs under the aggregator's lock.
+    let shown = app.current(&numbers);
+    let disks = numbers
+        .into_iter()
         .map(|d| {
             let t = agg.disk_totals(d, now_ms, w);
-            let (procs, files) = disk_rows(agg, totals, d, now_ms, app, &filter, rows);
+            let (mut history, mut procs, mut files) = (Vec::new(), Vec::new(), Vec::new());
+            if shown == Some(d) {
+                history = agg
+                    .history(d, now_ms, 60)
+                    .iter()
+                    .map(|(_, c)| c.bytes())
+                    .collect();
+                (procs, files) = disk_rows(agg, totals, d, now_ms, app, &filter, rows);
+            }
             DiskView {
                 disk: d,
                 label: labels.get(&d).cloned().unwrap_or_default(),
                 read_bps: t.counters.read_bytes as f64 / w as f64,
                 write_bps: t.counters.write_bytes as f64 / w as f64,
                 iops: t.iops(),
-                history: agg
-                    .history(d, now_ms, 60)
-                    .iter()
-                    .map(|(_, c)| c.bytes())
-                    .collect(),
+                history,
                 procs,
                 files,
                 totals: totals.map(|c| (c.totals(Scope::Disk(d)), c.elapsed_secs(now_ms))),
@@ -560,13 +570,18 @@ mod tests {
         a
     }
 
+    /// The text `draw` puts on a terminal of `width` columns and 24 lines.
+    fn screen(app: &App, snap: &Snapshot, width: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        t.draw(|f| draw(f, app, snap)).unwrap();
+        let buf = t.backend().buffer();
+        buf.content().iter().map(|c| c.symbol()).collect()
+    }
+
     fn render(app: &App, a: &Aggregator) -> String {
         let labels = HashMap::from([(0, "C:".to_string()), (2, "E:".to_string())]);
         let snap = build_snapshot_with(a, None, 10_000, app, &labels, 20, "status-line".into());
-        let mut t = Terminal::new(TestBackend::new(110, 24)).unwrap();
-        t.draw(|f| draw(f, app, &snap)).unwrap();
-        let buf = t.backend().buffer().clone();
-        buf.content().iter().map(|c| c.symbol()).collect::<String>()
+        screen(app, &snap, 110)
     }
 
     #[test]
@@ -575,10 +590,7 @@ mod tests {
         let labels = HashMap::new();
         let narrow = |app: &App| {
             let snap = build_snapshot_with(&a, None, 10_000, app, &labels, 20, String::new());
-            let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
-            t.draw(|f| draw(f, app, &snap)).unwrap();
-            let buf = t.backend().buffer().clone();
-            buf.content().iter().map(|c| c.symbol()).collect::<String>()
+            screen(app, &snap, 80)
         };
         let s = narrow(&App::default());
         for key in ["q quit", "space pause", "a active", "+- window"] {
@@ -886,10 +898,7 @@ mod tests {
     fn render_at(app: &App, a: &Aggregator, c: &Cumulative) -> String {
         let labels = HashMap::new();
         let snap = build_snapshot_with(a, Some(c), 100_000, app, &labels, 20, String::new());
-        let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
-        t.draw(|f| draw(f, app, &snap)).unwrap();
-        let buf = t.backend().buffer().clone();
-        buf.content().iter().map(|c| c.symbol()).collect::<String>()
+        screen(app, &snap, 120)
     }
 
     #[test]
@@ -947,15 +956,7 @@ mod tests {
         app.totals = false;
         let snap = build_snapshot_with(&a, None, 200_000, &app, &HashMap::new(), 5, String::new());
         assert!(snap.disks.is_empty());
-        let mut t = Terminal::new(TestBackend::new(110, 24)).unwrap();
-        t.draw(|f| draw(f, &app, &snap)).unwrap();
-        let text: String = t
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect();
+        let text = screen(&app, &snap, 110);
         assert!(text.contains("No disk had I/O in the last 3s"), "{text}");
     }
 

@@ -6,6 +6,7 @@
 //! rows are left out entirely (a row without its name would only be noise). Process names stay.
 //! The pure functions here serve the `export` command and the GUI's "Export history..." action.
 
+use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::{known_pid, Aggregator, Counters, Filter, SortBy};
 use serde_json::{json, Value};
 
@@ -67,6 +68,55 @@ fn selected_disks(agg: &Aggregator, o: &ExportOptions) -> Vec<u32> {
         .collect()
 }
 
+// What both formats show of one disk entry: the whole `disk`, or only `volume` when given.
+
+fn totals_of(agg: &Aggregator, o: &ExportOptions, disk: u32, volume: Option<&str>) -> Counters {
+    match volume {
+        Some(v) => agg.volume_totals(v, o.now_ms, o.secs),
+        None => agg.disk_totals(disk, o.now_ms, o.secs),
+    }
+    .counters
+}
+
+fn processes_of(
+    agg: &Aggregator,
+    o: &ExportOptions,
+    disk: u32,
+    volume: Option<&str>,
+) -> Vec<ProcessRow> {
+    match volume {
+        Some(v) => agg.top_processes_volume(v, o.now_ms, o.secs, o.by, o.top, &o.filter),
+        None => agg.top_processes(disk, o.now_ms, o.secs, o.by, o.top, &o.filter),
+    }
+}
+
+/// Empty without `include_paths`.
+fn files_of(agg: &Aggregator, o: &ExportOptions, disk: u32, volume: Option<&str>) -> Vec<FileRow> {
+    if !o.include_paths {
+        return Vec::new();
+    }
+    match volume {
+        Some(v) => agg.top_files_volume(v, o.now_ms, o.secs, o.by, o.top, &o.filter),
+        None => agg.top_files(disk, o.now_ms, o.secs, o.by, o.top, &o.filter),
+    }
+}
+
+/// Empty with `summary`.
+fn history_of(
+    agg: &Aggregator,
+    o: &ExportOptions,
+    disk: u32,
+    volume: Option<&str>,
+) -> Vec<(u64, Counters)> {
+    if o.summary {
+        return Vec::new();
+    }
+    match volume {
+        Some(v) => agg.volume_history(v, o.now_ms, o.secs),
+        None => agg.history(disk, o.now_ms, o.secs),
+    }
+}
+
 fn counters_json(c: &Counters) -> Value {
     json!({
         "read_bytes": c.read_bytes, "write_bytes": c.write_bytes,
@@ -80,39 +130,18 @@ pub fn to_json(agg: &Aggregator, o: &ExportOptions) -> String {
         .into_iter()
         .map(|d| {
             let vol = o.volume.as_deref();
-            let totals = match vol {
-                Some(v) => agg.volume_totals(v, o.now_ms, o.secs),
-                None => agg.disk_totals(d, o.now_ms, o.secs),
-            };
-            let procs: Vec<Value> = match vol {
-                Some(v) => agg.top_processes_volume(v, o.now_ms, o.secs, o.by, o.top, &o.filter),
-                None => agg.top_processes(d, o.now_ms, o.secs, o.by, o.top, &o.filter),
-            }
-            .iter()
+            let procs: Vec<Value> = processes_of(agg, o, d, vol)
+                .iter()
                 .map(|r| json!({"pid": known_pid(r.pid), "process": &*r.process, "counters": counters_json(&r.counters)}))
                 .collect();
-            let files: Vec<Value> = if !o.include_paths {
-                Vec::new()
-            } else {
-                match vol {
-                    Some(v) => agg.top_files_volume(v, o.now_ms, o.secs, o.by, o.top, &o.filter),
-                    None => agg.top_files(d, o.now_ms, o.secs, o.by, o.top, &o.filter),
-                }
+            let files: Vec<Value> = files_of(agg, o, d, vol)
                 .iter()
                 .map(|r| json!({"path": &*r.path, "pid": known_pid(r.pid), "process": &*r.process, "counters": counters_json(&r.counters)}))
-                .collect()
-            };
-            let history: Vec<Value> = if o.summary {
-                Vec::new()
-            } else {
-                match vol {
-                    Some(v) => agg.volume_history(v, o.now_ms, o.secs),
-                    None => agg.history(d, o.now_ms, o.secs),
-                }
+                .collect();
+            let history: Vec<Value> = history_of(agg, o, d, vol)
                 .iter()
                 .map(|(s, c)| json!({"second": s, "counters": counters_json(c)}))
-                .collect()
-            };
+                .collect();
             // Per-volume totals of this disk (empty when a single volume was asked for).
             let volumes: Vec<Value> = if vol.is_some() {
                 Vec::new()
@@ -128,7 +157,7 @@ pub fn to_json(agg: &Aggregator, o: &ExportOptions) -> String {
             json!({
                 "disk": d,
                 "volume": vol.map(diskwatch_core::canonical_volume),
-                "totals": counters_json(&totals.counters),
+                "totals": counters_json(&totals_of(agg, o, d, vol)),
                 "processes": procs, "files": files, "history": history,
                 "volumes": volumes,
             })
@@ -192,50 +221,29 @@ pub fn to_csv(agg: &Aggregator, o: &ExportOptions) -> String {
     let mut out = String::from(
         "disk,kind,name,pid,process,read_bytes,write_bytes,read_ops,write_ops,avg_latency_ms,volume\n",
     );
+    let volume = o.volume.as_deref().map(diskwatch_core::canonical_volume);
+    let vol = volume.as_deref();
+    // the `volume` column of every row that is not itself a per-volume total
+    let column = vol.unwrap_or("");
     for d in selected_disks(agg, o) {
-        match o.volume.as_deref().map(diskwatch_core::canonical_volume) {
-            Some(v) => {
+        let t = totals_of(agg, o, d, vol);
+        csv_row(&mut out, d, column, "disk", "total", 0, "", &t);
+        if vol.is_none() {
+            for v in agg.volumes_of_disk(d) {
                 let t = agg.volume_totals(&v, o.now_ms, o.secs);
-                csv_row(&mut out, d, &v, "disk", "total", 0, "", &t.counters);
-                for r in agg.top_processes_volume(&v, o.now_ms, o.secs, o.by, o.top, &o.filter) {
-                    let (n, c) = (&r.process, &r.counters);
-                    csv_row(&mut out, d, &v, "process", n, r.pid, n, c);
-                }
-                if o.include_paths {
-                    for r in agg.top_files_volume(&v, o.now_ms, o.secs, o.by, o.top, &o.filter) {
-                        let c = &r.counters;
-                        csv_row(&mut out, d, &v, "file", &r.path, r.pid, &r.process, c);
-                    }
-                }
-                if !o.summary {
-                    for (s, c) in agg.volume_history(&v, o.now_ms, o.secs) {
-                        csv_row(&mut out, d, &v, "history", &s.to_string(), 0, "", &c);
-                    }
-                }
+                csv_row(&mut out, d, &v, "volume", &v, 0, "", &t.counters);
             }
-            None => {
-                let t = agg.disk_totals(d, o.now_ms, o.secs);
-                csv_row(&mut out, d, "", "disk", "total", 0, "", &t.counters);
-                for v in agg.volumes_of_disk(d) {
-                    let t = agg.volume_totals(&v, o.now_ms, o.secs);
-                    csv_row(&mut out, d, &v, "volume", &v, 0, "", &t.counters);
-                }
-                for r in agg.top_processes(d, o.now_ms, o.secs, o.by, o.top, &o.filter) {
-                    let (n, c) = (&r.process, &r.counters);
-                    csv_row(&mut out, d, "", "process", n, r.pid, n, c);
-                }
-                if o.include_paths {
-                    for r in agg.top_files(d, o.now_ms, o.secs, o.by, o.top, &o.filter) {
-                        let c = &r.counters;
-                        csv_row(&mut out, d, "", "file", &r.path, r.pid, &r.process, c);
-                    }
-                }
-                if !o.summary {
-                    for (s, c) in agg.history(d, o.now_ms, o.secs) {
-                        csv_row(&mut out, d, "", "history", &s.to_string(), 0, "", &c);
-                    }
-                }
-            }
+        }
+        for r in processes_of(agg, o, d, vol) {
+            let (n, c) = (&r.process, &r.counters);
+            csv_row(&mut out, d, column, "process", n, r.pid, n, c);
+        }
+        for r in files_of(agg, o, d, vol) {
+            let c = &r.counters;
+            csv_row(&mut out, d, column, "file", &r.path, r.pid, &r.process, c);
+        }
+        for (s, c) in history_of(agg, o, d, vol) {
+            csv_row(&mut out, d, column, "history", &s.to_string(), 0, "", &c);
         }
     }
     out

@@ -9,7 +9,7 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TokenUser, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+    SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -33,14 +33,18 @@ pub(crate) fn local_free(p: *mut core::ffi::c_void) {
 
 /// The SID of the user this process runs as, in string form (`S-1-5-21-...`).
 pub(crate) fn current_user_sid_string() -> io::Result<String> {
+    token_user_sid(&own_token()?)
+}
+
+/// This process's own token, opened for queries.
+fn own_token() -> io::Result<OwnedHandle> {
     let mut token = windows::Win32::Foundation::HANDLE::default();
     // SAFETY: the pseudo handle from GetCurrentProcess needs no closing; `token` is a valid out
     // slot.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
         .map_err(io::Error::from)?;
     // SAFETY: OpenProcessToken just returned this handle; the guard closes it once.
-    let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
-    token_user_sid(&token)
+    Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
 }
 
 /// One token information record, in a buffer aligned like `u64`.
@@ -93,26 +97,10 @@ pub(crate) unsafe fn sid_to_string(sid: PSID) -> io::Result<String> {
 
 /// Whether this process runs with an elevated (full administrator) token.
 pub(crate) fn is_elevated() -> bool {
-    let mut token = windows::Win32::Foundation::HANDLE::default();
-    // SAFETY: the pseudo handle needs no closing; `token` is a valid out slot.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
-        return false;
-    }
-    // SAFETY: OpenProcessToken just returned this handle; the guard closes it once.
-    let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
-    let mut e = TOKEN_ELEVATION::default();
-    let mut got: u32 = 0;
-    // SAFETY: `e` is a TOKEN_ELEVATION and the size passed is exactly its size.
-    let ok = unsafe {
-        GetTokenInformation(
-            super::io::raw(&token),
-            TokenElevation,
-            Some((&mut e as *mut TOKEN_ELEVATION).cast()),
-            u32::try_from(size_of::<TOKEN_ELEVATION>()).unwrap_or(0),
-            &mut got,
-        )
-    };
-    ok.is_ok() && e.TokenIsElevated != 0
+    // A TOKEN_ELEVATION is one u32: the low half of the first word.
+    own_token()
+        .and_then(|token| token_info(&token, TokenElevation))
+        .is_ok_and(|buf| buf.first().is_some_and(|w| w & 0xFFFF_FFFF != 0))
 }
 
 /// The pipe DACL as SDDL.

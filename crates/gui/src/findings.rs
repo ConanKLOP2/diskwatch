@@ -44,15 +44,16 @@ pub fn severity_text(s: Severity) -> Text {
 pub fn disk_name(lang: Lang, disk: Option<u32>, disks: &[DiskInfo]) -> String {
     match disk {
         None => t(lang, Text::MachineWide).to_string(),
-        Some(n) => {
-            let label = disks
-                .iter()
-                .find(|d| d.disk == n)
-                .map(|d| d.label.as_str())
-                .unwrap_or("");
-            disk_title(lang, n, label)
-        }
+        Some(n) => disk_title(lang, n, disk_label(n, disks)),
     }
+}
+
+/// The label of disk `n`, empty when it is not known.
+pub(crate) fn disk_label(n: u32, disks: &[DiskInfo]) -> &str {
+    disks
+        .iter()
+        .find(|d| d.disk == n)
+        .map_or("", |d| d.label.as_str())
 }
 
 /// How far an empty findings list can be trusted.
@@ -146,12 +147,7 @@ pub fn findings_ui(
         ui.push_id(i, |ui| {
             crate::alerts::card(ui, f.severity, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(t(lang, severity_text(f.severity)))
-                            .color(Color32::BLACK)
-                            .background_color(severity_color(f.severity))
-                            .strong(),
-                    );
+                    crate::alerts::tag(ui, lang, f.severity);
                     let title = crate::finding_text::title(lang, f, disks);
                     ui.label(RichText::new(&title).strong().size(15.0));
                     // the title names the disk already; the label only stays for a finding

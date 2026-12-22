@@ -37,7 +37,7 @@ impl MonoClock {
     }
 }
 
-/// Process-wide shared clock (one base for the ETW session and the CLI).
+/// Process-wide shared clock (one base for the ETW session and the front ends, CLI and GUI).
 pub fn now_ms() -> u64 {
     static CLOCK: std::sync::OnceLock<MonoClock> = std::sync::OnceLock::new();
     CLOCK.get_or_init(MonoClock::new).now_ms()

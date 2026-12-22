@@ -2,7 +2,7 @@
 //! traced and no helper is ever started: the launcher is a fake that runs the server on a thread.
 
 use super::proto::*;
-use super::tests::{row, FakeFeed, Probe};
+use super::tests::{dropped, row, FakeFeed, Probe};
 use super::win::client::{run_client, ClientEvent, ClientPolicy, ClientTiming};
 use super::win::launch::{
     drive_allowed, exe_wide, launch_error, launch_request, new_launch_args, on_local_drive, Helper,
@@ -14,6 +14,7 @@ use super::win::server::{
 };
 use super::win::{current_user_sid, StopSignal};
 use super::wire::{self, parse_hello, parse_poll};
+use crate::test_util::sddl_of;
 use crate::win::client::open_pipe;
 use crate::win::io::wait_millis;
 use crate::win::io::{connect, raw, write_all, IoEnd, LineReader, ReadErr};
@@ -32,17 +33,14 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_KERNEL_OBJECT,
-};
+use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::{
     DuplicateTokenEx, ImpersonateLoggedOnUser, RevertToSelf, SecurityImpersonation,
     SetTokenInformation, TokenImpersonation, TokenIntegrityLevel, DACL_SECURITY_INFORMATION,
-    LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSID, SID_AND_ATTRIBUTES,
+    TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -149,10 +147,6 @@ fn answer(pipe: &OwnedHandle, reader: &mut LineReader) -> Option<Vec<u8>> {
     reader
         .read_line(pipe, crate::MAX_LINE_BYTES, LONG, None)
         .ok()
-}
-
-fn dropped(p: &Probe) -> bool {
-    p.dropped.load(Ordering::SeqCst)
 }
 
 fn started(p: &Probe) -> usize {
@@ -758,42 +752,6 @@ fn only_an_existing_local_drive_can_hold_the_helper() {
 // ---------------------------------------------------------------------------------------------
 // The pipe's security.
 
-fn descriptor_text(handle: &OwnedHandle) -> String {
-    let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: valid handle and out slot; the descriptor is freed below.
-    let r = unsafe {
-        GetSecurityInfo(
-            raw(handle),
-            SE_KERNEL_OBJECT,
-            what,
-            None,
-            None,
-            None,
-            None,
-            Some(&mut sd),
-        )
-    };
-    assert_eq!(r.0, 0);
-    let mut s = PWSTR::null();
-    // SAFETY: `sd` is the descriptor just returned; `s` is a valid out slot.
-    unsafe {
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            sd,
-            SDDL_REVISION_1,
-            what,
-            &mut s,
-            None,
-        )
-    }
-    .unwrap();
-    // SAFETY: a NUL-terminated wide string from the system.
-    let text = unsafe { s.to_string() }.unwrap();
-    crate::win::sec::local_free(s.0.cast());
-    crate::win::sec::local_free(sd.0);
-    text
-}
-
 fn own_pipe(name: &str, owner: &str) -> Result<OwnedHandle, ExitReason> {
     let sec = PipeSecurity::from_sddl(&collector_sddl(owner, &own_sid()).unwrap()).unwrap();
     create_pipe(&wide(name).unwrap(), &sec)
@@ -809,7 +767,8 @@ fn the_live_pipe_has_the_owner_the_dacl_and_the_explicit_medium_label() {
     let _server = own_pipe(&name, &own_sid()).unwrap();
     let client = open_pipe(&name).unwrap();
     assert_eq!(owner_sid(&client), Some(own_sid()));
-    let text = descriptor_text(&client);
+    let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+    let text = sddl_of(raw(&client), what);
     assert!(text.contains("(ML;;NWNR;;;ME)"), "{text}");
     assert!(text.contains("D:P(A;;0x12019b;;;"), "{text}");
     assert!(text.contains("(A;;RC;;;OW)"), "{text}");

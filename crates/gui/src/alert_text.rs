@@ -59,7 +59,8 @@ fn rate(bps: f64) -> String {
     format!("{}/s", human_bytes(bps))
 }
 
-fn file_base(path: &str) -> &str {
+/// The file name after the last slash or backslash.
+pub(crate) fn file_base(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 

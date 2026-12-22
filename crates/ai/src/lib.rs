@@ -1,9 +1,9 @@
 //! AI analysis of a disk report through the Anthropic Messages API.
 //!
 //! Privacy rules (the whole point of this crate): nothing is sent unless the caller calls
-//! `analyze`; the request is built from an already redacted `Report` and can be previewed with
-//! `preview_for` before sending; the API key is never logged, never part of `Debug` output and
-//! never written to disk by this crate.
+//! `analyze` or `analyze_streaming`; the request is built from an already redacted `Report` and
+//! can be previewed with `preview_for` before sending; the API key is never logged, never part of
+//! `Debug` output and never written to disk by this crate.
 
 mod prompt;
 mod sse;
@@ -43,7 +43,8 @@ impl ApiConfig {
             model: "claude-sonnet-5-5".to_string(),
             // A ceiling, not a target: the model's thinking counts against it too (D124).
             max_tokens: 8192,
-            // The answer arrives in one piece, so this covers writing all of `MAX_OUTPUT_TOKENS`.
+            // A global timeout: it covers the whole streamed answer, so long enough to write all
+            // of `MAX_OUTPUT_TOKENS`.
             timeout: Duration::from_secs(1800),
             base_url: "https://api.anthropic.com".to_string(),
         }
@@ -220,6 +221,14 @@ fn api_error_message(v: &Value) -> Option<String> {
     }
 }
 
+/// The error an `error` event or document in a response body stands for.
+fn body_error(v: &Value) -> AiError {
+    AiError::Api {
+        status: 0,
+        message: api_error_message(v).unwrap_or_else(|| "unknown error".to_string()),
+    }
+}
+
 /// The assistant text of a Messages API response body: a streamed one or one JSON document.
 pub fn parse_response(body: &str) -> Result<String, AiError> {
     if sse::is_stream(body) {
@@ -228,8 +237,7 @@ pub fn parse_response(body: &str) -> Result<String, AiError> {
     let v: Value = serde_json::from_str(body)
         .map_err(|_| AiError::BadResponse("the answer is not valid JSON".to_string()))?;
     if v["type"].as_str() == Some("error") {
-        let message = api_error_message(&v).unwrap_or_else(|| "unknown error".to_string());
-        return Err(AiError::Api { status: 0, message });
+        return Err(body_error(&v));
     }
     let blocks = v["content"]
         .as_array()
@@ -253,10 +261,7 @@ fn parse_stream(body: &str) -> Result<String, AiError> {
             text.push_str(t);
         }
         match v["type"].as_str() {
-            Some("error") => {
-                let message = api_error_message(&v).unwrap_or_else(|| "unknown error".to_string());
-                return Err(AiError::Api { status: 0, message });
-            }
+            Some("error") => return Err(body_error(&v)),
             Some("message_delta") => {
                 cut |= v["delta"]["stop_reason"].as_str() == Some("max_tokens");
             }
@@ -320,8 +325,8 @@ fn server_message(body: &str) -> String {
 }
 
 fn map_status(status: u16, body: &str) -> Result<String, AiError> {
-    let detail = server_message(body);
     let with_detail = |base: &str| {
+        let detail = server_message(body);
         if detail.is_empty() {
             base.to_string()
         } else {

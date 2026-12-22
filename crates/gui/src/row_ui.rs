@@ -80,22 +80,25 @@ pub fn applied_filter(ui: &mut Ui, lang: Lang, st: &mut PanelState) {
     }
     let p = pal(ui);
     let mut clear = false;
-    egui::Frame::new()
-        .fill(p.warn_fill)
-        .corner_radius(3.0)
-        .inner_margin(egui::Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(fill(t(lang, Text::ShowFilterNote), &[&f])).color(p.warn_text),
-                );
-                clear = crate::alerts::recovery_btn(ui, t(lang, Text::RowClearFilter)).clicked();
-            });
-        });
+    warn_strip(ui, p.warn_fill, |ui| {
+        ui.label(RichText::new(fill(t(lang, Text::ShowFilterNote), &[&f])).color(p.warn_text));
+        clear = crate::alerts::recovery_btn(ui, t(lang, Text::RowClearFilter)).clicked();
+    });
     if clear {
         st.filter.clear();
         st.rows.show_filter = None;
     }
+}
+
+/// The warning-coloured strip of a message above the tables.
+fn warn_strip(ui: &mut Ui, fill: egui::Color32, body: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(3.0)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(body);
+        });
 }
 
 /// The short message of the last row action (it goes away by itself), with its button.
@@ -119,18 +122,12 @@ pub fn notice(ui: &mut Ui, lang: Lang, st: &mut PanelState) {
     };
     let p = pal(ui);
     let mut pressed = false;
-    egui::Frame::new()
-        .fill(p.warn_fill)
-        .corner_radius(3.0)
-        .inner_margin(egui::Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(t(lang, text)).color(p.warn_text));
-                if let Some(b) = button {
-                    pressed = ui.small_button(t(lang, b)).clicked();
-                }
-            });
-        });
+    warn_strip(ui, p.warn_fill, |ui| {
+        ui.label(RichText::new(t(lang, text)).color(p.warn_text));
+        if let Some(b) = button {
+            pressed = ui.small_button(t(lang, b)).clicked();
+        }
+    });
     if pressed {
         match n.kind {
             // the notice offers it; the filter is never cleared by itself
@@ -325,7 +322,7 @@ fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
     v
 }
 
-/// Up (`1`) / Down (`-1` is Up) among the entries that can be chosen, wrapping at the ends.
+/// Down (`1`) / Up (`-1`) among the entries that can be chosen, wrapping at the ends.
 /// With the cursor nowhere, Down goes to the first and Up to the last. `None` when nothing is
 /// enabled.
 pub fn step_cursor(enabled: &[bool], cur: Option<usize>, delta: i32) -> Option<usize> {
@@ -555,12 +552,11 @@ fn process_of(f: &FileId, tables: Option<&DiskTables>) -> Option<String> {
         })
 }
 
-/// The caller does not run this while an egui popup (the "(?)", the menu of the banner) is or was
-/// open in the frame: its keys, Esc first, are its own.
-/// Up / Down, Ctrl+C, Ctrl+G, Shift+F10 and Esc for the panel last used. They stay out of the way of the
-/// filter box (a text field that has the focus keeps every key; the Esc that clears the filter
-/// does not also clear the selection), of an open menu (Esc closes it first) and of the
-/// Settings sheet (the caller skips this while it is open).
+/// Up / Down, Ctrl+C, Ctrl+G, Shift+F10 and Esc for the panel last used. They stay out of the way
+/// of the filter box (a text field that has the focus keeps every key; the Esc that clears the
+/// filter does not also clear the selection) and of an open menu (Esc closes it first). The caller
+/// does not run this while the Settings sheet is open, or while an egui popup (the "(?)", the menu
+/// of the banner) is or was open in the frame: those keys, Esc first, are theirs.
 pub fn handle_keys(
     ctx: &egui::Context,
     panels: &mut HashMap<u32, PanelState>,
@@ -584,11 +580,14 @@ pub fn handle_keys(
     let Some(st) = panels.get_mut(&d) else {
         return;
     };
-    // the rows the panel shows: the totals and "Active only" choose them (D73)
-    let view = tables
-        .get(&d)
-        .map(|t| crate::view_opts::view_tables(t, st.view));
-    let tb = view.as_deref();
+    // the rows the panel shows: the totals and "Active only" choose them (D73). Built only for
+    // the keys that read them: it can copy every row of the disk
+    let choice = st.view;
+    let view = || {
+        tables
+            .get(&d)
+            .map(|t| crate::view_opts::view_tables(t, choice))
+    };
     if ctx.input(|i| i.key_pressed(Key::Escape)) && st.rows.esc_pass != pass {
         if st.rows.menu.is_some() {
             st.rows.menu = None;
@@ -639,7 +638,7 @@ pub fn handle_keys(
             })
     });
     if copy_asked {
-        if let Some(text) = selected_text(&sel, tb) {
+        if let Some(text) = selected_text(&sel, view().as_deref()) {
             ctx.input_mut(|i| {
                 i.events.retain(|e| {
                     !matches!(e, egui::Event::Copy)
@@ -652,6 +651,8 @@ pub fn handle_keys(
     }
     if let Selection::File(f) = &sel {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::G)) {
+            let shown = view();
+            let tb = shown.as_deref();
             let image = process_of(f, tb);
             go_to(st, tb, f.pid, image.as_deref(), pass);
         }

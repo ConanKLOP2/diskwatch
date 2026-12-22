@@ -12,7 +12,7 @@
 //!
 //! How each point is met:
 //! - The ceiling is read from the shared `Mutex<BridgeLimits>` at the moment of EACH request
-//!   (`proto::respond`), so a change by the user applies to the next response. Requests carry no
+//!   (`proto::respond_numbered`), so a change by the user applies to the next response. Requests carry no
 //!   privacy options at all; unknown request fields are ignored.
 //! - The pipe DACL (see `win::sec::sddl_for`) grants the current user read and write (never
 //!   `WRITE_DAC` or `WRITE_OWNER`) and OWNER RIGHTS only `READ_CONTROL`. When the app is
@@ -28,7 +28,8 @@
 //! - Request lines are capped at 64 KB, response lines at `MAX_LINE_BYTES` (rows are dropped
 //!   and `"truncated": true` set inside `data` rather than sending broken JSON). Every pipe wait
 //!   has a deadline (idle 30 s per request) and is cancelled with `CancelIoEx`, so a silent
-//!   client cannot hold a thread. The client has a 10 s deadline per exchange.
+//!   client cannot hold a thread. The client has a 10 s deadline for each half (write, then read)
+//!   of an exchange.
 //! - Peer data is parsed defensively: integers must be integers, arrays are capped, nothing
 //!   panics. The server never writes to disk and never opens a network socket.
 //! - `BridgeClient::connect` can verify that the pipe is served by `diskwatch-gui.exe` or
@@ -48,11 +49,12 @@ mod wire;
 
 #[cfg(all(test, windows))]
 mod test_child;
+#[cfg(all(test, windows))]
+mod test_util;
 #[cfg(test)]
 mod tests;
 
 pub use limit::limit_alerts;
-#[cfg(windows)]
 use wire::update_info_from_json;
 pub use wire::{
     alerts_from_json, alerts_to_json, finding_params_to_json, findings_from_json, findings_to_json,
@@ -63,12 +65,13 @@ pub use wire::{
 use diskwatch_core::report::{PathDetail, Report};
 use diskwatch_core::update_info::{UpdateAnswer, UpdateInfo};
 use diskwatch_core::watch::Alert;
+use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Name of the pipe (`\\.\pipe\...`).
 pub const PIPE_NAME: &str = r"\\.\pipe\diskwatch-bridge";
-/// Largest request or response line accepted, in bytes.
+/// Largest response line, in bytes (request lines have their own, smaller caps).
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The most the user allows the bridge to reveal. The server never sends more than this.
@@ -242,24 +245,14 @@ impl BridgeClient {
     /// The report for the last `window_secs` seconds (the server clamps it to 1..=3600), already
     /// redacted to the server's ceiling.
     pub fn report(&mut self, window_secs: u64) -> Result<Report, BridgeError> {
-        #[cfg(windows)]
-        {
-            let req = serde_json::json!({"op": "report", "window_secs": window_secs});
-            let resp = self.inner.call(&req.to_string())?;
-            let data = resp
-                .get("data")
-                .ok_or_else(|| BridgeError::Io("missing field data".into()))?;
-            self.paths = data
-                .get("paths")
-                .and_then(serde_json::Value::as_str)
-                .and_then(PathDetail::from_word);
-            report_from_json(data).map_err(BridgeError::Io)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = window_secs;
-            Err(BridgeError::Io("the bridge needs Windows".into()))
-        }
+        let req = serde_json::json!({"op": "report", "window_secs": window_secs});
+        let resp = self.call(&req.to_string())?;
+        let data = data_of(&resp)?;
+        self.paths = data
+            .get("paths")
+            .and_then(Value::as_str)
+            .and_then(PathDetail::from_word);
+        report_from_json(data).map_err(BridgeError::Io)
     }
 
     /// How much of the file names the app put into the last report: its user's setting, not
@@ -280,14 +273,42 @@ impl BridgeClient {
     }
 
     fn alert_list(&mut self, request: &str) -> Result<Vec<Alert>, BridgeError> {
+        let resp = self.call(request)?;
+        alerts_from_json(data_of(&resp)?).map_err(BridgeError::Io)
+    }
+
+    /// Where an update stands in the app (D115). An app that predates this answers
+    /// `BridgeError::Server` and the connection stays usable.
+    pub fn update_info(&mut self) -> Result<UpdateInfo, BridgeError> {
+        let resp = self.call("{\"op\":\"update\"}")?;
+        update_info_from_json(data_of(&resp)?).map_err(BridgeError::Io)
+    }
+
+    /// Ask the user, through the app, to install the newer build.
+    pub fn request_update(&mut self) -> Result<UpdateAnswer, BridgeError> {
+        let resp = self.call("{\"op\":\"update_request\"}")?;
+        resp.get("data")
+            .and_then(|d| d.get("answer"))
+            .and_then(Value::as_str)
+            .and_then(UpdateAnswer::from_word)
+            .ok_or_else(|| BridgeError::Io("missing or unknown answer".to_string()))
+    }
+
+    /// The app's one-line status text.
+    pub fn status(&mut self) -> Result<String, BridgeError> {
+        let resp = self.call("{\"op\":\"status\"}")?;
+        resp.get("data")
+            .and_then(|d| d.get("text"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| BridgeError::Io("missing field text".to_string()))
+    }
+
+    /// One request to the app: the whole response object when it is `ok`.
+    fn call(&mut self, request: &str) -> Result<Value, BridgeError> {
         #[cfg(windows)]
         {
-            let resp = self.inner.call(request)?;
-            alerts_from_json(
-                resp.get("data")
-                    .ok_or_else(|| BridgeError::Io("missing field data".into()))?,
-            )
-            .map_err(BridgeError::Io)
+            self.inner.call(request)
         }
         #[cfg(not(windows))]
         {
@@ -295,55 +316,10 @@ impl BridgeClient {
             Err(BridgeError::Io("the bridge needs Windows".into()))
         }
     }
+}
 
-    /// Where an update stands in the app (D115). An app that predates this answers
-    /// `BridgeError::Server` and the connection stays usable.
-    pub fn update_info(&mut self) -> Result<UpdateInfo, BridgeError> {
-        #[cfg(windows)]
-        {
-            let resp = self.inner.call("{\"op\":\"update\"}")?;
-            let data = resp
-                .get("data")
-                .ok_or_else(|| BridgeError::Io("missing field data".into()))?;
-            update_info_from_json(data).map_err(BridgeError::Io)
-        }
-        #[cfg(not(windows))]
-        {
-            Err(BridgeError::Io("the bridge needs Windows".into()))
-        }
-    }
-
-    /// Ask the user, through the app, to install the newer build.
-    pub fn request_update(&mut self) -> Result<UpdateAnswer, BridgeError> {
-        #[cfg(windows)]
-        {
-            let resp = self.inner.call("{\"op\":\"update_request\"}")?;
-            resp.get("data")
-                .and_then(|d| d.get("answer"))
-                .and_then(serde_json::Value::as_str)
-                .and_then(UpdateAnswer::from_word)
-                .ok_or_else(|| BridgeError::Io("missing or unknown answer".to_string()))
-        }
-        #[cfg(not(windows))]
-        {
-            Err(BridgeError::Io("the bridge needs Windows".into()))
-        }
-    }
-
-    /// The app's one-line status text.
-    pub fn status(&mut self) -> Result<String, BridgeError> {
-        #[cfg(windows)]
-        {
-            let resp = self.inner.call("{\"op\":\"status\"}")?;
-            resp.get("data")
-                .and_then(|d| d.get("text"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| BridgeError::Io("missing field text".to_string()))
-        }
-        #[cfg(not(windows))]
-        {
-            Err(BridgeError::Io("the bridge needs Windows".into()))
-        }
-    }
+/// The `data` field of a response.
+fn data_of(resp: &Value) -> Result<&Value, BridgeError> {
+    resp.get("data")
+        .ok_or_else(|| BridgeError::Io("missing field data".into()))
 }

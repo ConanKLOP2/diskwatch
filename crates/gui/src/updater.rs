@@ -215,9 +215,8 @@ pub fn unchanged(seen: Option<&(String, Stamp)>, folder: &str, now: &Stamp, forc
 }
 
 fn run(shared: &Mutex<Shared>, stop: &AtomicBool, installed_dir: &Path) {
-    let mut last = Instant::now()
-        .checked_sub(CHECK_EVERY)
-        .unwrap_or_else(Instant::now);
+    // The first look is forced by `set_folder`, so this start value never delays it.
+    let mut last = Instant::now();
     let mut seen: Option<(String, Stamp)> = None;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));

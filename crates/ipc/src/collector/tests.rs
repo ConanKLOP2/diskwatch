@@ -651,7 +651,7 @@ fn serving(rows: &[DeltaRow]) -> (Machine<FakeFeed>, Arc<Probe>) {
     (m, p)
 }
 
-fn dropped(p: &Probe) -> bool {
+pub(super) fn dropped(p: &Probe) -> bool {
     p.dropped.load(Ordering::SeqCst)
 }
 

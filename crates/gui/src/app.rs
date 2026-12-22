@@ -56,7 +56,7 @@ use diskwatch_core::report::{analyze_redacted_with, analyze_with, Finding, Redac
 use diskwatch_core::watch::Alert;
 use eframe::egui::{self, Color32, RichText, Ui, ViewportBuilder, ViewportId};
 use egui_dock::{DockArea, DockState, Node, NodeIndex, Style, SurfaceIndex, TabViewer};
-use egui_extras::{Column, TableBuilder};
+use egui_extras::{Column, TableBuilder, TableRow};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -128,7 +128,6 @@ pub fn needs_room(pane: Pane) -> bool {
     matches!(pane, Pane::Ai | Pane::Bridge)
 }
 
-/// The group with most room: the first one holding a per-disk panel (disk, files or processes).
 /// The least size, in points, a panel keeps when the user drags a splitter. egui_dock's own
 /// default is 175, which kept a short panel (the Storage table) far taller than its rows; 48
 /// leaves the tab bar and about one row.
@@ -142,6 +141,7 @@ pub(crate) fn dock_style(egui_style: &egui::Style) -> Style {
     style
 }
 
+/// The group with most room: the first one holding a per-disk panel (disk, files or processes).
 fn roomy_leaf(dock: &DockState<Pane>) -> Option<(SurfaceIndex, NodeIndex)> {
     let find = |want: fn(&Pane) -> bool| {
         dock.iter_all_tabs()
@@ -1135,9 +1135,11 @@ struct Viewer<'a> {
     reveal: fn(&str) -> Result<(), String>,
 }
 
-impl Viewer<'_> {
-    fn disk(&self, d: u32) -> Option<&DiskInfo> {
-        let mut all = self.snap.disks.iter().chain(self.volume_disks);
+impl<'a> Viewer<'a> {
+    /// The result borrows the frame's data, not the viewer, so the panel state stays editable.
+    fn disk(&self, d: u32) -> Option<&'a DiskInfo> {
+        let snap = self.snap;
+        let mut all = snap.disks.iter().chain(self.volume_disks);
         all.find(|x| x.disk == d)
     }
 }
@@ -1310,7 +1312,7 @@ impl TabViewer for Viewer<'_> {
             });
             return;
         };
-        let Some(disk) = self.disk(d).cloned() else {
+        let Some(disk) = self.disk(d) else {
             let state = states::data_state(&self.snap.etw, !self.snap.disks.is_empty(), false, 0);
             state_notice(ui, lang, &state, self.restart);
             ui.label(table_empty_text(lang, &state, "", window));
@@ -1319,7 +1321,7 @@ impl TabViewer for Viewer<'_> {
         let state = states::for_disk(
             &self.snap.etw,
             true,
-            &disk,
+            disk,
             self.snap.tables.get(&d),
             self.age_ms,
         );
@@ -1337,7 +1339,7 @@ impl TabViewer for Viewer<'_> {
                 if disk_panel(
                     ui,
                     lang,
-                    &disk,
+                    disk,
                     widest_label(&self.snap.disks),
                     tables,
                     st,
@@ -1365,23 +1367,12 @@ impl TabViewer for Viewer<'_> {
                     );
                 });
                 let h = graph_pane_height(ui.available_height());
-                graph(
-                    ui,
-                    lang,
-                    &disk,
-                    h,
-                    peers,
-                    self.same_scale,
-                    &mut st.view.span,
-                );
+                graph(ui, lang, disk, h, peers, self.same_scale, &mut st.view.span);
             }
             Pane::Processes(_) => {
-                filter_row(ui, lang, st, egui::Id::new(("filter", d, "procs")), tables);
-                row_ui::chips(ui, lang, st);
-                row_ui::applied_filter(ui, lang, st);
-                row_ui::notice(ui, lang, st);
-                state_notice(ui, lang, &state, self.restart);
-                let empty = panel_empty(lang, &state, st, window, tables);
+                let id = egui::Id::new(("filter", d, "procs"));
+                let empty =
+                    single_table_head(ui, lang, st, id, tables, &state, self.restart, window);
                 let Some(tb) = tables.map(|t| view_tables(t, st.view)) else {
                     ui.label(secondary(ui, empty));
                     return;
@@ -1403,12 +1394,9 @@ impl TabViewer for Viewer<'_> {
                 row_ui::menu(ui, lang, st, Some(&tb), &mut env);
             }
             Pane::Files(_) => {
-                filter_row(ui, lang, st, egui::Id::new(("filter", d, "files")), tables);
-                row_ui::chips(ui, lang, st);
-                row_ui::applied_filter(ui, lang, st);
-                row_ui::notice(ui, lang, st);
-                state_notice(ui, lang, &state, self.restart);
-                let empty = panel_empty(lang, &state, st, window, tables);
+                let id = egui::Id::new(("filter", d, "files"));
+                let empty =
+                    single_table_head(ui, lang, st, id, tables, &state, self.restart, window);
                 let Some(tb) = tables.map(|t| view_tables(t, st.view)) else {
                     ui.label(secondary(ui, empty));
                     return;
@@ -1485,12 +1473,12 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // read before anything is drawn: Esc closes a popup while it is
         let popup_was_open = egui::Popup::is_any_open(ctx);
-        // A fresh snapshot is always taken so the watchdog keeps ticking and its "new alerts"
-        // are consumed once; while paused only the tables and graphs stay frozen.
         // The level is one choice for every disk; the source restarts its trace when it changes.
         if self.source.level_status().wanted != self.level {
             self.source.set_level(self.level);
         }
+        // A fresh snapshot is always taken so the watchdog keeps ticking and its "new alerts"
+        // are consumed once; while paused only the tables and graphs stay frozen.
         let fresh = self.source.snapshot(self.window);
         let new_alerts = fresh.new_alerts.clone();
         // From the fresh data, not the shown one: a frozen display must not end or hide an alert,
@@ -1858,12 +1846,10 @@ impl eframe::App for App {
         }
         self.prioritise_for_narrow(ctx);
         for (surface, node, pane) in added {
-            // These two panes keep state under a fixed id: open each only once.
-            if is_single_instance(pane) && self.dock.find_tab(&pane).is_some() {
-                focus_or_add(&mut self.dock, pane);
-                continue;
-            }
-            if needs_room(pane) {
+            // Single-instance panes keep state under a fixed id and are opened only once;
+            // panes that need room go to the biggest group.
+            if needs_room(pane) || (is_single_instance(pane) && self.dock.find_tab(&pane).is_some())
+            {
                 focus_or_add(&mut self.dock, pane);
                 continue;
             }
@@ -1985,7 +1971,7 @@ impl App {
         let notice = self.source.disk_notice();
         for d in self.detached.clone() {
             let mut all = self.snap.disks.iter().chain(&self.volume_disks);
-            let Some(disk) = all.find(|x| x.disk == d).cloned() else {
+            let Some(disk) = all.find(|x| x.disk == d) else {
                 continue;
             };
             let snap = &self.snap;
@@ -1994,7 +1980,7 @@ impl App {
             let same_scale = self.same_scale;
             let lang = self.lang;
             let title = format!("diskwatch - {}", disk_title(lang, disk.disk, &disk.label));
-            let state = states::for_disk(&snap.etw, true, &disk, snap.tables.get(&d), age_ms);
+            let state = states::for_disk(&snap.etw, true, disk, snap.tables.get(&d), age_ms);
             ctx.show_viewport_immediate(
                 ViewportId::from_hash_of(("disk-window", d)),
                 ViewportBuilder::default()
@@ -2017,7 +2003,7 @@ impl App {
                         disk_panel(
                             ui,
                             lang,
-                            &disk,
+                            disk,
                             widest_label(&snap.disks),
                             snap.tables.get(&d),
                             st,
@@ -2294,21 +2280,7 @@ const TOOLBAR_GAP: f32 = 22.0;
 
 /// An empty snapshot, only used to move the real one out of `App` for a moment.
 fn placeholder_snapshot() -> Snapshot {
-    Snapshot {
-        disks: Vec::new(),
-        tables: HashMap::new(),
-        etw: EtwState::Demo,
-        stats: None,
-        lost_events: 0,
-        unnamed_events: 0,
-        unmapped_events: 0,
-        not_attributable: diskwatch_core::KindTally::default(),
-        name_diag: None,
-        unnamed_processes: Vec::new(),
-        helper_late: 0,
-        alerts: Vec::new(),
-        new_alerts: Vec::new(),
-    }
+    crate::source::empty(EtwState::Demo)
 }
 
 /// What the mouse does on a table row (D60): a left click selects it (a second click deselects),
@@ -2368,11 +2340,7 @@ fn row_rect(resp: &egui::Response) -> egui::Rect {
 /// The soft tint of a row related to the selected one, drawn over the finished row (a tint with
 /// alpha keeps the text readable in both themes; see `theme.rs`).
 fn paint_link(ctx: &egui::Context, layer: egui::LayerId, clip: egui::Rect, row: egui::Rect) {
-    let tint = if ctx.style().visuals.dark_mode {
-        crate::theme::Palette::of(true).row_link
-    } else {
-        crate::theme::Palette::of(false).row_link
-    };
+    let tint = crate::theme::Palette::of(ctx.style().visuals.dark_mode).row_link;
     let rect = row.expand2(egui::vec2(4.0, 1.0)).intersect(clip);
     if rect.is_positive() {
         ctx.layer_painter(layer)
@@ -3167,6 +3135,27 @@ fn panel_empty(
     }
 }
 
+/// What stands above the table of a processes or files panel. Returns the text the table shows
+/// when it has no rows.
+#[allow(clippy::too_many_arguments)]
+fn single_table_head(
+    ui: &mut Ui,
+    lang: Lang,
+    st: &mut PanelState,
+    id: egui::Id,
+    tables: Option<&DiskTables>,
+    state: &DataState,
+    restart: &mut bool,
+    window: u64,
+) -> String {
+    filter_row(ui, lang, st, id, tables);
+    row_ui::chips(ui, lang, st);
+    row_ui::applied_filter(ui, lang, st);
+    row_ui::notice(ui, lang, st);
+    state_notice(ui, lang, state, restart);
+    panel_empty(lang, state, st, window, tables)
+}
+
 /// A disk panel narrower than this has the reconciliation row at the top of its scrolled body.
 const RECONCILE_IN_BODY_BELOW: f32 = 300.0;
 /// A panel narrower than this is a sliver: its header is in the scrolled body, laid out for the
@@ -3271,140 +3260,138 @@ fn disk_body(
     reconcile_under_graph: bool,
     env: &mut RowEnv<'_>,
 ) {
-    {
-        let top = ui.cursor().top();
-        let width = ui.available_width();
-        let gh = resize::graph_height(st.sizes.graph, viewport);
-        graph(ui, lang, disk, gh, peers, same_scale, &mut st.view.span);
-        st.shown[Section::Graph.index()] = gh;
-        let mut splits = [resize::Split::None; 3];
-        splits[Section::Graph.index()] = resize::handle(ui, lang, Section::Graph, gh, false);
-        // in a sliver the long column of the second header row would push the graph out of view
-        if reconcile_under_graph {
-            ui.vertical(|ui| {
-                ui.set_max_width(width);
-                reconcile_line(ui, lang, disk);
-            });
-        }
+    let top = ui.cursor().top();
+    let width = ui.available_width();
+    let gh = resize::graph_height(st.sizes.graph, viewport);
+    graph(ui, lang, disk, gh, peers, same_scale, &mut st.view.span);
+    st.shown[Section::Graph.index()] = gh;
+    let mut splits = [resize::Split::None; 3];
+    splits[Section::Graph.index()] = resize::handle(ui, lang, Section::Graph, gh, false);
+    // in a sliver the long column of the second header row would push the graph out of view
+    if reconcile_under_graph {
+        ui.vertical(|ui| {
+            ui.set_max_width(width);
+            reconcile_line(ui, lang, disk);
+        });
+    }
 
-        // The sections are always shown (empty when there is no data), so it is clear that
-        // process and file tables exist; a notice explains why they are empty.
-        state_notice(ui, lang, state, restart);
-        let empty = DiskTables::default();
-        let all = tables.unwrap_or(&empty);
-        volume_choice(ui, lang, all, st);
-        let all = volume_tables(all, st.volume.as_deref(), st.view);
+    // The sections are always shown (empty when there is no data), so it is clear that
+    // process and file tables exist; a notice explains why they are empty.
+    state_notice(ui, lang, state, restart);
+    let empty = DiskTables::default();
+    let all = tables.unwrap_or(&empty);
+    volume_choice(ui, lang, all, st);
+    let all = volume_tables(all, st.volume.as_deref(), st.view);
 
-        // The heading of the process table also holds the filter and the view switches (D96);
-        // they act on both tables and stay when a section is closed.
-        let mut tb = view_tables(all, st.view);
-        let mut procs = visible_procs(&tb.procs, st);
-        let mut procs_open = egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            ui.make_persistent_id("procs"),
-            true,
+    // The heading of the process table also holds the filter and the view switches (D96);
+    // they act on both tables and stay when a section is closed.
+    let mut tb = view_tables(all, st.view);
+    let mut procs = visible_procs(&tb.procs, st);
+    let mut procs_open = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        ui.make_persistent_id("procs"),
+        true,
+    );
+    let before = (st.filter.clone(), st.view, st.rows.hidden.clone());
+    let title = format!("{} ({})", t(lang, Text::ProcessesHeader), procs.len());
+    let id = egui::Id::new(("filter", disk.disk, "panel"));
+    let heading = procs_heading(ui, lang, st, id, &mut procs_open, &title);
+    filter_error_hint(ui, lang, &st.filter);
+    st.reset_totals |= totals_note(ui, lang, st.view, tables);
+    row_ui::chips(ui, lang, st);
+    row_ui::applied_filter(ui, lang, st);
+    row_ui::notice(ui, lang, st);
+    if before.0 != st.filter || before.1 != st.view || before.2 != st.rows.hidden {
+        // the rows and the count in the heading were taken before the change
+        tb = view_tables(all, st.view);
+        procs = visible_procs(&tb.procs, st);
+        ui.ctx().request_repaint();
+    }
+    let w = measure(st.view, window.max(1) as f64);
+    let empty_msg = empty_message(lang, state, &st.filter, window, st.view, all);
+    let files = visible_files(&tb.files, st);
+    // One message for the panel when both tables are empty for the same reason (D62); a
+    // table that is empty alone says it itself.
+    let both_empty = procs.is_empty() && files.is_empty();
+    if both_empty {
+        ui.label(secondary(ui, &empty_msg));
+    }
+    let table_msg = if both_empty { "" } else { empty_msg.as_str() };
+    let mut open = [true, false, false];
+
+    procs_open.show_body_indented(&heading, ui, |ui| {
+        open[Section::Procs.index()] = true;
+        let over = st.sizes.procs;
+        let nominal = resize::proc_height(over, viewport);
+        let (lo, _) = resize::table_limits(viewport);
+        let content = procs.len() as f32 * (ROW_H + ui.spacing().item_spacing.y);
+        let shown = if over.is_some() {
+            nominal
+        } else {
+            resize::shown_height(nominal, content, lo)
+        };
+        process_table(
+            ui,
+            lang,
+            &procs,
+            table_msg,
+            &mut st.proc_sort,
+            w,
+            env.units,
+            nominal,
+            over.is_some(),
+            &mut st.rows,
         );
-        let before = (st.filter.clone(), st.view, st.rows.hidden.clone());
-        let title = format!("{} ({})", t(lang, Text::ProcessesHeader), procs.len());
-        let id = egui::Id::new(("filter", disk.disk, "panel"));
-        let heading = procs_heading(ui, lang, st, id, &mut procs_open, &title);
-        filter_error_hint(ui, lang, &st.filter);
-        st.reset_totals |= totals_note(ui, lang, st.view, tables);
-        row_ui::chips(ui, lang, st);
-        row_ui::applied_filter(ui, lang, st);
-        row_ui::notice(ui, lang, st);
-        if before != (st.filter.clone(), st.view, st.rows.hidden.clone()) {
-            // the rows and the count in the heading were taken before the change
-            tb = view_tables(all, st.view);
-            procs = visible_procs(&tb.procs, st);
-            ui.ctx().request_repaint();
-        }
-        let w = measure(st.view, window.max(1) as f64);
-        let empty_msg = empty_message(lang, state, &st.filter, window, st.view, all);
-        let files = visible_files(&tb.files, st);
-        // One message for the panel when both tables are empty for the same reason (D62); a
-        // table that is empty alone says it itself.
-        let both_empty = procs.is_empty() && files.is_empty();
-        if both_empty {
-            ui.label(secondary(ui, &empty_msg));
-        }
-        let table_msg = if both_empty { "" } else { empty_msg.as_str() };
-        let mut open = [true, false, false];
-
-        procs_open.show_body_indented(&heading, ui, |ui| {
-            open[Section::Procs.index()] = true;
-            let over = st.sizes.procs;
-            let nominal = resize::proc_height(over, viewport);
+        st.shown[Section::Procs.index()] = shown;
+        splits[Section::Procs.index()] =
+            resize::handle(ui, lang, Section::Procs, shown, over.is_some());
+    });
+    egui::CollapsingHeader::new(format!("{} ({})", t(lang, Text::FilesHeader), files.len()))
+        .id_salt("files")
+        .default_open(true)
+        .show(ui, |ui| {
+            open[Section::Files.index()] = true;
+            let over = st.sizes.files;
+            // The room left in the visible window, as before the body could scroll.
+            let avail = viewport - (ui.cursor().top() - top);
+            let nominal = resize::file_height(over, avail, viewport);
             let (lo, _) = resize::table_limits(viewport);
-            let content = procs.len() as f32 * (ROW_H + ui.spacing().item_spacing.y);
+            let content = files.len() as f32 * (ROW_H + ui.spacing().item_spacing.y);
             let shown = if over.is_some() {
                 nominal
             } else {
                 resize::shown_height(nominal, content, lo)
             };
-            process_table(
+            file_table(
                 ui,
                 lang,
-                &procs,
+                &files,
                 table_msg,
-                &mut st.proc_sort,
+                &mut st.file_sort,
                 w,
                 env.units,
                 nominal,
                 over.is_some(),
                 &mut st.rows,
             );
-            st.shown[Section::Procs.index()] = shown;
-            splits[Section::Procs.index()] =
-                resize::handle(ui, lang, Section::Procs, shown, over.is_some());
+            st.shown[Section::Files.index()] = shown;
+            splits[Section::Files.index()] =
+                resize::handle(ui, lang, Section::Files, shown, over.is_some());
         });
-        egui::CollapsingHeader::new(format!("{} ({})", t(lang, Text::FilesHeader), files.len()))
-            .id_salt("files")
-            .default_open(true)
-            .show(ui, |ui| {
-                open[Section::Files.index()] = true;
-                let over = st.sizes.files;
-                // The room left in the visible window, as before the body could scroll.
-                let avail = viewport - (ui.cursor().top() - top);
-                let nominal = resize::file_height(over, avail, viewport);
-                let (lo, _) = resize::table_limits(viewport);
-                let content = files.len() as f32 * (ROW_H + ui.spacing().item_spacing.y);
-                let shown = if over.is_some() {
-                    nominal
-                } else {
-                    resize::shown_height(nominal, content, lo)
-                };
-                file_table(
-                    ui,
-                    lang,
-                    &files,
-                    table_msg,
-                    &mut st.file_sort,
-                    w,
-                    env.units,
-                    nominal,
-                    over.is_some(),
-                    &mut st.rows,
-                );
-                st.shown[Section::Files.index()] = shown;
-                splits[Section::Files.index()] =
-                    resize::handle(ui, lang, Section::Files, shown, over.is_some());
-            });
-        // A handle trades height with the next open section below it (D62).
-        for s in Section::ALL {
-            let split = splits[s.index()];
-            if split == resize::Split::None {
-                continue;
-            }
-            let next = Section::ALL
-                .into_iter()
-                .skip(s.index() + 1)
-                .find(|n| open[n.index()]);
-            st.sizes.apply(s, split, next, st.shown, viewport);
-            ui.ctx().request_repaint();
+    // A handle trades height with the next open section below it (D62).
+    for s in Section::ALL {
+        let split = splits[s.index()];
+        if split == resize::Split::None {
+            continue;
         }
-        row_ui::menu(ui, lang, st, tables.map(|_| &*tb), env);
+        let next = Section::ALL
+            .into_iter()
+            .skip(s.index() + 1)
+            .find(|n| open[n.index()]);
+        st.sizes.apply(s, split, next, st.shown, viewport);
+        ui.ctx().request_repaint();
     }
+    row_ui::menu(ui, lang, st, tables.map(|_| &*tb), env);
 }
 
 /// Space between the groups of the heading row of the process table.
@@ -3824,8 +3811,8 @@ fn volume_choice(ui: &mut Ui, lang: Lang, all: &DiskTables, st: &mut PanelState)
     });
 }
 
-/// One compact line under the summary: file-level against physical bytes (D67).
-/// (D96). Hidden while there is nothing to compare (no ETW, nothing measured yet). The full line
+/// One compact line under the summary: file-level against physical bytes (D67, D96). Hidden
+/// while there is nothing to compare (no ETW, nothing measured yet). The full line
 /// and the explanation are the tooltip (also shown while the line has the keyboard focus) and the
 /// accessible name. A narrow panel wraps it between two values, and keeps the room that long
 /// numbers would take, so the graph below does not move while the numbers change.
@@ -4026,7 +4013,7 @@ fn open_window_button(ui: &mut Ui, lang: Lang) -> bool {
 }
 
 /// A text cut in the MIDDLE to the width left in the cell, with the full text in the tooltip.
-fn ellipsized(ui: &mut Ui, text: &str, hover: &str, main: bool) {
+fn ellipsized(ui: &mut Ui, text: &str, hover: impl FnOnce() -> String, main: bool) {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let avail = ui.available_width();
     let shown = fit_middle(text, avail, &|s: &str| {
@@ -4048,7 +4035,11 @@ fn ellipsized(ui: &mut Ui, text: &str, hover: &str, main: bool) {
             .wrap_mode(egui::TextWrapMode::Extend)
             .selectable(false),
     )
-    .on_hover_text(hover);
+    // laid out as `on_hover_text` does it, but the text is only built for the hovered cell
+    .on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(hover()));
+    });
 }
 
 /// A number in a table cell: right-aligned so digits line up for comparison.
@@ -4146,6 +4137,68 @@ fn table_width(ui: &Ui) -> f32 {
     ui.available_width() - ui.spacing().scroll.allocated_width()
 }
 
+/// The PID and number columns of both tables, with their widths.
+fn number_columns(show_pid: bool, full: bool) -> Vec<(Col, f32)> {
+    let mut shown = Vec::new();
+    if show_pid {
+        shown.push((Col::Pid, if full { 46.0 } else { 42.0 }));
+    }
+    shown.push((Col::Read, if full { 80.0 } else { 76.0 }));
+    shown.push((Col::Write, if full { 80.0 } else { 76.0 }));
+    if full {
+        shown.extend([
+            (Col::Total, 80.0),
+            (Col::Response, RESP_W),
+            (Col::Ops, 46.0),
+        ]);
+    }
+    shown
+}
+
+/// The cells under the Read, Write and, with room, Total, response time and operations columns.
+fn counter_cells(
+    row: &mut TableRow<'_, '_>,
+    c: &diskwatch_core::Counters,
+    [read, write, total]: &[ByteColumn; 3],
+    full: bool,
+    units: ByteUnits,
+    w: Option<f64>,
+) {
+    row.col(|ui| {
+        num(ui, read.cell(c.read_bytes));
+    });
+    row.col(|ui| {
+        num(ui, write.cell(c.write_bytes));
+    });
+    if full {
+        row.col(|ui| {
+            num(ui, total.cell(c.bytes()));
+        });
+        row.col(|ui| {
+            num(ui, response_cell(c, units));
+        });
+        row.col(|ui| {
+            num(ui, operations(c.ops(), w));
+        });
+    }
+}
+
+/// Mark a drawn row that is the selected one, or related to it.
+fn paint_row_link(
+    link: Link,
+    ctx: &egui::Context,
+    layer: egui::LayerId,
+    clip: egui::Rect,
+    resp: &egui::Response,
+) {
+    if link == Link::Soft {
+        paint_link(ctx, layer, clip, row_rect(resp));
+    }
+    if link == Link::Direct {
+        paint_mark(ctx, layer, clip, row_rect(resp));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_table(
     ui: &mut Ui,
@@ -4164,7 +4217,8 @@ fn process_table(
     let full = density == Density::Full;
     let show_pid = density != Density::Minimal;
     columns_cue(ui, lang, density);
-    let [read, write, total] = byte_columns(units, w, rows.iter().map(|r| &r.counters));
+    let bytes = byte_columns(units, w, rows.iter().map(|r| &r.counters));
+    let [read, write, total] = &bytes;
     // The rows in view (what Up / Down step through) and where the selection stands (D60).
     rs.vis_procs = rows.iter().map(ProcId::of).collect();
     if matches!(&rs.sel, Some(Selection::Process(p)) if !rs.vis_procs.contains(p)) {
@@ -4182,19 +4236,7 @@ fn process_table(
     };
     let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
     ui.push_id("proc-table", |ui| {
-        let mut shown = Vec::new();
-        if show_pid {
-            shown.push((Col::Pid, if full { 46.0 } else { 42.0 }));
-        }
-        shown.push((Col::Read, if full { 80.0 } else { 76.0 }));
-        shown.push((Col::Write, if full { 80.0 } else { 76.0 }));
-        if full {
-            shown.extend([
-                (Col::Total, 80.0),
-                (Col::Response, RESP_W),
-                (Col::Ops, 46.0),
-            ]);
-        }
+        let shown = number_columns(show_pid, full);
         let cols = Columns::new(ui, Table::Processes, shown, name_w);
         let mut tb = TableBuilder::new(ui)
             .striped(true)
@@ -4260,19 +4302,21 @@ fn process_table(
                 let link = process_link(rs.sel.as_ref(), r.pid, &r.process);
                 row.set_selected(link == Link::Direct);
                 row.col(|ui| {
-                    let hover = row_hover(
-                        lang,
-                        &r.process,
-                        None,
-                        r.pid,
-                        &r.counters,
-                        w,
-                        density,
-                        units,
-                    );
+                    let hover = || {
+                        row_hover(
+                            lang,
+                            &r.process,
+                            None,
+                            r.pid,
+                            &r.counters,
+                            w,
+                            density,
+                            units,
+                        )
+                    };
                     // ids follow the process, not the place in the sorted list
                     ui.push_id(("proc-row", r.pid, &*r.process), |ui| {
-                        ellipsized(ui, &r.process, &hover, true);
+                        ellipsized(ui, &r.process, hover, true);
                     });
                 });
                 if show_pid {
@@ -4280,30 +4324,9 @@ fn process_table(
                         num(ui, pid_text(r.pid));
                     });
                 }
-                row.col(|ui| {
-                    num(ui, read.cell(r.counters.read_bytes));
-                });
-                row.col(|ui| {
-                    num(ui, write.cell(r.counters.write_bytes));
-                });
-                if full {
-                    row.col(|ui| {
-                        num(ui, total.cell(r.counters.bytes()));
-                    });
-                    row.col(|ui| {
-                        num(ui, response_cell(&r.counters, units));
-                    });
-                    row.col(|ui| {
-                        num(ui, operations(r.counters.ops(), w));
-                    });
-                }
+                counter_cells(&mut row, &r.counters, &bytes, full, units, w);
                 let resp = row.response();
-                if link == Link::Soft {
-                    paint_link(&ctx, layer, clip, row_rect(&resp));
-                }
-                if link == Link::Direct {
-                    paint_mark(&ctx, layer, clip, row_rect(&resp));
-                }
+                paint_row_link(link, &ctx, layer, clip, &resp);
                 row_clicks(&resp, rs, link == Link::Direct, |menu| {
                     let (row_text, table_text) = if menu {
                         (process_row_tsv(r), process_table_tsv(rows))
@@ -4344,7 +4367,8 @@ fn file_table(
     let show_proc = density != Density::Minimal;
     let proc_w = if full { 100.0_f32 } else { 84.0 };
     columns_cue(ui, lang, density);
-    let [read, write, total] = byte_columns(units, w, rows.iter().map(|r| &r.counters));
+    let bytes = byte_columns(units, w, rows.iter().map(|r| &r.counters));
+    let [read, write, total] = &bytes;
     rs.vis_files = rows.iter().map(FileId::of).collect();
     if matches!(&rs.sel, Some(Selection::File(f)) if !rs.vis_files.contains(f)) {
         not_in_view(ui, lang);
@@ -4365,18 +4389,7 @@ fn file_table(
         if show_proc {
             shown.push((Col::Process, proc_w));
         }
-        if show_pid {
-            shown.push((Col::Pid, if full { 46.0 } else { 42.0 }));
-        }
-        shown.push((Col::Read, if full { 80.0 } else { 76.0 }));
-        shown.push((Col::Write, if full { 80.0 } else { 76.0 }));
-        if full {
-            shown.extend([
-                (Col::Total, 80.0),
-                (Col::Response, RESP_W),
-                (Col::Ops, 46.0),
-            ]);
-        }
+        shown.extend(number_columns(show_pid, full));
         let cols = Columns::new(ui, Table::Files, shown, path_w);
         let mut tb = TableBuilder::new(ui)
             .striped(true)
@@ -4447,25 +4460,27 @@ fn file_table(
                 let link = file_link(rs.sel.as_ref(), &r.path, r.pid, &r.process);
                 row.set_selected(link == Link::Direct);
                 row.col(|ui| {
-                    let hover = row_hover(
-                        lang,
-                        &r.path,
-                        Some(&r.process),
-                        r.pid,
-                        &r.counters,
-                        w,
-                        density,
-                        units,
-                    );
+                    let hover = || {
+                        row_hover(
+                            lang,
+                            &r.path,
+                            Some(&r.process),
+                            r.pid,
+                            &r.counters,
+                            w,
+                            density,
+                            units,
+                        )
+                    };
                     // ids follow the file and its process, not the place in the sorted list
                     ui.push_id(("file-row", &*r.path, r.pid), |ui| {
-                        ellipsized(ui, &r.path, &hover, true);
+                        ellipsized(ui, &r.path, hover, true);
                     });
                 });
                 if show_proc {
                     row.col(|ui| {
-                        let hover = format!("{} (PID {})", r.process, pid_text(r.pid));
-                        ellipsized(ui, &r.process, &hover, false);
+                        let hover = || format!("{} (PID {})", r.process, pid_text(r.pid));
+                        ellipsized(ui, &r.process, hover, false);
                     });
                 }
                 if show_pid {
@@ -4473,30 +4488,9 @@ fn file_table(
                         num(ui, pid_text(r.pid));
                     });
                 }
-                row.col(|ui| {
-                    num(ui, read.cell(r.counters.read_bytes));
-                });
-                row.col(|ui| {
-                    num(ui, write.cell(r.counters.write_bytes));
-                });
-                if full {
-                    row.col(|ui| {
-                        num(ui, total.cell(r.counters.bytes()));
-                    });
-                    row.col(|ui| {
-                        num(ui, response_cell(&r.counters, units));
-                    });
-                    row.col(|ui| {
-                        num(ui, operations(r.counters.ops(), w));
-                    });
-                }
+                counter_cells(&mut row, &r.counters, &bytes, full, units, w);
                 let resp = row.response();
-                if link == Link::Soft {
-                    paint_link(&ctx, layer, clip, row_rect(&resp));
-                }
-                if link == Link::Direct {
-                    paint_mark(&ctx, layer, clip, row_rect(&resp));
-                }
+                paint_row_link(link, &ctx, layer, clip, &resp);
                 row_clicks(&resp, rs, link == Link::Direct, |menu| {
                     let (row_text, table_text) = if menu {
                         (file_row_tsv(r), file_table_tsv(rows))

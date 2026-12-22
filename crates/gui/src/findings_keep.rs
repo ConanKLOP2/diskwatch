@@ -4,13 +4,13 @@
 //! REDACTED findings (no file names). Off by default; never writes in demo mode.
 
 use crate::alert_history::local_time;
-use crate::findings::{disk_name, severity_color, severity_text};
+use crate::findings::disk_name;
 use crate::i18n::{t, Lang, Text};
 use crate::source::DiskInfo;
 use crate::theme::secondary;
 use diskwatch_core::finding_log::{record, Change, FindingEntry, FindingHistory};
 use diskwatch_core::report::Finding;
-use eframe::egui::{self, Color32, RichText, Ui};
+use eframe::egui::{self, RichText, Ui};
 use std::path::PathBuf;
 
 /// How often the findings are sampled while the switch is on.
@@ -118,12 +118,7 @@ impl KeepLog {
             ui.push_id(("kept", i), |ui| {
                 crate::alerts::card(ui, e.peak, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(t(lang, severity_text(e.peak)))
-                                .color(Color32::BLACK)
-                                .background_color(severity_color(e.peak))
-                                .strong(),
-                        );
+                        crate::alerts::tag(ui, lang, e.peak);
                         ui.label(
                             RichText::new(crate::finding_text::title(lang, &e.finding, disks))
                                 .strong(),
