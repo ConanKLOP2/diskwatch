@@ -130,7 +130,7 @@ fn bytes_at(b: &[u8], off: usize, len: usize) -> Option<&[u8]> {
     b.get(off..off.checked_add(len)?)
 }
 
-fn u32_at(b: &[u8], off: usize) -> Option<u32> {
+pub(crate) fn u32_at(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes_at(b, off, 4)?.try_into().ok()?))
 }
 
@@ -139,7 +139,7 @@ fn u64_at(b: &[u8], off: usize) -> Option<u64> {
 }
 
 /// A 4 or 8 byte unsigned integer widened to u64.
-fn uint_at(b: &[u8], off: usize, len: usize) -> Option<u64> {
+pub(crate) fn uint_at(b: &[u8], off: usize, len: usize) -> Option<u64> {
     match len {
         4 => u32_at(b, off).map(u64::from),
         8 => u64_at(b, off),

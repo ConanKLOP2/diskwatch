@@ -41,8 +41,8 @@ pub struct LevelStatus {
     pub restarting: bool,
     /// The last restart failed; `active` is still what it was.
     pub failed: bool,
-    /// There is a collector of this process to restart (not the demo-less no-admin case, and not
-    /// data from the elevated helper).
+    /// There is a collector of this process to restart (the demo counts as one). False without
+    /// one: no Administrator rights, or the data comes from the elevated helper.
     pub available: bool,
 }
 

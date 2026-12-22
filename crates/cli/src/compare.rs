@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 /// Largest accepted capture file.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-/// Deepest accepted nesting; the export format needs 7.
+/// Deepest accepted nesting; the export format needs 6.
 pub const MAX_DEPTH: usize = 16;
 /// Most disk entries, and most rows in one list.
 const MAX_DISKS: usize = 1024;

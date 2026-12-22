@@ -231,18 +231,12 @@ pub fn validate_path(text: &str, format: ExportFormat) -> Result<PathBuf, PathPr
     }
     // After an optional `C:` no colon may follow (it would name an alternate data stream).
     let bytes = t.as_bytes();
-    let rest = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        &t[2..]
-    } else {
-        t
-    };
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let rest = if drive { &t[2..] } else { t };
     if rest.contains(':') {
         return Err(PathProblem::BadChars);
     }
-    let on_drive = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/');
+    let on_drive = drive && matches!(bytes.get(2), Some(b'\\' | b'/'));
     if !on_drive {
         return Err(PathProblem::NotAbsolute);
     }

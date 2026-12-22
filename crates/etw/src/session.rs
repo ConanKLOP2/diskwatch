@@ -22,7 +22,7 @@ use crate::lifetimes::{
 use crate::rundown::{Failure, SystemRundown};
 use crate::sessions::{
     cleanup_stale_sessions, next_session_name, process_image, release_session_name,
-    stop_owned_sessions,
+    stop_owned_sessions, NAME_BYTES,
 };
 use diskwatch_core::reconcile::PhysicalHistory;
 use diskwatch_core::{IoEvent, IoKind, VolumeMap, VolumeNotes, NO_PID};
@@ -34,7 +34,7 @@ use ferrisetw::{EventRecord, GUID};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -123,6 +123,26 @@ struct Shared {
     /// Disk transfers decoded so far, and when the last one arrived (ms, 0 = never).
     disk_events: AtomicU64,
     disk_last_ms: AtomicU64,
+}
+
+impl Shared {
+    /// State for the file trace alone: no disk level, every counter and table empty.
+    fn new(decoder: Decoder, tx: SyncSender<IoEvent>) -> Self {
+        Self {
+            decoder: Mutex::new(decoder),
+            procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
+            tx,
+            backpressure: AtomicU64::new(0),
+            system_rundown: Mutex::default(),
+            physical: None,
+            disk_tx: None,
+            threads: Mutex::default(),
+            lives: Mutex::default(),
+            held: Mutex::default(),
+            disk_events: AtomicU64::new(0),
+            disk_last_ms: AtomicU64::new(0),
+        }
+    }
 }
 
 /// What the collector traces beyond the default. Every field is off by default, so the default
@@ -321,20 +341,11 @@ impl Collector {
         let name = next_session_name();
 
         let shared = Arc::new(Shared {
-            decoder: Mutex::new(live_decoder(volumes)),
-            procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
-            tx,
-            backpressure: AtomicU64::new(0),
-            system_rundown: Mutex::default(),
             physical: options
                 .disk_io
                 .then(|| Arc::new(Mutex::new(PhysicalHistory::new(now_ms())))),
             disk_tx: disk_tx.filter(|_| options.disk_io),
-            threads: Mutex::default(),
-            lives: Mutex::default(),
-            held: Mutex::default(),
-            disk_events: AtomicU64::new(0),
-            disk_last_ms: AtomicU64::new(0),
+            ..Shared::new(live_decoder(volumes), tx)
         });
         let cb_shared = Arc::clone(&shared);
         let provider = Provider::by_guid(KERNEL_FILE_GUID)
@@ -416,17 +427,9 @@ impl Collector {
         seed(&self.shared, names)
     }
 
-    fn join_namer(&mut self) {
-        if let Some(namer) = self.namer.take() {
-            drop(namer.stop);
-            let _ = namer.thread.join();
-        }
-    }
-
     fn join_seeder(&mut self) {
         if let Some(seeder) = self.seeder.take() {
-            drop(seeder.stop);
-            let _ = seeder.thread.join();
+            seeder.join();
         }
     }
 
@@ -521,14 +524,23 @@ impl Collector {
     /// Stop the sessions now (also done on drop). Returns an error if ETW refuses to stop the
     /// file one.
     pub fn stop(mut self) -> Result<(), Error> {
+        self.shutdown()
+    }
+
+    /// The whole stop sequence, for `stop` and `Drop`; a second run is harmless.
+    fn shutdown(&mut self) -> Result<(), Error> {
+        // First: joining the seeder can take seconds, and the disk session must not wait.
         self.disk = None;
-        self.join_namer();
+        if let Some(namer) = self.namer.take() {
+            namer.join();
+        }
         self.join_seeder();
+        // `UserTrace` also stops on drop; this makes it explicit and survives a double stop.
         let res = match self.trace.take() {
             Some(end) => end().map_err(Error::Trace),
             None => Ok(()),
         };
-        // Our own name only; `Drop` repeats this harmlessly.
+        // Belt and braces: make sure our own session stays dead (never another instance's).
         (self.stop_fn)(&self.name);
         release_session_name(&self.name);
         res
@@ -537,17 +549,7 @@ impl Collector {
 
 impl Drop for Collector {
     fn drop(&mut self) {
-        // First: joining the seeder can take seconds, and the disk session must not wait.
-        self.disk = None;
-        self.join_namer();
-        self.join_seeder();
-        if let Some(end) = self.trace.take() {
-            // `UserTrace` also stops on drop; this makes it explicit and survives a double stop.
-            let _ = end();
-        }
-        // Belt and braces: make sure our own session stays dead (never another instance's).
-        (self.stop_fn)(&self.name);
-        release_session_name(&self.name);
+        let _ = self.shutdown();
     }
 }
 
@@ -586,6 +588,13 @@ impl Default for Reseed {
 struct Worker {
     stop: Sender<()>,
     thread: JoinHandle<()>,
+}
+
+impl Worker {
+    fn join(self) {
+        drop(self.stop);
+        let _ = self.thread.join();
+    }
 }
 
 /// Run `collect` on its own thread, so tracing starts at once, and seed what it brings. Run it
@@ -810,6 +819,10 @@ fn disk_outcome(
     }
 }
 
+/// Parsed once: the disk trace callback compares every record with these.
+static THREAD_CLASS: LazyLock<GUID> = LazyLock::new(|| GUID::from(THREAD_GUID));
+static PROCESS_CLASS: LazyLock<GUID> = LazyLock::new(|| GUID::from(PROCESS_GUID));
+
 /// Callback of the disk trace: the record's class says what it is.
 fn on_trace_record(
     shared: &Shared,
@@ -819,9 +832,9 @@ fn on_trace_record(
     ticks_per_sec: u64,
 ) {
     let class = rec.provider_id();
-    if class == GUID::from(THREAD_GUID) {
+    if class == *THREAD_CLASS {
         on_thread_record(shared, rec);
-    } else if class == GUID::from(PROCESS_GUID) {
+    } else if class == *PROCESS_CLASS {
         on_process_record(shared, rec, loc);
     } else {
         on_disk_record(shared, history, rec, ticks_per_sec);
@@ -1076,9 +1089,9 @@ fn spawn_namer(shared: Arc<Shared>, poll: Duration) -> Worker {
 /// Callback part of the physical level (D100): hold a Read or Write until it can be given to the
 /// process that issued it. The thread that issued the I/O decides, since the process of the event
 /// header is often the one that happened to be running (and a classic header may name none,
-/// `NO_PID`, shown as `<unknown>`). Its owner and name are asked at once unless the thread events
-/// already tell a running owner; `settle` decides when the later events have arrived, and
-/// `release_held` names the file.
+/// `NO_PID`, shown as `<unknown>`). Its name is asked at once, and so is the thread's owner unless
+/// the thread events already tell a running one; `settle` decides when the later events have
+/// arrived, and `release_held` names the file.
 fn on_physical_io(shared: &Shared, rec: &EventRecord, ticks_per_sec: u64) {
     if shared.disk_tx.is_none() {
         return;
@@ -1259,7 +1272,6 @@ pub fn stop_own_sessions() {
 
 /// Query the session called `session`; returns `(session handle, events lost)`.
 fn query_session(session: &str) -> Option<(u64, u64)> {
-    const NAME_BYTES: usize = 1024; // room for the session name (wide)
     let header = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
     let total = header.checked_add(NAME_BYTES)?.checked_add(NAME_BYTES)?;
     // u64 elements give the alignment the properties struct needs.
@@ -1348,20 +1360,10 @@ mod tests {
         let (tx, _rx) = sync_channel(1);
         Collector {
             trace: None,
-            shared: Arc::new(Shared {
-                decoder: Mutex::new(Decoder::new(VolumeMap::new(), 8, 10_000_000)),
-                procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
+            shared: Arc::new(Shared::new(
+                Decoder::new(VolumeMap::new(), 8, 10_000_000),
                 tx,
-                backpressure: AtomicU64::new(0),
-                system_rundown: Mutex::default(),
-                physical: None,
-                disk_tx: None,
-                threads: Mutex::default(),
-                lives: Mutex::default(),
-                held: Mutex::default(),
-                disk_events: AtomicU64::new(0),
-                disk_last_ms: AtomicU64::new(0),
-            }),
+            )),
             disk: None,
             namer: None,
             disk_failure: None,
@@ -1783,7 +1785,7 @@ mod tests {
         let d = TraceProperties::default();
         assert_eq!((p.buffer_size, p.min_buffer, p.max_buffer), (256, 16, 128));
         assert!(p.buffer_size > d.buffer_size);
-        // At most 64 MB of non-paged pool, and the kernel accepts min <= max.
+        // At most 32 MB of non-paged pool, and the kernel accepts min <= max.
         assert!(p.min_buffer <= p.max_buffer);
         assert!(u64::from(p.buffer_size) * u64::from(p.max_buffer) <= 32 * 1024);
         // Real-time mode and the flush interval are unchanged.
@@ -2375,7 +2377,7 @@ mod tests {
         shared.disk_tx = Some(tx);
         on_physical_io(&shared, as_event(&disk_record(10, &pl)), 10_000_000);
         on_physical_io(&shared, as_event(&disk_record(11, &pl)), 10_000_000);
-        // other event ids and empty transfers give nothing
+        // other opcodes and empty transfers give nothing
         on_physical_io(&shared, as_event(&disk_record(12, &pl)), 10_000_000);
         let empty = disk_payload(3, 0);
         on_physical_io(&shared, as_event(&disk_record(10, &empty)), 10_000_000);
@@ -2414,20 +2416,9 @@ mod tests {
             "diskwatch-kernel-file-4-2",
             Arc::new(Mutex::new(Vec::new())),
         );
-        c.shared = Arc::new(Shared {
-            decoder: Mutex::new(Decoder::new(VolumeMap::new(), 8, 10_000_000)),
-            procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
-            tx: sync_channel(1).0,
-            backpressure: AtomicU64::new(0),
-            system_rundown: Mutex::default(),
-            physical: Some(Arc::clone(&h)),
-            disk_tx: None,
-            threads: Mutex::default(),
-            lives: Mutex::default(),
-            held: Mutex::default(),
-            disk_events: AtomicU64::new(0),
-            disk_last_ms: AtomicU64::new(0),
-        });
+        let (mut shared, _rx) = file_shared(1);
+        shared.physical = Some(Arc::clone(&h));
+        c.shared = Arc::new(shared);
         assert!(Arc::ptr_eq(&c.physical().expect("handle"), &h));
     }
 
@@ -2581,20 +2572,7 @@ mod tests {
         let mut volumes = VolumeMap::new();
         volumes.insert(DEVICE, vec![1]);
         let (tx, rx) = sync_channel(room);
-        let shared = Shared {
-            decoder: Mutex::new(Decoder::new(volumes, 64, 10_000_000)),
-            procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
-            tx,
-            backpressure: AtomicU64::new(0),
-            system_rundown: Mutex::default(),
-            physical: None,
-            disk_tx: None,
-            threads: Mutex::default(),
-            lives: Mutex::default(),
-            held: Mutex::default(),
-            disk_events: AtomicU64::new(0),
-            disk_last_ms: AtomicU64::new(0),
-        };
+        let shared = Shared::new(Decoder::new(volumes, 64, 10_000_000), tx);
         (shared, rx)
     }
 

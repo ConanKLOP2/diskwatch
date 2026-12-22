@@ -20,7 +20,8 @@ pub const DISK_BACKED_FRACTION: f64 = 0.7;
 pub enum CacheClass {
     /// The disk read too little to have served these reads.
     MostlyCache,
-    /// The disk read at least about as much as the file-level reads: the disk plausibly did them.
+    /// The disk read at least half as much as the file-level reads (70 % to leave `MostlyCache`):
+    /// the disk plausibly did them.
     DiskBacked,
 }
 

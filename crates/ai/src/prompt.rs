@@ -298,22 +298,16 @@ pub(crate) fn user_message_capped(report: &Report, findings: &[Finding], cap: us
         .max()
         .unwrap_or(0);
     let fits = |lim: &Limits| render(report, findings, lim).len() <= cap;
-    let full = Limits {
-        rows: usize::MAX,
-        history: true,
-        findings: usize::MAX,
-        disks: usize::MAX,
-    };
-    let text = render(report, findings, &full);
-    if text.len() <= cap {
-        return text;
-    }
     let with_history = |rows| Limits {
         rows,
         history: true,
         findings: usize::MAX,
         disks: usize::MAX,
     };
+    let text = render(report, findings, &with_history(usize::MAX));
+    if text.len() <= cap {
+        return text;
+    }
     if let Some(rows) = largest(max_rows, |n| fits(&with_history(n))) {
         return render(report, findings, &with_history(rows));
     }
@@ -328,15 +322,11 @@ pub(crate) fn user_message_capped(report: &Report, findings: &[Finding], cap: us
     }
     let n = largest(report.disks.len(), |n| fits(&no_history(0, n))).unwrap_or(0);
     let mut text = render(report, findings, &no_history(0, n));
-    if text.len() > cap {
-        // Only reachable with a tiny cap: keep whole lines.
-        while text.len() > cap {
-            match text.trim_end().rfind('\n') {
-                Some(i) => text.truncate(i + 1),
-                None => {
-                    text.clear();
-                }
-            }
+    // Only reachable with a tiny cap: keep whole lines.
+    while text.len() > cap {
+        match text.trim_end().rfind('\n') {
+            Some(i) => text.truncate(i + 1),
+            None => text.clear(),
         }
     }
     text

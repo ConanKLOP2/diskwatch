@@ -182,8 +182,8 @@ impl<F: Feed> Machine<F> {
         if !self.bucket.take(now) {
             return self.finish(ExitReason::RateLimited, Some(wire::refusal("rate")));
         }
-        let (session, wanted) = (self.session, request);
-        match (&mut self.state, wanted) {
+        let session = self.session;
+        match (&mut self.state, request) {
             (State::AwaitHello { .. }, Request::Hello) => {
                 if let Some(f) = self.feed.as_mut() {
                     f.prepare();

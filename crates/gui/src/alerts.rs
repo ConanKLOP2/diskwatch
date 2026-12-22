@@ -16,6 +16,7 @@ use diskwatch_core::pid_text;
 use diskwatch_core::report::{Finding, Severity};
 use diskwatch_core::watch::Alert;
 use eframe::egui::{self, Color32, RichText, Ui};
+use std::cmp::Ordering;
 
 /// What a button in the banner or the pane asked for. Applied by the app after the frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,14 +52,17 @@ pub struct ActionEffects {
     pub show_on_disk: Option<(u32, String)>,
 }
 
-/// Most severe first, then the one that has lasted longest, then by key (stable order).
+/// Most severe first, then the one that has lasted longest, then by key.
+fn alert_order(a: &Alert, b: &Alert) -> Ordering {
+    b.severity
+        .cmp(&a.severity)
+        .then(a.first_seen_ms.cmp(&b.first_seen_ms))
+        .then_with(|| a.key.cmp(&b.key))
+}
+
+/// Sort by `alert_order` (stable).
 pub fn sort_alerts(alerts: &mut [Alert]) {
-    alerts.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then(a.first_seen_ms.cmp(&b.first_seen_ms))
-            .then_with(|| a.key.cmp(&b.key))
-    });
+    alerts.sort_by(alert_order);
 }
 
 /// The alerts the user may see: none at all when the global "Alerts" switch is off.
@@ -138,9 +142,8 @@ pub struct Banner {
 
 /// `None` when there is nothing to show.
 pub fn banner_model(alerts: &[Alert]) -> Option<Banner> {
-    let mut v = alerts.to_vec();
-    sort_alerts(&mut v);
-    let top = v.first()?;
+    // `min_by` keeps the first of equal alerts, as the stable sort does.
+    let top = alerts.iter().min_by(|a, b| alert_order(a, b))?;
     let first_line = top.detail.lines().next().unwrap_or("").trim();
     Some(Banner {
         severity: top.severity,
@@ -153,7 +156,7 @@ pub fn banner_model(alerts: &[Alert]) -> Option<Banner> {
         } else {
             format!("{}: {first_line}", who(top))
         },
-        more: v.len().saturating_sub(1),
+        more: alerts.len().saturating_sub(1),
         cache: top.cache_served,
         alert: top.clone(),
     })
@@ -176,9 +179,8 @@ fn span_text(lang: Lang, first_ms: u64, last_ms: u64) -> String {
 
 /// `for 7 min` for a card of several alerts: from the earliest start to the latest sighting.
 fn group_duration_text(lang: Lang, members: &[&Alert]) -> String {
-    let first = members.iter().map(|a| a.first_seen_ms).min().unwrap_or(0);
     let last = members.iter().map(|a| a.last_seen_ms).max().unwrap_or(0);
-    span_text(lang, first, last)
+    span_text(lang, card_first_seen(members), last)
 }
 
 /// History entries of one process closer than this (by end time) share a card.
@@ -214,14 +216,8 @@ pub fn group_alerts(alerts: &[Alert]) -> Vec<Vec<&Alert>> {
             None => cards.push(vec![a]),
         }
     }
-    let order = |a: &&Alert, b: &&Alert| {
-        b.severity
-            .cmp(&a.severity)
-            .then(a.first_seen_ms.cmp(&b.first_seen_ms))
-            .then_with(|| a.key.cmp(&b.key))
-    };
     for c in &mut cards {
-        c.sort_by(order);
+        c.sort_by(|a, b| alert_order(a, b));
     }
     cards.sort_by(|a, b| {
         card_severity(b)
@@ -326,33 +322,26 @@ fn badge_ui(ui: &mut Ui, class: CacheClass, text: &str, full: &str) {
 /// `svchost.exe keeps re-reading 3 files`.
 pub fn group_title(lang: Lang, members: &[&Alert]) -> String {
     let who_text = members.first().map(|a| who(a)).unwrap_or_default();
-    // Fill the placeholders in one pass so a "{}" inside the process name is never replaced.
     let count = members.len().to_string();
-    let mut parts = t(lang, Text::AlertGroupTitle).split("{}");
-    let mut out = parts.next().unwrap_or("").to_string();
-    for (i, rest) in parts.enumerate() {
-        out.push_str(if i == 0 { &who_text } else { &count });
-        out.push_str(rest);
-    }
-    out
+    fill(t(lang, Text::AlertGroupTitle), &[&who_text, &count])
 }
 
 /// One line per file of a group: `name: 256.0 MB read in the last minute (...)`. With params the
 /// sentence is the localised detail; without, the part of core's English detail after the path.
 pub fn file_line(lang: Lang, a: &Alert) -> String {
     let path = a.file.as_deref().unwrap_or("");
-    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let name = alert_text::file_base(path);
     let rest = if a.params().is_some() {
         alert_text::detail(lang, a)
     } else {
-        (!path.is_empty())
-            .then(|| {
-                let marker = format!("read {path} ");
+        Some(path)
+            .filter(|p| !p.is_empty())
+            .and_then(|p| {
+                let marker = format!("read {p} ");
                 a.detail
                     .find(&marker)
                     .map(|i| a.detail[i + marker.len()..].trim().to_string())
             })
-            .flatten()
             .unwrap_or_else(|| a.detail.lines().next().unwrap_or("").trim().to_string())
     };
     if name.is_empty() {
@@ -360,6 +349,21 @@ pub fn file_line(lang: Lang, a: &Alert) -> String {
     } else {
         format!("{name}: {rest}")
     }
+}
+
+/// The "Process" and "Disk" lines of an alert in a copy.
+fn push_process_disk(s: &mut String, lang: Lang, a: &Alert, disks: &[DiskInfo]) {
+    s.push_str(&format!(
+        "  {}: {} (PID {})\n",
+        t(lang, Text::ColProcess),
+        who(a),
+        pid_text(a.pid)
+    ));
+    s.push_str(&format!(
+        "  {}: {}\n",
+        t(lang, Text::ColDisk),
+        disk_name(lang, Some(a.disk), disks)
+    ));
 }
 
 /// A card of several alerts as plain text; a card of one is `alert_text`.
@@ -376,17 +380,7 @@ pub fn alert_group_text(lang: Lang, members: &[&Alert], disks: &[DiskInfo]) -> S
         group_title(lang, members),
         group_duration_text(lang, members)
     );
-    s.push_str(&format!(
-        "  {}: {} (PID {})\n",
-        t(lang, Text::ColProcess),
-        who(first),
-        pid_text(first.pid)
-    ));
-    s.push_str(&format!(
-        "  {}: {}\n",
-        t(lang, Text::ColDisk),
-        disk_name(lang, Some(first.disk), disks)
-    ));
+    push_process_disk(&mut s, lang, first, disks);
     for a in members {
         s.push_str(&format!("  - {}\n", file_line(lang, a)));
         if let Some(c) = cache_text(lang, a) {
@@ -421,7 +415,8 @@ fn was_badge(ui: &mut Ui, lang: Lang, s: Severity) {
         });
 }
 
-fn tag(ui: &mut Ui, lang: Lang, s: Severity) {
+/// The solid severity tag of something live.
+pub(crate) fn tag(ui: &mut Ui, lang: Lang, s: Severity) {
     ui.label(
         RichText::new(t(lang, severity_text(s)))
             .color(Color32::BLACK)
@@ -669,17 +664,7 @@ pub fn alert_text(lang: Lang, a: &Alert, disks: &[DiskInfo]) -> String {
         alert_text::title(lang, a),
         duration_text(lang, a)
     );
-    s.push_str(&format!(
-        "  {}: {} (PID {})\n",
-        t(lang, Text::ColProcess),
-        who(a),
-        pid_text(a.pid)
-    ));
-    s.push_str(&format!(
-        "  {}: {}\n",
-        t(lang, Text::ColDisk),
-        disk_name(lang, Some(a.disk), disks)
-    ));
+    push_process_disk(&mut s, lang, a, disks);
     // The localised sentences leave the path out: it is its own line (never in a redacted copy,
     // which has no file).
     if a.params().is_some() {
@@ -831,7 +816,7 @@ pub fn history_group_text(lang: Lang, members: &[&HistoryEntry], disks: &[DiskIn
 }
 
 /// The alerts of finished entries, each carrying its peak severity.
-fn history_alerts(members: &[&HistoryEntry]) -> Vec<Alert> {
+pub(crate) fn history_alerts(members: &[&HistoryEntry]) -> Vec<Alert> {
     members
         .iter()
         .map(|e| {
@@ -1002,9 +987,26 @@ fn header_ui(
 }
 
 /// A body line of secondary information.
-fn muted_wrapped(ui: &mut Ui, text: String) {
+fn muted_wrapped(ui: &mut Ui, text: impl Into<String>) {
     let m = pal(ui).muted;
     ui.add(egui::Label::new(muted(m, text)).wrap());
+}
+
+/// `PID 4360  ·  Disk 1  D:` under the title of a card.
+fn pid_disk_line(lang: Lang, a: &Alert, disks: &[DiskInfo]) -> String {
+    format!(
+        "PID {}  ·  {}",
+        pid_text(a.pid),
+        disk_name(lang, Some(a.disk), disks)
+    )
+}
+
+/// The cache badge of a card header, with the lines of its members for the hover.
+fn card_badge(lang: Lang, members: &[&Alert]) -> Option<(CacheClass, &'static str, String)> {
+    group_cache_badge(lang, members).map(|(class, text)| {
+        let full: Vec<String> = members.iter().filter_map(|a| cache_text(lang, a)).collect();
+        (class, text, full.join("\n"))
+    })
 }
 
 /// What an alert says, once: the kind, the sentences with the numbers, who and where, the file.
@@ -1021,21 +1023,14 @@ fn alert_body_ui(ui: &mut Ui, lang: Lang, a: &Alert, disks: &[DiskInfo]) {
         )
         .wrap(),
     );
-    muted_wrapped(
-        ui,
-        format!(
-            "PID {}  ·  {}",
-            pid_text(a.pid),
-            disk_name(lang, Some(a.disk), disks)
-        ),
-    );
+    muted_wrapped(ui, pid_disk_line(lang, a, disks));
     if a.params().is_some() {
         if let Some(f) = a.file.as_deref() {
             muted_wrapped(ui, format!("{}: {f}", t(lang, Text::ColFile)));
         }
     }
     if let Some(c) = cache_text(lang, a) {
-        cache_ui(ui, &c);
+        muted_wrapped(ui, c);
     }
 }
 
@@ -1110,10 +1105,14 @@ pub fn history_section_ui(
     ui.add_space(4.0);
     for (i, members) in cards.iter().enumerate() {
         let e = members[0];
-        let alerts = history_alerts(members);
-        let refs: Vec<&Alert> = alerts.iter().collect();
+        // Every frame: borrow the alerts. Nothing below reads their severity; the peak is here.
+        let refs: Vec<&Alert> = members.iter().map(|e| &e.alert).collect();
         let grouped = members.len() > 1;
-        let peak = card_severity(&refs);
+        let peak = members
+            .iter()
+            .map(|e| e.peak)
+            .max()
+            .unwrap_or(Severity::Info);
         let tip = if grouped {
             group_title(lang, &refs)
         } else {
@@ -1133,10 +1132,7 @@ pub fn history_section_ui(
             ),
             ended: Some(reason_text(lang, members)),
         };
-        let badge = group_cache_badge(lang, &refs).map(|(class, text)| {
-            let full: Vec<String> = refs.iter().filter_map(|a| cache_text(lang, a)).collect();
-            (class, text, full.join("\n"))
-        });
+        let badge = card_badge(lang, &refs);
         let again: Vec<String> = members
             .iter()
             .filter(|x| still_snoozed(x, snooze_secs, now))
@@ -1154,14 +1150,7 @@ pub fn history_section_ui(
                 .show_header(ui, |ui| clicked = header_ui(ui, lang, &head, badge))
                 .body(|ui| {
                     if grouped {
-                        muted_wrapped(
-                            ui,
-                            format!(
-                                "PID {}  ·  {}",
-                                pid_text(e.alert.pid),
-                                disk_name(lang, Some(e.alert.disk), disks)
-                            ),
-                        );
+                        muted_wrapped(ui, pid_disk_line(lang, &e.alert, disks));
                         files_ui(ui, lang, &refs);
                     } else {
                         alert_body_ui(ui, lang, &e.alert, disks);
@@ -1267,12 +1256,6 @@ fn card_with(ui: &mut Ui, stroke: egui::Stroke, add: impl FnOnce(&mut Ui)) {
     ui.add_space(6.0);
 }
 
-/// The small cache-flag line of a card.
-fn cache_ui(ui: &mut Ui, text: &str) {
-    let m = pal(ui).muted;
-    ui.add(egui::Label::new(muted(m, text)).wrap());
-}
-
 /// The files of a grouped card, one line each (the full path on hover).
 fn files_ui(ui: &mut Ui, lang: Lang, members: &[&Alert]) {
     for a in members {
@@ -1289,7 +1272,7 @@ fn files_ui(ui: &mut Ui, lang: Lang, members: &[&Alert]) {
             }
         }
         if let Some(c) = cache_text(lang, a) {
-            cache_ui(ui, &c);
+            muted_wrapped(ui, c);
         }
     }
 }
@@ -1324,10 +1307,7 @@ fn alert_card_ui(
         span: group_duration_text(lang, members),
         ended: None,
     };
-    let badge = group_cache_badge(lang, members).map(|(class, text)| {
-        let full: Vec<String> = members.iter().filter_map(|a| cache_text(lang, a)).collect();
-        (class, text, full.join("\n"))
-    });
+    let badge = card_badge(lang, members);
     ui.push_id(("alert", &first.key), |ui| {
         card(ui, sev, |ui| {
             let id = ui.make_persistent_id("open");
@@ -1339,14 +1319,7 @@ fn alert_card_ui(
                         if let Some(k) = alert_text::kind_line(lang, first) {
                             ui.label(RichText::new(k).strong().size(BODY));
                         }
-                        muted_wrapped(
-                            ui,
-                            format!(
-                                "PID {}  ·  {}",
-                                pid_text(first.pid),
-                                disk_name(lang, Some(first.disk), disks)
-                            ),
-                        );
+                        muted_wrapped(ui, pid_disk_line(lang, first, disks));
                         ui.add_space(2.0);
                         files_ui(ui, lang, members);
                     } else {

@@ -51,10 +51,21 @@ fn latency_key(c: &diskwatch_core::Counters) -> Option<u64> {
     c.latency_us_sum.checked_div(c.latency_ops)
 }
 
+/// Case-insensitive order of two names, as `to_lowercase` on both gives it. ASCII text, the
+/// usual case, is compared without allocating: the tables are sorted on every frame.
+fn cmp_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        let lower = |c: u8| c.to_ascii_lowercase();
+        a.bytes().map(lower).cmp(b.bytes().map(lower))
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
 pub fn sort_processes(rows: &mut [ProcessRow], s: Sort<ProcCol>) {
     rows.sort_by(|a, b| {
         let o = match s.col {
-            ProcCol::Image => a.process.to_lowercase().cmp(&b.process.to_lowercase()),
+            ProcCol::Image => cmp_ci(&a.process, &b.process),
             ProcCol::Pid => a.pid.cmp(&b.pid),
             ProcCol::Read => a.counters.read_bytes.cmp(&b.counters.read_bytes),
             ProcCol::Write => a.counters.write_bytes.cmp(&b.counters.write_bytes),
@@ -70,8 +81,8 @@ pub fn sort_processes(rows: &mut [ProcessRow], s: Sort<ProcCol>) {
 pub fn sort_files(rows: &mut [FileRow], s: Sort<FileCol>) {
     rows.sort_by(|a, b| {
         let o = match s.col {
-            FileCol::File => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
-            FileCol::Process => a.process.to_lowercase().cmp(&b.process.to_lowercase()),
+            FileCol::File => cmp_ci(&a.path, &b.path),
+            FileCol::Process => cmp_ci(&a.process, &b.process),
             FileCol::Pid => a.pid.cmp(&b.pid),
             FileCol::Read => a.counters.read_bytes.cmp(&b.counters.read_bytes),
             FileCol::Write => a.counters.write_bytes.cmp(&b.counters.write_bytes),

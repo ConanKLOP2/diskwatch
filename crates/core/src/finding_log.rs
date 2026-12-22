@@ -81,8 +81,13 @@ impl FindingHistory {
             match self
                 .entries
                 .iter_mut()
-                .find(|e| e.ended_ms.is_none() && identity(&e.finding) == id)
-            {
+                // The cheap fields first: `identity` allocates.
+                .find(|e| {
+                    e.ended_ms.is_none()
+                        && e.finding.code == f.code
+                        && e.finding.disk == f.disk
+                        && identity(&e.finding) == id
+                }) {
                 Some(e) => {
                     e.finding = f.clone();
                     e.last_seen_ms = now_ms;

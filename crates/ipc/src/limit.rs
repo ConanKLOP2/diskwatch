@@ -2,52 +2,10 @@
 //! alerts need their own pass because they embed names and paths in free text.
 
 use crate::BridgeLimits;
-use diskwatch_core::aggregate::{FileRow, OTHER, UNKNOWN_FILE};
-use diskwatch_core::model::Counters;
-use diskwatch_core::report::{redact, DiskReport, PathDetail, Redaction, Report, Severity};
+use diskwatch_core::aggregate::{OTHER, UNKNOWN_FILE};
+use diskwatch_core::report::{extension_path, PathDetail, Severity};
 use diskwatch_core::watch::{Alert, AlertFile, AlertParams};
 use std::collections::HashMap;
-use std::sync::Arc;
-
-/// `C:\dir\Movie.MKV` -> `C:\*.mkv`, using the one implementation of the extension rule that
-/// lives in `core::report` (reached through `redact`, so the two can never disagree).
-fn extension_pattern(path: &str) -> String {
-    let report = Report {
-        disks: vec![DiskReport {
-            reconcile: None,
-            volumes: Vec::new(),
-            disk: 0,
-            label: String::new(),
-            read_bps: 0.0,
-            write_bps: 0.0,
-            queue: 0.0,
-            latency_ms: 0.0,
-            active_percent: None,
-            free_bytes: None,
-            total_bytes: None,
-            history: Vec::new(),
-            top_processes: Vec::new(),
-            top_files: vec![FileRow {
-                path: Arc::from(path),
-                pid: 0,
-                process: Arc::from("p"),
-                counters: Counters::default(),
-            }],
-        }],
-        ..Report::default()
-    };
-    let out = redact(
-        &report,
-        Redaction {
-            paths: PathDetail::Extension,
-            process_names: true,
-        },
-    );
-    out.disks
-        .first()
-        .and_then(|d| d.top_files.first())
-        .map_or_else(|| "*".to_string(), |f| f.path.to_string())
-}
 
 /// The files taken with an alert under the path ceiling, with their window: nothing at all
 /// when file names are withheld. The fixed words for unnamed or folded bytes name no file.
@@ -62,7 +20,7 @@ fn limit_files(a: &Alert, paths: PathDetail) -> (Vec<AlertFile>, u64) {
                     path: if f.path == UNKNOWN_FILE || f.path == OTHER {
                         f.path.clone()
                     } else {
-                        extension_pattern(&f.path)
+                        extension_path(&f.path)
                     },
                     ..f.clone()
                 })
@@ -141,7 +99,7 @@ pub(crate) fn limit_alerts_numbered(
         };
         let file = match (limits.paths, a.file.as_deref()) {
             (PathDetail::None, _) | (_, None) => None,
-            (PathDetail::Extension, Some(f)) => Some(extension_pattern(f)),
+            (PathDetail::Extension, Some(f)) => Some(extension_path(f)),
             (PathDetail::Full, Some(f)) => Some(f.to_string()),
         };
         let disk = a.disk;

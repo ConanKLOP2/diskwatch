@@ -49,17 +49,13 @@ impl Table {
     }
 
     fn record(&mut self, ev: &DeltaRow) {
-        count(&mut self.total, ev);
+        self.total.merge(&ev.counters);
         let pk: ProcKey = (ev.pid, ev.process.clone());
-        self.procs.add_with(pk, |c| count(c, ev));
+        self.procs.add_with(pk, |c| c.merge(&ev.counters));
         let path: Arc<str> = ev.file.clone().unwrap_or_else(|| Arc::from(UNKNOWN_FILE));
         let fk: FileKey = (path, ev.pid, ev.process.clone());
-        self.files.add_with(fk, |c| count(c, ev));
+        self.files.add_with(fk, |c| c.merge(&ev.counters));
     }
-}
-
-fn count(c: &mut Counters, ev: &DeltaRow) {
-    c.merge(&ev.counters);
 }
 
 fn metric(c: &Counters, by: SortBy) -> u64 {
@@ -115,14 +111,19 @@ impl Cumulative {
         let Some(volume) = &ev.volume else {
             return;
         };
-        let name = canonical_volume(volume);
-        if !self.volumes.contains_key(&name) && self.volumes.len() >= MAX_SCOPES {
-            return;
-        }
-        let entry = self
-            .volumes
-            .entry(name)
-            .or_insert_with(|| (ev.disk, Table::new(cap)));
+        // No allocation for a name that is already a key: keys are canonical, so a hit is right.
+        let entry = match self.volumes.get_mut(&**volume) {
+            Some(entry) => entry,
+            None => {
+                let name = canonical_volume(volume);
+                if !self.volumes.contains_key(&name) && self.volumes.len() >= MAX_SCOPES {
+                    return;
+                }
+                self.volumes
+                    .entry(name)
+                    .or_insert_with(|| (ev.disk, Table::new(cap)))
+            }
+        };
         // As in the aggregator (D66): a volume that moves to another disk starts over there.
         if entry.0 != ev.disk {
             *entry = (ev.disk, Table::new(cap));

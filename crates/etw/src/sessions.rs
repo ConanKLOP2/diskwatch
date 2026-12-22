@@ -7,7 +7,7 @@
 //! process, whatever its image file is called by now. Names without it (written by earlier
 //! versions, or when the time cannot be read) are judged by the image file name.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use windows::Win32::Foundation::{
@@ -31,34 +31,32 @@ const DISKWATCH_IMAGES: [&str; 2] = ["diskwatch.exe", "diskwatch-gui.exe"];
 /// `QueryAllTracesW` supports at most 64 sessions.
 const MAX_SESSIONS: usize = 64;
 /// Bytes reserved for each of the logger name and the log file name of one entry.
-const NAME_BYTES: usize = 1024;
+pub(crate) const NAME_BYTES: usize = 1024;
 
 static NEXT_INSTANCE: AtomicU32 = AtomicU32::new(1);
 /// Session names handed out by this process and not yet released: the only own-pid sessions
 /// that count as live. Any other session carrying our pid is a leftover of an earlier process
 /// that had the same pid.
-static OWNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static OWNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-fn owned_lock() -> MutexGuard<'static, Option<HashSet<String>>> {
+fn owned_lock() -> MutexGuard<'static, BTreeSet<String>> {
     OWNED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// True when `name` was created by this process and not released yet.
 pub fn is_owned_session(name: &str) -> bool {
-    owned_lock().as_ref().is_some_and(|s| s.contains(name))
+    owned_lock().contains(name)
 }
 
 /// Forget `name` (its session is stopped).
 pub fn release_session_name(name: &str) {
-    if let Some(s) = owned_lock().as_mut() {
-        s.remove(name);
-    }
+    owned_lock().remove(name);
 }
 
 /// Hand every session name this process still owns to `stop`. The names stay registered: their
 /// collectors release them when they are dropped. Returns what was handed over.
 pub fn stop_owned_sessions(stop: &mut dyn FnMut(&str)) -> Vec<String> {
-    let names: Vec<String> = owned_lock().iter().flatten().cloned().collect();
+    let names: Vec<String> = owned_lock().iter().cloned().collect();
     for n in &names {
         stop(n);
     }
@@ -84,9 +82,7 @@ pub fn next_session_name() -> String {
         NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
         creation_time(me),
     );
-    owned_lock()
-        .get_or_insert_with(HashSet::new)
-        .insert(name.clone());
+    owned_lock().insert(name.clone());
     name
 }
 

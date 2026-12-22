@@ -106,10 +106,11 @@ pub struct Alert {
     /// dismiss. Never changes while the same situation lasts.
     pub key: String,
     pub severity: Severity,
-    /// `sustained_io` or `repeated_read`.
+    /// `sustained_io`, `repeated_read`, or a disk-level preset code of `watch_presets`
+    /// (`low_free_space`, `long_queue`, `busy_disk`).
     pub code: &'static str,
     pub disk: u32,
-    /// Process image name, e.g. `svchost.exe`.
+    /// Process image name, e.g. `svchost.exe`. Empty (and `pid` 0) for preset alerts.
     pub process: String,
     pub pid: u32,
     /// What `ProcessLabeler` said (hosted service names), when it said something.
@@ -130,7 +131,8 @@ pub struct Alert {
     /// write-dominated `sustained_io`). Never changes severity, ordering or whether it alerts.
     pub cache_served: Option<CacheEvidence>,
     /// The facts behind `detail` and `suggestion` (D56), so a front end can phrase them in
-    /// its own language. `None` for alerts that did not come from `observe` (old peers, tests).
+    /// its own language. `None` for alerts that did not come from `observe` (preset alerts of
+    /// `watch_presets`, old peers, tests).
     /// The English strings are built from these very values, so the two cannot drift.
     pub params: Option<AlertParams>,
     /// For `sustained_io`: the files the process moved the most bytes in, taken when the alert
@@ -446,6 +448,57 @@ impl Series {
     }
 }
 
+/// The rows of one series in one second, added up.
+#[derive(Default)]
+struct Tally {
+    bytes: u64,
+    read: u64,
+    /// The bytes of the heaviest row so far; `pid`, `image` and `label` are that row's.
+    top: u64,
+    pid: u32,
+    image: String,
+    label: Option<String>,
+    /// File series only: the process id of every row.
+    pids: Vec<u32>,
+}
+
+impl Tally {
+    /// Take in one row; `bytes` is not 0, so the first row is the heaviest so far.
+    fn add(&mut self, bytes: u64, read: u64, pid: u32, image: &str, label: Option<String>) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.read = self.read.saturating_add(read);
+        if bytes > self.top {
+            self.top = bytes;
+            self.pid = pid;
+            self.image = image.to_string();
+            self.label = label;
+        }
+    }
+}
+
+/// Fold the tallies of second `sec` into their series. The key of a file series ends in its path.
+fn push_tallies(
+    map: &mut HashMap<SeriesKey, Series>,
+    tallies: HashMap<SeriesKey, Tally>,
+    disk: u32,
+    sec: u64,
+    files: bool,
+) {
+    for (key, t) in tallies {
+        let s = map.entry(key).or_insert_with_key(|k| {
+            let path = files.then(|| k.2.clone());
+            Series::new(disk, &t.image, t.label.clone(), path, t.pid)
+        });
+        s.pid = t.pid;
+        s.image = t.image;
+        s.label = t.label;
+        s.push(sec, t.bytes, t.read);
+        for pid in t.pids {
+            s.saw_pid(pid, sec);
+        }
+    }
+}
+
 struct AlertState {
     alert: Alert,
     below: u32,
@@ -692,9 +745,7 @@ impl Watchdog {
         let f = Filter::default();
         let at_ms = sec.saturating_mul(1000);
         for disk in agg.disks() {
-            // (bytes, read, pid of the heaviest row, its bytes, image, label)
-            type Acc = (u64, u64, u32, u64, String, Option<String>);
-            let mut procs: HashMap<SeriesKey, Acc> = HashMap::new();
+            let mut procs: HashMap<SeriesKey, Tally> = HashMap::new();
             for row in agg.top_processes(disk, at_ms, 1, SortBy::Bytes, TOP_ROWS, &f) {
                 let bytes = row.counters.bytes();
                 if &*row.process == OTHER || bytes == 0 {
@@ -710,30 +761,12 @@ impl Watchdog {
                 }
                 let label = clean_label(labeler.label(row.pid, raw_image));
                 let key = (disk, lc, label.clone().unwrap_or_default());
-                let e = procs
-                    .entry(key)
-                    .or_insert((0, 0, row.pid, 0, image.to_string(), label));
-                e.0 = e.0.saturating_add(bytes);
-                e.1 = e.1.saturating_add(row.counters.read_bytes);
-                if bytes > e.3 {
-                    e.2 = row.pid;
-                    e.3 = bytes;
-                    e.4 = image.to_string();
-                }
+                let t = procs.entry(key).or_default();
+                t.add(bytes, row.counters.read_bytes, row.pid, image, label);
             }
-            for (key, (bytes, read, pid, _, image, label)) in procs {
-                let s = self
-                    .procs
-                    .entry(key)
-                    .or_insert_with(|| Series::new(disk, &image, label.clone(), None, pid));
-                s.pid = pid;
-                s.image = image;
-                s.label = label;
-                s.push(sec, bytes, read);
-            }
+            push_tallies(&mut self.procs, procs, disk, sec, false);
 
-            let mut files: HashMap<SeriesKey, Acc> = HashMap::new();
-            let mut readers: Vec<(SeriesKey, u32)> = Vec::new();
+            let mut files: HashMap<SeriesKey, Tally> = HashMap::new();
             for row in agg.top_files(disk, at_ms, 1, SortBy::Bytes, TOP_ROWS, &f) {
                 let read = row.counters.read_bytes;
                 if &*row.process == OTHER
@@ -753,39 +786,11 @@ impl Watchdog {
                 }
                 let label = clean_label(labeler.label(row.pid, raw_image));
                 let key = (disk, lc, clean_path);
-                readers.push((key.clone(), row.pid));
-                let e = files.entry(key).or_insert((
-                    0,
-                    0,
-                    row.pid,
-                    0,
-                    image.to_string(),
-                    label.clone(),
-                ));
-                e.1 = e.1.saturating_add(read);
-                if read > e.3 {
-                    e.2 = row.pid;
-                    e.3 = read;
-                    e.4 = image.to_string();
-                    e.5 = label;
-                }
+                let t = files.entry(key).or_default();
+                t.add(read, read, row.pid, image, label);
+                t.pids.push(row.pid);
             }
-            for (key, (_, read, pid, _, image, label)) in files {
-                let path = key.2.clone();
-                let s = self
-                    .files
-                    .entry(key)
-                    .or_insert_with(|| Series::new(disk, &image, label.clone(), Some(path), pid));
-                s.pid = pid;
-                s.image = image;
-                s.label = label;
-                s.push(sec, read, read);
-            }
-            for (key, pid) in readers {
-                if let Some(s) = self.files.get_mut(&key) {
-                    s.saw_pid(pid, sec);
-                }
-            }
+            push_tallies(&mut self.files, files, disk, sec, true);
         }
     }
 
@@ -798,12 +803,18 @@ impl Watchdog {
             }
             map.retain(|_, s| !s.entries.is_empty());
             if map.len() > cap {
-                let mut order: Vec<(u128, SeriesKey)> =
-                    map.iter().map(|(k, s)| (s.total, k.clone())).collect();
+                // Sort borrowed keys: only the few that go are cloned.
+                let mut order: Vec<(u128, &SeriesKey)> =
+                    map.iter().map(|(k, s)| (s.total, k)).collect();
                 order.sort();
                 let excess = map.len() - cap;
-                for (_, k) in order.into_iter().take(excess) {
-                    map.remove(&k);
+                let gone: Vec<SeriesKey> = order
+                    .into_iter()
+                    .take(excess)
+                    .map(|(_, k)| k.clone())
+                    .collect();
+                for k in &gone {
+                    map.remove(k);
                 }
             }
         }
@@ -852,12 +863,15 @@ impl Watchdog {
         }
         let files = &self.files;
         self.unknown_ticks.retain(|k, _| files.contains_key(k));
-        let seen: HashSet<AlertId> = verdicts.iter().map(|(id, _)| id.clone()).collect();
-        for id in self.alerts.keys() {
-            if !seen.contains(id) {
-                verdicts.push((id.clone(), Verdict::Below));
-            }
-        }
+        // Alerts whose series is gone count as below.
+        let seen: HashSet<&AlertId> = verdicts.iter().map(|(id, _)| id).collect();
+        let gone: Vec<AlertId> = self
+            .alerts
+            .keys()
+            .filter(|id| !seen.contains(id))
+            .cloned()
+            .collect();
+        verdicts.extend(gone.into_iter().map(|id| (id, Verdict::Below)));
         for (id, verdict) in verdicts {
             self.apply(id, verdict, now);
         }
@@ -1255,6 +1269,16 @@ fn tier(value: f64, warn: f64, crit: f64) -> Option<Severity> {
     }
 }
 
+/// `code:disk:image[:label]`, the image in lower case. It is what `dismiss` goes by.
+fn alert_key(code: &str, s: &Series) -> String {
+    let mut key = format!("{code}:{}:{}", s.disk, s.image.to_lowercase());
+    if let Some(l) = &s.label {
+        key.push(':');
+        key.push_str(l);
+    }
+    key
+}
+
 fn sustained_verdict(cfg: &WatchConfig, s: &Series, denom: f64, now: u64) -> Verdict {
     let avg = s.total as f64 / denom;
     let frac = (s.entries.len() as f64 / denom).min(1.0);
@@ -1272,12 +1296,6 @@ fn sustained_verdict(cfg: &WatchConfig, s: &Series, denom: f64, now: u64) -> Ver
         };
     };
     let label = s.label.as_deref();
-    let lc = s.image.to_lowercase();
-    let mut key = format!("sustained_io:{}:{lc}", s.disk);
-    if let Some(l) = label {
-        key.push(':');
-        key.push_str(l);
-    }
     let read = s.read as f64 / denom;
     let write = s.total.saturating_sub(s.read) as f64 / denom;
     let params = AlertParams::SustainedIo {
@@ -1286,17 +1304,13 @@ fn sustained_verdict(cfg: &WatchConfig, s: &Series, denom: f64, now: u64) -> Ver
         write_bps: write,
         active_fraction: frac,
         window_secs: denom,
-        hosted_services: if is_multi(label) {
-            Some(label.unwrap_or_default().to_string())
-        } else {
-            None
-        },
+        hosted_services: label.filter(|l| is_multi(Some(l))).map(str::to_string),
         suggestion: Some(suggestion_kind("sustained_io", &s.image, label, None)),
     };
     let detail = params.english_detail(&s.image, label, s.pid, None);
     let suggestion = params.english_suggestion();
     Verdict::Hold(Box::new(Alert {
-        key,
+        key: alert_key("sustained_io", s),
         severity,
         code: "sustained_io",
         disk: s.disk,
@@ -1367,14 +1381,6 @@ fn repeated_verdict(
         Severity::Warning
     };
     let label = s.label.as_deref();
-    let lc = s.image.to_lowercase();
-    let mut key = format!("repeated_read:{}:{lc}", s.disk);
-    if let Some(l) = label {
-        key.push(':');
-        key.push_str(l);
-    }
-    key.push(':');
-    key.push_str(path);
     let params = AlertParams::RepeatedRead {
         read_bytes: read,
         window_secs: denom,
@@ -1393,7 +1399,7 @@ fn repeated_verdict(
     let suggestion = params.english_suggestion();
     let base = path.rsplit(['\\', '/']).next().unwrap_or(path);
     Verdict::Hold(Box::new(Alert {
-        key,
+        key: format!("{}:{path}", alert_key("repeated_read", s)),
         severity,
         code: "repeated_read",
         disk: s.disk,
@@ -1666,10 +1672,7 @@ mod tests {
 
     fn repeated(per_sec: u64, size: Option<u64>) -> Option<Alert> {
         // 60 s window; the extra ticks let a series with an unknown size pass the grace period.
-        let mut r = Rig::new(WatchConfig {
-            window_secs: 60,
-            ..small_read_cfg()
-        });
+        let mut r = Rig::new(repeated_cfg60());
         r.size = size;
         r.run(
             60 + u64::from(SIZE_GRACE_SECS) - 1,
@@ -1718,11 +1721,7 @@ mod tests {
                 1000,
             )],
         );
-        let a =
-            r.wd.alerts()
-                .into_iter()
-                .find(|a| a.code == "repeated_read")
-                .unwrap();
+        let a = only(&r, "repeated_read");
         assert_eq!(
             a.key,
             "repeated_read:0:svchost.exe:camsvc:C:\\Program Files\\W\\warp-svc.exe"
@@ -2484,8 +2483,7 @@ mod tests {
     fn repeated_cfg60() -> WatchConfig {
         WatchConfig {
             window_secs: 60,
-            repeat_read_bytes: 60_000,
-            ..WatchConfig::default()
+            ..small_read_cfg()
         }
     }
 
@@ -3234,11 +3232,7 @@ mod tests {
                 1000,
             )],
         );
-        let a =
-            r.wd.alerts()
-                .into_iter()
-                .find(|a| a.code == "repeated_read")
-                .unwrap();
+        let a = only(&r, "repeated_read");
         assert_texts_come_from_params(&a);
         let Some(AlertParams::RepeatedRead {
             read_bytes,
@@ -3293,11 +3287,7 @@ mod tests {
         r.labels = Labels(vec![(10, "DPS")]);
         r.size = Some(1000);
         r.run(60, &[rd(10, "svchost.exe", r"C:\Win\SRUDB.dat", 1000)]);
-        let a =
-            r.wd.alerts()
-                .into_iter()
-                .find(|a| a.code == "repeated_read")
-                .unwrap();
+        let a = only(&r, "repeated_read");
         assert_texts_come_from_params(&a);
         assert_eq!(
             a.params().and_then(AlertParams::suggestion),
@@ -3404,10 +3394,7 @@ mod tests {
 
     /// 60 seconds of reads (the first in second `START_SEC`), then judged with `changed_ms`.
     fn judged_with_change(changed_ms: Option<u64>) -> Alert {
-        let mut r = Rig::new(WatchConfig {
-            window_secs: 60,
-            ..small_read_cfg()
-        });
+        let mut r = Rig::new(repeated_cfg60());
         for _ in 0..60 {
             r.record(&[rd(10, "a.exe", r"C:\x\f.dat", 1000)]);
             r.sec += 1;
@@ -3455,10 +3442,7 @@ mod tests {
 
     #[test]
     fn the_flag_goes_once_the_reads_before_the_write_left_the_window() {
-        let mut r = Rig::new(WatchConfig {
-            window_secs: 60,
-            ..small_read_cfg()
-        });
+        let mut r = Rig::new(repeated_cfg60());
         let at = Some((START_SEC + 30) * 1000);
         let second = |r: &mut Rig| {
             r.record(&[rd(10, "a.exe", r"C:\x\f.dat", 2000)]);
@@ -3477,10 +3461,7 @@ mod tests {
 
     #[test]
     fn the_flag_does_not_depend_on_the_settling_time() {
-        let mut r = Rig::new(WatchConfig {
-            window_secs: 60,
-            ..small_read_cfg()
-        });
+        let mut r = Rig::new(repeated_cfg60());
         r.wd.set_settle_secs(3);
         let at = Some((START_SEC + 30) * 1000);
         // Rows are there when their second is read, three seconds after it ended.
@@ -3570,10 +3551,7 @@ mod tests {
 
     /// 60 seconds in which every pid of `pids(second)` reads the font once.
     fn font_reads(pids: impl Fn(u64) -> Vec<u32>) -> Alert {
-        let mut r = Rig::new(WatchConfig {
-            window_secs: 60,
-            ..small_read_cfg()
-        });
+        let mut r = Rig::new(repeated_cfg60());
         for s in 0..60 {
             let evs: Vec<IoEvent> = pids(s)
                 .into_iter()
@@ -3608,10 +3586,7 @@ mod tests {
 
     #[test]
     fn many_processes_with_a_service_name_say_that_the_name_is_of_only_one() {
-        let mut r = Rig::new(WatchConfig {
-            window_secs: 60,
-            ..small_read_cfg()
-        });
+        let mut r = Rig::new(repeated_cfg60());
         r.labels = Labels(vec![(10, "camsvc"), (11, "InventorySvc")]);
         let f = r"C:\x\f.dat";
         r.run(
@@ -3635,10 +3610,7 @@ mod tests {
 
     #[test]
     fn a_process_that_left_the_window_is_not_counted() {
-        let mut r = Rig::new(WatchConfig {
-            window_secs: 60,
-            ..small_read_cfg()
-        });
+        let mut r = Rig::new(repeated_cfg60());
         let f = r"C:\x\f.dat";
         r.run(30, &[rd(1, "a.exe", f, 3000), rd(2, "a.exe", f, 3000)]);
         r.run(30, &[rd(3, "a.exe", f, 3000)]);

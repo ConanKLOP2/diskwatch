@@ -1,6 +1,7 @@
 //! Relaunch the GUI with administrator rights (UAC prompt), needed for ETW.
 
 use crate::i18n::{Lang, Text};
+use std::path::Path;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -53,44 +54,11 @@ fn relaunch_params(disk_io: bool, lang: Lang) -> Vec<u16> {
     line.encode_utf16().chain([0]).collect()
 }
 
-/// Start `exe` elevated with `params` (one command line, already quoted). Windows asks the user;
-/// the error says what to tell them when it did not start (D114).
-pub fn run_elevated(exe: &std::path::Path, params: &str) -> Result<(), String> {
-    let mut path: Vec<u16> = exe.to_string_lossy().encode_utf16().collect();
-    path.push(0);
-    let params: Vec<u16> = params.encode_utf16().chain([0]).collect();
-    // SAFETY: both strings are NUL-terminated and outlive the call; no window handle is passed.
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(path.as_ptr()),
-            PCWSTR(params.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    // SAFETY: reads the calling thread's last-error value; nothing ran in between.
-    let last = unsafe { GetLastError() }.0;
-    match classify(result.0 as usize, last) {
-        Relaunch::Started => Ok(()),
-        Relaunch::Cancelled => Err("the Windows prompt was cancelled".to_string()),
-        Relaunch::Failed => Err(format!("{} could not be started", exe.display())),
-    }
-}
-
-/// Start this executable elevated, keeping the language and `--disk-io`. `Started` means the
-/// user approved the UAC prompt and the caller should close this instance; `Cancelled` and
-/// `Failed` leave it running.
-pub fn relaunch_as_admin(disk_io: bool, lang: Lang) -> Relaunch {
-    let Ok(exe) = std::env::current_exe() else {
-        return Relaunch::Failed;
-    };
-    let mut path: Vec<u16> = exe.to_string_lossy().encode_utf16().collect();
-    path.push(0);
-    let params = relaunch_params(disk_io, lang);
-    // SAFETY: every non-null string is NUL-terminated and its buffer (`path`, the vector behind
-    // `params`, a static literal) outlives the call; no window handle is passed.
+/// `ShellExecuteW` with the "runas" verb. `params` must be NUL-terminated.
+fn runas(exe: &Path, params: &[u16]) -> Relaunch {
+    let path: Vec<u16> = exe.to_string_lossy().encode_utf16().chain([0]).collect();
+    // SAFETY: every non-null string is NUL-terminated (`path` here, `params` by both callers, a
+    // static literal) and outlives the call; no window handle is passed.
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -104,6 +72,27 @@ pub fn relaunch_as_admin(disk_io: bool, lang: Lang) -> Relaunch {
     // SAFETY: reads the calling thread's last-error value; nothing ran in between.
     let last = unsafe { GetLastError() }.0;
     classify(result.0 as usize, last)
+}
+
+/// Start `exe` elevated with `params` (one command line, already quoted). Windows asks the user;
+/// the error says what to tell them when it did not start (D114).
+pub fn run_elevated(exe: &Path, params: &str) -> Result<(), String> {
+    let params: Vec<u16> = params.encode_utf16().chain([0]).collect();
+    match runas(exe, &params) {
+        Relaunch::Started => Ok(()),
+        Relaunch::Cancelled => Err("the Windows prompt was cancelled".to_string()),
+        Relaunch::Failed => Err(format!("{} could not be started", exe.display())),
+    }
+}
+
+/// Start this executable elevated, keeping the language and `--disk-io`. `Started` means the
+/// user approved the UAC prompt and the caller should close this instance; `Cancelled` and
+/// `Failed` leave it running.
+pub fn relaunch_as_admin(disk_io: bool, lang: Lang) -> Relaunch {
+    let Ok(exe) = std::env::current_exe() else {
+        return Relaunch::Failed;
+    };
+    runas(&exe, &relaunch_params(disk_io, lang))
 }
 
 #[cfg(test)]

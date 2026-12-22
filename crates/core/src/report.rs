@@ -4,6 +4,7 @@
 //! `analyze` runs the local anomaly rules, `redact` strips what must not leave the machine.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::aggregate::{FileRow, ProcessRow};
@@ -496,8 +497,10 @@ impl Default for Thresholds {
 }
 
 impl Thresholds {
-    /// A usable copy: a non-finite or non-positive value falls back to the default, a critical
-    /// level below its warning level is raised to it, percentages stay in `1..=100`.
+    /// A usable copy: a non-finite or non-positive float falls back to the default; active
+    /// percentages are capped at 100 and free percentages clamped to `1..=100`; a critical level
+    /// on the wrong side of its warning level is set equal to it (raised, or lowered for free
+    /// space); `spike_factor` is at least 1.
     pub fn sanitized(&self) -> Thresholds {
         let d = Thresholds::default();
         let pos = |v: f64, fallback: f64| {
@@ -617,7 +620,7 @@ fn spike(
 }
 
 fn dominant(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
-    if d.top_processes.is_empty() || window == 0 {
+    if window == 0 {
         return;
     }
     let total = d.top_processes.iter().fold(0u128, |a, p| {
@@ -631,12 +634,10 @@ fn dominant(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
     if bps < DOMINANT_MIN_BPS {
         return;
     }
-    let mut top = &d.top_processes[0];
-    for p in &d.top_processes {
-        if p.counters.bytes() > top.counters.bytes() {
-            top = p;
-        }
-    }
+    // Which of equal maxima wins does not matter: a tie cannot reach the share threshold.
+    let Some(top) = d.top_processes.iter().max_by_key(|p| p.counters.bytes()) else {
+        return;
+    };
     let tb = top.counters.bytes();
     if u128::from(tb) * 100 >= total.saturating_mul(u128::from(DOMINANT_SHARE_PERCENT)) {
         let share = u128::from(tb) * 100 / total;
@@ -851,20 +852,20 @@ pub fn extension_path(path: &str) -> String {
     }
 }
 
-fn sort_files(rows: &mut [FileRow]) {
-    rows.sort_by_key(|r| std::cmp::Reverse(r.counters.bytes()));
-}
-
 /// Merge rows with the same key, keeping the order of first appearance.
-fn merge_files(rows: Vec<FileRow>) -> Vec<FileRow> {
-    let mut index: HashMap<(Arc<str>, u32, Arc<str>), usize> = HashMap::new();
-    let mut out: Vec<FileRow> = Vec::new();
-    for r in rows {
-        let key = (r.path.clone(), r.pid, r.process.clone());
-        match index.get(&key) {
-            Some(&i) => out[i].counters.merge(&r.counters),
+fn merge_by<R, K: Hash + Eq>(
+    rows: Vec<R>,
+    key: impl Fn(&R) -> K,
+    counters: impl Fn(&mut R) -> &mut crate::model::Counters,
+) -> Vec<R> {
+    let mut index: HashMap<K, usize> = HashMap::new();
+    let mut out: Vec<R> = Vec::new();
+    for mut r in rows {
+        let k = key(&r);
+        match index.get(&k) {
+            Some(&i) => counters(&mut out[i]).merge(counters(&mut r)),
             None => {
-                index.insert(key, out.len());
+                index.insert(k, out.len());
                 out.push(r);
             }
         }
@@ -872,20 +873,14 @@ fn merge_files(rows: Vec<FileRow>) -> Vec<FileRow> {
     out
 }
 
-fn merge_processes(rows: Vec<ProcessRow>) -> Vec<ProcessRow> {
-    let mut index: HashMap<(u32, Arc<str>), usize> = HashMap::new();
-    let mut out: Vec<ProcessRow> = Vec::new();
-    for r in rows {
-        let key = (r.pid, r.process.clone());
-        match index.get(&key) {
-            Some(&i) => out[i].counters.merge(&r.counters),
-            None => {
-                index.insert(key, out.len());
-                out.push(r);
-            }
-        }
-    }
-    out
+/// Merge file rows that became equal and rank them by bytes again.
+fn merge_and_sort_files(files: &mut Vec<FileRow>) {
+    *files = merge_by(
+        std::mem::take(files),
+        |f| (f.path.clone(), f.pid, f.process.clone()),
+        |f| &mut f.counters,
+    );
+    files.sort_by_key(|f| std::cmp::Reverse(f.counters.bytes()));
 }
 
 /// Every (processes, files) table of the report: each disk's, then its volumes'.
@@ -910,10 +905,12 @@ fn anonymise_processes(disks: &mut [DiskReport]) {
         for f in files.iter_mut() {
             f.pid = 0;
         }
-        *procs = merge_processes(std::mem::take(procs));
-        let mut merged = merge_files(std::mem::take(files));
-        sort_files(&mut merged);
-        *files = merged;
+        *procs = merge_by(
+            std::mem::take(procs),
+            |p| (p.pid, p.process.clone()),
+            |p| &mut p.counters,
+        );
+        merge_and_sort_files(files);
     }
     // Step 2: number the names by first appearance: the processes of the whole report first,
     // then its files, the disks' own tables before the volumes' (which repeat the same names).
@@ -959,9 +956,7 @@ pub fn redact(report: &Report, r: Redaction) -> Report {
                 for f in files.iter_mut() {
                     f.path = Arc::from(extension_path(&f.path));
                 }
-                let mut merged = merge_files(std::mem::take(files));
-                sort_files(&mut merged);
-                *files = merged;
+                merge_and_sort_files(files);
             }
             PathDetail::Full => {}
         }

@@ -12,7 +12,6 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let Some(out) = args.next() else { return };
     let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(30);
-    let mut report = String::new();
     let (tx_a, rx_a) = sync_channel(100_000);
     let (tx_b, rx_b) = sync_channel(100_000);
     let run = || -> Result<String, Box<dyn std::error::Error>> {
@@ -63,12 +62,7 @@ fn main() {
         }
         Ok(text)
     };
-    match run() {
-        Ok(t) => report.push_str(&t),
-        Err(e) => {
-            let _ = writeln!(report, "failed: {e}");
-        }
-    }
+    let report = run().unwrap_or_else(|e| format!("failed: {e}\n"));
     let _ = std::fs::write(out, report);
 }
 

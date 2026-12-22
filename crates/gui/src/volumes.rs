@@ -63,27 +63,23 @@ pub fn from_aggregator(agg: &Aggregator, disk: u32, now_ms: u64) -> Vec<VolumeIn
     agg.volumes_of_disk(disk)
         .iter()
         .map(|v| {
-            let last = agg
-                .volume_history(v, now_ms, 1)
-                .last()
-                .map(|(_, c)| (c.read_bytes, c.write_bytes))
-                .unwrap_or((0, 0));
+            // Precision loss above 2^53 is irrelevant for a displayed rate.
+            let history: Vec<(f64, f64)> = agg
+                .volume_history(v, now_ms, crate::source::HISTORY_SECS as u64)
+                .iter()
+                .map(|(_, c)| (c.read_bytes as f64, c.write_bytes as f64))
+                .collect();
+            // the newest entry is the current second
+            let (read_bps, write_bps) = history.last().copied().unwrap_or_default();
             VolumeInfo {
                 letter: v.to_string(),
-                // Precision loss above 2^53 is irrelevant for a displayed rate.
-                read_bps: last.0 as f64,
-                write_bps: last.1 as f64,
+                read_bps,
+                write_bps,
                 queue: None,
                 latency_ms: None,
                 space: None,
                 note: VolumeNote::default(),
-                graph: (
-                    Vec::new(),
-                    agg.volume_history(v, now_ms, crate::source::HISTORY_SECS as u64)
-                        .iter()
-                        .map(|(_, c)| (c.read_bytes as f64, c.write_bytes as f64))
-                        .collect(),
-                ),
+                graph: (Vec::new(), history),
             }
         })
         .collect()

@@ -975,9 +975,10 @@ fn constants_and_defaults() {
 mod pipe {
     use super::*;
     use crate::test_child;
+    use crate::test_util::{sddl_of, wait_until};
     use crate::win::client::{image_name_allowed, open_pipe, ClientInner};
     use crate::win::io::{connect, new_event, write_all, IoEnd, LineReader, ReadErr};
-    use crate::win::sec::{current_user_sid_string, local_free, PipeSecurity, CLIENT_ACCESS};
+    use crate::win::sec::{current_user_sid_string, PipeSecurity, CLIENT_ACCESS};
     use crate::win::server::{create_instance, wide, LAST_MODE, PIPE_MODE};
     use std::io::{BufRead, BufReader};
     use std::os::windows::fs::OpenOptionsExt;
@@ -985,26 +986,14 @@ mod pipe {
     use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
-    use windows::core::PWSTR;
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
-    };
-    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows::Win32::Security::DACL_SECURITY_INFORMATION;
     use windows::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS;
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows::Win32::System::Threading::GetCurrentProcess;
 
     fn name(test: &str) -> String {
         format!(r"\\.\pipe\diskwatch-test-{test}-{}", std::process::id())
-    }
-
-    fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(30);
-        while !f() {
-            assert!(Instant::now() < end, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
     }
 
     fn fast() -> ServerConfig {
@@ -1998,42 +1987,6 @@ mod pipe {
 
     // -- Security descriptor ----------------------------------------------------------------
 
-    /// The DACL of the live pipe, in SDDL form, read back through the OS.
-    fn dacl_of(handle: HANDLE) -> String {
-        let mut sd = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: valid handle; only the security descriptor out slot is requested.
-        let err = unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_KERNEL_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                None,
-                None,
-                Some(&mut sd),
-            )
-        };
-        assert_eq!(err.0, 0, "GetSecurityInfo failed: {}", err.0);
-        let mut s = PWSTR::null();
-        // SAFETY: `sd` was just returned by GetSecurityInfo; `s` is a valid out slot.
-        unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd,
-                1,
-                DACL_SECURITY_INFORMATION,
-                &mut s,
-                None,
-            )
-        }
-        .unwrap();
-        // SAFETY: `s` is a NUL-terminated string allocated by the call above.
-        let out = unsafe { s.to_string() }.unwrap();
-        local_free(s.0.cast());
-        local_free(sd.0);
-        out
-    }
-
     /// The ACEs of an SDDL string as `[type, flags, rights, .., trustee]` field lists.
     fn aces_of(sddl: &str) -> Vec<Vec<String>> {
         let start = sddl.find('(').expect("an ACE");
@@ -2129,7 +2082,7 @@ mod pipe {
         let held: Vec<OwnedHandle> = (0..4).map(|_| open_patiently(&r.name)).collect();
         wait_until("four connections", || r.server.connections() == 4);
         for (i, h) in held.iter().enumerate() {
-            let sddl = dacl_of(HANDLE(h.as_raw_handle()));
+            let sddl = sddl_of(HANDLE(h.as_raw_handle()), DACL_SECURITY_INFORMATION);
             eprintln!("instance {i}: {sddl}");
             assert_dacl_is_ours(&sddl, &me);
         }

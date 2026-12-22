@@ -118,12 +118,7 @@ pub fn format_label(names: &[String]) -> Option<String> {
     if names.is_empty() {
         return None;
     }
-    let shown: Vec<&str> = names
-        .iter()
-        .take(MAX_LABEL_NAMES)
-        .map(String::as_str)
-        .collect();
-    let mut text = shown.join(", ");
+    let mut text = names[..names.len().min(MAX_LABEL_NAMES)].join(", ");
     let more = names.len().saturating_sub(MAX_LABEL_NAMES);
     if more > 0 {
         text.push_str(&format!(" +{more} more"));

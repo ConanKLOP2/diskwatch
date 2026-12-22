@@ -22,7 +22,6 @@ const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
     pub name: &'static str,
-    pub path: PathBuf,
     pub sha256: String,
     pub bytes: u64,
 }
@@ -30,11 +29,8 @@ pub struct Part {
 /// A build in the folder that differs from, and is newer than, what is installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
-    pub folder: PathBuf,
     /// The files that differ from the installed ones.
     pub parts: Vec<Part>,
-    /// File time of the newest of them, milliseconds since 1970.
-    pub modified_ms: u64,
 }
 
 impl Candidate {
@@ -85,7 +81,6 @@ pub fn check(folder: &Path, installed_dir: &Path) -> Result<Option<Candidate>, S
         return Err("the update folder is the install folder".to_string());
     }
     let mut parts = Vec::new();
-    let mut newest = 0;
     for name in FILES {
         let path = folder.join(name);
         let theirs =
@@ -110,19 +105,13 @@ pub fn check(folder: &Path, installed_dir: &Path) -> Result<Option<Candidate>, S
         if same {
             continue;
         }
-        newest = newest.max(time);
         parts.push(Part {
             name,
-            path,
             sha256,
             bytes: bytes.len() as u64,
         });
     }
-    Ok((!parts.is_empty()).then(|| Candidate {
-        folder: folder.to_path_buf(),
-        parts,
-        modified_ms: newest,
-    }))
+    Ok((!parts.is_empty()).then_some(Candidate { parts }))
 }
 
 /// `name=sha256` as written by `Candidate::approvals`; the name must be one of `FILES`.

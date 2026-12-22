@@ -7,12 +7,13 @@
 //!   totals stay right;
 //! - at most `other_keys` of those `<other>` rows; past that a row is dropped and counted;
 //! - rows older than `history_secs` behind the newest second are dropped and counted;
-//! - names longer than the wire allows become `<other>` (never cut into another real path);
+//! - process and file names longer than the wire allows become `<other>` (never cut into another
+//!   real path), and a too long volume name is left out;
 //! - every distinct name is stored once.
 
 use crate::aggregate::OTHER;
 use crate::model::{Counters, DeltaRow, IoEvent};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// How late a row may reach the views: the ETW flush, one poll of the helper and some slack.
@@ -77,11 +78,13 @@ pub struct DeltaBuffer {
     latest_sec: u64,
     folded: u64,
     dropped: u64,
+    /// The `<other>` name, allocated once: past a limit it is needed for every event.
+    other: Arc<str>,
 }
 
-fn capped(s: &Arc<str>, max: usize) -> Arc<str> {
+fn capped(s: &Arc<str>, max: usize, other: &Arc<str>) -> Arc<str> {
     if s.len() > max {
-        Arc::from(OTHER)
+        other.clone()
     } else {
         s.clone()
     }
@@ -119,6 +122,7 @@ impl DeltaBuffer {
             latest_sec: 0,
             folded: 0,
             dropped: 0,
+            other: Arc::from(OTHER),
         }
     }
 
@@ -167,8 +171,11 @@ impl DeltaBuffer {
                 .filter(|v| v.len() <= MAX_VOLUME_BYTES)
                 .cloned(),
             pid: row.pid,
-            process: capped(&row.process, MAX_PROCESS_BYTES),
-            file: row.file.as_ref().map(|f| capped(f, MAX_PATH_BYTES)),
+            process: capped(&row.process, MAX_PROCESS_BYTES, &self.other),
+            file: row
+                .file
+                .as_ref()
+                .map(|f| capped(f, MAX_PATH_BYTES, &self.other)),
         };
         if let Some(v) = self.rows.get_mut(&key) {
             v.counters.merge(&row.counters);
@@ -186,11 +193,10 @@ impl DeltaBuffer {
             self.insert(key, row.counters, false);
             return;
         }
-        let other: Arc<str> = Arc::from(OTHER);
         let key = Key {
             pid: 0,
-            process: other.clone(),
-            file: Some(other),
+            process: self.other.clone(),
+            file: Some(self.other.clone()),
             ..key
         };
         if let Some(v) = self.rows.get_mut(&key) {
@@ -205,16 +211,18 @@ impl DeltaBuffer {
     }
 
     fn intern(&mut self, s: &Arc<str>) -> Arc<str> {
-        if let Some((k, _)) = self.names.get_key_value(s) {
-            let k = k.clone();
-            if let Some(n) = self.names.get_mut(s) {
+        match self.names.entry(s.clone()) {
+            Entry::Occupied(mut e) => {
+                let n = e.get_mut();
                 *n = n.saturating_add(1);
+                e.key().clone()
             }
-            return k;
+            Entry::Vacant(e) => {
+                self.name_bytes = self.name_bytes.saturating_add(s.len());
+                e.insert(1);
+                s.clone()
+            }
         }
-        self.name_bytes = self.name_bytes.saturating_add(s.len());
-        self.names.insert(s.clone(), 1);
-        s.clone()
     }
 
     fn release(&mut self, s: &Arc<str>) {
@@ -284,12 +292,11 @@ impl DeltaBuffer {
                 break;
             };
             if !accepted {
-                let other: Arc<str> = Arc::from(OTHER);
                 self.folded = self.folded.saturating_add(row.counters.ops().max(1));
                 row.pid = 0;
                 row.volume = None;
-                row.process = other.clone();
-                row.file = Some(other);
+                row.process = self.other.clone();
+                row.file = Some(self.other.clone());
                 fits(&row);
             }
             out.push(row);

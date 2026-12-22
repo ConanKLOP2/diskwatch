@@ -93,11 +93,16 @@ pub fn path_kind(path: &str) -> VolumeKind {
     }
     if let Some(rest) = strip_prefix_ci(path, "\\Device\\") {
         let device = rest.split('\\').next().unwrap_or("");
-        let lower = device.to_ascii_lowercase();
-        if ["mup", "lanmanredirector", "webdavredirector", "dfsclient"].contains(&lower.as_str()) {
+        if ["mup", "lanmanredirector", "webdavredirector", "dfsclient"]
+            .iter()
+            .any(|n| device.eq_ignore_ascii_case(n))
+        {
             return VolumeKind::Network;
         }
-        if lower.starts_with("ramdisk") || lower.starts_with("vhdharddisk") {
+        if ["ramdisk", "vhdharddisk"]
+            .iter()
+            .any(|p| strip_prefix_ci(device, p).is_some())
+        {
             return VolumeKind::Virtual;
         }
     }

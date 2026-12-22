@@ -3,7 +3,7 @@
 //! administrator rights. The job sets no limit and never kills anything; processes may still
 //! break away from it as they could without it.
 //!
-//! This is the only `unsafe` of the `run` command: plain handle calls with local structures.
+//! The unsafe here is plain handle calls with local structures.
 
 use crate::proctree::Change;
 use std::ffi::c_void;
@@ -93,23 +93,8 @@ impl JobWatch {
     /// The next membership change, waiting at most `timeout_ms` for a message. `Ok(None)`: no
     /// message in time, or one that is not about a process starting or exiting.
     pub fn next(&self, timeout_ms: u32) -> windows::core::Result<Option<Change>> {
-        let mut message = 0u32;
-        let mut key = 0usize;
-        let mut overlapped: *mut OVERLAPPED = std::ptr::null_mut();
-        // SAFETY: the three out-pointers refer to live locals; the port is live.
-        let got = unsafe {
-            GetQueuedCompletionStatus(
-                self.port.0,
-                &mut message,
-                &mut key,
-                &mut overlapped,
-                timeout_ms,
-            )
-        };
-        match got {
-            // For job messages the "overlapped pointer" carries the process id; it is never
-            // dereferenced.
-            Ok(()) => Ok(change(message, overlapped as usize)),
+        match self.receive(timeout_ms) {
+            Ok((message, value)) => Ok(change(message, value)),
             Err(e) if e.code() == HRESULT::from_win32(WAIT_TIMEOUT.0) => Ok(None),
             Err(e) => Err(e),
         }
@@ -118,20 +103,34 @@ impl JobWatch {
     /// Hand every message already waiting to `apply`, without blocking.
     pub fn drain(&self, mut apply: impl FnMut(Change)) {
         for _ in 0..DRAIN_MAX {
-            let mut message = 0u32;
-            let mut key = 0usize;
-            let mut overlapped: *mut OVERLAPPED = std::ptr::null_mut();
-            // SAFETY: as in `next`; a zero timeout never blocks.
-            let got = unsafe {
-                GetQueuedCompletionStatus(self.port.0, &mut message, &mut key, &mut overlapped, 0)
-            };
-            if got.is_err() {
+            // a zero timeout never blocks
+            let Ok((message, value)) = self.receive(0) else {
                 return;
-            }
-            if let Some(c) = change(message, overlapped as usize) {
+            };
+            if let Some(c) = change(message, value) {
                 apply(c);
             }
         }
+    }
+
+    /// One message of the port: its id and value.
+    fn receive(&self, timeout_ms: u32) -> windows::core::Result<(u32, usize)> {
+        let mut message = 0u32;
+        let mut key = 0usize;
+        let mut overlapped: *mut OVERLAPPED = std::ptr::null_mut();
+        // SAFETY: the three out-pointers refer to live locals; the port is live.
+        unsafe {
+            GetQueuedCompletionStatus(
+                self.port.0,
+                &mut message,
+                &mut key,
+                &mut overlapped,
+                timeout_ms,
+            )
+        }?;
+        // For job messages the "overlapped pointer" carries the process id; it is never
+        // dereferenced.
+        Ok((message, overlapped as usize))
     }
 }
 

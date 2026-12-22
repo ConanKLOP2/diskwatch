@@ -7,9 +7,7 @@
 
 use crate::i18n::{t, Lang, Text};
 use diskwatch_ai::{ApiConfig, RateLimiter, Transport, UreqTransport, MAX_OUTPUT_TOKENS};
-use diskwatch_core::report::{
-    analyze_redacted_with, analyze_with, redact, PathDetail, Redaction, Report, Thresholds,
-};
+use diskwatch_core::report::{analyze_with, redact, PathDetail, Redaction, Report, Thresholds};
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -338,7 +336,7 @@ impl AiState {
     pub fn preview_for(&self, report: &Report, lang: &str) -> String {
         let cfg = self.config();
         let red = redact(report, self.redaction());
-        let findings = analyze_redacted_with(report, self.redaction(), &self.thresholds);
+        let findings = analyze_with(&red, &self.thresholds);
         let req = diskwatch_ai::build_request(&cfg, &red, &findings, lang);
         diskwatch_ai::preview_for(&cfg, &req)
     }
@@ -556,8 +554,9 @@ impl AiState {
                 });
                 let (text, color) = self.status_text(lang, now, ui.visuals().dark_mode);
                 ui.colored_label(color, text);
-                let shown = self.current_preview(code).map(str::to_string);
-                if let Some(p) = &shown {
+                // drops a preview built under other settings, without copying the text
+                self.current_preview(code);
+                if let Some(p) = &self.preview {
                     ui.separator();
                     ui.label(RichText::new(t(lang, Text::AiPreviewTitle)).strong());
                     egui::ScrollArea::vertical()

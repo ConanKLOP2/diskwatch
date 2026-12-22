@@ -87,11 +87,9 @@ pub fn split(snap: &mut Snapshot) -> Vec<DiskInfo> {
                 .volumes
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case(&v.letter))
-                .map_or_else(
-                    || Arc::new(DiskTables::default()),
-                    |(_, rows)| Arc::clone(rows),
-                );
-            snap.tables.insert(unit, (*rows).clone());
+                .map(|(_, rows)| (**rows).clone())
+                .unwrap_or_default();
+            snap.tables.insert(unit, rows);
         }
     }
     units

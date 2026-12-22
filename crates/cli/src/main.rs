@@ -1609,8 +1609,8 @@ fn tui(active_only: bool, cumulative: bool, connect_collector: bool) -> i32 {
     }
 }
 
-#[cfg(windows)]
 /// `diskwatch update`: see `update::check` and `update::install`.
+#[cfg(windows)]
 fn update_command(
     from: &str,
     install: bool,
@@ -1657,7 +1657,6 @@ fn update_command(
             Err(e) => return fail(&e),
         }
     }
-    #[cfg(windows)]
     if let Some(pid) = wait_pid {
         if !update::wait_for_exit(pid, 60_000) {
             return fail("the running window did not close in time; nothing was changed");

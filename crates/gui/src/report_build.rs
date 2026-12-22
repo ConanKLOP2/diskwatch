@@ -35,15 +35,15 @@ pub fn build_report(snap: &Snapshot, window_secs: u64) -> Report {
 }
 
 fn disk_report(d: &DiskInfo, tables: Option<&DiskTables>) -> DiskReport {
-    let mut procs = tables.map(|t| t.procs.clone()).unwrap_or_default();
+    // sorted as references: only the kept rows are copied (this runs on UI frames)
+    let mut procs: Vec<_> = tables.into_iter().flat_map(|t| &t.procs).collect();
     procs.sort_by(|a, b| {
         b.counters
             .bytes()
             .cmp(&a.counters.bytes())
             .then_with(|| a.pid.cmp(&b.pid))
     });
-    procs.truncate(TOP_ROWS);
-    let mut files = tables.map(|t| t.files.clone()).unwrap_or_default();
+    let mut files: Vec<_> = tables.into_iter().flat_map(|t| &t.files).collect();
     files.sort_by(|a, b| {
         b.counters
             .bytes()
@@ -51,7 +51,6 @@ fn disk_report(d: &DiskInfo, tables: Option<&DiskTables>) -> DiskReport {
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.pid.cmp(&b.pid))
     });
-    files.truncate(TOP_ROWS);
     DiskReport {
         reconcile: d.gap,
         volumes: d.volumes.iter().map(volume_report).collect(),
@@ -65,8 +64,8 @@ fn disk_report(d: &DiskInfo, tables: Option<&DiskTables>) -> DiskReport {
         free_bytes: d.space.map(|(free, _)| free),
         total_bytes: d.space.map(|(_, total)| total),
         history: d.history.clone(),
-        top_processes: procs,
-        top_files: files,
+        top_processes: procs.into_iter().take(TOP_ROWS).cloned().collect(),
+        top_files: files.into_iter().take(TOP_ROWS).cloned().collect(),
     }
 }
 

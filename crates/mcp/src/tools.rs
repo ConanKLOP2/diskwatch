@@ -11,7 +11,6 @@ use diskwatch_core::report::{
 use diskwatch_core::watch::{Alert, AlertParams, SuggestionKind};
 use diskwatch_core::{known_pid, Filter};
 use serde_json::{json, Map, Value};
-use std::sync::Arc;
 
 const DEFAULT_WINDOW_SECS: u64 = 5;
 const MAX_WINDOW_SECS: u64 = 3600;
@@ -281,7 +280,7 @@ fn decorate(tools: &mut Value) {
 
 // ---------------------------------------------------------------- arguments
 
-fn reject_unknown(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), RpcError> {
+pub(crate) fn reject_unknown(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), RpcError> {
     for k in args.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(RpcError::invalid_params(format!("unknown argument: {k}")));
@@ -369,6 +368,42 @@ fn filter_arg(args: &Map<String, Value>) -> Result<Filter, RpcError> {
 fn disk_arg(args: &Map<String, Value>) -> Result<u32, RpcError> {
     let n = int_arg(args, "disk", 0..=u64::from(u32::MAX), None)?;
     u32::try_from(n).map_err(|_| RpcError::invalid_params("disk out of range"))
+}
+
+fn window_arg(args: &Map<String, Value>) -> Result<u64, RpcError> {
+    int_arg(
+        args,
+        "window_secs",
+        1..=MAX_WINDOW_SECS,
+        Some(DEFAULT_WINDOW_SECS),
+    )
+}
+
+/// The arguments `top_processes` and `top_files` share.
+struct TableArgs {
+    disk: u32,
+    volume: Option<String>,
+    filter: Filter,
+    window: u64,
+    limit: u64,
+    sort: Sort,
+}
+
+fn table_args(args: &Map<String, Value>) -> Result<TableArgs, RpcError> {
+    // Fields are read in this order: it decides which error a call with several bad ones gets.
+    Ok(TableArgs {
+        disk: disk_arg(args)?,
+        volume: volume_arg(args)?,
+        filter: filter_arg(args)?,
+        window: window_arg(args)?,
+        limit: int_arg(args, "limit", 1..=MAX_LIMIT, Some(DEFAULT_LIMIT))?,
+        sort: Sort::parse(enum_arg(
+            args,
+            "sort_by",
+            &["bytes", "iops", "latency"],
+            "bytes",
+        )?),
+    })
 }
 
 // ---------------------------------------------------------------- output
@@ -629,43 +664,38 @@ fn is_extension_shape(path: &str) -> bool {
 /// appearance, the same name always getting the same number). Defence in depth: `redact` is
 /// expected to do this, but the server does not rely on it for the process-name setting.
 pub(crate) fn anonymise_process_names(report: &mut Report) {
-    let mut names: Vec<Arc<str>> = Vec::new();
-    let mut alias = |name: &Arc<str>| -> Arc<str> {
-        let idx = match names.iter().position(|n| n == name) {
-            Some(i) => i,
-            None => {
-                names.push(Arc::clone(name));
-                names.len() - 1
-            }
-        };
-        Arc::from(format!("process-{}", idx.saturating_add(1)))
-    };
+    let mut aliases = Aliases::default();
     for d in &mut report.disks {
         for p in &mut d.top_processes {
-            p.process = alias(&p.process);
+            p.process = aliases.get(&p.process).into();
         }
         for f in &mut d.top_files {
-            f.process = alias(&f.process);
+            f.process = aliases.get(&f.process).into();
         }
     }
     // The volume tables repeat the disk's rows: they are named after the disks' own tables.
     for v in report.disks.iter_mut().flat_map(|d| d.volumes.iter_mut()) {
         for p in &mut v.top_processes {
-            p.process = alias(&p.process);
+            p.process = aliases.get(&p.process).into();
         }
         for f in &mut v.top_files {
-            f.process = alias(&f.process);
+            f.process = aliases.get(&f.process).into();
         }
     }
 }
 
+/// A path as an answer shows it. The `filter` of `top_files` matches this same text, so it can
+/// never see more than the rows do.
+fn shown_path(path: &str, paths: PathDetail) -> String {
+    match paths {
+        PathDetail::Full => path.to_string(),
+        _ => guard_extension_path(path),
+    }
+}
+
 fn file_json(f: &FileRow, window: u64, paths: PathDetail) -> Value {
-    let path = match paths {
-        PathDetail::Full => f.path.to_string(),
-        _ => guard_extension_path(&f.path),
-    };
     let mut m = Map::new();
-    m.insert("path".into(), json!(path));
+    m.insert("path".into(), json!(shown_path(&f.path, paths)));
     m.insert("process".into(), json!(&*f.process));
     m.insert("pid".into(), json!(known_pid(f.pid)));
     for (k, v) in counters_json(&f.counters, window) {
@@ -690,13 +720,7 @@ pub(crate) fn call(
         }
         "list_disks" => {
             reject_unknown(args, &["window_secs"])?;
-            let w = int_arg(
-                args,
-                "window_secs",
-                1..=MAX_WINDOW_SECS,
-                Some(DEFAULT_WINDOW_SECS),
-            )?;
-            Ok(list_disks(src, w))
+            Ok(list_disks(src, window_arg(args)?))
         }
         "disk_history" => {
             reject_unknown(args, &["disk", "seconds"])?;
@@ -721,32 +745,7 @@ pub(crate) fn call(
                     "filter",
                 ],
             )?;
-            let disk = disk_arg(args)?;
-            let volume = volume_arg(args)?;
-            let filter = filter_arg(args)?;
-            let w = int_arg(
-                args,
-                "window_secs",
-                1..=MAX_WINDOW_SECS,
-                Some(DEFAULT_WINDOW_SECS),
-            )?;
-            let limit = int_arg(args, "limit", 1..=MAX_LIMIT, Some(DEFAULT_LIMIT))?;
-            let sort = Sort::parse(enum_arg(
-                args,
-                "sort_by",
-                &["bytes", "iops", "latency"],
-                "bytes",
-            )?);
-            Ok(top_processes(
-                src,
-                options,
-                disk,
-                volume.as_deref(),
-                w,
-                limit,
-                sort,
-                &filter,
-            ))
+            Ok(top_processes(src, options, table_args(args)?))
         }
         "top_files" => {
             reject_unknown(
@@ -761,22 +760,7 @@ pub(crate) fn call(
                     "filter",
                 ],
             )?;
-            let disk = disk_arg(args)?;
-            let volume = volume_arg(args)?;
-            let filter = filter_arg(args)?;
-            let w = int_arg(
-                args,
-                "window_secs",
-                1..=MAX_WINDOW_SECS,
-                Some(DEFAULT_WINDOW_SECS),
-            )?;
-            let limit = int_arg(args, "limit", 1..=MAX_LIMIT, Some(DEFAULT_LIMIT))?;
-            let sort = Sort::parse(enum_arg(
-                args,
-                "sort_by",
-                &["bytes", "iops", "latency"],
-                "bytes",
-            )?);
+            let table = table_args(args)?;
             let word = enum_arg(
                 args,
                 "paths",
@@ -784,28 +768,12 @@ pub(crate) fn call(
                 default_paths(options),
             )?;
             let paths = PathDetail::from_word(word).unwrap_or(PathDetail::Extension);
-            Ok(top_files(
-                src,
-                options,
-                disk,
-                volume.as_deref(),
-                w,
-                limit,
-                sort,
-                paths,
-                &filter,
-            ))
+            Ok(top_files(src, options, table, paths))
         }
         "find_anomalies" => {
             reject_unknown(args, &["window_secs", "filter"])?;
             let filter = filter_arg(args)?;
-            let w = int_arg(
-                args,
-                "window_secs",
-                1..=MAX_WINDOW_SECS,
-                Some(DEFAULT_WINDOW_SECS),
-            )?;
-            Ok(find_anomalies(src, options, w, &filter))
+            Ok(find_anomalies(src, options, window_arg(args)?, &filter))
         }
         "get_alerts" => {
             reject_unknown(args, &[])?;
@@ -945,27 +913,39 @@ fn effective_window(report: &Report, requested: u64) -> u64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn top_processes(
-    src: &dyn ReportSource,
-    options: &ServerOptions,
+/// The disk and, when one was asked for, its volume; `Err` is the tool error that names the
+/// valid ones.
+fn disk_and_volume<'a>(
+    report: &'a Report,
     disk: u32,
     volume: Option<&str>,
-    window: u64,
-    limit: u64,
-    sort: Sort,
-    filter: &Filter,
-) -> Value {
-    let (report, _) = redacted(src, options, window, PathDetail::None);
+) -> Result<(&'a DiskReport, Option<&'a VolumeReport>), Value> {
     let Some(d) = report.disks.iter().find(|d| d.disk == disk) else {
-        return unknown_disk(&report, disk);
+        return Err(unknown_disk(report, disk));
     };
     let vol = match volume {
         Some(v) => match d.volume(v) {
             Some(x) => Some(x),
-            None => return unknown_volume(d, v),
+            None => return Err(unknown_volume(d, v)),
         },
         None => None,
+    };
+    Ok((d, vol))
+}
+
+fn top_processes(src: &dyn ReportSource, options: &ServerOptions, args: TableArgs) -> Value {
+    let TableArgs {
+        disk,
+        volume,
+        filter,
+        window,
+        limit,
+        sort,
+    } = args;
+    let (report, _) = redacted(src, options, window, PathDetail::None);
+    let (d, vol) = match disk_and_volume(&report, disk, volume.as_deref()) {
+        Ok(found) => found,
+        Err(error) => return error,
     };
     let win = effective_window(&report, window);
     let take = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -995,18 +975,20 @@ fn top_processes(
     finish(m, "processes", MAX_TOOL_OUTPUT_BYTES)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn top_files(
     src: &dyn ReportSource,
     options: &ServerOptions,
-    disk: u32,
-    volume: Option<&str>,
-    window: u64,
-    limit: u64,
-    sort: Sort,
+    args: TableArgs,
     paths: PathDetail,
-    filter: &Filter,
 ) -> Value {
+    let TableArgs {
+        disk,
+        volume,
+        filter,
+        window,
+        limit,
+        sort,
+    } = args;
     if paths == PathDetail::Full && !options.allow_full_paths {
         return tool_error(
             "full paths were refused: the server was started without full-path permission; \
@@ -1014,15 +996,9 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
         );
     }
     let (report, _) = redacted(src, options, window, paths);
-    let Some(d) = report.disks.iter().find(|d| d.disk == disk) else {
-        return unknown_disk(&report, disk);
-    };
-    let vol = match volume {
-        Some(v) => match d.volume(v) {
-            Some(x) => Some(x),
-            None => return unknown_volume(d, v),
-        },
-        None => None,
+    let (d, vol) = match disk_and_volume(&report, disk, volume.as_deref()) {
+        Ok(found) => found,
+        Err(error) => return error,
     };
     let win = effective_window(&report, window);
     let take = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -1036,13 +1012,7 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
         // path only when the server was started with full-path permission.
         sorted(table, sort, |f| &f.counters)
             .into_iter()
-            .filter(|f| {
-                let shown = match paths {
-                    PathDetail::Full => f.path.to_string(),
-                    _ => guard_extension_path(&f.path),
-                };
-                filter.matches_file(&shown, f.pid, &f.process)
-            })
+            .filter(|f| filter.matches_file(&shown_path(&f.path, paths), f.pid, &f.process))
             .take(take)
             .map(|f| file_json(f, win, paths))
             .collect()
@@ -1270,15 +1240,18 @@ fn alert_params_json(p: &AlertParams) -> Value {
     }
 }
 
+/// An alert's path as the options allow it, for its `file` and for each of its `top_files`.
+fn alert_path(path: &str, options: &ServerOptions) -> String {
+    if options.allow_full_paths {
+        path.to_string()
+    } else {
+        guard_extension_path(&extension_path(path))
+    }
+}
+
 fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Value {
     let names_visible = options.process_names;
-    let file = a.file.as_deref().map(|f| {
-        if options.allow_full_paths {
-            f.to_string()
-        } else {
-            guard_extension_path(&extension_path(f))
-        }
-    });
+    let file = a.file.as_deref().map(|f| alert_path(f, options));
     // The original title/detail/suggestion embed names and paths. They are used as they are only
     // when nothing in them is hidden; otherwise they are built again from the structured fields.
     let text_is_safe = names_visible && (a.file.is_none() || options.allow_full_paths);
@@ -1353,10 +1326,10 @@ fn alert_json(a: &Alert, options: &ServerOptions, aliases: &mut Aliases) -> Valu
             .map(|f| {
                 // The fixed words for unnamed or folded bytes name no file.
                 let fixed = f.path == UNKNOWN_FILE || f.path == OTHER;
-                let path = if fixed || options.allow_full_paths {
+                let path = if fixed {
                     f.path.clone()
                 } else {
-                    guard_extension_path(&extension_path(&f.path))
+                    alert_path(&f.path, options)
                 };
                 json!({"path": path, "read_bytes": f.read_bytes, "write_bytes": f.write_bytes})
             })

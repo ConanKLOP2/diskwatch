@@ -145,10 +145,6 @@ impl Palette {
             }
         }
     }
-
-    pub fn of_ui(ui: &Ui) -> Self {
-        Self::of(ui.visuals().dark_mode)
-    }
 }
 
 /// Secondary text (notes, empty-table messages, labels): the `muted` colour, which keeps a
@@ -166,7 +162,7 @@ pub fn scroll_style() -> ScrollStyle {
 
 /// `Palette` of the theme the context is drawing with now.
 pub fn pal(ui: &Ui) -> Palette {
-    Palette::of_ui(ui)
+    Palette::of(ui.visuals().dark_mode)
 }
 
 #[cfg(test)]

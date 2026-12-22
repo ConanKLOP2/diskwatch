@@ -28,10 +28,9 @@ pub fn view_tables(all: &DiskTables, view: ViewChoice) -> Cow<'_, DiskTables> {
         return Cow::Borrowed(all);
     }
     let (procs, files) = match (view.cumulative, &all.totals) {
-        // window rows (past the early return this means "active only"), like the totals below
-        // picked before they were cut for display
+        // window rows: past the early return this means "active only". Both these and the totals
+        // picked their active rows before the cut for display
         (false, _) => (all.active_procs.clone(), all.active_files.clone()),
-        // the totals picked their active rows before they were cut for display
         (true, Some(t)) if view.active_only => (t.active_procs.clone(), t.active_files.clone()),
         (true, Some(t)) => (t.procs.clone(), t.files.clone()),
         // switched on just now: nothing is counted yet
@@ -73,14 +72,19 @@ pub fn empty_message(
     table_empty_text(lang, state, filter, window)
 }
 
-/// `45 s`, `3 min 20 s`, `2 h 5 min`.
-pub fn duration_text(lang: Lang, secs: u64) -> String {
+/// A number with its unit: `30 s`, or `30秒` where no space is written.
+pub(crate) fn amount(lang: Lang, n: impl std::fmt::Display, unit: Text) -> String {
     let sep = if matches!(lang, Lang::Zh | Lang::Ja) {
         ""
     } else {
         " "
     };
-    let part = |n: u64, unit: Text| format!("{n}{sep}{}", t(lang, unit));
+    format!("{n}{sep}{}", t(lang, unit))
+}
+
+/// `45 s`, `3 min 20 s`, `2 h 5 min`.
+pub fn duration_text(lang: Lang, secs: u64) -> String {
+    let part = |n: u64, unit: Text| amount(lang, n, unit);
     if secs < 60 {
         part(secs, Text::Seconds)
     } else if secs < 3600 {

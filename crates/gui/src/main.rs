@@ -195,17 +195,11 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             app::install_fonts(&cc.egui_ctx);
-            let mut app = app::App::new_with_options(
-                demo,
-                preset,
-                open.clone(),
-                lang,
-                profile,
-                source_options,
-            )
-            .with_settings(settings::Store::default_dir(), given)
-            // The only place that can raise the helper's prompt.
-            .with_helper(Box::new(diskwatch::live::HelperPlan::elevated));
+            let mut app =
+                app::App::new_with_options(demo, preset, open, lang, profile, source_options)
+                    .with_settings(settings::Store::default_dir(), given)
+                    // The only place that can raise the helper's prompt.
+                    .with_helper(Box::new(diskwatch::live::HelperPlan::elevated));
             if !demo {
                 app = app.remembering_by_default();
             }

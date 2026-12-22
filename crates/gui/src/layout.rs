@@ -50,8 +50,6 @@ pub fn fit_middle(s: &str, avail: f32, measure: &dyn Fn(&str) -> f32) -> String 
         if measure(&cand) <= avail {
             best = cand;
             lo = mid + 1;
-        } else if mid == 0 {
-            break;
         } else {
             hi = mid - 1;
         }

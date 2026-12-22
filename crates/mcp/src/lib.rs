@@ -1,10 +1,12 @@
 //! MCP (Model Context Protocol) server over stdio: lets an agent ask diskwatch what the disks
 //! are doing. Local only: it reads stdin and writes stdout, never opens a socket.
 //!
-//! Transport: line-delimited JSON-RPC 2.0 (one message per line), tools only. Batches are accepted only after protocol 2025-03-26 was negotiated.
+//! Transport: line-delimited JSON-RPC 2.0 (one message per line), tools and prompts. Batches are
+//! accepted only after protocol 2025-03-26 was negotiated.
 //!
-//! Privacy is enforced in one place: every tool that returns process or file data runs the
-//! report through `diskwatch_core::report::redact` first.
+//! Privacy: the tools that return report rows or findings run the report through
+//! `diskwatch_core::report::redact` first; `get_alerts` applies the same options to each alert in
+//! `tools::alert_json`.
 
 mod prompts;
 mod tools;
@@ -16,6 +18,7 @@ use diskwatch_core::profile::Profile;
 use diskwatch_core::report::Report;
 use diskwatch_core::update_info::{UpdateAnswer, UpdateInfo};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::io::{BufRead, Write};
 
 /// Longest accepted input line in bytes; longer lines are rejected without parsing.
@@ -255,9 +258,9 @@ fn handle_value(
             ))
         }
     };
-    let id_value = match obj.get("id") {
+    let id = match obj.get("id") {
         None => None,
-        Some(v @ (Value::Null | Value::String(_) | Value::Number(_))) => Some(v.clone()),
+        Some(v @ (Value::Null | Value::String(_) | Value::Number(_))) => Some(v),
         Some(_) => {
             return Some(error_response(
                 &Value::Null,
@@ -266,32 +269,32 @@ fn handle_value(
             ))
         }
     };
-    let reply_id = id_value.clone().unwrap_or(Value::Null);
+    let reply_id = id.unwrap_or(&Value::Null);
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(error_response(
-            &reply_id,
+            reply_id,
             INVALID_REQUEST,
             "jsonrpc must be \"2.0\"",
         ));
     }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
         return Some(error_response(
-            &reply_id,
+            reply_id,
             INVALID_REQUEST,
             "method must be a string",
         ));
     };
     // No id: a notification, never answered, even when it is unknown or malformed.
-    id_value.as_ref()?;
+    id?;
     Some(match dispatch(src, method, obj.get("params"), options) {
         Ok(result) => {
             if let (Some(session), "initialize") = (session, method) {
                 session.batches =
                     result.get("protocolVersion").and_then(Value::as_str) == Some(BATCH_VERSION);
             }
-            result_response(&reply_id, result)
+            result_response(reply_id, result)
         }
-        Err(e) => error_response(&reply_id, e.code, &e.message),
+        Err(e) => error_response(reply_id, e.code, &e.message),
     })
 }
 
@@ -315,29 +318,11 @@ fn dispatch(
         "tools/list" => Ok(json!({"tools": tools::definitions(options)})),
         "prompts/list" => Ok(json!({"prompts": prompts::definitions()})),
         "prompts/get" => {
-            let p = object_params(params)?;
-            let name = p
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| RpcError::invalid_params("name must be a string"))?;
-            let args = match p.get("arguments") {
-                None => Map::new(),
-                Some(Value::Object(m)) => m.clone(),
-                Some(_) => return Err(RpcError::invalid_params("arguments must be an object")),
-            };
+            let (name, args) = name_and_args(params)?;
             prompts::get(name, &args)
         }
         "tools/call" => {
-            let p = object_params(params)?;
-            let name = p
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| RpcError::invalid_params("name must be a string"))?;
-            let args = match p.get("arguments") {
-                None => Map::new(),
-                Some(Value::Object(m)) => m.clone(),
-                Some(_) => return Err(RpcError::invalid_params("arguments must be an object")),
-            };
+            let (name, args) = name_and_args(params)?;
             tools::call(src, name, &args, options)
         }
         _ => Err(RpcError {
@@ -352,6 +337,24 @@ fn object_params(params: Option<&Value>) -> Result<&Map<String, Value>, RpcError
         Some(Value::Object(m)) => Ok(m),
         _ => Err(RpcError::invalid_params("params must be an object")),
     }
+}
+
+/// The arguments object of a call: borrowed from the request, owned only when absent.
+type Args<'a> = Cow<'a, Map<String, Value>>;
+
+/// The `name` and `arguments` of a `prompts/get` or `tools/call`; absent arguments are empty.
+fn name_and_args(params: Option<&Value>) -> Result<(&str, Args<'_>), RpcError> {
+    let p = object_params(params)?;
+    let name = p
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("name must be a string"))?;
+    let args = match p.get("arguments") {
+        None => Cow::Owned(Map::new()),
+        Some(Value::Object(m)) => Cow::Borrowed(m),
+        Some(_) => return Err(RpcError::invalid_params("arguments must be an object")),
+    };
+    Ok((name, args))
 }
 
 fn initialize(params: Option<&Value>) -> Result<Value, RpcError> {

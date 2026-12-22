@@ -2,6 +2,7 @@
 //! `/mcp__diskwatch__<name>`). A prompt is fixed text that tells the model which tools to call.
 //! It never holds report data, so nothing here can bypass the privacy options the tools apply.
 
+use crate::tools::reject_unknown;
 use crate::RpcError;
 use serde_json::{json, Map, Value};
 
@@ -74,11 +75,7 @@ pub(crate) fn definitions() -> Value {
 
 /// A disk number from the arguments: digits only, so that nothing but a number reaches the text.
 fn disk_argument(args: &Map<String, Value>) -> Result<Option<u32>, RpcError> {
-    for k in args.keys() {
-        if k != "disk" {
-            return Err(RpcError::invalid_params(format!("unknown argument: {k}")));
-        }
-    }
+    reject_unknown(args, &["disk"])?;
     let Some(v) = args.get("disk") else {
         return Ok(None);
     };
@@ -138,9 +135,8 @@ pub(crate) fn get(name: &str, args: &Map<String, Value>) -> Result<Value, RpcErr
         .ok_or_else(|| RpcError::invalid_params(format!("unknown prompt: {name}")))?;
     let disk = if prompt.disk {
         disk_argument(args)?
-    } else if let Some(k) = args.keys().next() {
-        return Err(RpcError::invalid_params(format!("unknown argument: {k}")));
     } else {
+        reject_unknown(args, &[])?;
         None
     };
     Ok(json!({

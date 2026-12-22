@@ -237,14 +237,9 @@ pub fn reconcile_block(rows: &[(u32, Option<diskwatch_core::reconcile::DiskGap>)
     let mut out = String::new();
     for (disk, gap) in rows {
         match gap {
-            Some(g) => out.push_str(&format!(
-                "Disk {disk}  {}
-",
-                reconcile_line(g)
-            )),
+            Some(g) => out.push_str(&format!("Disk {disk}  {}\n", reconcile_line(g))),
             None => out.push_str(&format!(
-                "Disk {disk}  reconcile: no file-level or disk bytes in that time
-"
+                "Disk {disk}  reconcile: no file-level or disk bytes in that time\n"
             )),
         }
     }
@@ -283,11 +278,7 @@ pub fn alert_text(a: &Alert, ts_text: &str) -> String {
         out.push_str(&format!("    {line}\n"));
     }
     if let Some(c) = &a.cache_served {
-        out.push_str(&format!(
-            "    Cache:   {}
-",
-            cache_line(c)
-        ));
+        out.push_str(&format!("    Cache:   {}\n", cache_line(c)));
     }
     if let Some(s) = &a.suggestion {
         let text = printable(s, true).replace('\n', "\n                ");

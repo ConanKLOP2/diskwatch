@@ -41,16 +41,11 @@ impl AlertLog {
 
     /// The previous generation: `alerts.jsonl` -> `alerts.jsonl.1`.
     pub fn rotated_path(&self) -> PathBuf {
-        let mut name = self.path.clone().into_os_string();
-        name.push(".1");
-        PathBuf::from(name)
+        rotated(&self.path)
     }
 
     /// Append one line per alert. Creates the parent folder when missing.
     pub fn record(&self, alerts: &[Alert]) -> io::Result<()> {
-        if alerts.is_empty() {
-            return Ok(());
-        }
         for a in alerts {
             let line = format_line(a, self.include_files);
             append_rotating(&self.path, self.max_bytes, &line)?;
@@ -61,9 +56,16 @@ impl AlertLog {
 
 /// Append `line` to `path`, creating the folder, and first rotate the file to `<path>.1`
 /// (replacing the previous generation) when the line would push it over `max_bytes`.
-/// Shared by the alert log and the error log.
+/// Shared by the alert log, the error log and the findings log (D79).
 pub fn append_rotating(path: &Path, max_bytes: u64, line: &str) -> io::Result<()> {
     append_rotating_with(path, max_bytes, line, &rotate_files)
+}
+
+/// `<path>.1`, where the previous generation is kept.
+fn rotated(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".1");
+    PathBuf::from(name)
 }
 
 /// Move the live file to `<path>.1`, replacing the previous generation.
@@ -118,9 +120,7 @@ fn append_rotating_with(
     let hard = max_bytes.saturating_mul(HARD_CAP_FACTOR);
     let mut truncate = false;
     if size > 0 && size.saturating_add(incoming) > max_bytes {
-        let mut old = path.to_path_buf().into_os_string();
-        old.push(".1");
-        let old = PathBuf::from(old);
+        let old = rotated(path);
         if rotate(path, &old).is_err() {
             // Rotation failed: keep appending to the live file up to a hard cap, then start
             // it over, rather than failing every later write and losing alerts. Look at the

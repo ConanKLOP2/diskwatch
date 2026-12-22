@@ -135,11 +135,16 @@ fn run(
         Started::Immediate => return finish(h, &ov, false),
         Started::Pending => {}
     }
-    let handles = [raw(&ev), stop.unwrap_or(raw(&ev))];
-    let list = handles
-        .get(..if stop.is_some() { 2 } else { 1 })
-        .unwrap_or(&[]);
-    // SAFETY: both handles are valid events that outlive the call.
+    let event = raw(&ev);
+    let both;
+    let list: &[HANDLE] = match stop {
+        Some(stop) => {
+            both = [event, stop];
+            &both
+        }
+        None => std::slice::from_ref(&event),
+    };
+    // SAFETY: every handle in `list` is a valid event that outlives the call.
     let w = unsafe {
         WaitForMultipleObjects(
             list,
@@ -249,6 +254,8 @@ pub(crate) enum ReadErr {
 pub(crate) struct LineReader {
     buf: Vec<u8>,
     scanned: usize,
+    /// The read buffer, kept between calls; empty until the first read.
+    chunk: Vec<u8>,
 }
 
 impl LineReader {
@@ -256,6 +263,7 @@ impl LineReader {
         Self {
             buf: Vec::new(),
             scanned: 0,
+            chunk: Vec::new(),
         }
     }
 
@@ -270,7 +278,6 @@ impl LineReader {
         let deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(Instant::now);
-        let mut chunk = vec![0u8; CHUNK];
         loop {
             if let Some(rel) = self
                 .buf
@@ -293,10 +300,11 @@ impl LineReader {
             if self.buf.len() > max {
                 return Err(ReadErr::TooLong);
             }
-            match read_some(pipe, &mut chunk, stop, deadline) {
+            self.chunk.resize(CHUNK, 0);
+            match read_some(pipe, &mut self.chunk, stop, deadline) {
                 Ok(IoEnd::Done(0)) | Ok(IoEnd::Eof) => return Err(ReadErr::Eof),
                 Ok(IoEnd::Done(n)) => {
-                    let got = chunk.get(..n).unwrap_or(&[]);
+                    let got = self.chunk.get(..n).unwrap_or(&[]);
                     self.buf.extend_from_slice(got);
                 }
                 Ok(IoEnd::Timeout) => return Err(ReadErr::Timeout),

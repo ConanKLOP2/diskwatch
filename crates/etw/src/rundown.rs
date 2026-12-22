@@ -71,7 +71,7 @@ impl std::fmt::Display for SystemRundown {
     }
 }
 
-/// Why a rundown brought no names.
+/// Why a system logger session (the name rundown, or the disk trace) could not do its work.
 #[derive(Debug)]
 pub enum Failure {
     /// Every system logger of Windows is in use: expected with several tracing tools at once.

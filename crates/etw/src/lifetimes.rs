@@ -34,8 +34,8 @@ pub fn decode_thread(version: u8, payload: &[u8]) -> Option<(u32, u32)> {
     if version == 0 {
         return None;
     }
-    let pid = u32::from_le_bytes(payload.get(0..4)?.try_into().ok()?);
-    let tid = u32::from_le_bytes(payload.get(4..8)?.try_into().ok()?);
+    let pid = crate::diskio::u32_at(payload, 0)?;
+    let tid = crate::diskio::u32_at(payload, 4)?;
     Some((pid, tid))
 }
 

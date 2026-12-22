@@ -32,7 +32,7 @@ pub(crate) const MAX_CONNS: usize = 4;
 /// surplus clients away with an error line (no thread, no buffer).
 pub(crate) const MAX_INSTANCES: usize = MAX_CONNS + 1;
 /// Pipe buffer size in each direction.
-const BUFFER_BYTES: u32 = 64 * 1024;
+pub(crate) const BUFFER_BYTES: u32 = 64 * 1024;
 /// A request line is at most this long.
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
@@ -318,6 +318,7 @@ fn serve(sh: &Shared, pipe: &OwnedHandle) -> End {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::wait_until;
     use crate::win::client::open_pipe;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::{FILETIME, HANDLE};
@@ -347,14 +348,6 @@ mod tests {
         )
         .expect("start server");
         (name, server)
-    }
-
-    fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(30);
-        while !f() {
-            assert!(Instant::now() < end, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
     }
 
     #[test]

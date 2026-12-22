@@ -253,16 +253,11 @@ pub struct RowState {
 impl RowState {
     /// A click on a row: select it, or deselect it when it already is the selection.
     pub fn toggle(&mut self, s: Selection, pass: u64) {
-        self.focus = match s {
-            Selection::Process(_) => Table::Process,
-            Selection::File(_) => Table::File,
-        };
-        self.sel = if self.sel.as_ref() == Some(&s) {
-            None
-        } else {
-            Some(s)
-        };
-        self.touched = pass;
+        let again = self.sel.as_ref() == Some(&s);
+        self.select(s, pass);
+        if again {
+            self.sel = None;
+        }
     }
 
     pub fn select(&mut self, s: Selection, pass: u64) {

@@ -17,7 +17,7 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFOR
 
 /// How long the whole connect may wait for a busy pipe.
 const CONNECT_WAIT: Duration = Duration::from_secs(1);
-/// Deadline of one request/response exchange (including the handshake).
+/// Deadline of each half (write, then read) of an exchange, the handshake included.
 const IO_DEADLINE: Duration = Duration::from_secs(10);
 /// Image names accepted as the server when `verify_server` is on.
 const SERVER_IMAGES: [&str; 2] = ["diskwatch-gui.exe", "diskwatch.exe"];

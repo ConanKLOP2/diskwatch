@@ -27,10 +27,8 @@ mod win;
 pub use win::{
     client::{run_client, ClientEvent, ClientPolicy, ClientTiming},
     current_user_sid,
-    launch::{
-        drive_allowed, elevated_launcher, exe_wide, launch_error, new_launch_args, Helper, Launcher,
-    },
-    server::{check_client, serve, ClientFacts, ServerPolicy, ServerStatus, ServerTiming},
+    launch::{elevated_launcher, new_launch_args, Helper, Launcher},
+    server::{serve, ServerPolicy, ServerStatus, ServerTiming},
     StopSignal,
 };
 

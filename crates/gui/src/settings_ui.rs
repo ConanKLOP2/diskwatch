@@ -156,6 +156,17 @@ fn label_galley(ui: &Ui, text: &str, color: Color32, wrap: f32) -> std::sync::Ar
         .layout(text.to_string(), body_font(), color, wrap.max(20.0))
 }
 
+/// The height of a row around its (possibly wrapped) label.
+fn row_height(label: &egui::Galley) -> f32 {
+    ROW_H.max(label.size().y + 16.0)
+}
+
+/// The label of a row: at the left, vertically centred.
+fn paint_row_label(ui: &Ui, rect: Rect, galley: std::sync::Arc<egui::Galley>, color: Color32) {
+    let pos = pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(pos, galley, color);
+}
+
 /// A full-width row of at least `ROW_H`, clickable when enabled. Paints the hover highlight.
 pub(crate) fn row_rect(ui: &mut Ui, p: &Palette, h: f32, enabled: bool) -> (Rect, egui::Response) {
     let sense = if enabled {
@@ -225,6 +236,15 @@ fn footnote(ui: &mut Ui, p: &Palette, text: &str) {
     });
 }
 
+/// One short coloured line under a card: the outcome of an action.
+fn status_line(ui: &mut Ui, text: &str, color: Color32) {
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        ui.add_space(PAD);
+        ui.label(egui::RichText::new(text).font(small_font()).color(color));
+    });
+}
+
 /// One iOS switch: the track colours from grey to green and the knob slides.
 pub(crate) fn paint_switch(ui: &Ui, p: &Palette, rect: Rect, on: bool, id: Id, enabled: bool) {
     let k = ui
@@ -251,7 +271,7 @@ pub fn toggle_row(ui: &mut Ui, p: &Palette, label: &str, on: &mut bool, enabled:
     let text_color = dim(p.label, enabled);
     let wrap = ui.available_width() - PAD * 2.0 - SWITCH_W - 8.0;
     let galley = label_galley(ui, label, text_color, wrap);
-    let h = ROW_H.max(galley.size().y + 16.0);
+    let h = row_height(&galley);
     let (rect, resp) = row_rect(ui, p, h, enabled);
     let mut changed = false;
     if enabled && resp.clicked() {
@@ -260,8 +280,7 @@ pub fn toggle_row(ui: &mut Ui, p: &Palette, label: &str, on: &mut bool, enabled:
     }
     track(&resp);
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, *on, label));
-    let text_pos = pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0);
-    ui.painter().galley(text_pos, galley, text_color);
+    paint_row_label(ui, rect, galley, text_color);
     let sw = Rect::from_center_size(
         pos2(rect.right() - PAD - SWITCH_W / 2.0, rect.center().y),
         vec2(SWITCH_W, SWITCH_H),
@@ -277,12 +296,11 @@ pub fn check_row(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> bool 
     let text_color = p.label;
     let wrap = ui.available_width() - PAD * 2.0 - 28.0;
     let galley = label_galley(ui, label, text_color, wrap);
-    let h = ROW_H.max(galley.size().y + 16.0);
+    let h = row_height(&galley);
     let (rect, resp) = row_rect(ui, p, h, true);
     track(&resp);
     resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, label));
-    let text_pos = pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0);
-    ui.painter().galley(text_pos, galley, text_color);
+    paint_row_label(ui, rect, galley, text_color);
     if selected {
         let c = pos2(rect.right() - PAD - 7.0, rect.center().y);
         let stroke = Stroke::new(2.4_f32, p.accent);
@@ -312,13 +330,9 @@ pub fn button_row(
     let btn_w = btn_galley.size().x + 28.0;
     let wrap = ui.available_width() - PAD * 2.0 - btn_w - 8.0;
     let galley = label_galley(ui, label, text_color, wrap);
-    let h = ROW_H.max(galley.size().y + 16.0);
+    let h = row_height(&galley);
     let (rect, _row) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    ui.painter().galley(
-        pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0),
-        galley,
-        text_color,
-    );
+    paint_row_label(ui, rect, galley, text_color);
     let center = pos2(rect.right() - PAD - btn_w / 2.0, rect.center().y);
     // drawn BTN_H high, hit HIT_H high
     let br = Rect::from_center_size(center, vec2(btn_w, BTN_H));
@@ -359,7 +373,7 @@ pub(crate) fn details_row(ui: &mut Ui, p: &Palette, label: &str, body: &str) {
     let text_color = p.label;
     let wrap = ui.available_width() - PAD * 2.0 - 28.0;
     let galley = label_galley(ui, label, text_color, wrap);
-    let h = ROW_H.max(galley.size().y + 16.0);
+    let h = row_height(&galley);
     let (rect, resp) = row_rect(ui, p, h, true);
     let open_id = resp.id.with("open");
     let mut open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(false);
@@ -369,31 +383,18 @@ pub(crate) fn details_row(ui: &mut Ui, p: &Palette, label: &str, body: &str) {
     }
     track(&resp);
     resp.widget_info(|| WidgetInfo::selected(WidgetType::CollapsingHeader, true, open, label));
-    ui.painter().galley(
-        pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0),
-        galley,
-        text_color,
-    );
+    paint_row_label(ui, rect, galley, text_color);
     // the chevron: points right when closed, down when open
     let c = pos2(rect.right() - PAD - 7.0, rect.center().y);
     let stroke = Stroke::new(2.0_f32, p.caption);
-    if open {
-        let (a, b, d) = (
-            c + vec2(-5.0, -2.5),
-            c + vec2(0.0, 2.5),
-            c + vec2(5.0, -2.5),
-        );
-        ui.painter().line_segment([a, b], stroke);
-        ui.painter().line_segment([b, d], stroke);
+    let shape = if open {
+        [vec2(-5.0, -2.5), vec2(0.0, 2.5), vec2(5.0, -2.5)]
     } else {
-        let (a, b, d) = (
-            c + vec2(-2.5, -5.0),
-            c + vec2(2.5, 0.0),
-            c + vec2(-2.5, 5.0),
-        );
-        ui.painter().line_segment([a, b], stroke);
-        ui.painter().line_segment([b, d], stroke);
-    }
+        [vec2(-2.5, -5.0), vec2(2.5, 0.0), vec2(-2.5, 5.0)]
+    };
+    let [a, b, d] = shape.map(|v| c + v);
+    ui.painter().line_segment([a, b], stroke);
+    ui.painter().line_segment([b, d], stroke);
     focus_ring(ui, p, &resp, rect, 8.0);
     if open {
         // a frame with side margins: the wrapped text takes what is left of the card, so a long
@@ -422,14 +423,10 @@ pub(crate) fn value_row(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
         .layout_no_wrap(value.to_string(), body_font(), p.caption);
     let wrap = ui.available_width() - PAD * 2.0 - value_galley.size().x - 12.0;
     let galley = label_galley(ui, label, text_color, wrap);
-    let h = ROW_H.max(galley.size().y + 16.0);
+    let h = row_height(&galley);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("{label}: {value}")));
-    ui.painter().galley(
-        pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0),
-        galley,
-        text_color,
-    );
+    paint_row_label(ui, rect, galley, text_color);
     ui.painter().galley(
         pos2(
             rect.right() - PAD - value_galley.size().x,
@@ -748,17 +745,13 @@ fn export_rows(
             true,
         );
         separator(ui, p);
-        let mut path = st.path.clone();
-        if text_row(
+        edited |= text_row(
             ui,
             p,
             t(lang, Text::ExportPathField),
-            &mut path,
+            &mut st.path,
             t(lang, Text::ExportPathHint),
-        ) {
-            st.path = path;
-            edited = true;
-        }
+        );
         let gate = st.current_gate(has_data);
         if gate == Gate::NeedsReplace || st.replace_on() {
             separator(ui, p);
@@ -790,15 +783,7 @@ fn export_rows(
     footnote(ui, p, t(lang, Text::ExportNote));
     let gate = st.current_gate(has_data);
     if let Some(s) = export_ui::status(lang, &gate, st.last.as_ref(), st.format) {
-        ui.add_space(3.0);
-        ui.horizontal(|ui| {
-            ui.add_space(PAD);
-            ui.label(
-                egui::RichText::new(s.text)
-                    .font(small_font())
-                    .color(if s.warn { p.warn } else { p.footnote }),
-            );
-        });
+        status_line(ui, &s.text, if s.warn { p.warn } else { p.footnote });
     }
     pressed
 }
@@ -1027,15 +1012,7 @@ pub(crate) fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut Sh
     };
     footnote(ui, p, &note);
     if m.remember_failed {
-        ui.add_space(3.0);
-        ui.horizontal(|ui| {
-            ui.add_space(PAD);
-            ui.label(
-                egui::RichText::new(t(lang, Text::RememberFailed))
-                    .font(small_font())
-                    .color(p.warn),
-            );
-        });
+        status_line(ui, t(lang, Text::RememberFailed), p.warn);
     }
 
     // Export (D68)
