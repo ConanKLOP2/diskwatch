@@ -26,6 +26,49 @@ pub struct RowEnv<'a> {
     pub units: crate::units::ByteUnits,
 }
 
+/// The full path of the program behind the process row `target` stands for. `None` for a file
+/// row, a row of no known process, a process that has ended or one Windows does not let this
+/// app open. A process id can be reused, so a program whose file name is not the row's image is
+/// dropped (D132).
+pub fn process_image_path_of(target: &MenuTarget) -> Option<String> {
+    let MenuTarget::Process(p) = target else {
+        return None;
+    };
+    let path = image_path(diskwatch_core::known_pid(p.pid)?)?;
+    file_name(&path)
+        .eq_ignore_ascii_case(&p.image)
+        .then_some(path)
+}
+
+/// `QueryFullProcessImageNameW` of process `pid`; `None` when it cannot be opened or queried.
+fn image_path(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut buf = [0u16; 1024];
+    let mut len = u32::try_from(buf.len()).unwrap_or(0);
+    // SAFETY: a query-limited open of a process by id; the handle is closed below.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // SAFETY: `buf` is writable for `len` u16s; `len` is updated to the written length.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    // SAFETY: `h` was opened above and is closed exactly once.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    let n = usize::try_from(len).unwrap_or(0).min(buf.len());
+    (ok && n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+}
+
 /// Show `path` selected in Explorer: `explorer.exe` from the system folder, the validated path
 /// as ONE argument, no shell. Only for an absolute local drive path.
 pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
@@ -247,6 +290,35 @@ fn copy_pid(lang: Lang, pid: u32) -> Option<Entry> {
         .map(|pid| Entry::new(t(lang, Text::RowCopyPid), Choice::Copy(pid.to_string())))
 }
 
+/// "Copy process path" and "Open process folder" (D132): the path is the tooltip and the help
+/// line of the entry; without one both entries stay, disabled, and say why.
+fn image_entries(lang: Lang, path: Option<&str>) -> [Entry; 2] {
+    let copy = Entry::new(
+        t(lang, Text::RowCopyImagePath),
+        Choice::Copy(path.unwrap_or_default().to_string()),
+    );
+    let mut open = Entry::new(
+        t(lang, Text::RowOpenImageFolder),
+        Choice::Reveal(path.unwrap_or_default().to_string()),
+    );
+    match path {
+        Some(p) => {
+            open.enabled = explorer_select_arg(p).is_some();
+            [
+                copy.tip(p.to_string()).hint(p.to_string()),
+                open.tip(p.to_string()),
+            ]
+        }
+        None => {
+            let why = t(lang, Text::RowImageNoPath).to_string();
+            let mut copy = copy.tip(why.clone());
+            copy.enabled = false;
+            open.enabled = false;
+            [copy, open.tip(why)]
+        }
+    }
+}
+
 /// The entries of the menu of `m`, in order.
 fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
     let copy_row =
@@ -277,6 +349,7 @@ fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
             v.push(hide(&p.image));
             v.push(Entry::new(t(lang, Text::RowCopyName), Choice::Copy(p.image.clone())).rule());
             v.extend(copy_pid(lang, p.pid));
+            v.extend(image_entries(lang, m.image_path.as_deref()));
             v.push(copy_row);
             v.push(copy_table);
             v.push(ignore(&p.image));
@@ -695,6 +768,30 @@ mod tests {
     fn a_menu_with_nothing_to_choose_has_no_cursor() {
         assert_eq!(step_cursor(&[], None, 1), None);
         assert_eq!(step_cursor(&[false, false], Some(0), 1), None);
+    }
+
+    #[test]
+    fn the_process_path_entries_use_the_path_or_say_why_not() {
+        let path = r"C:\Program Files\App\app.exe";
+        let [copy, open] = image_entries(Lang::En, Some(path));
+        assert!(copy.enabled && open.enabled);
+        assert!(matches!(copy.choice, Choice::Copy(ref t) if t == path));
+        assert!(matches!(open.choice, Choice::Reveal(ref t) if t == path));
+        assert_eq!(copy.tip.as_deref(), Some(path), "the path is the tooltip");
+        let [copy, open] = image_entries(Lang::En, None);
+        assert!(!copy.enabled && !open.enabled);
+        assert!(copy.tip.is_some() && open.tip.is_some());
+        let [_, open] = image_entries(Lang::En, Some(r"\\server\share\a.exe"));
+        assert!(!open.enabled, "Explorer gets only a path on a local drive");
+    }
+
+    #[test]
+    fn a_file_row_has_no_process_path() {
+        let target = MenuTarget::Process(crate::row_select::ProcId {
+            pid: diskwatch_core::NO_PID,
+            image: "a.exe".into(),
+        });
+        assert_eq!(process_image_path_of(&target), None);
     }
 
     #[test]

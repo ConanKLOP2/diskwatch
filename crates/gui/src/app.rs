@@ -2300,6 +2300,7 @@ fn row_clicks(
         rs.menu = Some(Menu {
             pos: row_rect(resp).left_bottom() + egui::vec2(24.0, 0.0),
             opened_pass: resp.ctx.cumulative_pass_nr(),
+            image_path: row_ui::process_image_path_of(&target),
             target,
             row_text,
             table_text,
@@ -2320,6 +2321,7 @@ fn row_clicks(
         rs.menu = Some(Menu {
             pos: resp.interact_pointer_pos().unwrap_or(resp.rect.center()),
             opened_pass: pass,
+            image_path: row_ui::process_image_path_of(&target),
             target,
             row_text,
             table_text,
