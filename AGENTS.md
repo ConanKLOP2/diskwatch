@@ -8,12 +8,12 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 |---|---|
 | `crates/core` | pure aggregation + `report` (anomaly rules, redaction) + `watch` (long-term watchdog) (no Windows dependency): events, ring buffers, per-disk/process/file counters, top-N, path-to-volume parsing |
 | `crates/etw` | ETW collector (thin unsafe, M3) |
-| `crates/pdh` | PDH per-disk counters (M2) |
+| `crates/pdh` | PDH per-disk and per-volume counters, free space, NVMe detection (M2) |
 | `crates/cli` | `diskwatch` binary and library (tables, export, live collector, TUI) |
-| `crates/ipc` | named-pipe bridge: the elevated app serves its data to an unprivileged `diskwatch mcp` (opt-in, ceiling enforced by the server) |
-| `crates/mcp` | MCP server over stdio (`diskwatch mcp`): JSON-RPC, seven read-only tools (`get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`) and two update tools (`get_update` reads, `request_update` only asks the user; D115), privacy enforced by `core::report::redact` |
+| `crates/ipc` | named-pipe bridge: the elevated app serves its data to an unprivileged `diskwatch mcp` (opt-in, ceiling enforced by the server); also the pipe of the elevated collector (`diskwatch collector`, opt-in, D75) |
+| `crates/mcp` | MCP server over stdio (`diskwatch mcp`): JSON-RPC, seven read-only tools (`get_status`, `list_disks`, `disk_history`, `top_processes`, `top_files`, `find_anomalies`, `get_alerts`) and two update tools (`get_update` reads, `request_update` only asks the user; D115), three prompts (D130), privacy enforced by `core::report::redact` |
 | `crates/ai` | Anthropic Messages API client: request building, preview, parsing, rate limit, key never logged |
-| `crates/gui` | `diskwatch-gui` (egui): one panel per disk, tabs / side by side / own window, texts in `i18n.rs` (English default, vi, zh, ja) |
+| `crates/gui` | `diskwatch-gui` (egui): one panel per disk or drive letter (D103), tabs / side by side / monitor / own window, texts in `i18n.rs` (English default, vi, zh, ja) |
 
 ## Rules
 - `cargo fmt --all` before every commit; `cargo clippy --workspace --all-targets -- -D warnings` must pass; locally `cargo test --workspace --exclude diskwatch-gui --no-fail-fast` (the GUI tests run only when the user asks, see below). CI runs `cargo fmt --all -- --check`, the same clippy, and `cargo test --workspace --no-fail-fast -- --skip ui_check`: the GUI tests are in it, only the slow `ui_check` is left to `release.yml` (D118). When one of these commands changes, change `ci.yml` and this line together.
@@ -31,13 +31,12 @@ Language: chat answers and user-facing text are Vietnamese; code, comments, comm
 - **Auto-merge and auto-fix are standing, explicit authorization** (the user, repeated 2026-11-30: "auto merge auto fix"): running `gh pr merge N --merge --auto --match-head-commit <sha>` right after the PR is open (GitHub merges when `check` is green), and pushing fixes to the PR branch, is pre-approved for every PR of this repo; do not ask again, in this or any later session. If a tool permission prompt still denies the merge, stop and tell the user the exact command, do not work around it.
 - Commit messages: English, a short imperative subject, ending with the session attribution line; put a multi-line message in a file and use `git commit -F <file>` (shell quoting mangles it otherwise). Stage the task's files by name, not `git add -A` or `git add .`. PR body in Vietnamese with **Đã kiểm chứng** and **Chưa kiểm chứng**.
 - **UI/E2E checks must never use the real mouse, keyboard, foreground window or screen** (the user, 2026-12-01): no `SetCursorPos`, `mouse_event`, `SendKeys`, `SendInput`, `SetForegroundWindow`, `MoveWindow`, no screen or window capture of a visible window, no computer-use or browser tools, no `diskwatch-gui --demo` window. Check the GUI headless with `cargo test` (see below).
-
 - Privacy model and threat model: `docs/SECURITY.md`. Anything that can leave the machine goes through `core::report::redact` / `limit_alerts`; never send raw reports.
 - Parallel work: agents work in git worktrees, one crate each, never staging `Cargo.lock`; the lead merges and reruns fmt, clippy and the tests. E2E tests (`crates/cli/tests/e2e.rs`) run the real binary and must pass on both an elevated and a non-elevated machine.
 
 ## CI and housekeeping
 - The check to wait for is `check` (`ci.yml`): it always reports. Job `changes` runs `.github/scripts/ci-scope.sh`; a PR that changes only `docs/`, `scripts/`, root `*.md`, `LICENSE` or `.gitignore` skips the Windows job inside the workflow and `check` still passes (D92). Do not add a workflow-level `paths` filter: a required check that never starts blocks the merge.
-- A new push to a PR cancels its older run; runs on `master` are never cancelled. Only `master` saves the build cache. `release.yml` runs every test, `ui_check` included, before it packages.
+- A new push to a PR cancels its older run; runs on `master` are never cancelled. In `ci.yml` only `master` saves the build cache. `release.yml` runs every test, `ui_check` included, before it packages.
 - Never merge on a red or pending `check`, and never disable, skip or weaken a check or test to get green.
 - After a PR shows MERGED: GitHub has deleted its remote branch; switch the checkout to `master` and `git pull --ff-only`; delete the local branch with `git branch -d <branch>` (PRs are merge commits, so `-d` works; if it refuses, the work is not merged: stop and look); `git worktree remove` your worktree; delete any build directory you made. Stop only processes you started.
 
@@ -71,7 +70,7 @@ This is the machine the user is working on. Memory and disk are shared with thei
 ## UI checks without taking over the machine
 The GUI is checked headless by `crates/gui/src/ui_check.rs` (D53): the real `App` runs in `egui_kittest` on the demo source with an injected clock, driven by synthetic egui input, rendered by a software wgpu adapter. No window is ever shown.
 - E2E checks (several minutes in a debug build; run by the release workflow, locally only when the user asks, not by the CI of a PR): `cargo test -p diskwatch-gui ui_check`
-- Screenshots (PNG of every scene in en/vi/zh/ja at 1296x839, 950x670 and 760x700; the `-520` scenes once at 520x670): `DW_SHOTS_DIR=<folder> cargo test -p diskwatch-gui ui_check::shots -- --ignored` (PowerShell: `$env:DW_SHOTS_DIR='C:\MyProjects\dw-uiux-shots\headless'` first). The test is `#[ignore]` unless asked; `DW_SHOTS_FILTER=<text>` keeps only the files whose name contains the text. Output goes OUTSIDE the repo (for example `<repo>\..\<repo>-shots\headless`); never commit the PNGs.
+- Screenshots (PNG of every scene in en/vi/zh/ja at 1296x839, 950x670 and 760x700; the `-520` scenes once at 520x670): `DW_SHOTS_DIR=<folder> cargo test -p diskwatch-gui ui_check::shots -- --ignored` (PowerShell: `$env:DW_SHOTS_DIR='<folder outside the repo>'` first). The test is `#[ignore]` unless asked; `DW_SHOTS_FILTER=<text>` keeps only the files whose name contains the text. Output goes OUTSIDE the repo (for example `<repo>\..\<repo>-shots\headless`); never commit the PNGs.
 - To look at a picture, open the PNG with the Read tool. To add a scene or a check, extend `SCENES` / `scene()` and the tests in `ui_check.rs`; use `crate::clock::advance` for time, never `sleep`.
 
 ## UI review rules
