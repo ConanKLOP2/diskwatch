@@ -4,12 +4,13 @@ Things known but not done. Remove a line when the change that settles it lands; 
 `DECISIONS.md`.
 
 ## Events without a file name
-- D87 (name tables drop old names only, rundown again, counters in the bridge status) is merged:
-  check it on a real elevated run.
+- D87 (name tables drop old names only, rundown again, counters in the bridge status) is merged
+  but not checked on a real elevated run. One session of 91 minutes with builds reached 5 million
+  unnamed events; a full name table is the suspect, not confirmed. Read the counters after a long
+  session with builds.
 - With zero table drops there were still about 2,000 unnamed events a minute (about 884 MB in 26
   minutes). Cause unknown (NTFS internal streams are a guess). A real run (D89 counters) put
-  96% of 807 MB on System and link.exe. Their bytes are now split by kind (D91): next, read the
-  split on a real elevated run during a build.
+  96% of 807 MB on System and link.exe.
 - Measured on 2026-12-05 with a probe that uses the product decoder (one elevated run of 612 s on
   one machine, load mostly mutation testing and a browser, no ETW events lost; the probe is not
   merged): 2.89 GB unnamed against about 33 GB named; `link.exe` 1.49 GB, `System` 578 MB,
@@ -23,22 +24,16 @@ Things known but not done. Remove a line when the change that settles it lands; 
   - A rundown at the end listed the keys of about 58% of the unnamed bytes; with keys named only
     later by NameCreate or NameDelete about 67%; about 33% no source named. Upper bounds: a key
     address can be reused.
-  - NameDelete (event 11) was ignored in the measured build (D93 takes the name away; D122
-    learns the name it carries). Since D121 the file session no longer asks for the keyword
-    that delivers events 10 and 11, so they do not arrive on the machine measured. 305 MB of
-    unnamed events had a key named later by NameCreate or NameDelete and by no product
-    rundown. D93 also lets a rundown that begins after a deletion name the key again.
+  - 305 MB of unnamed events had a key named later by NameCreate or NameDelete and by no product
+    rundown. The measured build ignored NameDelete (since then D93 and D122 use it, and D121
+    stopped events 10 and 11 from arriving on the machine measured).
   - Attribution to `IssuingThreadId` was not measured (D93 counts it).
-- One session of 91 minutes with builds reached 5 million unnamed events. A full name table is the
-  suspect, not confirmed. With D87 installed, read the counters after a long session with builds.
-- D122 learns the name from `NameDelete` (credited bytes in `credited_by_delete`), but D121
-  stopped events 10 and 11 from arriving here: expect 0 unless another Windows build delivers
-  them; check once on an elevated run.
-  The bytes of `claude.exe` (about 127 MB in one report) had no key named later by anything:
-  measure them first (open before the trace, not in the rundown?).
-- D105 added counters to measure the NameDelete idea and the rundown: in an elevated run with
-  builds, read `key got a name delete later` with `no longer watched for a name delete`, and the
-  rundown lists and names they added.
+- D122 learns the name from `NameDelete` (credited bytes in `credited_by_delete`): because of
+  D121, expect 0 unless another Windows build delivers the event; check once on an elevated run.
+- The bytes of `claude.exe` (about 127 MB in one report) had no key named later by anything:
+  measure them (open before the trace, not in the rundown?).
+- In an elevated run with builds, read the D105 rundown counters: rundown lists received and
+  names they added.
 
 ## Bridge and alerts
 - A `sustained_io` alert (5 minute average) was far above the process table for the same minutes.
@@ -49,9 +44,9 @@ Things known but not done. Remove a line when the change that settles it lands; 
   with `top_files` (D106).
 
 ## Disk events from the system logger (D112)
-An elevated run showed rows, 0 lost events in the disk session and no session left behind; it also
-showed 36% to 58% of the bytes under `<unknown>` in some refreshes, fixed by point (7) of D112,
-which is not verified on an elevated run. The commands are in D112.
+Elevated runs showed rows, 0 lost events in the disk session and no session left behind, and after
+point (7) of D112 every row had its process. Point (8), file names by file key, is not verified on
+an elevated run. The commands are in D112.
 - The share of disk-level bytes under `<unknown>` or `pid N` with the thread and process events
   (`diskwatch top --level disk --by process --interval 5s --iterations 12` during real work). A
   high share is a bug, not a limit.
@@ -68,8 +63,9 @@ which is not verified on an elevated run. The commands are in D112.
 - Seen elevated: a file that a program had already opened and kept writing through stayed
   `<unknown>` at the disk level, while files opened during the trace were named. Cause unknown;
   not compared with the file level or an older build on the same file.
-- The share of disk-level rows without a file name. A key reused by a file that no traced operation named (mapped
-  writes only) keeps the name of the earlier file when Windows reports no deletion (D112 point 8).
+- The share of disk-level rows without a file name. A key reused by a file that no traced
+  operation named (mapped writes only) keeps the name of the earlier file when Windows reports no
+  deletion (D112 point 8).
 - That `HighResResponseTime` gives plausible response times, and that `ByteOffset` still splits two
   volumes of one disk.
 - That the name rundown still brings names while the disk session runs, also on its reseed.
