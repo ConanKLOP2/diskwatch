@@ -4,7 +4,9 @@ use crate::win::image_path;
 use crate::win::io::raw;
 use crate::win::sec::{local_free, sid_to_string, token_info, token_user_sid};
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::path::Path;
 use windows::Win32::Foundation::{FILETIME, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
@@ -107,6 +109,11 @@ pub(crate) fn session_of(pid: u32) -> Option<u32> {
     // SAFETY: valid out slot.
     unsafe { ProcessIdToSessionId(pid, &mut session) }.ok()?;
     Some(session)
+}
+
+/// A path as UTF-16 units, the form `same_path` compares.
+pub(crate) fn units(p: &Path) -> Vec<u16> {
+    p.as_os_str().encode_wide().collect()
 }
 
 /// Whether two Windows paths are the same text under the system's ordinal, case-ignoring rule.

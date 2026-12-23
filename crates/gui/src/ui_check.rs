@@ -7470,9 +7470,6 @@ fn the_process_table_shows_five_rows_or_more_by_default_with_crowded_data() {
         crowd(&mut h, Crowded::Tabs);
         let mid = visible_process_rows(&h, lang);
         assert!(mid >= 5, "{lang:?}: {mid} rows at {MID:?}");
-        println!(
-            "{lang:?} process rows: 1296x839 {plain}, side by side {columns},              with the banner {with_banner}; 950x670 {mid}"
-        );
     }
 }
 

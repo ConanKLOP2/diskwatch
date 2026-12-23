@@ -10,7 +10,6 @@
 use diskwatch_core::sha256::{is_sha256_hex, sha256_hex};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 /// The two programs of an install, in the order they are replaced.
 pub const FILES: [&str; 2] = ["diskwatch.exe", "diskwatch-gui.exe"];
@@ -44,8 +43,9 @@ impl Candidate {
 }
 
 fn modified_ms(meta: &fs::Metadata) -> Option<u64> {
-    let t = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    u64::try_from(t.as_millis()).ok()
+    meta.modified()
+        .ok()
+        .and_then(diskwatch_core::buildinfo::unix_ms)
 }
 
 /// Read a file of at most `MAX_FILE_BYTES`, refusing anything else.

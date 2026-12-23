@@ -182,7 +182,7 @@ diskwatch tui --connect-collector     # cần terminal tương tác
 - Khi mất kết nối, giao diện nói lý do và có nút khởi động lại (hỏi UAC lại, lịch sử bắt đầu lại từ đầu). Bảng process/file trống dần sau tối đa một cửa sổ trung bình, báo cáo và phân tích AI bỏ các dòng process/file ngay; chỉ lịch sử trong bộ nhớ (xuất được, tới khi quá hạn) và số cộng dồn (nếu đã bật) còn giữ.
 - Dữ liệu đến trễ nên cảnh báo được xét chậm thêm 3 giây; dòng đến trễ hơn (khi tồn đọng hoặc sau khi máy ngủ) được đếm và báo vì watchdog và số cộng dồn có thể đã bỏ sót.
 - Ở chế độ này cầu nối MCP bị tắt, không có `--disk-io` (và không dùng cùng `--demo`), và cảnh báo "đọc lặp lại" không áp dụng cho file bạn không có quyền xem.
-- **Không hỗ trợ:** nhập mật khẩu của một quản trị viên khác ở hộp thoại UAC, và "Administrator protection" của Windows 11. Phần chạy thật qua UAC **chưa được kiểm chứng trên máy thật** (các bước kiểm tra tay ở D75 trong `docs/DECISIONS.md`). Chi tiết: `docs/SECURITY.md`.
+- **Không hỗ trợ:** nhập mật khẩu của một quản trị viên khác ở hộp thoại UAC, và "Administrator protection" của Windows 11. Phần chạy thật qua UAC **chưa được kiểm chứng trên máy thật** (các giới hạn chưa giải quyết ở D75 (10) trong `docs/DECISIONS.md`). Chi tiết: `docs/SECURITY.md`.
 
 ## Cảnh báo khi có chuyện bất thường kéo dài
 
