@@ -1,16 +1,16 @@
 //! The unprivileged end: start the helper, verify the pipe, poll.
 
+use super::super::machine::ms;
 use super::super::proto::{
     bye_line, hello_line, poll_line, Bucket, Fault, LaunchArgs, CLIENT_BURST, CLIENT_PER_SEC,
 };
 use super::super::wire::{parse_hello, parse_poll, PollData};
 use super::launch::{Helper, Launcher};
-use super::peer::{owner_sid, same_path, Process};
+use super::peer::{owner_sid, same_path, units, Process};
 use super::StopSignal;
 use crate::win::client::open_pipe;
 use crate::win::io::{raw, write_all, LineReader, ReadErr};
 use crate::MAX_LINE_BYTES;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -85,7 +85,7 @@ fn verify(pipe: &OwnedHandle, policy: &ClientPolicy, helper_pid: u32) -> bool {
     if !owner_ok || !known || pid != helper_pid {
         return false;
     }
-    let expected: Vec<u16> = policy.server_image.as_os_str().encode_wide().collect();
+    let expected = units(&policy.server_image);
     Process::open(pid)
         .ok()
         .and_then(|p| p.image_path())
@@ -123,7 +123,7 @@ impl Link<'_> {
     fn converse(&mut self, history_secs: u64, on: &mut dyn FnMut(ClientEvent)) -> Result<(), Stop> {
         let stop = self.stop;
         let start = Instant::now();
-        let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let now = || ms(start.elapsed());
         let mut bucket = Bucket::new(CLIENT_BURST, CLIENT_PER_SEC, now());
         bucket.take(now());
         let session = parse_hello(&self.exchange(&hello_line(), Some(stop))?)?;

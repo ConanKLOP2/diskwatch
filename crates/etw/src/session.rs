@@ -5,9 +5,8 @@
 //! named the same way for the disk events (`disktrace`, D112). Stale sessions of dead owners
 //! (left by a crash) are stopped before starting, and both are stopped when `Collector` is dropped.
 
-use crate::decode::decode_hot;
 use crate::decode::{
-    DecodeStats, Decoder, RawEvent, UnnamedProcess, EVENT_CREATE, EVENT_NAME_CREATE,
+    decode_hot, DecodeStats, Decoder, RawEvent, UnnamedProcess, EVENT_CREATE, EVENT_NAME_CREATE,
     EVENT_NAME_DELETE, EVENT_OP_END, EVENT_READ, EVENT_WRITE,
 };
 use crate::diskio::{

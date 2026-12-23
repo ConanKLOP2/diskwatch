@@ -579,7 +579,7 @@ fn counters_json(c: &Counters, window: u64) -> Vec<(&'static str, Value)> {
     ]
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Sort {
     Bytes,
     Iops,

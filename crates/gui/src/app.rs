@@ -194,7 +194,7 @@ pub fn set_tab_share(dock: &mut DockState<Pane>, tab: &Pane, share: f32) -> Opti
 const FINDINGS_EXPANDED_SHARE: f32 = 0.75;
 
 /// Narrow window: the share of the room the group in focus gets, in every split around it.
-pub const NARROW_FOCUS_SHARE: f32 = 0.78;
+const NARROW_FOCUS_SHARE: f32 = 0.78;
 
 /// Narrow window (D61): one content area at a time. Give the group `node` `share` of every split
 /// that contains it (the others keep their tab strip and the rest, and the user can still drag
@@ -477,7 +477,7 @@ pub struct Given {
 }
 
 /// Open a folder in Explorer (the user pressed "Open folder").
-pub fn open_in_explorer(dir: &std::path::Path) {
+fn open_in_explorer(dir: &std::path::Path) {
     use windows::core::{w, PCWSTR};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -1462,7 +1462,7 @@ impl TabViewer for Viewer<'_> {
 }
 
 /// The text of a disk level notice.
-pub(crate) fn disk_notice_text(notice: DiskNotice) -> Text {
+fn disk_notice_text(notice: DiskNotice) -> Text {
     match notice {
         DiskNotice::Silent => Text::DiskSilentNotice,
         DiskNotice::NoFreeLogger => Text::DiskNoLoggerNotice,
@@ -2308,6 +2308,7 @@ fn row_clicks(
         rs.menu = Some(Menu {
             pos: row_rect(resp).left_bottom() + egui::vec2(24.0, 0.0),
             opened_pass: resp.ctx.cumulative_pass_nr(),
+            image_path: row_ui::process_image_path_of(&target),
             target,
             row_text,
             table_text,
@@ -2328,6 +2329,7 @@ fn row_clicks(
         rs.menu = Some(Menu {
             pos: resp.interact_pointer_pos().unwrap_or(resp.rect.center()),
             opened_pass: pass,
+            image_path: row_ui::process_image_path_of(&target),
             target,
             row_text,
             table_text,

@@ -242,14 +242,11 @@ pub fn parse_response(body: &str) -> Result<String, AiError> {
     let blocks = v["content"]
         .as_array()
         .ok_or_else(|| AiError::BadResponse("no content in the answer".to_string()))?;
-    let mut text = String::new();
-    for b in blocks {
-        if b["type"].as_str() == Some("text") {
-            if let Some(t) = b["text"].as_str() {
-                text.push_str(t);
-            }
-        }
-    }
+    let text: String = blocks
+        .iter()
+        .filter(|b| b["type"].as_str() == Some("text"))
+        .filter_map(|b| b["text"].as_str())
+        .collect();
     finish_answer(text, v["stop_reason"].as_str() == Some("max_tokens"))
 }
 

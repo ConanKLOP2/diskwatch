@@ -209,6 +209,9 @@ pub struct Menu {
     /// The row and the whole table as text, for "Copy row" / "Copy table".
     pub row_text: String,
     pub table_text: String,
+    /// The full path of the program of a process row, looked up when the menu opens (D132);
+    /// `None` for a file row and when it cannot be found.
+    pub image_path: Option<String>,
     /// The entry the keyboard is on (Up / Down move it, Enter chooses it); `None` until a key
     /// is pressed after a mouse click opened the menu.
     pub cursor: Option<usize>,

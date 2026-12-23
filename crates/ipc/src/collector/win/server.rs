@@ -1,18 +1,17 @@
 //! The pipe of the elevated collector: one pinned client, one instance, one thread.
 
-use super::super::machine::{Feed, Machine, Step};
+use super::super::machine::{ms, Feed, Machine, Step};
 use super::super::proto::{
     ExitReason, LaunchArgs, CONNECT_DEADLINE, MAX_REQUEST_BYTES, WRITE_DEADLINE,
 };
-use super::peer::{random_bytes, same_path, session_of, Process};
+use super::peer::{random_bytes, same_path, session_of, units, Process};
 use super::StopSignal;
 use crate::win::io::{connect, raw, write_all, IoEnd, LineReader, ReadErr};
 use crate::win::sec::{collector_sddl, current_user_sid_string, PipeSecurity};
 use crate::win::server::{wide, BUFFER_BYTES, PIPE_MODE};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY};
@@ -98,10 +97,6 @@ impl ClientFacts {
     }
 }
 
-fn units(p: &Path) -> Vec<u16> {
-    p.as_os_str().encode_wide().collect()
-}
-
 /// All of these must hold, or the client is not served. `start` is the creation time the client
 /// was announced with: a reused pid has another one.
 pub fn check_client(f: &ClientFacts, policy: &ServerPolicy, start: u64) -> Result<(), ExitReason> {
@@ -152,7 +147,7 @@ impl ServerStatus {
 pub struct ServerTiming {
     /// How long the client has to connect (absolute).
     pub connect: Duration,
-    /// How long one response may take to be read.
+    /// How long the client has to take one response (the write deadline).
     pub write: Duration,
 }
 
@@ -291,7 +286,7 @@ fn converse<F: Feed>(
     stop: &StopSignal,
 ) -> ExitReason {
     let start = Instant::now();
-    let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let now = || ms(start.elapsed());
     let Ok(random) = random_bytes::<8>() else {
         return ExitReason::Setup;
     };
