@@ -1,6 +1,7 @@
-//! What a disk panel shows (D73): the graph's time range and the two table switches, "Active
-//! only" and "Cumulative since start". The choices are per disk panel; both switches are off
-//! unless the user turns them on.
+//! What a disk panel shows (D73): the graph's time range, the two table switches, "Active
+//! only" and "Cumulative since start", and the direction (D135): all rows, only the rows that
+//! read, or only the rows that write. The choices are per disk panel; the switches are off, and
+//! the direction is "All", unless the user changes them.
 
 use crate::cumulative::TotalRows;
 use crate::graph_zoom::Span;
@@ -8,8 +9,53 @@ use crate::i18n::{t, Lang, Text};
 use crate::source::{DiskTables, ACTIVE_SECS};
 use crate::states::{fill, table_empty_text, DataState};
 use crate::theme::secondary;
+use diskwatch_core::Counters;
 use eframe::egui::{self, Ui};
 use std::borrow::Cow;
+
+/// Which rows of the tables stay (D135): all of them, those that read, or those that write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Direction {
+    #[default]
+    All,
+    Reads,
+    Writes,
+}
+
+impl Direction {
+    pub const ALL: [Direction; 3] = [Direction::All, Direction::Reads, Direction::Writes];
+
+    /// The word kept in the settings file.
+    pub fn code(self) -> &'static str {
+        match self {
+            Direction::All => "all",
+            Direction::Reads => "reads",
+            Direction::Writes => "writes",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|d| d.code() == s)
+    }
+
+    /// Whether a row with these counters stays: it did at least one operation or moved a byte in
+    /// that direction.
+    pub fn keeps(self, c: &Counters) -> bool {
+        match self {
+            Direction::All => true,
+            Direction::Reads => c.read_bytes > 0 || c.read_ops > 0,
+            Direction::Writes => c.write_bytes > 0 || c.write_ops > 0,
+        }
+    }
+
+    fn text(self) -> Text {
+        match self {
+            Direction::All => Text::DirAll,
+            Direction::Reads => Text::DirReads,
+            Direction::Writes => Text::DirWrites,
+        }
+    }
+}
 
 /// The view choices of a disk panel: interface choices only, so "Remember settings" may keep
 /// them. The default is the plain view: two minutes, every row, no running totals.
@@ -18,24 +64,28 @@ pub struct ViewChoice {
     pub span: Span,
     pub active_only: bool,
     pub cumulative: bool,
+    pub dir: Direction,
 }
 
 /// The rows the tables of a panel work on: the window rows or the totals, and with "Active
 /// only" just those that did I/O in the last `ACTIVE_SECS` seconds. The default choice borrows
 /// the tables as they are.
 pub fn view_tables(all: &DiskTables, view: ViewChoice) -> Cow<'_, DiskTables> {
-    if !view.active_only && !view.cumulative {
+    if !view.active_only && !view.cumulative && view.dir == Direction::All {
         return Cow::Borrowed(all);
     }
-    let (procs, files) = match (view.cumulative, &all.totals) {
-        // window rows: past the early return this means "active only". Both these and the totals
-        // picked their active rows before the cut for display
-        (false, _) => (all.active_procs.clone(), all.active_files.clone()),
+    let (mut procs, mut files) = match (view.cumulative, &all.totals) {
+        // the window rows: with "Active only" those that did I/O lately. Both these and the
+        // totals picked their active rows before the cut for display
+        (false, _) if view.active_only => (all.active_procs.clone(), all.active_files.clone()),
+        (false, _) => (all.procs.clone(), all.files.clone()),
         (true, Some(t)) if view.active_only => (t.active_procs.clone(), t.active_files.clone()),
         (true, Some(t)) => (t.procs.clone(), t.files.clone()),
         // switched on just now: nothing is counted yet
         (true, None) => (Vec::new(), Vec::new()),
     };
+    procs.retain(|r| view.dir.keeps(&r.counters));
+    files.retain(|r| view.dir.keeps(&r.counters));
     Cow::Owned(DiskTables {
         procs,
         files,
@@ -62,6 +112,9 @@ pub fn empty_message(
         } else {
             !all.procs.is_empty() || !all.files.is_empty()
         };
+        if view.dir != Direction::All && had_rows {
+            return t(lang, Text::DirEmpty).to_string();
+        }
         if view.active_only && had_rows {
             return fill(t(lang, Text::ActiveEmpty), &[&ACTIVE_SECS.to_string()]);
         }
@@ -143,6 +196,37 @@ pub fn totals_lines(lang: Lang, totals: Option<&TotalRows>) -> Vec<String> {
 pub fn switches(ui: &mut Ui, lang: Lang, view: &mut ViewChoice) {
     active_switch(ui, lang, view);
     cumulative_switch(ui, lang, view);
+    direction_switch(ui, lang, view);
+}
+
+/// The width of `direction_switch`: its three buttons and the gaps between them.
+pub fn direction_width(ui: &Ui, lang: Lang) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text: f32 = Direction::ALL
+        .iter()
+        .map(|d| {
+            ui.fonts(|f| {
+                f.layout_no_wrap(
+                    t(lang, d.text()).to_string(),
+                    font.clone(),
+                    egui::Color32::WHITE,
+                )
+                .size()
+                .x
+            }) + ui.spacing().button_padding.x * 2.0
+        })
+        .sum();
+    text + ui.spacing().item_spacing.x * 2.0
+}
+
+/// "All | Reads | Writes": which rows the tables keep (D135).
+pub fn direction_switch(ui: &mut Ui, lang: Lang, view: &mut ViewChoice) {
+    ui.horizontal(|ui| {
+        for d in Direction::ALL {
+            ui.selectable_value(&mut view.dir, d, t(lang, d.text()))
+                .on_hover_text(t(lang, Text::DirTip));
+        }
+    });
 }
 
 /// The "Active only" switch.
@@ -362,5 +446,68 @@ mod tests {
             "Nothing counted yet."
         );
         assert_eq!(duration_text(Lang::En, 60), "1 min 0 s");
+    }
+
+    fn mover(pid: u32, read: u64, write: u64) -> ProcessRow {
+        ProcessRow {
+            pid,
+            process: Arc::from("p"),
+            counters: Counters {
+                read_bytes: read,
+                write_bytes: write,
+                ..Counters::default()
+            },
+        }
+    }
+
+    #[test]
+    fn the_direction_keeps_only_rows_that_read_or_write() {
+        let all = DiskTables {
+            procs: vec![mover(1, 5, 0), mover(2, 0, 7), mover(3, 1, 1)],
+            ..DiskTables::default()
+        };
+        let with = |dir| ViewChoice {
+            dir,
+            ..ViewChoice::default()
+        };
+        // "All" borrows the tables as they are
+        assert!(matches!(
+            view_tables(&all, with(Direction::All)),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(pids(&view_tables(&all, with(Direction::Reads))), [1, 3]);
+        assert_eq!(pids(&view_tables(&all, with(Direction::Writes))), [2, 3]);
+        // it works on the window rows without "Active only", and on top of both switches
+        let both = ViewChoice {
+            dir: Direction::Writes,
+            cumulative: true,
+            ..ViewChoice::default()
+        };
+        assert!(pids(&view_tables(&tables(), both)).is_empty());
+    }
+
+    #[test]
+    fn an_empty_table_says_when_the_direction_hid_the_rows() {
+        let all = DiskTables {
+            procs: vec![mover(1, 5, 0)],
+            ..DiskTables::default()
+        };
+        let view = ViewChoice {
+            dir: Direction::Writes,
+            ..ViewChoice::default()
+        };
+        let said = |all: &DiskTables| empty_message(Lang::En, &DataState::Active, "", 5, view, all);
+        assert!(said(&all).contains("Reads / Writes"));
+        // nothing to hide: the usual message
+        assert!(!said(&DiskTables::default()).contains("Reads / Writes"));
+    }
+
+    #[test]
+    fn the_direction_has_a_code_that_reads_back() {
+        for d in Direction::ALL {
+            assert_eq!(Direction::parse(d.code()), Some(d));
+        }
+        assert_eq!(Direction::parse("both"), None);
+        assert_eq!(Direction::default(), Direction::All);
     }
 }

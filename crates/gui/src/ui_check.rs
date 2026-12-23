@@ -6463,6 +6463,7 @@ fn the_view_choices_are_remembered_only_with_remember_settings() {
         span: Span::S300,
         active_only: true,
         cumulative: true,
+        ..ViewChoice::default()
     };
     for disk in [0, 1, 2] {
         assert_eq!(view_of(&again, disk), want, "disk {disk}");

@@ -43,8 +43,8 @@ use crate::states::{self, table_empty_text, DataState};
 use crate::theme::{pal, secondary};
 use crate::units::{ByteColumn, ByteUnits};
 use crate::view_opts::{
-    active_switch, compact_count, cumulative_switch, empty_message, switches, totals_note,
-    view_tables, ViewChoice,
+    active_switch, compact_count, cumulative_switch, direction_switch, direction_width,
+    empty_message, switches, totals_note, view_tables, ViewChoice,
 };
 use crate::volume_tabs;
 use diskwatch::live::{HelperPlan, Link as HelperLink};
@@ -413,6 +413,10 @@ pub struct App {
     narrow_focus: Option<(SurfaceIndex, NodeIndex)>,
     /// One graph scale for every disk (default off: each graph scales to its own data).
     same_scale: bool,
+    /// "Mark busy disks" (D134): colour and `!` marks for a disk over the alert thresholds.
+    busy_colour: bool,
+    /// The bar with the full path of the selected row (D136); on unless the user turns it off.
+    details_bar: bool,
     /// Threshold profile: the choice, the disk-type detection and what the watchdog runs with.
     profile: ProfileState,
     /// The Settings sheet is open (or sliding in).
@@ -619,6 +623,8 @@ impl App {
             was_narrow: false,
             narrow_focus: None,
             same_scale: false,
+            busy_colour: false,
+            details_bar: true,
             profile: ProfileState::new(profile, demo),
             settings_open: false,
             focus_gear: false,
@@ -781,6 +787,15 @@ impl App {
         if let Some(b) = s.cumulative {
             self.view_pref.cumulative = b;
         }
+        if let Some(d) = s.direction {
+            self.view_pref.dir = d;
+        }
+        if let Some(b) = s.busy_colour {
+            self.busy_colour = b;
+        }
+        if let Some(b) = s.details_bar {
+            self.details_bar = b;
+        }
     }
 
     /// Remember what the user changed about a panel's view, hand the totals switches and resets
@@ -844,6 +859,9 @@ impl App {
             graph_span: Some(self.view_pref.span),
             active_only: Some(self.view_pref.active_only),
             cumulative: Some(self.view_pref.cumulative),
+            direction: Some(self.view_pref.dir),
+            busy_colour: Some(self.busy_colour),
+            details_bar: Some(self.details_bar),
             update_folder: Some(self.update.folder.trim().to_string()).filter(|f| !f.is_empty()),
         };
         // a flag fixed this choice for the run: the file keeps its value until it is changed
@@ -1133,6 +1151,8 @@ struct Viewer<'a> {
     window: u64,
     /// One graph scale for every disk.
     same_scale: bool,
+    /// "Mark busy disks" (D134): the tab titles of a busy disk carry a mark.
+    busy_colour: bool,
     /// A tab asked to open this disk in its own window.
     detach: &'a mut Option<u32>,
     /// The user pressed "Restart as Administrator" in a panel.
@@ -1149,6 +1169,20 @@ impl<'a> Viewer<'a> {
         let snap = self.snap;
         let mut all = snap.disks.iter().chain(self.volume_disks);
         all.find(|x| x.disk == d)
+    }
+
+    /// With "Mark busy disks" on (D134): `!` or `!!` in front of the tab title of a disk that is
+    /// over an alert threshold or has an alert of that severity, so a busy disk in a tab that is
+    /// not in front is still seen. Empty otherwise.
+    fn busy_prefix(&self, d: u32) -> &'static str {
+        if !self.busy_colour {
+            return "";
+        }
+        let busy = self
+            .disk(d)
+            .and_then(|x| crate::busy::Busy::of(x, self.thresholds).worst());
+        let alert = disk_alert_summary(self.alerts, d).map(|(sev, _)| sev);
+        crate::busy::tab_prefix(busy.max(alert))
     }
 }
 
@@ -1169,10 +1203,28 @@ impl TabViewer for Viewer<'_> {
                 let key = global_pane_text(*tab).unwrap_or(Text::PaneStorage);
                 t(lang, key).into()
             }
-            Pane::Disk(d) => label(d).into(),
-            Pane::Graph(d) => format!("{} · {}", t(lang, Text::PaneGraph), label(d)).into(),
-            Pane::Processes(d) => format!("{} · {}", t(lang, Text::PaneProcesses), label(d)).into(),
-            Pane::Files(d) => format!("{} · {}", t(lang, Text::PaneFiles), label(d)).into(),
+            Pane::Disk(d) => format!("{}{}", self.busy_prefix(d), label(d)).into(),
+            Pane::Graph(d) => format!(
+                "{}{} · {}",
+                self.busy_prefix(d),
+                t(lang, Text::PaneGraph),
+                label(d)
+            )
+            .into(),
+            Pane::Processes(d) => format!(
+                "{}{} · {}",
+                self.busy_prefix(d),
+                t(lang, Text::PaneProcesses),
+                label(d)
+            )
+            .into(),
+            Pane::Files(d) => format!(
+                "{}{} · {}",
+                self.busy_prefix(d),
+                t(lang, Text::PaneFiles),
+                label(d)
+            )
+            .into(),
         }
     }
 
@@ -1381,6 +1433,7 @@ impl TabViewer for Viewer<'_> {
                 let id = egui::Id::new(("filter", d, "procs"));
                 let empty =
                     single_table_head(ui, lang, st, id, tables, &state, self.restart, window);
+                row_ui::details_bar(ui, lang, st, &mut env);
                 let Some(tb) = tables.map(|t| view_tables(t, st.view)) else {
                     ui.label(secondary(ui, empty));
                     return;
@@ -1405,6 +1458,7 @@ impl TabViewer for Viewer<'_> {
                 let id = egui::Id::new(("filter", d, "files"));
                 let empty =
                     single_table_head(ui, lang, st, id, tables, &state, self.restart, window);
+                row_ui::details_bar(ui, lang, st, &mut env);
                 let Some(tb) = tables.map(|t| view_tables(t, st.view)) else {
                     ui.label(secondary(ui, empty));
                     return;
@@ -1743,6 +1797,8 @@ impl eframe::App for App {
         // The selector in the top bar may have changed the choice this frame.
         self.sync_profile();
         let thresholds = self.profile.thresholds();
+        crate::busy::set(ctx, self.busy_colour.then(|| thresholds.clone()));
+        row_ui::set_details_bar(ctx, self.details_bar);
         let profile_line =
             profile_ui::findings_line(self.lang, self.profile.choice, self.profile.resolved());
         let profile_help =
@@ -1785,6 +1841,7 @@ impl eframe::App for App {
                 lang: self.lang,
                 window: self.window,
                 same_scale: self.same_scale,
+                busy_colour: self.busy_colour,
                 detach: &mut detach,
                 restart: &mut restart,
                 added: &mut added,
@@ -1903,6 +1960,8 @@ impl eframe::App for App {
                 update: &mut self.update,
                 update_found: update_found.clone(),
                 same_scale: &mut self.same_scale,
+                busy_colour: &mut self.busy_colour,
+                details_bar: &mut self.details_bar,
                 show_tips: &mut tips,
                 alerts_on: &mut self.alerts_on,
                 flash: &mut self.flash,
@@ -2688,7 +2747,13 @@ fn rest_of_filter_row(ui: &Ui, lang: Lang) -> f32 {
             ui.spacing().icon_width + ui.spacing().icon_spacing + label + sp
         })
         .sum();
-    switches + row_ui::HELP_SIZE + sp + FILTER_X_W + 4.0
+    switches
+        + crate::view_opts::direction_width(ui, lang)
+        + sp
+        + row_ui::HELP_SIZE
+        + sp
+        + FILTER_X_W
+        + 4.0
 }
 
 /// The filter box Ctrl+F should focus: the most recently used one, else any drawn one. With
@@ -2844,6 +2909,7 @@ fn storage_table(
     detach: &mut Option<u32>,
 ) {
     let widths = storage_widths(lang);
+    let busy = crate::busy::get(ui.ctx());
     ui.push_id("storage", |ui| {
         // A cell never wraps: in a squeezed last column the button text would break
         // letter by letter and make the row hundreds of pixels tall, pushing the other disks
@@ -2903,6 +2969,10 @@ fn storage_table(
             })
             .body(|mut body| {
                 for d in disks {
+                    let level = busy
+                        .as_ref()
+                        .map(|th| crate::busy::Busy::of(d, th))
+                        .unwrap_or_default();
                     body.row(ROW_H + 2.0, |mut row| {
                         row.col(|ui| {
                             let title = disk_title(lang, d.disk, "");
@@ -2959,13 +3029,13 @@ fn storage_table(
                             num_colored(ui, c, rate(d.write_bps));
                         });
                         row.col(|ui| {
-                            num(ui, format!("{:.2}", d.queue));
+                            num_busy(ui, format!("{:.2}", d.queue), level.queue);
                         });
                         row.col(|ui| {
-                            num(ui, format!("{:.1} ms", d.latency_ms));
+                            num_busy(ui, format!("{:.1} ms", d.latency_ms), level.response);
                         });
                         row.col(|ui| {
-                            num(ui, percent(d.active_percent));
+                            num_busy(ui, percent(d.active_percent), level.active);
                         });
                         row.col(|ui| {
                             num(ui, space_text(d.space.map(|s| s.0)));
@@ -3311,6 +3381,7 @@ fn disk_body(
     row_ui::chips(ui, lang, st);
     row_ui::applied_filter(ui, lang, st);
     row_ui::notice(ui, lang, st);
+    row_ui::details_bar(ui, lang, st, env);
     if before.0 != st.filter || before.1 != st.view || before.2 != st.rows.hidden {
         // the rows and the count in the heading were taken before the change
         tb = view_tables(all, st.view);
@@ -3445,6 +3516,7 @@ fn procs_heading(
         label_w + FILTER_MIN_W,
         switch_w(ui, Text::ActiveOnly),
         switch_w(ui, Text::Cumulative),
+        direction_width(ui, lang),
     ];
     let mut heading = None;
     let mut next = 0;
@@ -3483,7 +3555,8 @@ fn procs_heading(
                         filter_edit(ui, lang, st, id, width);
                     }
                     2 => active_switch(ui, lang, &mut st.view),
-                    _ => cumulative_switch(ui, lang, &mut st.view),
+                    3 => cumulative_switch(ui, lang, &mut st.view),
+                    _ => direction_switch(ui, lang, &mut st.view),
                 }
             }
         });
@@ -3538,19 +3611,34 @@ struct StatusCell {
     label: &'static str,
     value: String,
     color: Option<Tint>,
+    /// How busy the number is (D134): the value then carries a `!` mark and a severity colour.
+    busy: Option<diskwatch_core::report::Severity>,
     tip: Option<&'static str>,
 }
 
 /// The five summary cells in reading order. `sample` swaps the live numbers for worst-case ones
 /// (`999.9 MB/s`, `100 %`), so the grid keeps the same shape while the values change.
-fn status_cells(lang: Lang, disk: &DiskInfo, sample: bool) -> [StatusCell; 5] {
+fn status_cells(
+    lang: Lang,
+    disk: &DiskInfo,
+    sample: bool,
+    busy: Option<&Thresholds>,
+) -> [StatusCell; 5] {
     let (read, write, active, queue, resp) = if sample {
+        // with the option on, the worst case also holds the longest mark
+        let m = |s: &str| {
+            if busy.is_some() {
+                format!("{s} !!")
+            } else {
+                s.to_string()
+            }
+        };
         (
             "999.9 MB/s".to_string(),
             "999.9 MB/s".to_string(),
-            "100 %".to_string(),
-            "99.99".to_string(),
-            "9999.9 ms".to_string(),
+            m("100 %"),
+            m("99.99"),
+            m("9999.9 ms"),
         )
     } else {
         (
@@ -3561,35 +3649,49 @@ fn status_cells(lang: Lang, disk: &DiskInfo, sample: bool) -> [StatusCell; 5] {
             format!("{:.1} ms", disk.latency_ms),
         )
     };
+    let level = match (sample, busy) {
+        (false, Some(th)) => crate::busy::Busy::of(disk, th),
+        _ => crate::busy::Busy::default(),
+    };
+    let (active, queue, resp) = (
+        crate::busy::with_mark(&active, level.active),
+        crate::busy::with_mark(&queue, level.queue),
+        crate::busy::with_mark(&resp, level.response),
+    );
     [
         StatusCell {
             label: t(lang, Text::ColRead),
             value: read,
             color: Some(Tint::Read),
+            busy: None,
             tip: None,
         },
         StatusCell {
             label: t(lang, Text::ColWrite),
             value: write,
             color: Some(Tint::Write),
+            busy: None,
             tip: None,
         },
         StatusCell {
             label: t(lang, Text::ColActive),
             value: active,
             color: None,
+            busy: level.active,
             tip: Some(t(lang, Text::TipActive)),
         },
         StatusCell {
             label: t(lang, Text::ColQueue),
             value: queue,
             color: None,
+            busy: level.queue,
             tip: Some(t(lang, Text::TipQueue)),
         },
         StatusCell {
             label: t(lang, Text::ColResponse),
             value: resp,
             color: None,
+            busy: level.response,
             tip: Some(t(lang, Text::TipResponse)),
         },
     ]
@@ -3623,7 +3725,8 @@ fn status_line(
     };
     let title = disk_title(lang, disk.disk, &disk.label);
     let title_size = size_of(ui, &title, &heading);
-    let cell_w: Vec<f32> = status_cells(lang, disk, true)
+    let busy = crate::busy::get(ui.ctx());
+    let cell_w: Vec<f32> = status_cells(lang, disk, true, busy.as_ref())
         .iter()
         .map(|c| size_of(ui, c.label, &body).x + inner + size_of(ui, &c.value, &body).x)
         .collect();
@@ -3633,7 +3736,7 @@ fn status_line(
     widths.extend(&cell_w);
     let rows = toolbar_rows(&widths, avail, gap);
     let row_h = title_size.y.max(OPEN_ICON_H);
-    let cells = status_cells(lang, disk, false);
+    let cells = status_cells(lang, disk, false, busy.as_ref());
     let mut detach = false;
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
@@ -3689,7 +3792,8 @@ fn sliver_status(ui: &mut Ui, lang: Lang, disk: &DiskInfo, can_detach: bool) -> 
         }
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.spacing_mut().interact_size.y = 0.0;
-        for c in &status_cells(lang, disk, false) {
+        let busy = crate::busy::get(ui.ctx());
+        for c in &status_cells(lang, disk, false, busy.as_ref()) {
             let r = ui
                 .horizontal_wrapped(|ui| {
                     let label = RichText::new(c.label).color(guidance_color(ui)).small();
@@ -3722,6 +3826,9 @@ fn status_cell(ui: &mut Ui, c: &StatusCell, width: f32, inner: f32) {
 }
 
 fn status_value(ui: &Ui, c: &StatusCell) -> RichText {
+    if let Some(sev) = c.busy {
+        return RichText::new(&c.value).color(crate::findings::severity_text_color(ui, sev));
+    }
     match c.color {
         Some(Tint::Read) => RichText::new(&c.value).color(pal(ui).read),
         Some(Tint::Write) => RichText::new(&c.value).color(pal(ui).write),
@@ -4117,6 +4224,17 @@ fn num(ui: &mut Ui, text: String) {
     ui.with_layout(right_aligned(), |ui| {
         ui.add(egui::Label::new(rich).selectable(false))
     });
+}
+
+/// A number that is over an alert threshold (D134) gets the severity colour and its `!` mark.
+fn num_busy(ui: &mut Ui, text: String, level: Option<diskwatch_core::report::Severity>) {
+    match level {
+        None => num(ui, text),
+        Some(sev) => {
+            let color = crate::findings::severity_text_color(ui, sev);
+            num_colored(ui, color, crate::busy::with_mark(&text, level));
+        }
+    }
 }
 
 fn num_colored(ui: &mut Ui, color: Color32, text: String) {

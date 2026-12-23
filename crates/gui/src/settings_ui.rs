@@ -640,6 +640,8 @@ pub struct SheetModel<'a> {
     pub update: &'a mut crate::updater::Ui,
     pub update_found: crate::updater::Found,
     pub same_scale: &'a mut bool,
+    pub busy_colour: &'a mut bool,
+    pub details_bar: &'a mut bool,
     pub show_tips: &'a mut bool,
     pub alerts_on: &'a mut bool,
     pub flash: &'a mut bool,
@@ -946,6 +948,10 @@ pub(crate) fn content(ui: &mut Ui, p: &Palette, m: &mut SheetModel, out: &mut Sh
         }
         separator(ui, p);
         toggle_row(ui, p, t(lang, Text::SameScale), m.same_scale, true);
+        separator(ui, p);
+        toggle_row(ui, p, t(lang, Text::BusyColourSwitch), m.busy_colour, true);
+        separator(ui, p);
+        toggle_row(ui, p, t(lang, Text::DetailsBarSwitch), m.details_bar, true);
         separator(ui, p);
         toggle_row(ui, p, t(lang, Text::ShowTips), m.show_tips, true);
     });
