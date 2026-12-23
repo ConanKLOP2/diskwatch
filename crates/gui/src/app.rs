@@ -14,7 +14,7 @@ use crate::alerts::{
 use crate::bridge_panel::{bridge_ui, real_start, BridgeState, BridgeStatus};
 use crate::buildline::build_line;
 use crate::clock::now_ms;
-use crate::column_resize::{Col, Columns, Extra, Table, Widths};
+use crate::column_resize::{self, Col, Columns, Extra, Hidden, Table, Widths};
 use crate::elevate::{feedback_text, relaunch_as_admin, Relaunch};
 use crate::findings::{basis_for, findings_ui, Basis};
 use crate::findings_keep::KeepLog;
@@ -22,7 +22,7 @@ use crate::graph_zoom::{graph, visible_peak};
 use crate::i18n::{disk_title, etw_stats, t, Lang, Text};
 use crate::layout::{
     findings_tab_title, fit_middle, needs_short_label, table_layout, toolbar_rows, Density,
-    TableLayout, FILE_FIXED, PROC_FIXED, RESP_W,
+    TableLayout, FILE_FIXED, GAP, PROC_FIXED, RESP_W,
 };
 use crate::level::{DiskNotice, Level};
 use crate::model::{
@@ -742,6 +742,12 @@ impl App {
         if let Some(e) = s.file_columns {
             self.widths.files = e;
         }
+        if let Some(h) = s.proc_hidden {
+            self.widths.hidden_processes = h;
+        }
+        if let Some(h) = s.file_hidden {
+            self.widths.hidden_files = h;
+        }
         self.load_widths = true;
         if let Some(w) = s.window {
             self.window = w;
@@ -823,6 +829,8 @@ impl App {
             level: Some(self.level),
             proc_columns: Some(self.widths.processes).filter(|e| *e != Extra::default()),
             file_columns: Some(self.widths.files).filter(|e| *e != Extra::default()),
+            proc_hidden: Some(self.widths.hidden_processes).filter(|h| *h != Hidden::default()),
+            file_hidden: Some(self.widths.hidden_files).filter(|h| *h != Hidden::default()),
             profile: Some(self.profile.choice),
             window: Some(self.window),
             alerts_on: Some(self.alerts_on),
@@ -3887,6 +3895,60 @@ fn pack_lines(parts: &[String], sep: &str, width: f32, measure: impl Fn(&str) ->
     out
 }
 
+/// What the header cells of the table being drawn need for their right-click menu (D133).
+#[derive(Clone, Copy)]
+struct HeaderMenu {
+    table: Table,
+    lang: Lang,
+}
+
+fn header_menu_id() -> egui::Id {
+    egui::Id::new("header-menu")
+}
+
+/// The columns the menu lists, with their names.
+fn column_menu_items(lang: Lang, table: Table) -> Vec<(Col, String)> {
+    let mut v = Vec::new();
+    if table == Table::Files {
+        v.push((Col::Process, t(lang, Text::ColProcess).to_string()));
+    }
+    v.extend([
+        (Col::Pid, "PID".to_string()),
+        (Col::Read, t(lang, Text::ColRead).to_string()),
+        (Col::Write, t(lang, Text::ColWrite).to_string()),
+        (Col::Total, t(lang, Text::ColTotal).to_string()),
+        (Col::Response, t(lang, Text::ColResponse).to_string()),
+        (Col::Ops, "IOPS".to_string()),
+    ]);
+    v
+}
+
+/// The right-click menu of a column header: a check mark per column, and "Show all columns".
+fn columns_menu(ui: &mut Ui, m: HeaderMenu) {
+    let before = column_resize::hidden(ui.ctx(), m.table);
+    let mut hid = before;
+    ui.label(RichText::new(t(m.lang, Text::ColumnsMenu)).strong());
+    for (col, label) in column_menu_items(m.lang, m.table) {
+        let mut on = hid.shows(col);
+        if ui.checkbox(&mut on, label).changed() {
+            hid = hid.with(col, on);
+        }
+    }
+    ui.separator();
+    if ui
+        .add_enabled(
+            hid != Hidden::default(),
+            egui::Button::new(t(m.lang, Text::ColumnsShowAll)),
+        )
+        .clicked()
+    {
+        hid = Hidden::default();
+    }
+    if hid != before {
+        column_resize::set_hidden(ui.ctx(), m.table, hid);
+    }
+}
+
 fn header_cell<C: Copy + PartialEq>(
     ui: &mut Ui,
     label: &str,
@@ -3915,12 +3977,17 @@ fn header_cell_tip<C: Copy + PartialEq>(
         ""
     };
     let button = egui::Button::new(RichText::new(format!("{label}{arrow}")).strong()).frame(false);
+    let menu: Option<HeaderMenu> = ui.data(|d| d.get_temp(header_menu_id()));
     let show = |ui: &mut Ui| {
         let r = ui.add(button);
-        match tip {
-            Some(tip) => r.on_hover_text(tip).clicked(),
-            None => r.clicked(),
+        let r = match tip {
+            Some(tip) => r.on_hover_text(tip),
+            None => r,
+        };
+        if let Some(m) = menu {
+            r.context_menu(|ui| columns_menu(ui, m));
         }
+        r.clicked()
     };
     let clicked = if text_column {
         show(ui)
@@ -4139,22 +4206,39 @@ fn table_width(ui: &Ui) -> f32 {
     ui.available_width() - ui.spacing().scroll.allocated_width()
 }
 
-/// The PID and number columns of both tables, with their widths.
-fn number_columns(show_pid: bool, full: bool) -> Vec<(Col, f32)> {
+/// The PID and number columns of both tables, with their widths; `hid` takes out the ones the
+/// user hid (D133).
+fn number_columns(show_pid: bool, full: bool, hid: Hidden) -> Vec<(Col, f32)> {
     let mut shown = Vec::new();
-    if show_pid {
+    if show_pid && hid.shows(Col::Pid) {
         shown.push((Col::Pid, if full { 46.0 } else { 42.0 }));
     }
-    shown.push((Col::Read, if full { 80.0 } else { 76.0 }));
-    shown.push((Col::Write, if full { 80.0 } else { 76.0 }));
+    for col in [Col::Read, Col::Write] {
+        if hid.shows(col) {
+            shown.push((col, if full { 80.0 } else { 76.0 }));
+        }
+    }
     if full {
-        shown.extend([
+        for (col, w) in [
             (Col::Total, 80.0),
             (Col::Response, RESP_W),
             (Col::Ops, 46.0),
-        ]);
+        ] {
+            if hid.shows(col) {
+                shown.push((col, w));
+            }
+        }
     }
     shown
+}
+
+/// The room the hidden number columns give back to the name column: their widths and the gaps.
+fn freed_width(show_pid: bool, full: bool, hid: Hidden) -> f32 {
+    let all = number_columns(show_pid, full, Hidden::default());
+    let now = number_columns(show_pid, full, hid);
+    let sum = |v: &[(Col, f32)]| v.iter().map(|(_, w)| *w).sum::<f32>();
+    let gone = u16::try_from(all.len().saturating_sub(now.len())).unwrap_or(0);
+    sum(&all) - sum(&now) + GAP * f32::from(gone)
 }
 
 /// The cells under the Read, Write and, with room, Total, response time and operations columns.
@@ -4162,26 +4246,36 @@ fn counter_cells(
     row: &mut TableRow<'_, '_>,
     c: &diskwatch_core::Counters,
     [read, write, total]: &[ByteColumn; 3],
-    full: bool,
+    (full, hid): (bool, Hidden),
     units: ByteUnits,
     w: Option<f64>,
 ) {
-    row.col(|ui| {
-        num(ui, read.cell(c.read_bytes));
-    });
-    row.col(|ui| {
-        num(ui, write.cell(c.write_bytes));
-    });
+    if hid.shows(Col::Read) {
+        row.col(|ui| {
+            num(ui, read.cell(c.read_bytes));
+        });
+    }
+    if hid.shows(Col::Write) {
+        row.col(|ui| {
+            num(ui, write.cell(c.write_bytes));
+        });
+    }
     if full {
-        row.col(|ui| {
-            num(ui, total.cell(c.bytes()));
-        });
-        row.col(|ui| {
-            num(ui, response_cell(c, units));
-        });
-        row.col(|ui| {
-            num(ui, operations(c.ops(), w));
-        });
+        if hid.shows(Col::Total) {
+            row.col(|ui| {
+                num(ui, total.cell(c.bytes()));
+            });
+        }
+        if hid.shows(Col::Response) {
+            row.col(|ui| {
+                num(ui, response_cell(c, units));
+            });
+        }
+        if hid.shows(Col::Ops) {
+            row.col(|ui| {
+                num(ui, operations(c.ops(), w));
+            });
+        }
     }
 }
 
@@ -4217,7 +4311,10 @@ fn process_table(
     // Name + Read + Write always; PID, then Total + response + IOPS when there is room.
     let TableLayout { density, name_w } = table_layout(table_width(ui), PROC_FIXED);
     let full = density == Density::Full;
-    let show_pid = density != Density::Minimal;
+    let hid = column_resize::hidden(ui.ctx(), Table::Processes);
+    let dense_pid = density != Density::Minimal;
+    let show_pid = dense_pid && hid.shows(Col::Pid);
+    let name_w = name_w + freed_width(dense_pid, full, hid);
     columns_cue(ui, lang, density);
     let bytes = byte_columns(units, w, rows.iter().map(|r| &r.counters));
     let [read, write, total] = &bytes;
@@ -4238,7 +4335,7 @@ fn process_table(
     };
     let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
     ui.push_id("proc-table", |ui| {
-        let shown = number_columns(show_pid, full);
+        let shown = number_columns(dense_pid, full, hid);
         let cols = Columns::new(ui, Table::Processes, shown, name_w);
         let mut tb = TableBuilder::new(ui)
             .striped(true)
@@ -4251,30 +4348,43 @@ fn process_table(
         for w in cols.widths() {
             tb = tb.column(Column::exact(*w).clip(true));
         }
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                header_menu_id(),
+                HeaderMenu {
+                    table: Table::Processes,
+                    lang,
+                },
+            );
+        });
         tb.header(header_height(units), |mut h| {
             h.col(|ui| header_cell(ui, t(lang, Text::ColName), ProcCol::Image, sort, true));
             if show_pid {
                 h.col(|ui| header_cell(ui, "PID", ProcCol::Pid, sort, false));
             }
-            h.col(|ui| {
-                header_cell(
-                    ui,
-                    &read.header(t(lang, Text::ColRead)),
-                    ProcCol::Read,
-                    sort,
-                    false,
-                )
-            });
-            h.col(|ui| {
-                header_cell(
-                    ui,
-                    &write.header(t(lang, Text::ColWrite)),
-                    ProcCol::Write,
-                    sort,
-                    false,
-                )
-            });
-            if full {
+            if hid.shows(Col::Read) {
+                h.col(|ui| {
+                    header_cell(
+                        ui,
+                        &read.header(t(lang, Text::ColRead)),
+                        ProcCol::Read,
+                        sort,
+                        false,
+                    )
+                });
+            }
+            if hid.shows(Col::Write) {
+                h.col(|ui| {
+                    header_cell(
+                        ui,
+                        &write.header(t(lang, Text::ColWrite)),
+                        ProcCol::Write,
+                        sort,
+                        false,
+                    )
+                });
+            }
+            if full && hid.shows(Col::Total) {
                 h.col(|ui| {
                     header_cell(
                         ui,
@@ -4284,6 +4394,8 @@ fn process_table(
                         false,
                     )
                 });
+            }
+            if full && hid.shows(Col::Response) {
                 h.col(|ui| {
                     header_cell_tip(
                         ui,
@@ -4294,6 +4406,8 @@ fn process_table(
                         Some(t(lang, Text::TipResponse)),
                     )
                 });
+            }
+            if full && hid.shows(Col::Ops) {
                 h.col(|ui| header_cell(ui, operations_header(lang, w), ProcCol::Iops, sort, false));
             }
         })
@@ -4326,7 +4440,7 @@ fn process_table(
                         num(ui, pid_text(r.pid));
                     });
                 }
-                counter_cells(&mut row, &r.counters, &bytes, full, units, w);
+                counter_cells(&mut row, &r.counters, &bytes, (full, hid), units, w);
                 let resp = row.response();
                 paint_row_link(link, &ctx, layer, clip, &resp);
                 row_clicks(&resp, rs, link == Link::Direct, |menu| {
@@ -4339,6 +4453,7 @@ fn process_table(
                 });
             });
         });
+        ctx.data_mut(|d| d.remove::<HeaderMenu>(header_menu_id()));
         cols.borders(ui, ui.min_rect().bottom());
         if rows.is_empty() && !empty.is_empty() {
             ui.label(secondary(ui, empty));
@@ -4365,9 +4480,17 @@ fn file_table(
         name_w: path_w,
     } = table_layout(table_width(ui), FILE_FIXED);
     let full = density == Density::Full;
-    let show_pid = density != Density::Minimal;
-    let show_proc = density != Density::Minimal;
+    let hid = column_resize::hidden(ui.ctx(), Table::Files);
+    let dense = density != Density::Minimal;
+    let show_pid = dense && hid.shows(Col::Pid);
+    let show_proc = dense && hid.shows(Col::Process);
     let proc_w = if full { 100.0_f32 } else { 84.0 };
+    let proc_back = if dense && !show_proc {
+        proc_w + GAP
+    } else {
+        0.0
+    };
+    let path_w = path_w + freed_width(dense, full, hid) + proc_back;
     columns_cue(ui, lang, density);
     let bytes = byte_columns(units, w, rows.iter().map(|r| &r.counters));
     let [read, write, total] = &bytes;
@@ -4391,7 +4514,7 @@ fn file_table(
         if show_proc {
             shown.push((Col::Process, proc_w));
         }
-        shown.extend(number_columns(show_pid, full));
+        shown.extend(number_columns(dense, full, hid));
         let cols = Columns::new(ui, Table::Files, shown, path_w);
         let mut tb = TableBuilder::new(ui)
             .striped(true)
@@ -4404,6 +4527,15 @@ fn file_table(
         for w in cols.widths() {
             tb = tb.column(Column::exact(*w).clip(true));
         }
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                header_menu_id(),
+                HeaderMenu {
+                    table: Table::Files,
+                    lang,
+                },
+            );
+        });
         tb.header(header_height(units), |mut h| {
             h.col(|ui| header_cell(ui, t(lang, Text::ColFile), FileCol::File, sort, true));
             if show_proc {
@@ -4414,25 +4546,29 @@ fn file_table(
             if show_pid {
                 h.col(|ui| header_cell(ui, "PID", FileCol::Pid, sort, false));
             }
-            h.col(|ui| {
-                header_cell(
-                    ui,
-                    &read.header(t(lang, Text::ColRead)),
-                    FileCol::Read,
-                    sort,
-                    false,
-                )
-            });
-            h.col(|ui| {
-                header_cell(
-                    ui,
-                    &write.header(t(lang, Text::ColWrite)),
-                    FileCol::Write,
-                    sort,
-                    false,
-                )
-            });
-            if full {
+            if hid.shows(Col::Read) {
+                h.col(|ui| {
+                    header_cell(
+                        ui,
+                        &read.header(t(lang, Text::ColRead)),
+                        FileCol::Read,
+                        sort,
+                        false,
+                    )
+                });
+            }
+            if hid.shows(Col::Write) {
+                h.col(|ui| {
+                    header_cell(
+                        ui,
+                        &write.header(t(lang, Text::ColWrite)),
+                        FileCol::Write,
+                        sort,
+                        false,
+                    )
+                });
+            }
+            if full && hid.shows(Col::Total) {
                 h.col(|ui| {
                     header_cell(
                         ui,
@@ -4442,6 +4578,8 @@ fn file_table(
                         false,
                     )
                 });
+            }
+            if full && hid.shows(Col::Response) {
                 h.col(|ui| {
                     header_cell_tip(
                         ui,
@@ -4452,6 +4590,8 @@ fn file_table(
                         Some(t(lang, Text::TipResponse)),
                     )
                 });
+            }
+            if full && hid.shows(Col::Ops) {
                 h.col(|ui| header_cell(ui, operations_header(lang, w), FileCol::Iops, sort, false));
             }
         })
@@ -4490,7 +4630,7 @@ fn file_table(
                         num(ui, pid_text(r.pid));
                     });
                 }
-                counter_cells(&mut row, &r.counters, &bytes, full, units, w);
+                counter_cells(&mut row, &r.counters, &bytes, (full, hid), units, w);
                 let resp = row.response();
                 paint_row_link(link, &ctx, layer, clip, &resp);
                 row_clicks(&resp, rs, link == Link::Direct, |menu| {
@@ -4507,6 +4647,7 @@ fn file_table(
                 });
             });
         });
+        ctx.data_mut(|d| d.remove::<HeaderMenu>(header_menu_id()));
         cols.borders(ui, ui.min_rect().bottom());
         if rows.is_empty() && !empty.is_empty() {
             ui.label(secondary(ui, empty));
@@ -4539,6 +4680,28 @@ fn peer_peak(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn hidden_columns_leave_the_number_columns_and_give_their_room_back() {
+        let hid = Hidden::default()
+            .with(Col::Read, false)
+            .with(Col::Ops, false);
+        let all = number_columns(true, true, Hidden::default());
+        let now = number_columns(true, true, hid);
+        assert_eq!(all.len(), 6);
+        let cols: Vec<Col> = now.iter().map(|(c, _)| *c).collect();
+        assert_eq!(
+            cols,
+            [Col::Pid, Col::Write, Col::Total, Col::Response],
+            "Read and IOPS are gone, the rest keeps its order"
+        );
+        // Read (80) and IOPS (46), and the gap of each
+        assert_eq!(freed_width(true, true, hid), 80.0 + 46.0 + 2.0 * GAP);
+        assert_eq!(freed_width(true, true, Hidden::default()), 0.0);
+        // a column that the narrow density already dropped frees nothing
+        let hid_total = Hidden::default().with(Col::Total, false);
+        assert_eq!(freed_width(true, false, hid_total), 0.0);
+    }
 
     #[test]
     fn the_running_helper_tip_adds_what_arrived_late() {
