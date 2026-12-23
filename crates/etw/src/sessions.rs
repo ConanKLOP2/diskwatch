@@ -190,11 +190,20 @@ pub fn is_live_diskwatch_pid(pid: u32, created: Option<u64>) -> bool {
 
 /// The rule for names without a creation time (and for the legacy ones).
 fn is_live_diskwatch_image(pid: u32) -> bool {
-    match process_image(pid) {
+    alive_or_doubt(process_image(pid), |file| is_diskwatch_image(&file))
+}
+
+/// Whether a process is alive, given what Windows said about it. Only a clear "no" is false:
+/// when it cannot be told (access denied, no answer), the process is taken to be alive.
+fn alive_or_doubt<T>(
+    found: windows::core::Result<Option<T>>,
+    alive: impl FnOnce(T) -> bool,
+) -> bool {
+    match found {
         // "invalid parameter" is what Windows answers for a pid that does not exist.
         Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
         Ok(None) => true,
-        Ok(Some(file)) => is_diskwatch_image(&file),
+        Ok(Some(v)) => alive(v),
     }
 }
 
@@ -208,12 +217,7 @@ struct ProcessRun {
 /// `found` is the answer of [`process_run`] for the owner pid: is it still the run that was
 /// created at `created`? Only a clear "no" is false.
 fn is_same_running_process(created: u64, found: windows::core::Result<Option<ProcessRun>>) -> bool {
-    match found {
-        // "invalid parameter" is what Windows answers for a pid that does not exist.
-        Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
-        Ok(None) => true,
-        Ok(Some(run)) => !run.exited && run.created == created,
-    }
+    alive_or_doubt(found, |run| !run.exited && run.created == created)
 }
 
 /// Creation time (a `FILETIME` as one number) of the process behind `h`.

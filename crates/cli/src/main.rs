@@ -1292,8 +1292,8 @@ fn export_config(seconds: u64) -> Config {
 
 #[cfg(windows)]
 fn export(format: Format, args: ExportArgs, output: Option<std::path::PathBuf>) -> i32 {
-    let seconds = args.seconds;
     use diskwatch::live::Live;
+    let seconds = args.seconds;
     let stop = install_ctrlc();
     let live = match Live::start(export_config(seconds)) {
         Ok(l) => l,

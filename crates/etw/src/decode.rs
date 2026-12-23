@@ -1957,7 +1957,6 @@ mod tests {
         // for network, virtual or unknown targets
         assert_eq!(disks, vec![0, 2, 1]);
         let s = d.stats();
-        eprintln!("{s:?}");
         let tally = |events, bytes| Tally { events, bytes };
         assert_eq!(s.attributed.get(VolumeKind::Local), tally(2, 15));
         assert_eq!(s.attributed.get(VolumeKind::Removable), tally(1, 20));
@@ -1981,7 +1980,6 @@ mod tests {
         assert!(feed(&mut d, 1, io(IoKind::Read, 0, 1, 0, 0)).is_empty()); // empty
         assert!(feed(&mut d, 1, io(IoKind::Read, 0, 99, 8, 0)).is_empty()); // unnamed
         let s = d.stats();
-        eprintln!("{s:?}");
         assert_eq!((s.empty, s.unnamed, s.unmapped), (1, 1, 0));
         assert_eq!(s.attributed, KindTally::default());
         assert_eq!(s.not_attributable, KindTally::default());
@@ -1998,7 +1996,6 @@ mod tests {
         let out = feed(&mut d, 2, io(IoKind::Write, 0, 1, 6, 0));
         assert_eq!(out[0].disk, 4);
         let s = d.stats();
-        eprintln!("{s:?}");
         assert_eq!(s.not_attributable.get(VolumeKind::Network).bytes, 9);
         assert_eq!(s.attributed.get(VolumeKind::Removable).bytes, 6);
     }

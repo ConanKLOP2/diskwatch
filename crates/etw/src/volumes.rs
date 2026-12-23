@@ -45,8 +45,13 @@ pub fn is_fixed_drive(path: &str) -> bool {
     let Some(letter) = path.chars().next().filter(char::is_ascii_alphabetic) else {
         return false;
     };
-    let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
+    let root: Vec<u16> = wide_nul(&format!("{letter}:\\"));
     drive_kind(&root) == VolumeKind::Local
+}
+
+/// `s` as UTF-16 with the terminating NUL the Win32 calls want.
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// `GetDriveTypeW` of a NUL-terminated root (`C:\` or `\\?\Volume{...}\`) as a kind.
@@ -67,11 +72,7 @@ fn mark_letters_without_a_disk(map: &mut VolumeMap, kind_of: impl Fn(&[u16]) -> 
         if map.disk_for_path(&format!("{name}\\")).is_some() {
             continue;
         }
-        let root: Vec<u16> = format!("{name}\\")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let kind = kind_of(&root);
+        let kind = kind_of(&wide_nul(&format!("{name}\\")));
         if kind.is_off_disk() {
             map.mark_unattributed(&name, kind);
         }

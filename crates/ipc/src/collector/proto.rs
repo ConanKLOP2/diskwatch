@@ -24,8 +24,6 @@ pub const CONNECT_DEADLINE: Duration = Duration::from_secs(60);
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(5);
 pub const IDLE_DEADLINE: Duration = Duration::from_secs(30);
 pub const WRITE_DEADLINE: Duration = Duration::from_secs(10);
-/// The exit code of a command line the program does not understand.
-const USAGE_EXIT: u32 = 2;
 /// A longer pause between two passes of the server means this process itself did not run (the
 /// machine slept): that time is not counted against the client.
 pub const FROZEN_GAP: Duration = Duration::from_secs(5);
@@ -128,6 +126,9 @@ impl LaunchArgs {
         )
     }
 }
+
+/// The exit code of a command line the program does not understand.
+const USAGE_EXIT: u32 = 2;
 
 /// Why the elevated collector ended. The process exit code carries it to the client, which holds
 /// the process handle; the messages are fixed (no names, no paths, no data).

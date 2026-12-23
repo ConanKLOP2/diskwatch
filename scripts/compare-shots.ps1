@@ -18,6 +18,9 @@ Rows ignored at the bottom: the status line carries the build time.
 Exit with code 1 when a file differs in more than this percentage of its pixels, has another
 size, or exists on one side only.
 
+.PARAMETER Top
+How many of the most different files are listed.
+
 .EXAMPLE
 .\scripts\compare-shots.ps1 ..\diskwatch-shots\before ..\diskwatch-shots\after
 #>

@@ -15,7 +15,7 @@ D3: by default the whole tool runs elevated for ETW. Without admin a program can
 
 | Crate | Role |
 |---|---|
-| `core` | `IoEvent`; `Aggregator` = per-disk ring buffer of one-second buckets (default 300 s) with per-process and per-file counters and a key cap (overflow folds into an "other" entry, D5); `top_*` queries; `VolumeMap` (drive letter / `\Device\HarddiskVolumeN` -> disk numbers); lost/unnamed/unmapped counters; `report`, `watch`, `watch_presets`, `filter`, `target`, `reconcile`, `delta`, `cache`, `profile`, `alert_log`, `finding_log`, `error_log`, `update_info`, `fmt`, `buildinfo` |
+| `core` | `IoEvent`; `Aggregator` = per-disk ring buffer of one-second buckets (default 300 s) with per-process and per-file counters and a key cap (overflow folds into an "other" entry, D5); `top_*` queries; `VolumeMap` (drive letter / `\Device\HarddiskVolumeN` -> disk numbers); lost/unnamed/unmapped counters; `report`, `watch`, `watch_presets`, `filter`, `target`, `reconcile`, `delta`, `cache`, `profile`, `alert_log`, `finding_log`, `error_log`, `update_info`, `fmt`, `buildinfo`, and small helpers (`activity`, `capped`, `clock`, `sha256`) |
 | `etw` | Kernel-File collector (`ferrisetw`), response time from OperationEnd (D23), rundown request (D15) and system logger name rundown (D81), disk events from a system logger session (D112), volume map refresh (D41), service labels for `svchost.exe` (D30) |
 | `pdh` | PDH counters per disk and per drive letter (bytes/s, queue, latency, idle time, free space) and disk bus type (NVMe detection), no admin |
 | `cli` | `disks`, `top`, `export`, `tui`, `watch`, `run`, `compare`, `update`, `mcp`, `collector`, `version` and the end-to-end tests that run the real binary |
@@ -59,7 +59,6 @@ On by default in the window (D128; never in the demo). `%LOCALAPPDATA%\diskwatch
 - Data stays in memory except the files listed under Settings persistence (the settings file and the alert and error logs are on by default) and what the user explicitly asks to write (for example an export).
 
 ## Status against docs/BRIEF.md
-Milestones: M0 this doc + skeleton + CI, M1 core aggregation, M2 PDH, M3 ETW + mapping, M4 CLI, M5 TUI, M6 packaging.
 
 Done: per-disk totals, process and file tables with a history ring, CSV/JSON export (also of the running GUI buffer, D68), filter (one syntax for CLI, TUI, GUI and MCP, D69), per-volume (drive letter) activity (D66), TUI and GUI, MCP, packaging. Still open:
 - Physical versus file I/O: the reconciliation line is per disk (D67, next to the cache flag); physical figures per process and file come from the disk level (D100, D112), where some rows may have no name.

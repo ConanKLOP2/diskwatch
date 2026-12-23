@@ -15,8 +15,7 @@ pub type ProcKey = (u32, Arc<str>);
 pub type FileKey = (Arc<str>, u32, Arc<str>);
 
 /// The processes and (file, process) pairs of a scope with I/O in the last `ACTIVE_SECS`
-/// seconds. Pass the filter the rows were chosen with, so a row it hides is not taken for one
-/// folded into `<other>`.
+/// seconds.
 #[derive(Clone, Debug, Default)]
 pub struct ActiveKeys {
     pub procs: HashSet<ProcKey>,
@@ -34,6 +33,8 @@ impl ActiveKeys {
         }
     }
 
+    /// Pass the filter the rows were chosen with, so a row it hides is not taken for one folded
+    /// into `<other>`.
     pub fn of_disk(agg: &Aggregator, disk: u32, now_ms: u64, filter: &Filter) -> Self {
         let (by, n) = (SortBy::Bytes, usize::MAX);
         Self::from_rows(
@@ -42,6 +43,8 @@ impl ActiveKeys {
         )
     }
 
+    /// Pass the filter the rows were chosen with, so a row it hides is not taken for one folded
+    /// into `<other>`.
     pub fn of_volume(agg: &Aggregator, volume: &str, now_ms: u64, filter: &Filter) -> Self {
         let (by, n) = (SortBy::Bytes, usize::MAX);
         Self::from_rows(
