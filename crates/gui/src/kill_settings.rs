@@ -1366,6 +1366,7 @@ fn draw_content(
     let mut export = ExportState::default();
     let mut update = crate::updater::Ui::default();
     let (mut same, mut tips, mut alerts, mut flash, mut log) = (true, true, true, true, true);
+    let (mut busy, mut details) = (false, true);
     lab.frame(vec![], |ui| {
         let mut level = crate::level::Level::default();
         let mut m = SheetModel {
@@ -1380,6 +1381,8 @@ fn draw_content(
             update: &mut update,
             update_found: Default::default(),
             same_scale: &mut same,
+            busy_colour: &mut busy,
+            details_bar: &mut details,
             show_tips: &mut tips,
             alerts_on: &mut alerts,
             flash: &mut flash,
@@ -1525,6 +1528,7 @@ impl Fields {
 
     fn draw(&mut self, ctx: &Context, open: bool) -> SheetOut {
         let [same, tips, alerts, flash, log] = &mut self.flags;
+        let (mut busy, mut details) = (false, true);
         let mut m = SheetModel {
             lang: &mut self.lang,
             appearance: &mut self.appearance,
@@ -1537,6 +1541,8 @@ impl Fields {
             update: &mut self.update,
             update_found: Default::default(),
             same_scale: same,
+            busy_colour: &mut busy,
+            details_bar: &mut details,
             show_tips: tips,
             alerts_on: alerts,
             flash,

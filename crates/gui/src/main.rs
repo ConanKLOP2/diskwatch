@@ -11,6 +11,7 @@ mod alerts;
 mod app;
 mod bridge_panel;
 mod buildline;
+mod busy;
 mod clock;
 mod column_resize;
 mod cumulative;

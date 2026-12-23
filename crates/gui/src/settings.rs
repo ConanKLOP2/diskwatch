@@ -21,6 +21,7 @@ use crate::i18n::Lang;
 use crate::level::Level;
 use crate::section_resize::SectionHeights;
 use crate::units::ByteUnits;
+use crate::view_opts::Direction;
 use diskwatch_core::profile::ProfileChoice;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -115,6 +116,11 @@ pub struct Saved {
     pub graph_span: Option<Span>,
     pub active_only: Option<bool>,
     pub cumulative: Option<bool>,
+    /// Which rows the tables keep (D135): all, reads or writes.
+    pub direction: Option<Direction>,
+    /// "Mark busy disks" (D134) and the path bar under the heading (D136).
+    pub busy_colour: Option<bool>,
+    pub details_bar: Option<bool>,
     /// The folder an update looks in (D114): a path the user typed, kept only with Remember
     /// settings. Absent = the feature is off.
     pub update_folder: Option<String>,
@@ -171,6 +177,9 @@ impl Saved {
         put("graph_span", self.graph_span.map(|s| json!(s.secs())));
         put("active_only", self.active_only.map(|b| json!(b)));
         put("cumulative", self.cumulative.map(|b| json!(b)));
+        put("direction", self.direction.map(|d| json!(d.code())));
+        put("busy_colour", self.busy_colour.map(|b| json!(b)));
+        put("details_bar", self.details_bar.map(|b| json!(b)));
         put(
             "update_folder",
             self.update_folder.as_ref().map(|f| json!(f)),
@@ -221,6 +230,9 @@ impl Saved {
                 .and_then(Span::from_secs),
             active_only: flag("active_only"),
             cumulative: flag("cumulative"),
+            direction: text("direction").and_then(Direction::parse),
+            busy_colour: flag("busy_colour"),
+            details_bar: flag("details_bar"),
             update_folder: text("update_folder")
                 .filter(|f| !f.trim().is_empty() && f.len() <= MAX_FOLDER)
                 .map(str::to_string),
@@ -468,6 +480,9 @@ mod tests {
             graph_span: Some(Span::S300),
             active_only: Some(true),
             cumulative: Some(true),
+            direction: Some(Direction::Writes),
+            busy_colour: Some(true),
+            details_bar: Some(false),
             update_folder: Some("D:/build/release".to_string()),
         }
     }
@@ -623,7 +638,10 @@ mod tests {
                 "active_only",
                 "alerts_on",
                 "appearance",
+                "busy_colour",
                 "cumulative",
+                "details_bar",
+                "direction",
                 "file_columns",
                 "file_hidden",
                 "files_height",

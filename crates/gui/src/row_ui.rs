@@ -9,7 +9,7 @@ use crate::i18n::{t, Lang, Text};
 use crate::model::{file_row_tsv, process_row_tsv};
 use crate::row_select::{
     explorer_select_arg, file_name, goto_process, FileId, Goto, Menu, MenuTarget, Notice,
-    NoticeKind, Selection, NOTICE_MS,
+    NoticeKind, ProcId, Selection, NOTICE_MS,
 };
 use crate::source::DiskTables;
 use crate::states::fill;
@@ -83,6 +83,135 @@ pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// What the bar under the heading shows (D136).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Detail {
+    /// No row is selected.
+    Nothing,
+    /// The full path of the selected file row.
+    File(String),
+    /// The program of the selected process row; `None` when it is not known.
+    Program(Option<String>),
+}
+
+/// What the bar shows for `sel`. `program_of` finds the program path of a process row.
+pub fn detail_of(
+    sel: Option<&Selection>,
+    program_of: impl FnOnce(&ProcId) -> Option<String>,
+) -> Detail {
+    match sel {
+        None => Detail::Nothing,
+        Some(Selection::File(f)) => Detail::File(f.path.clone()),
+        Some(Selection::Process(p)) => Detail::Program(program_of(p)),
+    }
+}
+
+fn details_id() -> egui::Id {
+    egui::Id::new("details-bar-on")
+}
+
+/// The app tells the panels once per frame whether the path bar is switched on. A context that
+/// never said so shows no bar.
+pub fn set_details_bar(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(details_id(), on));
+}
+
+/// The program path of a process row, asked of Windows once per selected row, not once per frame.
+fn program_path(ctx: &egui::Context, p: &ProcId) -> Option<String> {
+    let id = egui::Id::new("details-program");
+    let cached: Option<(ProcId, Option<String>)> = ctx.data(|d| d.get_temp(id));
+    if let Some((key, path)) = cached {
+        if key == *p {
+            return path;
+        }
+    }
+    let path = process_image_path_of(&MenuTarget::Process(p.clone()));
+    ctx.data_mut(|d| d.insert_temp(id, (p.clone(), path.clone())));
+    path
+}
+
+/// The bar under the heading of the tables (D136): the FULL path of the selected row, never cut
+/// in the middle (a long one scrolls sideways), with "Copy" and "Open in Explorer". For a process
+/// row it is the path of the program. One row of fixed height, so nothing moves when a row is
+/// selected. Not drawn when the user switched it off.
+pub fn details_bar(ui: &mut Ui, lang: Lang, st: &mut PanelState, env: &mut RowEnv<'_>) {
+    if !ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(details_id()))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let detail = detail_of(st.rows.sel.as_ref(), |p| program_path(&ctx, p));
+    let (path, copy_text, open_text) = match &detail {
+        Detail::File(p) => (Some(p.clone()), Text::RowCopyPath, Text::RowOpenFolder),
+        Detail::Program(p) => (p.clone(), Text::RowCopyImagePath, Text::RowOpenImageFolder),
+        Detail::Nothing => (None, Text::RowCopyPath, Text::RowOpenFolder),
+    };
+    let (mut copy, mut open) = (false, false);
+    ui.horizontal(|ui| {
+        ui.set_min_height(ui.spacing().interact_size.y);
+        // left to right: the path takes what the two buttons leave and the buttons follow it
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let button_w = |ui: &Ui, text: Text| {
+            ui.fonts(|f| {
+                f.layout_no_wrap(
+                    t(lang, text).to_string(),
+                    font.clone(),
+                    egui::Color32::WHITE,
+                )
+                .size()
+                .x
+            }) + ui.spacing().button_padding.x * 2.0
+        };
+        let buttons =
+            button_w(ui, copy_text) + button_w(ui, open_text) + ui.spacing().item_spacing.x * 2.0;
+        let room = (ui.available_width() - buttons).max(60.0);
+        let local = path
+            .as_deref()
+            .is_some_and(|p| explorer_select_arg(p).is_some());
+        egui::ScrollArea::horizontal()
+            // one scroll position per path: a new row starts at its beginning
+            .id_salt(("details-path", path.clone()))
+            .max_width(room)
+            .auto_shrink([false, true])
+            .show(ui, |ui| match (&detail, &path) {
+                (_, Some(p)) => {
+                    ui.add(egui::Label::new(p.as_str()).wrap_mode(egui::TextWrapMode::Extend));
+                }
+                (Detail::Program(_), None) => {
+                    ui.add(
+                        egui::Label::new(secondary(ui, t(lang, Text::RowImageNoPath)))
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                }
+                _ => {
+                    ui.add(
+                        egui::Label::new(secondary(ui, t(lang, Text::DetailsHint)))
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                }
+            });
+        copy = ui
+            .add_enabled(path.is_some(), egui::Button::new(t(lang, copy_text)))
+            .clicked();
+        let mut b = ui.add_enabled(local, egui::Button::new(t(lang, open_text)));
+        if path.is_some() && !local {
+            b = b.on_disabled_hover_text(t(lang, Text::RowOpenNeedsDrive));
+        }
+        open = b.clicked();
+    });
+    if let Some(p) = path {
+        if copy {
+            ctx.copy_text(p.clone());
+        }
+        if open && (env.reveal)(&p).is_err() {
+            say(st, NoticeKind::OpenFailed);
+        }
+    }
 }
 
 /// One removable chip per hidden process, above the tables.
@@ -735,6 +864,34 @@ pub fn handle_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_path_bar_shows_the_full_path_of_the_selected_row() {
+        let long = format!("C:\\{}\\file.bin", "folder\\".repeat(40));
+        let file = Selection::File(FileId {
+            path: long.clone(),
+            pid: 4,
+        });
+        assert_eq!(detail_of(None, |_| unreachable!()), Detail::Nothing);
+        // a file row needs no lookup; the path is whole, never shortened
+        assert_eq!(
+            detail_of(Some(&file), |_| unreachable!()),
+            Detail::File(long)
+        );
+        let p = ProcId {
+            pid: 4,
+            image: "a.exe".into(),
+        };
+        let proc_ = Selection::Process(p.clone());
+        assert_eq!(
+            detail_of(Some(&proc_), |id| {
+                assert_eq!(*id, p);
+                Some("C:\\x\\a.exe".into())
+            }),
+            Detail::Program(Some("C:\\x\\a.exe".into()))
+        );
+        assert_eq!(detail_of(Some(&proc_), |_| None), Detail::Program(None));
+    }
 
     #[test]
     fn the_cursor_steps_over_disabled_entries_and_wraps() {
