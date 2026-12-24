@@ -192,12 +192,18 @@ impl Drop for Watch {
 pub type Stamp = Vec<Option<(u64, u64)>>;
 
 pub fn stamp(folder: &str, installed_dir: &Path) -> Stamp {
-    let folder = PathBuf::from(folder.trim());
+    // A folder that is refused (a share, a mapped drive) is not even asked about: `look` says why.
+    let folder = update::usable_folder(folder).ok();
     update::FILES
         .iter()
-        .flat_map(|name| [folder.join(name), installed_dir.join(name)])
+        .flat_map(|name| {
+            [
+                folder.as_ref().map(|f| f.join(name)),
+                Some(installed_dir.join(name)),
+            ]
+        })
         .map(|path| {
-            let meta = std::fs::metadata(path).ok()?;
+            let meta = std::fs::metadata(path?).ok()?;
             let ms = meta
                 .modified()
                 .ok()?
@@ -467,6 +473,16 @@ mod tests {
             UpdateAnswer::Asked,
             "a new request after the decision"
         );
+    }
+
+    #[test]
+    fn a_refused_folder_is_not_asked_about() {
+        let (build, installed) = (Dir::new(), Dir::new());
+        build.put("diskwatch.exe", b"MZ new", 10);
+        // the same local folder written as a device path: readable, but refused
+        let folder = format!(r"\\.\{}", build.0.display());
+        assert!(std::fs::metadata(Path::new(&folder).join("diskwatch.exe")).is_ok());
+        assert!(stamp(&folder, &installed.0).iter().all(Option::is_none));
     }
 
     #[test]

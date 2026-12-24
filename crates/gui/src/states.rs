@@ -153,13 +153,16 @@ pub fn helper_fault_text(fault: Fault) -> Text {
     }
 }
 
-/// Replace the `{}` placeholders of a text, in order.
+/// Replace the `{}` placeholders of a text, in order, in one pass (so a `{}` inside a value, a
+/// file name for example, is never replaced). A placeholder without a value stays.
 pub fn fill(template: &str, args: &[&str]) -> String {
-    let mut s = template.to_string();
-    for a in args {
-        s = s.replacen("{}", a, 1);
+    let mut parts = template.split("{}");
+    let mut out = parts.next().unwrap_or("").to_string();
+    for (i, rest) in parts.enumerate() {
+        out.push_str(args.get(i).copied().unwrap_or("{}"));
+        out.push_str(rest);
     }
-    s
+    out
 }
 
 /// What an empty process or file table says. The state wins over the filter while there is no
@@ -397,5 +400,12 @@ mod tests {
         ] {
             assert_eq!(helper_fault_text(fault), text, "{fault:?}");
         }
+    }
+
+    #[test]
+    fn a_placeholder_inside_a_value_is_not_replaced() {
+        assert_eq!(fill("{} and {}", &["a{}b", "c"]), "a{}b and c");
+        assert_eq!(fill("{} and {}", &["x"]), "x and {}");
+        assert_eq!(fill("none", &["x"]), "none");
     }
 }

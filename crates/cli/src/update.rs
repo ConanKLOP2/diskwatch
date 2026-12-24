@@ -9,7 +9,7 @@
 
 use diskwatch_core::sha256::{is_sha256_hex, sha256_hex};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// The two programs of an install, in the order they are replaced.
 pub const FILES: [&str; 2] = ["diskwatch.exe", "diskwatch-gui.exe"];
@@ -231,11 +231,30 @@ pub fn usable_folder(path: &str) -> Result<PathBuf, String> {
     if !p.is_absolute() {
         return Err("the update folder must be an absolute path".to_string());
     }
-    let text = p.to_string_lossy();
-    if text.starts_with(r"\\") && !text.starts_with(r"\\?\") {
-        return Err("the update folder must be on a local drive, not a network share".to_string());
+    // Only a drive letter (`D:\` or `\\?\D:\`): no share, `\\?\UNC\` or device path, and no
+    // letter that stands for a share. The window looks in this folder again and again.
+    let letter = match p.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter),
+            _ => None,
+        },
+        _ => None,
+    };
+    match letter {
+        Some(letter) if !is_network(letter) => Ok(p),
+        _ => Err("the update folder must be on a local drive, not a network share".to_string()),
     }
-    Ok(p)
+}
+
+/// A drive letter mapped to a network share (asks Windows; nothing goes over the network).
+#[cfg(windows)]
+fn is_network(letter: u8) -> bool {
+    diskwatch_etw::volumes::is_network_letter(letter)
+}
+
+#[cfg(not(windows))]
+fn is_network(_letter: u8) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -465,5 +484,12 @@ mod tests {
         assert!(usable_folder("").is_err());
         assert!(usable_folder(r"\\server\share\build").is_err());
         assert!(usable_folder(r"\\?\D:\build").is_ok());
+        for bad in [
+            r"\\?\UNC\server\share\build",
+            r"\\.\PhysicalDrive0\build",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\build",
+        ] {
+            assert!(usable_folder(bad).is_err(), "{bad}");
+        }
     }
 }

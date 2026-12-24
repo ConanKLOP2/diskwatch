@@ -905,11 +905,17 @@ fn anonymise_processes(disks: &mut [DiskReport]) {
         for f in files.iter_mut() {
             f.pid = 0;
         }
+        let before = procs.len();
         *procs = merge_by(
             std::mem::take(procs),
             |p| (p.pid, p.process.clone()),
             |p| &mut p.counters,
         );
+        // Rows that were added together may now outweigh the ones above them: a reader that
+        // keeps only the first rows must not lose them. Untouched tables keep their order.
+        if procs.len() < before {
+            procs.sort_by_key(|p| std::cmp::Reverse(p.counters.bytes()));
+        }
         merge_and_sort_files(files);
     }
     // Step 2: number the names by first appearance: the processes of the whole report first,
@@ -1015,6 +1021,28 @@ mod tests {
             write_ops: 1,
             ..Counters::default()
         }
+    }
+
+    #[test]
+    fn hidden_names_rank_the_merged_processes_again() {
+        let mut d = disk(0);
+        d.top_processes = vec![
+            prow(9, "b.exe", 500),
+            prow(1, "a.exe", 300),
+            prow(2, "a.exe", 300),
+        ];
+        let off = Redaction {
+            process_names: false,
+            ..Redaction::default()
+        };
+        let rows = &redact(&report(d.clone()), off).disks[0].top_processes;
+        let bytes: Vec<u64> = rows.iter().map(|p| p.counters.bytes()).collect();
+        assert_eq!(bytes, [600, 500]);
+        // nothing merged: the order given stays
+        d.top_processes = vec![prow(1, "a.exe", 100), prow(2, "b.exe", 900)];
+        let rows = &redact(&report(d), off).disks[0].top_processes;
+        let bytes: Vec<u64> = rows.iter().map(|p| p.counters.bytes()).collect();
+        assert_eq!(bytes, [100, 900]);
     }
 
     fn prow(pid: u32, name: &str, bytes: u64) -> ProcessRow {

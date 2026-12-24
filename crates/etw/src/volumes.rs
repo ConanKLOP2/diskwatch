@@ -62,6 +62,11 @@ fn drive_kind(root: &[u16]) -> VolumeKind {
     kind_from_drive_type(drive_type)
 }
 
+/// Whether the drive letter `letter` (`b'D'`) stands for a network share.
+pub fn is_network_letter(letter: u8) -> bool {
+    drive_kind(&wide_nul(&format!("{}:\\", char::from(letter)))) == VolumeKind::Network
+}
+
 /// Drive letters that no local volume owns but that exist: a mapped network drive, a RAM disk
 /// or an optical drive. Their I/O has no physical disk, so the decoder counts it as not
 /// attributable (D70) instead of calling it just "unmapped". `kind_of` is asked with the

@@ -343,6 +343,9 @@ enum Cmd {
         /// Write to this file instead of stdout (nothing is written to disk otherwise)
         #[arg(long)]
         output: Option<std::path::PathBuf>,
+        /// Replace the --output file when it already exists
+        #[arg(long, requires = "output")]
+        force: bool,
         /// Only this disk number (default: every disk)
         #[arg(long)]
         disk: Option<u32>,
@@ -574,6 +577,7 @@ fn run(cmd: Cmd) -> i32 {
             top,
             sort,
             output,
+            force,
             disk,
             volume,
             filters,
@@ -592,6 +596,7 @@ fn run(cmd: Cmd) -> i32 {
                 summary,
             },
             output,
+            force,
         ),
     }
 }
@@ -1291,8 +1296,18 @@ fn export_config(seconds: u64) -> Config {
 }
 
 #[cfg(windows)]
-fn export(format: Format, args: ExportArgs, output: Option<std::path::PathBuf>) -> i32 {
+fn export(
+    format: Format,
+    args: ExportArgs,
+    output: Option<std::path::PathBuf>,
+    force: bool,
+) -> i32 {
     use diskwatch::live::Live;
+    // Said before the collection, not after it.
+    if let Some(p) = output.as_deref().filter(|p| !force && p.exists()) {
+        eprintln!("{} already exists; use --force to replace it", p.display());
+        return 1;
+    }
     let seconds = args.seconds;
     let stop = install_ctrlc();
     let live = match Live::start(export_config(seconds)) {
@@ -1316,7 +1331,7 @@ fn export(format: Format, args: ExportArgs, output: Option<std::path::PathBuf>) 
     }
     drop(live);
     match output {
-        Some(p) => match std::fs::write(&p, text) {
+        Some(p) => match write_export(&p, &text, force) {
             Ok(()) => {
                 eprintln!("wrote {}", p.display());
                 0
@@ -1331,6 +1346,19 @@ fn export(format: Format, args: ExportArgs, output: Option<std::path::PathBuf>) 
             0
         }
     }
+}
+
+/// Write the export. Without `force` an existing file is never replaced, also one that appeared
+/// during the collection.
+fn write_export(path: &std::path::Path, text: &str, force: bool) -> std::io::Result<()> {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(force)
+        .truncate(force)
+        .create_new(!force)
+        .open(path)?
+        .write_all(text.as_bytes())
 }
 
 /// Seconds between the "still watching" lines on stderr.
@@ -1981,6 +2009,21 @@ mod tests {
     }
 
     // ---- export flags (D68): paths and history are chosen, never implied ----
+
+    #[test]
+    fn an_export_replaces_a_file_only_with_force() {
+        let path =
+            std::env::temp_dir().join(format!("diskwatch-export-force-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        write_export(&path, "first", false).unwrap();
+        assert!(write_export(&path, "second", false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        write_export(&path, "2", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "2");
+        std::fs::remove_file(&path).unwrap();
+        // --force means nothing without a file to replace
+        assert!(Cli::try_parse_from(["diskwatch", "export", "--force"]).is_err());
+    }
 
     fn export_of(args: &[&str]) -> Result<(bool, bool), clap::Error> {
         match Cli::try_parse_from(args)?.command {

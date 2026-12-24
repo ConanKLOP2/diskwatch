@@ -54,8 +54,8 @@ Exports are written only when the user asks, to a path the user typed, without f
 asked for:
 - GUI "Export history..." (D68): never over an existing file without a per-path confirmation; file
   names only with "Include file paths".
-- `diskwatch export --output <file>`: **replaces an existing file**; file paths only with
-  `--include-paths`.
+- `diskwatch export --output <file>`: replaces an existing file only with `--force`; file paths only
+  with `--include-paths`.
 
 ## Programs started from the tables
 The row menu of the GUI tables (D60) can launch exactly one external program:
@@ -85,8 +85,11 @@ stays in memory (clipboard, filter, hidden rows, the existing Ignore).
 - Start-up cleanup identifies the owner of a session by pid and process creation time, so a renamed running diskwatch keeps its trace; when the process cannot be opened or queried the session is kept. Sessions named by an older version (no creation time) are still judged by the image name (`diskwatch.exe` / `diskwatch-gui.exe`), and an older version leaves leftovers of the new form alone (D105).
 - The file level includes reads the OS cache answered and cannot see everything the disk does; the
   physical disk level counts what reaches the disk.
-- A mapped network drive passes the drive-letter checks of "Open containing folder" and of the
-  update folder; only paths written as `\\server\share` are refused there as network paths.
+- A mapped network drive passes the drive-letter check of "Open containing folder"; only paths
+  written as `\\server\share` are refused there as network paths.
+- The update folder must be on a drive letter that is not a network share (UNC, device and mapped
+  drives are refused and not read). A symlink or junction on a local drive that points to a share is
+  not resolved and would be followed.
 - Process names are taken by pid when first seen; a reused pid can show a stale name.
 - `core` produces alert titles and details in English only (alert log, CLI, MCP); the GUI phrases them in its own language from `Alert::params` (D61).
 - The Anthropic API was never called with a real key by the authors; it is tested with fake

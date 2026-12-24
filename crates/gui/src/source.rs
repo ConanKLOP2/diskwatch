@@ -6,6 +6,7 @@ use crate::cumulative::{DiskTotals, TotalRows};
 use crate::level::{disk_notice, DiskNotice, Level, LevelStatus};
 use diskwatch::export::{self, ExportFormat};
 use diskwatch::live::{disk_labels, HelperPlan, Link, Live, LiveOptions};
+use diskwatch::reconcile::next_sample_at;
 use diskwatch_core::activity::{active_files, active_processes};
 pub use diskwatch_core::activity::{ActiveKeys, ACTIVE_SECS};
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
@@ -26,7 +27,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Seconds of history kept in the aggregator, and the graph's default time range.
 pub const HISTORY_SECS: usize = 120;
@@ -1736,6 +1737,7 @@ pub(crate) fn pdh_loop(
     let mut vol_sampler: Option<diskwatch_pdh::VolumeSampler> = None;
     let mut vol_warming = true;
     let mut recovery = PdhRecovery::default();
+    let mut due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if sampler.is_none() {
             match Sampler::new() {
@@ -1783,12 +1785,18 @@ pub(crate) fn pdh_loop(
             }
         }
         sample_volumes(&shared, &mut vol_sampler, &mut vol_warming);
-        // Sleep in small steps so Drop does not wait a whole second.
-        for _ in 0..10 {
+        // By the clock, not after the work: each history entry counts as one second. In small
+        // steps so Drop does not wait that long.
+        due = next_sample_at(due, Instant::now());
+        loop {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            let left = due.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
         }
     }
 }

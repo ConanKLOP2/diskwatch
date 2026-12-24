@@ -24,7 +24,7 @@ Windows Resource Monitor lists disk activity in one table for all disks. The use
 
 Cargo workspace: `core` (aggregation: ring buffers, per-disk/process/file counters, top-N, no Windows dependency so it is unit-testable), `etw` (collector, thin unsafe), `pdh` (counters), `cli` (`diskwatch top --disk 1 --by file --interval 1s`, `diskwatch export`), then a UI: terminal UI (`ratatui`) first, later a small GUI (egui or Tauri) with one tab per disk. Local IPC only (named pipe), never a TCP port.
 
-## Working rules (copy the conventions from C:\MyProjects\mydm\AGENTS.md; read-only there)
+## Working rules (copy the conventions from the maintainer's other project; read-only there)
 **Outdated:** `../AGENTS.md` now holds the rules and wins over this list. In particular, some files are written by default (alert log D34, error log D35, GUI settings D59/D128), and the user-started AI analysis is the one use of the network (D28).
 
 - Create `AGENTS.md` and `CLAUDE.md` (CLAUDE.md points to AGENTS.md; "answer the user in Vietnamese") at the start.
