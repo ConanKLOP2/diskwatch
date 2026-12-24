@@ -3,6 +3,7 @@
 //! and the file-size cache that `diskwatch watch` uses.
 
 use crate::live::{Live, LiveOptions};
+use crate::reconcile::next_sample_at;
 use crate::reconcile::push_sample;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
@@ -744,6 +745,7 @@ fn pause_unless_stopped(
 ) {
     let mut waited = Duration::ZERO;
     while waited < total && !stop.load(Ordering::Relaxed) {
+        let step = step.min(total.saturating_sub(waited));
         sleep(step);
         waited = waited.saturating_add(step);
     }
@@ -756,6 +758,7 @@ fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<Di
     // Optional: without the LogicalDisk counters the report simply has no volume numbers.
     let mut vol_sampler = VolumeSampler::new().ok();
     let mut vol_warming = true;
+    let mut due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if let Some(v) = vol_sampler.as_mut() {
             let result = v.sample();
@@ -782,8 +785,10 @@ fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<Di
                 }
             }
         }
+        // by the clock, not after the work: each history entry counts as one second
+        due = next_sample_at(due, Instant::now());
         pause_unless_stopped(
-            Duration::from_secs(1),
+            due.saturating_duration_since(Instant::now()),
             Duration::from_millis(100),
             &stop,
             std::thread::sleep,
@@ -1018,6 +1023,18 @@ mod tests {
             },
         );
         n
+    }
+
+    #[test]
+    fn a_pause_that_is_not_whole_steps_does_not_run_over() {
+        let mut slept = Vec::new();
+        pause_unless_stopped(
+            Duration::from_millis(250),
+            Duration::from_millis(100),
+            &AtomicBool::new(false),
+            |d| slept.push(d.as_millis()),
+        );
+        assert_eq!(slept, [100, 100, 50]);
     }
 
     #[test]

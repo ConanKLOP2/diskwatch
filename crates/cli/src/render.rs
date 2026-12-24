@@ -52,7 +52,7 @@ pub fn process_table(rows: &[ProcessRow], secs: u64) -> String {
         out.push_str(&format!(
             "{:>7}  {:<28} {:>12} {:>12} {:>9} {:>7}\n",
             pid_text(r.pid),
-            shorten_path(&r.process, 28),
+            shorten_path(&printable(&r.process, false), 28),
             rd,
             wr,
             latency_text(&r.counters),
@@ -77,8 +77,8 @@ pub fn file_table(rows: &[FileRow], secs: u64, path_width: usize) -> String {
         let (rd, wr, ops) = rates(&r.counters, secs);
         out.push_str(&format!(
             "{:<w$}  {:<20} {:>12} {:>12} {:>9} {:>7}\n",
-            shorten_path(&r.path, path_width),
-            shorten_path(&r.process, 20),
+            shorten_path(&printable(&r.path, false), path_width),
+            shorten_path(&printable(&r.process, false), 20),
             rd,
             wr,
             latency_text(&r.counters),
@@ -311,6 +311,37 @@ mod tests {
             params: None,
             top_files: Vec::new(),
             top_files_secs: 0,
+        }
+    }
+
+    #[test]
+    fn rate_tables_hide_control_characters() {
+        let name: Arc<str> = Arc::from("a\u{1b}[2J.exe");
+        let procs = process_table(
+            &[ProcessRow {
+                pid: 1,
+                process: name.clone(),
+                counters: Counters::default(),
+            }],
+            1,
+        );
+        let files = file_table(
+            &[FileRow {
+                path: Arc::from("C:\\x\u{7}\ny"),
+                pid: 1,
+                process: name,
+                counters: Counters::default(),
+            }],
+            1,
+            30,
+        );
+        for text in [procs, files] {
+            assert!(text.contains("a?[2J.exe"), "{text:?}");
+            assert!(
+                !text.chars().any(|c| c.is_control() && c != '\n'),
+                "{text:?}"
+            );
+            assert_eq!(text.lines().count(), 2, "{text:?}");
         }
     }
 

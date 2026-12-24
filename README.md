@@ -61,7 +61,7 @@ Phím trong `diskwatch tui`: ←/→ hoặc Tab đổi ổ, `f` / `p` xem file /
 
 ### `export`
 
-Thu trong `--seconds` giây (mặc định 10) rồi in `--format json` (mặc định) hoặc `csv`; `--top <số>` hàng mỗi ổ và mỗi loại (20), `--sort bytes|iops`, `--disk`, `--volume`, `--summary`, `--include-paths`, `--output <file>` và các cờ [Lọc](#lọc). Ctrl+C kết thúc sớm, phần đã thu vẫn được xuất.
+Thu trong `--seconds` giây (mặc định 10) rồi in `--format json` (mặc định) hoặc `csv`; `--top <số>` hàng mỗi ổ và mỗi loại (20), `--sort bytes|iops`, `--disk`, `--volume`, `--summary`, `--include-paths`, `--output <file>` (không ghi đè file đã có, trừ khi thêm `--force`) và các cờ [Lọc](#lọc). Ctrl+C kết thúc sớm, phần đã thu vẫn được xuất.
 
 ### `run`: đo một lệnh
 
