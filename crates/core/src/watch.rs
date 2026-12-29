@@ -751,7 +751,9 @@ impl Watchdog {
         let at_ms = sec.saturating_mul(1000);
         for disk in agg.disks() {
             let mut procs: HashMap<SeriesKey, Tally> = HashMap::new();
-            for row in agg.top_processes(disk, at_ms, 1, SortBy::Bytes, TOP_ROWS, &f) {
+            // Every row: a series is the sum over the pids of one image, so a cut before that sum
+            // would lose traffic. The aggregator already caps the keys of a second.
+            for row in agg.top_processes(disk, at_ms, 1, SortBy::Bytes, usize::MAX, &f) {
                 let bytes = row.counters.bytes();
                 if &*row.process == OTHER || bytes == 0 {
                     continue;
@@ -2216,6 +2218,16 @@ mod tests {
         assert_eq!(r.wd.files.len(), 10);
         let new = r.wd.files.iter().find(|(k, _)| k.1 == "new.exe");
         assert_eq!(new.map(|(_, s)| s.entries.len()), Some(5));
+    }
+
+    #[test]
+    fn a_program_of_many_processes_is_summed_over_all_of_them() {
+        let mut r = Rig::new(cfg60());
+        let count = 4 * u32::try_from(TOP_ROWS).unwrap();
+        let evs: Vec<IoEvent> = (0..count).map(|i| wr(i, "many.exe", 1000)).collect();
+        r.tick(&evs);
+        let many = r.wd.procs.iter().find(|(k, _)| k.1 == "many.exe");
+        assert_eq!(many.map(|(_, s)| s.total), Some(u128::from(count) * 1000));
     }
 
     #[test]

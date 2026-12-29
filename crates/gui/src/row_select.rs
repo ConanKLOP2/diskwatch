@@ -243,6 +243,11 @@ pub struct RowState {
     pub focus: Table,
     /// Pass of the last interaction: the panel with the highest value owns the keyboard.
     pub touched: u64,
+    /// The pane drawing its tables now shows the whole disk, whatever the Volume choice of the
+    /// disk panel says (the Processes and Files panes).
+    pub drawing_whole: bool,
+    /// `drawing_whole` of the pane the selection was made in: what Ctrl+C copies from.
+    pub sel_whole: bool,
     /// The pass in which the filter box used Esc (the selection keeps out of it).
     pub esc_pass: u64,
     /// "Go to process" wants the process table brought forward.
@@ -273,6 +278,7 @@ impl RowState {
             Selection::File(_) => Table::File,
         };
         self.sel = Some(s);
+        self.sel_whole = self.drawing_whole;
         self.touched = pass;
     }
 

@@ -821,7 +821,7 @@ fn top(
     active_only: bool,
     cumulative: bool,
 ) -> i32 {
-    use diskwatch::live::{disk_labels, Live};
+    use diskwatch::live::{LabelWatch, Live};
     let stop = install_ctrlc();
     // Totals since the start are only collected when asked for.
     let (totals, observer) = totals_observer(cumulative);
@@ -845,7 +845,7 @@ fn top(
     }
     let recorder =
         needs_pdh(reconcile.reconcile, level).then(diskwatch::reconcile::PdhRecorder::start);
-    let labels = disk_labels();
+    let labels = LabelWatch::start();
     let wait = || sleep_unless_stopped(interval, &stop);
     refresh_loop(iterations, &stop, wait, || {
         let render = |agg: &diskwatch_core::Aggregator, now: u64| {
@@ -876,7 +876,7 @@ fn top(
                     active_only,
                     cumulative: running.as_deref(),
                 },
-                &labels,
+                &labels.current(),
             )
         };
         let text = match level {
@@ -1632,7 +1632,7 @@ fn connect_helper(
 
 #[cfg(windows)]
 fn tui(active_only: bool, cumulative: bool, connect_collector: bool) -> i32 {
-    use diskwatch::live::{disk_labels, Live, LiveOptions};
+    use diskwatch::live::{LabelWatch, Live, LiveOptions};
     // Closing the console kills the process without destructors: stop the trace there.
     stop_traces_on_console_end();
     let (totals, observer) = totals_observer(cumulative);
@@ -1648,10 +1648,10 @@ fn tui(active_only: bool, cumulative: bool, connect_collector: bool) -> i32 {
         Ok(l) => l,
         Err(code) => return code,
     };
-    let labels = disk_labels();
+    let labels = LabelWatch::start();
     // The TUI reads keys itself (raw mode), so Ctrl+C arrives as a key; it quits, as `q` does.
     let app = tui_app(active_only, cumulative);
-    let result = diskwatch::tui::run(&live, &labels, app, totals);
+    let result = diskwatch::tui::run(&live, &|| labels.current(), app, totals);
     drop(live);
     match result {
         Ok(()) => 0,

@@ -75,19 +75,19 @@ impl PdhRecorder {
                 return;
             };
             let mut due = std::time::Instant::now();
+            let mut fails = 0;
             while !s.load(Ordering::Relaxed) {
-                if let Ok(rows) = sampler.sample() {
-                    log_traffic(&log, diskwatch_core::clock::now_ms(), &rows);
-                    if let Ok(mut g) = h.lock() {
-                        for r in &rows {
-                            push_sample(
-                                &mut g,
-                                r.disk,
-                                r.read_bytes_per_sec,
-                                r.write_bytes_per_sec,
-                                RATE_HISTORY_SECS,
-                            );
-                        }
+                let result = sampler.sample();
+                if let Ok(rows) = &result {
+                    log_traffic(&log, diskwatch_core::clock::now_ms(), rows);
+                }
+                let keep = h
+                    .lock()
+                    .map(|mut g| record_rates(&mut g, &mut fails, result))
+                    .unwrap_or(true);
+                if !keep {
+                    if let Ok(new) = diskwatch_pdh::Sampler::new() {
+                        sampler = new;
                     }
                 }
                 due = next_sample_at(due, std::time::Instant::now());
@@ -151,6 +151,48 @@ impl Drop for PdhRecorder {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+    }
+}
+
+/// Failed samples in a row before the rates are dropped and the sampler is re-created (D139).
+#[cfg(windows)]
+const RECREATE_AFTER: u32 = 5;
+
+/// Keep the rates of one `PhysicalDisk` result. A disk that is not listed loses its history:
+/// its last seconds must not pass for the current ones. Returns false when the sampler has to
+/// be re-created.
+#[cfg(windows)]
+fn record_rates<E>(
+    hist: &mut RateHistory,
+    fails: &mut u32,
+    result: Result<Vec<diskwatch_pdh::DiskSample>, E>,
+) -> bool {
+    match result {
+        Ok(rows) if !rows.is_empty() => {
+            *fails = 0;
+            hist.retain(|disk, _| rows.iter().any(|r| r.disk == *disk));
+            for r in &rows {
+                push_sample(
+                    hist,
+                    r.disk,
+                    r.read_bytes_per_sec,
+                    r.write_bytes_per_sec,
+                    RATE_HISTORY_SECS,
+                );
+            }
+            true
+        }
+        // nothing yet: the warm-up of the first collection
+        Ok(_) if hist.is_empty() && *fails == 0 => true,
+        _ => {
+            *fails = fails.saturating_add(1);
+            if *fails < RECREATE_AFTER {
+                return true;
+            }
+            *fails = 0;
+            hist.clear();
+            false
         }
     }
 }
@@ -306,6 +348,34 @@ mod tests {
         };
         rec.feed(20_000, &[row(0, half, 0.0), row(1, 0.0, half)]);
         assert!(rec.events_missing(40_000, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_removed_disk_and_a_failing_sampler_leave_no_old_rates() {
+        let row = |disk| {
+            let mut s = diskwatch_pdh::DiskSample::new(disk, Vec::new());
+            s.write_bytes_per_sec = 1e8;
+            s
+        };
+        let mut h = RateHistory::new();
+        let mut fails = 0;
+        assert!(record_rates::<()>(&mut h, &mut fails, Ok(Vec::new())));
+        assert!(record_rates::<()>(
+            &mut h,
+            &mut fails,
+            Ok(vec![row(0), row(2)])
+        ));
+        // the USB disk 2 is pulled out
+        assert!(record_rates::<()>(&mut h, &mut fails, Ok(vec![row(0)])));
+        assert_eq!(h.keys().copied().collect::<Vec<_>>(), [0]);
+        assert_eq!(h[&0].len(), 2);
+        for _ in 1..RECREATE_AFTER {
+            assert!(record_rates(&mut h, &mut fails, Err("gone")));
+        }
+        assert_eq!(h[&0].len(), 2, "a short failure keeps the history");
+        assert!(!record_rates(&mut h, &mut fails, Err("gone")));
+        assert!(h.is_empty());
     }
 
     #[test]

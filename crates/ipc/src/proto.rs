@@ -8,7 +8,8 @@ use crate::wire::{
     MAX_ROWS, MAX_VOLUMES,
 };
 use crate::{BridgeLimits, BridgeProvider, MAX_LINE_BYTES};
-use diskwatch_core::report::{redact, PathDetail, Redaction, Report};
+use diskwatch_core::aggregate::ProcessRow;
+use diskwatch_core::report::{fold_processes, redact, PathDetail, Redaction, Report};
 use serde_json::{json, Map, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
@@ -48,6 +49,11 @@ pub(crate) fn ok_data(data: Value) -> Vec<u8> {
     b
 }
 
+/// Cut a process table to `n` rows; the bytes of the rows cut stay in an `<other>` row.
+fn fold_to(rows: &mut Vec<ProcessRow>, n: usize) {
+    *rows = fold_processes(std::mem::take(rows), n);
+}
+
 /// Clamp a report to the wire caps. Returns true when something was dropped.
 pub(crate) fn clamp_caps(r: &mut Report) -> bool {
     let mut cut = false;
@@ -63,7 +69,7 @@ pub(crate) fn clamp_caps(r: &mut Report) -> bool {
             cut = true;
         }
         if d.top_processes.len() > MAX_ROWS {
-            d.top_processes.truncate(MAX_ROWS);
+            fold_to(&mut d.top_processes, MAX_ROWS);
             cut = true;
         }
         if d.top_files.len() > MAX_ROWS {
@@ -76,7 +82,7 @@ pub(crate) fn clamp_caps(r: &mut Report) -> bool {
         }
         for v in &mut d.volumes {
             if v.top_processes.len() > MAX_ROWS {
-                v.top_processes.truncate(MAX_ROWS);
+                fold_to(&mut v.top_processes, MAX_ROWS);
                 cut = true;
             }
             if v.top_files.len() > MAX_ROWS {
@@ -107,7 +113,8 @@ pub(crate) fn shrink(r: &mut Report) -> bool {
         .any(|d| d.volumes.iter().any(|v| !v.top_processes.is_empty()))
     {
         for v in r.disks.iter_mut().flat_map(|d| d.volumes.iter_mut()) {
-            v.top_processes.truncate(v.top_processes.len() / 2);
+            let n = v.top_processes.len() / 2;
+            fold_to(&mut v.top_processes, n);
         }
         return true;
     }
@@ -119,7 +126,8 @@ pub(crate) fn shrink(r: &mut Report) -> bool {
     }
     if r.disks.iter().any(|d| !d.top_processes.is_empty()) {
         for d in &mut r.disks {
-            d.top_processes.truncate(d.top_processes.len() / 2);
+            let n = d.top_processes.len() / 2;
+            fold_to(&mut d.top_processes, n);
         }
         return true;
     }

@@ -102,6 +102,24 @@ fn rows_outside_the_clients_history_are_left_out_and_counted() {
     assert_eq!(got.skipped, 3);
 }
 
+#[test]
+fn rows_of_a_collector_with_another_clock_are_moved_to_the_clients() {
+    let client = 10_000_000u64;
+    // the collector's clock is behind (first) or ahead (second) of the client's
+    for server in [client - 60_000, client + 60_000, client - 600_000] {
+        let rows = [row(server / 1000 - 1, "a", None, None)];
+        let bytes = poll_response(1, server, &rows, false, &stats());
+        let got = parse_poll(&bytes, 1, client, 120).unwrap();
+        assert_eq!(got.skipped, 0, "server at {server}");
+        assert_eq!(got.rows[0].sec, client / 1000 - 1, "server at {server}");
+    }
+    // a small difference is left alone
+    let rows = [row(client / 1000 - 1, "a", None, None)];
+    let bytes = poll_response(1, client - 1999, &rows, false, &stats());
+    let got = parse_poll(&bytes, 1, client, 120).unwrap();
+    assert_eq!(got.rows[0].sec, client / 1000 - 1);
+}
+
 fn good() -> Value {
     serde_json::from_slice(&poll_response(
         3,

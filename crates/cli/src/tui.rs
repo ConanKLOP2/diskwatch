@@ -504,7 +504,7 @@ fn is_interrupt(key: KeyCode, modifiers: KeyModifiers) -> bool {
 #[cfg(windows)]
 pub fn run(
     live: &crate::live::Live,
-    labels: &HashMap<u32, String>,
+    labels: &dyn Fn() -> HashMap<u32, String>,
     mut app: App,
     cumulative: Option<std::sync::Arc<std::sync::Mutex<Cumulative>>>,
 ) -> std::io::Result<()> {
@@ -520,6 +520,8 @@ pub fn run(
             let status = status_text(live.stats().as_ref(), live.helper());
             // Cut to what was collected for this refresh only; +- keep changing the asked one.
             let asked = app.window;
+            // read again each time: a disk may have been swapped
+            let letters = labels();
             let snap = live
                 .with(|agg, now| {
                     let at = effective_now(app.paused, &mut frozen, now);
@@ -529,7 +531,7 @@ pub fn run(
                     let totals = running
                         .as_deref()
                         .map(|c| effective_totals(app.paused, &mut frozen_totals, c));
-                    build_snapshot_with(agg, totals, at, &app, labels, 50, status)
+                    build_snapshot_with(agg, totals, at, &app, &letters, 50, status)
                 })
                 .unwrap_or(Snapshot {
                     disks: Vec::new(),

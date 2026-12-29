@@ -119,7 +119,9 @@ pub(crate) fn definitions(options: &ServerOptions) -> Value {
     write_bps / total_bps (bytes per second averaged over the window), queue (average queue length), \
     latency_ms (PHYSICAL disk response time per transfer in milliseconds, from performance \
     counters), active_percent (percentage of time busy, null if unknown), free_bytes and total_bytes \
-    (null if unknown), and `volumes`: the drive letters on that disk, each with its own read_bps / \
+    (null if unknown). The rates, queue and latency are null for a disk whose performance counters \
+    cannot be read (its process and file rows still work), and `window_secs` is the time the \
+    answer really covers. `volumes`: the drive letters on that disk, each with its own read_bps / \
     write_bps / total_bps, queue and latency_ms (LogicalDisk counters, null when unavailable), \
     free_bytes / total_bytes and `kind` (local, network, virtual, removable or unknown; a volume that \
     spans several disks also has `spans_disks`, and its I/O is attributed to its first disk only). \
@@ -709,6 +711,9 @@ pub(crate) fn anonymise_process_names(report: &mut Report) {
 /// A path as an answer shows it. The `filter` of `top_files` matches this same text, so it can
 /// never see more than the rows do.
 fn shown_path(path: &str, paths: PathDetail) -> String {
+    if is_fixed_word(path) {
+        return path.to_string();
+    }
     match paths {
         PathDetail::Full => path.to_string(),
         _ => guard_extension_path(path),
@@ -882,7 +887,10 @@ fn list_disks(src: &dyn ReportSource, window: u64) -> Value {
         Err(error) => return error,
     };
     let mut m = Map::new();
-    m.insert("window_secs".into(), json!(window));
+    m.insert(
+        "window_secs".into(),
+        json!(effective_window(&report, window)),
+    );
     m.insert("etw_available".into(), json!(report.etw_available));
     m.insert(
         "disks".into(),
@@ -1220,6 +1228,12 @@ fn find_anomalies(
 
 // ---------------------------------------------------------------- alerts
 
+/// `<unknown>` and `<other>` stand for bytes of no one process or file: they are not names, so
+/// they are neither hidden nor numbered.
+fn is_fixed_word(s: &str) -> bool {
+    s == UNKNOWN_FILE || s == OTHER
+}
+
 /// Numbers strings `process-1`, `process-2`... by first appearance; the same text always gets
 /// the same number.
 #[derive(Default)]
@@ -1227,6 +1241,9 @@ struct Aliases(Vec<String>);
 
 impl Aliases {
     fn get(&mut self, text: &str) -> String {
+        if is_fixed_word(text) {
+            return text.to_string();
+        }
         let idx = match self.0.iter().position(|n| n == text) {
             Some(i) => i,
             None => {

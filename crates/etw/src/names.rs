@@ -1,6 +1,6 @@
 //! Bounded tables from ETW file identifiers to NT paths.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// One bounded map kept in two generations: names that were set or used since the last turn, and
@@ -45,6 +45,11 @@ impl Aged {
 
     fn contains(&self, id: u64) -> bool {
         self.young.contains_key(&id) || self.old.contains_key(&id)
+    }
+
+    /// The name of `id` where it is: nothing moves and nothing is dropped.
+    fn peek_mut(&mut self, id: u64) -> Option<&mut Arc<str>> {
+        self.young.get_mut(&id).or(self.old.get_mut(&id))
     }
 
     /// Add `name` only where there is room and no name yet; true when it was added.
@@ -123,6 +128,11 @@ pub struct NameTable {
     rundown_overflowed: bool,
     /// For disk events named after the deletion of their file (D112).
     deletions: Deletions,
+    /// Keys of `by_key` whose name a rundown listed: a later rundown knows better. Bounded like
+    /// the others; a dropped marker leaves the name as it is.
+    seeded: Aged,
+    /// Keys the running rundown has named: within one list the first name stays.
+    seeded_in_rundown: HashSet<u64>,
     half: usize,
     evictions: u64,
 }
@@ -137,6 +147,8 @@ impl NameTable {
             deleted_in_rundown: Aged::default(),
             rundown_overflowed: false,
             deletions: Deletions::default(),
+            seeded: Aged::default(),
+            seeded_in_rundown: HashSet::new(),
             half: (cap / 2).max(1),
             evictions: 0,
         }
@@ -153,6 +165,7 @@ impl NameTable {
         self.deleted_in_rundown.remove(key);
         // a name Windows sends now is newer than what earlier operations showed
         self.keys_by_obj.remove(key);
+        self.seeded.remove(key);
         let lost = self.by_key.set(key, name, self.half);
         self.count(lost);
     }
@@ -165,6 +178,7 @@ impl NameTable {
     /// A rundown is about to list the open files: it will know about every earlier deletion.
     pub fn begin_rundown(&mut self) {
         self.deleted_in_rundown = Aged::default();
+        self.seeded_in_rundown.clear();
         self.rundown_overflowed = false;
     }
 
@@ -173,15 +187,35 @@ impl NameTable {
         self.rundown_overflowed
     }
 
-    /// `set_key` unless the key already has a name or its name was deleted while the rundown
-    /// ran (its list may be older than that; after an overflow any key may have been), and never
-    /// dropping anything (D81). True when the name was added.
+    /// `set_key` unless the key already has a name the trace reported or its name was deleted
+    /// while the rundown ran (its list may be older than that; after an overflow any key may have
+    /// been), and never dropping a name for a new key (D81). A name an earlier rundown listed is
+    /// replaced: the key may have been reused unseen. True when a name was added or changed.
     pub fn seed_key(&mut self, key: u64, name: Arc<str>) -> bool {
         if self.rundown_overflowed || self.deleted_in_rundown.contains(key) {
             return false;
         }
         self.deleted.remove(key);
-        self.by_key.seed(key, name, self.half)
+        let stale = self.seeded.contains(key) && !self.seeded_in_rundown.contains(&key);
+        let changed = match self.by_key.peek_mut(key) {
+            None => {
+                let added = self.by_key.seed(key, name, self.half);
+                // a name that found no room must not be remembered as seeded
+                if !added {
+                    return false;
+                }
+                added
+            }
+            Some(old) if stale => {
+                let changed = *old != name;
+                *old = name;
+                changed
+            }
+            Some(_) => return false,
+        };
+        self.seeded.set(key, Arc::from(""), self.half);
+        self.seeded_in_rundown.insert(key);
+        changed
     }
 
     /// ETW deleted the name of `key`: the key no longer stands for that file (D93).
@@ -413,6 +447,29 @@ mod tests {
         }
         assert!(t.rundown_overflowed());
         assert!(!t.seed_key(6, Arc::from("open")), "list refused");
+    }
+
+    /// Windows gives a key to another file and no event says so: the next list does.
+    #[test]
+    fn a_later_rundown_corrects_the_name_an_earlier_one_listed() {
+        let mut t = NameTable::new(8);
+        t.begin_rundown();
+        assert!(t.seed_key(1, Arc::from("a.log")));
+        assert!(t.seed_key(2, Arc::from("kept")));
+        assert!(!t.seed_key(1, Arc::from("twice in one list")));
+        t.set_key(3, Arc::from("traced"));
+        t.begin_rundown();
+        assert!(t.seed_key(1, Arc::from("b.log")));
+        assert!(!t.seed_key(2, Arc::from("kept")), "nothing changed");
+        assert!(!t.seed_key(3, Arc::from("older")));
+        assert_eq!(t.lookup(0, 1).as_deref(), Some("b.log"));
+        assert_eq!(t.lookup(0, 3).as_deref(), Some("traced"));
+        // the trace's own word replaces a listed name, and no list takes it back
+        t.set_key(1, Arc::from("c.log"));
+        t.begin_rundown();
+        assert!(!t.seed_key(1, Arc::from("b.log")));
+        assert_eq!(t.lookup(0, 1).as_deref(), Some("c.log"));
+        assert_eq!(t.evictions(), 0);
     }
 
     #[test]

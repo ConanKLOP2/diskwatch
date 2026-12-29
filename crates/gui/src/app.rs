@@ -310,7 +310,7 @@ pub(crate) struct PanelState {
     /// "Reset totals" was pressed.
     reset_totals: bool,
     /// The volume of this disk the tables are narrowed to (D100); `None` = the whole disk.
-    volume: Option<Arc<str>>,
+    pub(crate) volume: Option<Arc<str>>,
 }
 
 impl PanelState {
@@ -411,6 +411,8 @@ pub struct App {
     /// The averaging window the shown snapshot was taken with: its counts are only right over
     /// this one, also while the display is frozen and another window is picked.
     snap_window: u64,
+    /// The level the shown rows were counted at: what the status bar says of a frozen display.
+    snap_level: Level,
     /// When the source was last asked for a snapshot, and for what.
     taken: Option<(u64, SnapshotKey)>,
     /// Something changed what a snapshot holds: take one on the next frame.
@@ -595,11 +597,13 @@ impl App {
         let update_watch = crate::updater::Watch::start(crate::updater::installed_dir());
         let bridge = BridgeState::new(Arc::clone(&source) as _, real_start())
             .with_update(update_watch.handle());
+        let snap_level = source.level_status().active;
         Self {
             source,
             disk_io: false,
             elevate: relaunch_as_admin,
             helper_plan: Box::new(|| Err(std::io::Error::other("no helper launcher"))),
+            snap_level,
             snap,
             paused: false,
             dock: DockState::new(vec![Pane::Storage]),
@@ -690,6 +694,7 @@ impl App {
                     self.snap = self.source.snapshot(self.window);
                     self.volume_disks = volume_tabs::split(&mut self.snap);
                     self.snap_window = self.window;
+                    self.snap_level = self.source.level_status().active;
                 }
                 self.stale = true;
             }
@@ -1399,7 +1404,9 @@ impl TabViewer for Viewer<'_> {
         let Some(disk) = self.disk(d) else {
             let state = states::data_state(&self.snap.etw, !self.snap.disks.is_empty(), false, 0);
             state_notice(ui, lang, &state, self.restart);
-            ui.label(table_empty_text(lang, &state, "", window));
+            let text = missing_panel_text(lang, d, &self.snap.disks)
+                .unwrap_or_else(|| table_empty_text(lang, &state, "", window));
+            ui.label(text);
             return;
         };
         let state = states::for_disk(
@@ -1461,6 +1468,7 @@ impl TabViewer for Viewer<'_> {
                 graph(ui, lang, disk, h, peers, self.same_scale, &mut st.view.span);
             }
             Pane::Processes(_) => {
+                st.rows.drawing_whole = true;
                 let id = egui::Id::new(("filter", d, "procs"));
                 let empty =
                     single_table_head(ui, lang, st, id, tables, &state, self.restart, window);
@@ -1486,6 +1494,7 @@ impl TabViewer for Viewer<'_> {
                 row_ui::menu(ui, lang, st, Some(&tb), &mut env);
             }
             Pane::Files(_) => {
+                st.rows.drawing_whole = true;
                 let id = egui::Id::new(("filter", d, "files"));
                 let empty =
                     single_table_head(ui, lang, st, id, tables, &state, self.restart, window);
@@ -1720,13 +1729,7 @@ impl eframe::App for App {
                 }
                 // Which level the tables count (D100): in the bar, so no room is taken from them.
                 let level = self.source.level_status();
-                let level_text = if level.restarting {
-                    Some(Text::LevelRestarting)
-                } else if level.active == Level::Disk {
-                    Some(Text::LevelDiskLine)
-                } else {
-                    None
-                };
+                let level_text = self.level_line(level);
                 if let Some(text) = level_text {
                     ui.label(secondary(ui, t(self.lang, text)))
                         .on_hover_text(t(self.lang, Text::LevelDiskTip));
@@ -2032,6 +2035,19 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// The status bar line about the level of the rows on screen: those of a frozen display keep
+    /// the level they were counted at.
+    fn level_line(&self, now: crate::level::LevelStatus) -> Option<Text> {
+        let shown = if self.paused {
+            self.snap_level
+        } else if now.restarting {
+            return Some(Text::LevelRestarting);
+        } else {
+            now.active
+        };
+        (shown == Level::Disk).then_some(Text::LevelDiskLine)
+    }
+
     /// Ask the source for a snapshot and take it in; returns the alerts that are new. The
     /// watchdog ticks and the history records also while paused: only the tables and graphs
     /// stay frozen.
@@ -2079,6 +2095,7 @@ impl App {
         if !self.paused {
             self.snap_ms = now_ms();
             self.snap_window = self.window;
+            self.snap_level = self.source.level_status().active;
             // a Hide pressed while live can still be undone after the display is frozen
             if self.undo.is_none() {
                 self.frozen_out.clear();
@@ -3454,6 +3471,7 @@ fn disk_body(
     let all = tables.unwrap_or(&empty);
     volume_choice(ui, lang, all, st);
     let all = volume_tables(all, st.volume.as_deref(), st.view);
+    st.rows.drawing_whole = false;
 
     // The heading of the process table also holds the filter and the view switches (D96);
     // they act on both tables and stay when a section is closed.
@@ -3967,9 +3985,24 @@ fn open_window_icon(ui: &mut Ui, lang: Lang) -> bool {
     r.on_hover_text(full).clicked()
 }
 
+/// What a panel says whose disk or drive letter is not among the disks any more: "no activity"
+/// would read as an idle drive. `None` while no disk is known at all (still starting).
+fn missing_panel_text(lang: Lang, panel: u32, disks: &[DiskInfo]) -> Option<String> {
+    if disks.is_empty() {
+        return None;
+    }
+    let listed = |n: u32| disks.iter().any(|d| d.disk == n);
+    Some(match volume_tabs::parts(panel) {
+        Some((disk, _)) if listed(disk) => {
+            states::fill(t(lang, Text::PanelLetterGone), &[&disk.to_string()])
+        }
+        _ => t(lang, Text::PanelDiskGone).to_string(),
+    })
+}
+
 /// The tables of the chosen volume, or of the whole disk. The totals of "Cumulative since start"
 /// are kept per disk, so with that switch on the choice is not used (D100).
-fn volume_tables<'a>(
+pub(crate) fn volume_tables<'a>(
     all: &'a DiskTables,
     volume: Option<&str>,
     view: ViewChoice,
@@ -5945,6 +5978,105 @@ mod tests {
         // A panel that never drew a filter box is not a target.
         panels.get_mut(&2).unwrap().filter_id = None;
         assert_eq!(filter_target(&panels, None, here), Some(id(0)));
+    }
+
+    #[test]
+    fn ctrl_c_copies_the_numbers_of_the_volume_the_disk_panel_shows() {
+        let row = |bytes: u64| diskwatch_core::aggregate::ProcessRow {
+            pid: 7,
+            process: Arc::from("chrome.exe"),
+            counters: diskwatch_core::Counters {
+                read_bytes: bytes,
+                read_ops: 1,
+                ..Default::default()
+            },
+        };
+        let rows = |bytes: u64| DiskTables {
+            procs: vec![row(bytes)],
+            ..DiskTables::default()
+        };
+        let mut whole = rows(1_111_111);
+        whole.volumes = vec![("D:".into(), Arc::new(rows(222)))];
+        let tables = HashMap::from([(0, whole)]);
+        let copied = |sel_in_whole_pane: bool| {
+            let mut st = PanelState {
+                volume: Some("D:".into()),
+                ..PanelState::default()
+            };
+            st.rows.drawing_whole = sel_in_whole_pane;
+            st.rows.select(
+                crate::row_select::Selection::Process(crate::row_select::ProcId {
+                    pid: 7,
+                    image: "chrome.exe".into(),
+                }),
+                1,
+            );
+            let mut panels = HashMap::from([(0, st)]);
+            let input = egui::RawInput {
+                events: vec![egui::Event::Copy],
+                ..Default::default()
+            };
+            let out = egui::Context::default().run(input, |c| {
+                row_ui::handle_keys(c, &mut panels, &tables, None, &[]);
+            });
+            out.platform_output
+                .commands
+                .iter()
+                .find_map(|c| match c {
+                    egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .expect("copied")
+        };
+        assert_eq!(copied(false), process_row_tsv(&row(222)));
+        // picked in the Processes pane, which shows the whole disk
+        assert_eq!(copied(true), process_row_tsv(&row(1_111_111)));
+    }
+
+    #[test]
+    fn a_panel_of_a_drive_that_is_gone_does_not_read_as_idle() {
+        let disks = [DiskInfo {
+            disk: 0,
+            label: "C:".into(),
+            read_bps: 1e6,
+            write_bps: 0.0,
+            queue: 0.0,
+            latency_ms: 0.0,
+            active_percent: None,
+            space: None,
+            history: Vec::new(),
+            older: Vec::new(),
+            volumes: Vec::new(),
+            gap: None,
+        }];
+        let d = volume_tabs::id(0, "D:").unwrap();
+        let text = |id| missing_panel_text(Lang::En, id, &disks).unwrap();
+        assert!(text(d).contains("Disk 0"), "{}", text(d));
+        assert_eq!(text(2), t(Lang::En, Text::PanelDiskGone));
+        let e = volume_tabs::id(2, "E:").unwrap();
+        assert_eq!(text(e), t(Lang::En, Text::PanelDiskGone));
+        assert_eq!(missing_panel_text(Lang::En, 2, &[]), None, "starting");
+    }
+
+    #[test]
+    fn a_frozen_display_keeps_the_level_its_rows_were_counted_at() {
+        let mut app = App::new(
+            true,
+            Preset::Tabs,
+            Vec::new(),
+            Lang::En,
+            ProfileChoice::Auto,
+        );
+        for (from, to) in [(Level::File, Level::Disk), (Level::Disk, Level::File)] {
+            app.paused = false;
+            app.source.set_level(from);
+            app.take_snapshot();
+            app.paused = true;
+            app.source.set_level(to);
+            app.take_snapshot();
+            let want = (from == Level::Disk).then_some(Text::LevelDiskLine);
+            assert_eq!(app.level_line(app.source.level_status()), want, "{from:?}");
+        }
     }
 
     #[test]

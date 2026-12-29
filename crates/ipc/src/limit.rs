@@ -61,6 +61,10 @@ pub(crate) struct ProcessNumbers(HashMap<String, usize>);
 
 impl ProcessNumbers {
     pub(crate) fn label(&mut self, name: &str) -> String {
+        // `<unknown>` and `<other>` are no process: there is nothing to hide or to number.
+        if name == UNKNOWN_FILE || name == OTHER {
+            return name.to_string();
+        }
         if let Some(n) = self.0.get(name) {
             return format!("process-{n}");
         }
