@@ -186,6 +186,16 @@ impl Drop for ServerInner {
     }
 }
 
+/// How long one wait for a client lasts. With connection threads around it ends now and then
+/// to reap the finished ones; with none there is nothing to do until a client or `stop`.
+fn accept_wait(no_handlers: bool) -> Duration {
+    if no_handlers {
+        Duration::from_secs(3600)
+    } else {
+        Duration::from_secs(1)
+    }
+}
+
 fn accept_loop(sh: &Arc<Shared>, first: OwnedHandle) {
     let mut listener = Some(first);
     let mut handlers: Vec<JoinHandle<()>> = Vec::new();
@@ -206,8 +216,8 @@ fn accept_loop(sh: &Arc<Shared>, first: OwnedHandle) {
                 }
             },
         };
-        // Wake up now and then to reap finished connection threads.
-        let deadline = Instant::now() + Duration::from_secs(1);
+        // Only this thread adds handlers, so none can appear during the wait.
+        let deadline = Instant::now() + accept_wait(handlers.is_empty());
         match connect(&pipe, &sh.stop, deadline) {
             Ok(IoEnd::Done(_)) => {
                 if sh.conns.load(Ordering::SeqCst) >= MAX_CONNS {
@@ -365,6 +375,12 @@ mod tests {
         let t = Instant::now();
         assert!(wait_event(stop, Duration::from_secs(60)));
         assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn the_accept_wait_is_short_only_while_there_are_threads_to_reap() {
+        assert_eq!(accept_wait(false), Duration::from_secs(1));
+        assert!(accept_wait(true) >= Duration::from_secs(60));
     }
 
     #[test]
