@@ -210,6 +210,17 @@ impl VolumeMap {
         path.to_string()
     }
 
+    /// False when the volume of `path` is mapped to disks and `disk` is none of them: a
+    /// transfer seen on `disk` cannot be of that file (D141).
+    pub fn path_may_be_on(&self, path: &str, disk: u32) -> bool {
+        let Some((key, _)) = split_raw(path) else {
+            return true;
+        };
+        self.map
+            .get(&normalise(key))
+            .is_none_or(|disks| disks.is_empty() || disks.contains(&disk))
+    }
+
     /// Disk for a path: the first extent's disk (D4). `None` if unknown or no extents.
     pub fn disk_for_path(&self, path: &str) -> Option<u32> {
         let (key, _) = split_raw(path)?;
