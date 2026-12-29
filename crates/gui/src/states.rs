@@ -165,6 +165,25 @@ pub fn fill(template: &str, args: &[&str]) -> String {
     out
 }
 
+/// The heading of a process or file table. Without a source of rows (no rights, a failed or
+/// missing collector) a count of 0 would read as "nothing uses the disk", so it is a dash.
+/// Rows that are still shown (a helper that just went away) are counted as usual.
+pub fn counted_title(lang: Lang, header: Text, count: usize, state: &DataState) -> String {
+    let unknown = count == 0
+        && matches!(
+            state,
+            DataState::NoAdmin
+                | DataState::EtwFailed(_)
+                | DataState::HelperConnecting
+                | DataState::HelperLost(_)
+        );
+    if unknown {
+        format!("{} (—)", t(lang, header))
+    } else {
+        format!("{} ({count})", t(lang, header))
+    }
+}
+
 /// What an empty process or file table says. The state wins over the filter while there is no
 /// data at all (the filter is not why the table is empty then).
 pub fn table_empty_text(lang: Lang, state: &DataState, filter: &str, window: u64) -> String {
@@ -185,6 +204,24 @@ pub fn table_empty_text(lang: Lang, state: &DataState, filter: &str, window: u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heading_does_not_count_rows_it_cannot_see() {
+        let title = |n, s: &DataState| counted_title(Lang::En, Text::FilesHeader, n, s);
+        let header = t(Lang::En, Text::FilesHeader);
+        for state in [
+            DataState::NoAdmin,
+            DataState::EtwFailed("e".into()),
+            DataState::HelperConnecting,
+            DataState::HelperLost(Fault::Gone),
+        ] {
+            assert_eq!(title(0, &state), format!("{header} (—)"));
+        }
+        assert_eq!(title(0, &DataState::Idle), format!("{header} (0)"));
+        assert_eq!(title(3, &DataState::Active), format!("{header} (3)"));
+        let lost = DataState::HelperLost(Fault::Gone);
+        assert_eq!(title(2, &lost), format!("{header} (2)"));
+    }
 
     fn disk(read: f64, write: f64) -> DiskInfo {
         DiskInfo {
