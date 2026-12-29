@@ -1,7 +1,7 @@
 //! The client end of the bridge (used by `diskwatch mcp`).
 
 use super::io::{raw, write_all, LineReader};
-use super::server::wide;
+use super::server::{wide, TOO_MANY};
 use crate::proto::PROTOCOL;
 use crate::{BridgeError, MAX_LINE_BYTES};
 use serde_json::Value;
@@ -76,21 +76,50 @@ pub(crate) struct ClientInner {
     poisoned: bool,
 }
 
+/// What an attempt to connect found.
+pub(crate) enum Attempt {
+    Ready(ClientInner),
+    /// The app is there and every connection slot is taken.
+    Busy,
+    /// No app, or not one we can talk to.
+    Absent,
+}
+
 impl ClientInner {
     pub(crate) fn connect(name: &str, verify_server: bool) -> Option<Self> {
-        let pipe = open_pipe(name)?;
+        match Self::attempt(name, verify_server) {
+            Attempt::Ready(c) => Some(c),
+            Attempt::Busy | Attempt::Absent => None,
+        }
+    }
+
+    pub(crate) fn attempt(name: &str, verify_server: bool) -> Attempt {
+        let Some(pipe) = open_pipe(name) else {
+            return Attempt::Absent;
+        };
         if verify_server && !server_is_diskwatch(&pipe) {
-            return None;
+            return Attempt::Absent;
         }
         let mut c = Self {
             pipe,
             reader: LineReader::new(),
             poisoned: false,
         };
-        let hello = c.call("{\"op\":\"hello\"}").ok()?;
-        let ok = hello.get("app").and_then(Value::as_str) == Some("diskwatch")
-            && hello.get("protocol").and_then(Value::as_u64) == Some(PROTOCOL);
-        ok.then_some(c)
+        // Read even when the write failed: a server that turns us away sends its line and
+        // closes, possibly before our hello is out.
+        let sent = c.send("{\"op\":\"hello\"}");
+        match c.receive() {
+            // Dropping `c` closes the pipe: a held end would keep the server's instance alive.
+            Err(BridgeError::Server(m)) if m == TOO_MANY => Attempt::Busy,
+            Ok(hello)
+                if sent.is_ok()
+                    && hello.get("app").and_then(Value::as_str) == Some("diskwatch")
+                    && hello.get("protocol").and_then(Value::as_u64) == Some(PROTOCOL) =>
+            {
+                Attempt::Ready(c)
+            }
+            _ => Attempt::Absent,
+        }
     }
 
     /// One request line out, one response line in. Returns the whole response object when
@@ -102,6 +131,11 @@ impl ClientInner {
                 "the connection to the diskwatch app is closed".to_string(),
             ));
         }
+        self.send(request)?;
+        self.receive()
+    }
+
+    fn send(&mut self, request: &str) -> Result<(), BridgeError> {
         let deadline = Instant::now() + IO_DEADLINE;
         let mut line = request.as_bytes().to_vec();
         line.push(b'\n');
@@ -111,6 +145,11 @@ impl ClientInner {
                 "cannot talk to the diskwatch app: {e}"
             )));
         }
+        Ok(())
+    }
+
+    /// One response line, as `call` returns it.
+    fn receive(&mut self) -> Result<Value, BridgeError> {
         let bytes = match self
             .reader
             .read_line(&self.pipe, MAX_LINE_BYTES, IO_DEADLINE, None)

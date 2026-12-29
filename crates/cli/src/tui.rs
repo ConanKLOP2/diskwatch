@@ -8,7 +8,7 @@ use diskwatch_core::activity::{
 };
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::{pid_text, Aggregator, Counters, Filter, SortBy};
-use ratatui::crossterm::event::KeyCode;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
@@ -368,12 +368,15 @@ pub fn draw(f: &mut Frame, app: &App, snap: &Snapshot) {
     };
     let ops_header = if totals { "OPS" } else { "IOPS" };
     let header_style = Style::default().add_modifier(Modifier::BOLD);
+    // What the other columns, the spacing and the borders of the files table leave for the
+    // path (57 columns), so it is shortened at its start and the file name stays visible.
+    let path_width = usize::from(table_a.width.saturating_sub(57).max(30));
     let table = match app.view {
         View::Files => Table::new(
             dv.files.iter().map(|r| {
                 let [rd, wr, ops] = cells(&r.counters);
                 Row::new(vec![
-                    Cell::from(shorten_path(&r.path, 60)),
+                    Cell::from(shorten_path(&r.path, path_width)),
                     Cell::from(shorten_path(&r.process, 20)),
                     Cell::from(rd),
                     Cell::from(wr),
@@ -492,6 +495,11 @@ pub fn status_text(
     }
 }
 
+/// Ctrl+C, which raw mode delivers as a key.
+fn is_interrupt(key: KeyCode, modifiers: KeyModifiers) -> bool {
+    matches!(key, KeyCode::Char('c' | 'C')) && modifiers.contains(KeyModifiers::CONTROL)
+}
+
 /// Event loop. Restores the terminal on exit and on panic (`ratatui::init` installs the hook).
 #[cfg(windows)]
 pub fn run(
@@ -510,9 +518,12 @@ pub fn run(
     let result = (|| {
         while !app.quit {
             let status = status_text(live.stats().as_ref(), live.helper());
+            // Cut to what was collected for this refresh only; +- keep changing the asked one.
+            let asked = app.window;
             let snap = live
                 .with(|agg, now| {
                     let at = effective_now(app.paused, &mut frozen, now);
+                    app.window = live.shown_window_secs(asked, at);
                     // Lock order: the aggregator (held here) before the totals.
                     let running = cumulative.as_ref().and_then(|c| c.lock().ok());
                     let totals = running
@@ -526,11 +537,16 @@ pub fn run(
                     filter_error: None,
                 });
             terminal.draw(|f| draw(f, &app, &snap))?;
+            app.window = asked;
             if event::poll(Duration::from_millis(500))? {
                 if let Event::Key(k) = event::read()? {
                     if k.kind == KeyEventKind::Press {
                         let ids: Vec<u32> = snap.disks.iter().map(|d| d.disk).collect();
-                        app.on_key(k.code, &ids);
+                        if is_interrupt(k.code, k.modifiers) {
+                            app.quit = true;
+                        } else {
+                            app.on_key(k.code, &ids);
+                        }
                     }
                 }
             }
@@ -582,6 +598,39 @@ mod tests {
         let labels = HashMap::from([(0, "C:".to_string()), (2, "E:".to_string())]);
         let snap = build_snapshot_with(a, None, 10_000, app, &labels, 20, "status-line".into());
         screen(app, &snap, 110)
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_file_name_on_narrow_and_wide_terminals() {
+        let path = format!("C:\\{}\\the_file_name.bin", "folder".repeat(30));
+        let mut a = Aggregator::new(Config::default());
+        a.record(&IoEvent {
+            volume: None,
+            latency_us: None,
+            ts_ms: 10_000,
+            disk: 0,
+            pid: 5,
+            process: Arc::from("svc.exe"),
+            file: Some(Arc::from(path.as_str())),
+            kind: IoKind::Read,
+            bytes: 1,
+        });
+        let app = App::default();
+        let labels = HashMap::new();
+        let snap = build_snapshot_with(&a, None, 10_000, &app, &labels, 20, String::new());
+        for width in [80, 100, 160] {
+            let text = screen(&app, &snap, width);
+            assert!(text.contains("the_file_name.bin"), "{width}: {text}");
+        }
+    }
+
+    #[test]
+    fn only_ctrl_c_interrupts() {
+        let ctrl = KeyModifiers::CONTROL;
+        assert!(is_interrupt(KeyCode::Char('c'), ctrl));
+        assert!(is_interrupt(KeyCode::Char('C'), ctrl | KeyModifiers::SHIFT));
+        assert!(!is_interrupt(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(!is_interrupt(KeyCode::Char('q'), ctrl));
     }
 
     #[test]

@@ -370,6 +370,13 @@ impl Live {
         crate::reconcile::covered_secs(self.started_ms, now_ms, self.history_secs).max(1)
     }
 
+    /// The window `top` and `tui` sum, divide by and name when `requested` was asked: no longer
+    /// than what was collected. One second more than `window_limit_secs`, for the running
+    /// second: a window of the running second alone would be almost empty just after it began.
+    pub fn shown_window_secs(&self, requested: u64, now_ms: u64) -> u64 {
+        requested.min(self.window_limit_secs(now_ms).saturating_add(1))
+    }
+
     /// Run `f` on the aggregator with the current time in milliseconds.
     pub fn with<R>(&self, f: impl FnOnce(&Aggregator, u64) -> R) -> Option<R> {
         let g = self.agg.lock().ok()?;
@@ -652,6 +659,18 @@ impl Live {
 mod tests {
     use super::*;
     use diskwatch_core::{Filter, IoKind, SortBy};
+
+    #[test]
+    fn the_shown_window_is_no_longer_than_what_was_collected() {
+        let mut live = Live::offline(Vec::new());
+        live.started_ago(2);
+        let now = now_ms();
+        // two whole seconds and the running one
+        assert_eq!(live.shown_window_secs(60, now), 3);
+        assert_eq!(live.shown_window_secs(1, now), 1);
+        live.started_ago(100);
+        assert_eq!(live.shown_window_secs(5, now_ms()), 5);
+    }
 
     #[test]
     fn the_physical_level_needs_the_disk_events() {

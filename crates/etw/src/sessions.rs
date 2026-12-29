@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, STILL_ACTIVE,
+    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, FILETIME, HANDLE, STILL_ACTIVE,
 };
 use windows::Win32::System::Diagnostics::Etw::{
     QueryAllTracesW, EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
@@ -361,7 +361,9 @@ fn session_names(
         *p = slot;
     }
     let mut count = 0u32;
-    if query(&mut ptrs, &mut count) != 0 {
+    // With more sessions than slots the call fills them all and returns ERROR_MORE_DATA.
+    let status = query(&mut ptrs, &mut count);
+    if status != 0 && status != ERROR_MORE_DATA.0 {
         return Vec::new();
     }
     let count = usize::try_from(count).unwrap_or(0).min(MAX_SESSIONS);
@@ -679,7 +681,12 @@ mod tests {
 
     #[test]
     fn only_the_reported_sessions_are_listed_and_a_failed_query_lists_none() {
-        for (status, want) in [(0, vec!["one", "two"]), (5, vec![])] {
+        let listed = vec!["one", "two"];
+        for (status, want) in [
+            (0, listed.clone()),
+            (ERROR_MORE_DATA.0, listed),
+            (5, vec![]),
+        ] {
             let got = session_names(|slots, count| {
                 for (i, name) in ["one", "two", "three"].iter().enumerate() {
                     put_session(slots[i], HEADER, name);

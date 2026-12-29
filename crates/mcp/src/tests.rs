@@ -278,6 +278,81 @@ fn history_returns_requested_tail() {
         json!([[297.0, 1.0], [298.0, 1.0], [299.0, 1.0]])
     );
     assert_eq!(h["seconds"], 3);
+    assert!(h.get("note").is_none(), "{h}");
+}
+
+/// A source that was asked and refused: its report is empty.
+struct Refusing;
+
+impl ReportSource for Refusing {
+    fn report(&self, _window_secs: u64) -> Report {
+        Report::default()
+    }
+    fn refusal(&self) -> Option<String> {
+        Some("the app is busy; nothing was read".to_string())
+    }
+    fn status(&self) -> String {
+        "refused".to_string()
+    }
+}
+
+#[test]
+fn a_refused_report_is_an_error_in_every_tool_that_reads_one() {
+    for (tool, args) in [
+        ("get_status", json!({})),
+        ("list_disks", json!({})),
+        ("disk_history", json!({"disk": 0})),
+        ("top_processes", json!({"disk": 0})),
+        ("top_files", json!({"disk": 0})),
+        ("find_anomalies", json!({})),
+        ("get_alerts", json!({})),
+    ] {
+        let r = call_with(&Refusing, &ServerOptions::default(), tool, args);
+        assert_eq!(r["result"]["isError"], true, "{tool}: {r}");
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            body,
+            json!({"error": "the app is busy; nothing was read"}),
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn history_shorter_than_asked_says_so() {
+    let mut rep = report();
+    rep.disks[0].history.truncate(120);
+    let src = Fake { report: rep };
+    let h = tool_json(&call_with(
+        &src,
+        &ServerOptions::default(),
+        "disk_history",
+        json!({"disk": 0, "seconds": 300}),
+    ));
+    assert_eq!(h["seconds"], 120);
+    assert!(h["note"].as_str().unwrap().contains("fewer seconds"), "{h}");
+}
+
+#[test]
+fn a_sort_other_than_bytes_says_that_only_the_top_rows_were_ranked() {
+    for tool in ["top_processes", "top_files"] {
+        for sort in ["iops", "latency"] {
+            let r = tool_json(&call(tool, json!({"disk": 0, "sort_by": sort})));
+            let note = r["note"].as_str().unwrap_or_else(|| panic!("{tool}: {r}"));
+            assert!(note.contains("sort_by ranked only"), "{note}");
+            assert!(!note.contains("filter searched"), "{note}");
+        }
+        let both = tool_json(&call(
+            tool,
+            json!({"disk": 0, "sort_by": "iops", "filter": "pid=2"}),
+        ));
+        let note = both["note"].as_str().unwrap_or_default();
+        assert!(note.contains("sort_by ranked only"), "{note}");
+        assert!(note.contains("filter searched"), "{note}");
+        let bytes = tool_json(&call(tool, json!({"disk": 0, "sort_by": "bytes"})));
+        assert!(bytes.get("note").is_none(), "{bytes}");
+    }
 }
 
 #[test]

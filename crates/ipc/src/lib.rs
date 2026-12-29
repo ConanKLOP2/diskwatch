@@ -221,17 +221,48 @@ pub(crate) fn default_pipe_name() -> String {
 
 /// A client of the bridge (used by `diskwatch mcp`).
 pub struct BridgeClient {
+    /// `None` while the app has no free connection slot; each call then tries again.
     #[cfg(windows)]
-    inner: win::client::ClientInner,
+    inner: Option<win::client::ClientInner>,
+    /// The pipe name and `verify_server`, for those retries.
+    #[cfg(windows)]
+    pipe: (String, bool),
     /// The file name ceiling of the last report.
     paths: Option<PathDetail>,
 }
 
 impl BridgeClient {
     /// Connect to the running app, `None` when there is none (or it is not a diskwatch app).
+    /// An app whose connection slots are all taken is there: the client answers
+    /// `BridgeError::Server` until a slot frees, so the caller does not collect on its own.
     #[cfg(windows)]
     pub fn connect() -> Option<BridgeClient> {
-        Self::connect_named(&default_pipe_name(), true)
+        Self::connect_or_wait(&default_pipe_name(), true)
+    }
+
+    /// `connect` on a given pipe.
+    #[cfg(windows)]
+    pub(crate) fn connect_or_wait(name: &str, verify_server: bool) -> Option<BridgeClient> {
+        use win::client::{Attempt, ClientInner};
+        let inner = match ClientInner::attempt(name, verify_server) {
+            Attempt::Ready(c) => Some(c),
+            Attempt::Busy => None,
+            Attempt::Absent => return None,
+        };
+        Some(Self::with_inner(inner, name, verify_server))
+    }
+
+    #[cfg(windows)]
+    fn with_inner(
+        inner: Option<win::client::ClientInner>,
+        name: &str,
+        verify_server: bool,
+    ) -> BridgeClient {
+        BridgeClient {
+            inner,
+            pipe: (name.to_string(), verify_server),
+            paths: None,
+        }
     }
 
     /// Like `connect` on another pipe name. With `verify_server` the pipe's server process must
@@ -239,7 +270,7 @@ impl BridgeClient {
     #[cfg(windows)]
     pub fn connect_named(name: &str, verify_server: bool) -> Option<BridgeClient> {
         win::client::ClientInner::connect(name, verify_server)
-            .map(|inner| BridgeClient { inner, paths: None })
+            .map(|inner| Self::with_inner(Some(inner), name, verify_server))
     }
 
     /// The report for the last `window_secs` seconds (the server clamps it to 1..=3600), already
@@ -308,7 +339,20 @@ impl BridgeClient {
     fn call(&mut self, request: &str) -> Result<Value, BridgeError> {
         #[cfg(windows)]
         {
-            self.inner.call(request)
+            use win::client::{Attempt, ClientInner};
+            let inner = match &mut self.inner {
+                Some(c) => c,
+                None => match ClientInner::attempt(&self.pipe.0, self.pipe.1) {
+                    Attempt::Ready(c) => self.inner.insert(c),
+                    Attempt::Busy => {
+                        return Err(BridgeError::Server(win::server::TOO_MANY.to_string()))
+                    }
+                    Attempt::Absent => {
+                        return Err(BridgeError::Io("the diskwatch app is gone".to_string()))
+                    }
+                },
+            };
+            inner.call(request)
         }
         #[cfg(not(windows))]
         {

@@ -34,6 +34,9 @@ pub const UNKNOWN_SIZE_MULTIPLE: u64 = CRITICAL_READ_MULTIPLE;
 pub const MAX_CATCHUP_SECS: u64 = 60;
 /// Rows read from the aggregator per disk and second.
 pub const TOP_ROWS: usize = 50;
+/// Over `max_series`, one place in this many goes to a series that would be too light to stay
+/// but had traffic last, so that a new one can build up its history.
+const NEW_SERIES_SHARE: usize = 5;
 /// Most files kept with a `sustained_io` alert.
 pub const MAX_ALERT_FILES: usize = 10;
 /// Most cleared alerts remembered (memory only); the oldest goes first.
@@ -502,6 +505,8 @@ fn push_tallies(
 struct AlertState {
     alert: Alert,
     below: u32,
+    /// The highest severity queued for `take_new` since the alert was raised.
+    announced: Severity,
 }
 
 enum Verdict {
@@ -767,15 +772,19 @@ impl Watchdog {
             push_tallies(&mut self.procs, procs, disk, sec, false);
 
             let mut files: HashMap<SeriesKey, Tally> = HashMap::new();
-            for row in agg.top_files(disk, at_ms, 1, SortBy::Bytes, TOP_ROWS, &f) {
+            // The `TOP_ROWS` heaviest readers: rows that are never judged, write-only ones
+            // included, must not take their places.
+            let mut rows = agg.top_files(disk, at_ms, 1, SortBy::Bytes, usize::MAX, &f);
+            rows.retain(|r| {
+                &*r.process != OTHER
+                    && &*r.path != UNKNOWN_FILE
+                    && &*r.path != OTHER
+                    && r.counters.read_bytes > 0
+            });
+            rows.sort_by_key(|r| std::cmp::Reverse(r.counters.read_bytes));
+            rows.truncate(TOP_ROWS);
+            for row in rows {
                 let read = row.counters.read_bytes;
-                if &*row.process == OTHER
-                    || &*row.path == UNKNOWN_FILE
-                    || &*row.path == OTHER
-                    || read == 0
-                {
-                    continue;
-                }
                 let raw_image: &str = &row.process;
                 let clean_image = clean_text(raw_image);
                 let image: &str = &clean_image;
@@ -804,14 +813,23 @@ impl Watchdog {
             map.retain(|_, s| !s.entries.is_empty());
             if map.len() > cap {
                 // Sort borrowed keys: only the few that go are cloned.
-                let mut order: Vec<(u128, &SeriesKey)> =
-                    map.iter().map(|(k, s)| (s.total, k)).collect();
-                order.sort();
+                let mut order: Vec<(u128, &SeriesKey, &Series)> =
+                    map.iter().map(|(k, s)| (s.total, k, s)).collect();
+                order.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
                 let excess = map.len() - cap;
+                // The heaviest keep their places. The rest compete for the few left by their
+                // last second with traffic, then by bytes per second since their first one:
+                // by total alone a new series would be dropped every second and never grow.
+                let rest = excess + cap / NEW_SERIES_SHARE;
+                order[..rest].sort_by_key(|&(total, _, s)| {
+                    let first = s.entries.front().map_or(sec, |e| e.0);
+                    let age = u128::from(sec.saturating_sub(first)) + 1;
+                    (s.entries.back().map(|e| e.0), total / age)
+                });
                 let gone: Vec<SeriesKey> = order
                     .into_iter()
                     .take(excess)
-                    .map(|(_, k)| k.clone())
+                    .map(|(_, k, _)| k.clone())
                     .collect();
                 for k in &gone {
                     map.remove(k);
@@ -905,7 +923,9 @@ impl Watchdog {
             Verdict::Hold(new) => match self.alerts.get_mut(&id) {
                 Some(st) => {
                     st.below = 0;
-                    let escalated = new.severity > st.alert.severity;
+                    // Coming back up after a dip is not news.
+                    let escalated = new.severity > st.announced;
+                    st.announced = st.announced.max(new.severity);
                     let (key, first) = (st.alert.key.clone(), st.alert.first_seen_ms);
                     let files = std::mem::take(&mut st.alert.top_files);
                     let files_secs = st.alert.top_files_secs;
@@ -927,7 +947,13 @@ impl Watchdog {
                     alert.last_seen_ms = now;
                     self.pending.insert(alert.key.clone());
                     self.capture.push(id.clone());
-                    self.alerts.insert(id, AlertState { alert, below: 0 });
+                    let announced = alert.severity;
+                    let state = AlertState {
+                        alert,
+                        below: 0,
+                        announced,
+                    };
+                    self.alerts.insert(id, state);
                     self.cap_pending();
                 }
             },
@@ -1863,6 +1889,10 @@ mod tests {
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].severity, Severity::Warning);
         assert!(r.wd.take_new().is_empty());
+        // Critical again, without having cleared: already announced.
+        r.run(60, &[wr(10, "a.exe", 30 * MIB)]);
+        assert_eq!(r.wd.alerts()[0].severity, Severity::Critical);
+        assert!(r.wd.take_new().is_empty());
     }
 
     #[test]
@@ -2170,6 +2200,36 @@ mod tests {
         }
         assert!(r.wd.procs.keys().any(|k| k.1 == "heavy.exe"));
         assert!(r.wd.files.keys().any(|k| k.1 == "heavy.exe"));
+    }
+
+    #[test]
+    fn a_new_reader_builds_history_in_a_full_map() {
+        let mut r = Rig::new(WatchConfig {
+            max_series: 10,
+            ..cfg60()
+        });
+        let old: Vec<IoEvent> = (0..10u32)
+            .map(|i| rd(i, "old.exe", &format!("C:\\old{i}"), 100 * MIB))
+            .collect();
+        r.tick(&old);
+        r.run(5, &[rd(99, "new.exe", "C:\\new", 1000)]);
+        assert_eq!(r.wd.files.len(), 10);
+        let new = r.wd.files.iter().find(|(k, _)| k.1 == "new.exe");
+        assert_eq!(new.map(|(_, s)| s.entries.len()), Some(5));
+    }
+
+    #[test]
+    fn writers_do_not_take_the_places_of_readers() {
+        let mut r = Rig::new(cfg60());
+        let mut evs: Vec<IoEvent> = (0..TOP_ROWS)
+            .map(|i| {
+                let file = format!("C:\\w{i}");
+                ev(0, 1, "w.exe", Some(&file), IoKind::Write, 10 * MIB)
+            })
+            .collect();
+        evs.push(rd(2, "r.exe", "C:\\r", 1000));
+        r.tick(&evs);
+        assert!(r.wd.files.keys().any(|k| k.1 == "r.exe"));
     }
 
     #[test]
@@ -2607,6 +2667,7 @@ mod tests {
                 top_files_secs: 0,
             },
             below: 0,
+            announced: Severity::Warning,
         };
         for (i, k) in ["a", "b", "c", "d", "e"].iter().enumerate() {
             wd.alerts.insert(

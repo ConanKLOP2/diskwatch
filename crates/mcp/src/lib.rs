@@ -42,6 +42,11 @@ const SERVER_BUSY: i64 = -32000;
 pub trait ReportSource {
     /// A fresh report; `window_secs` is the averaging window for process/file rows.
     fn report(&self, window_secs: u64) -> Report;
+    /// Why the last `report` holds nothing: the source was asked and refused (the running app
+    /// is busy, for instance). The tools answer with this instead of the empty report.
+    fn refusal(&self) -> Option<String> {
+        None
+    }
     /// The file name ceiling the data source itself applied to the last report, when it has
     /// one (the running app, through the bridge).
     fn source_path_ceiling(&self) -> Option<diskwatch_core::report::PathDetail> {

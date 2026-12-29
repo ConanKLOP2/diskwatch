@@ -18,8 +18,8 @@ pub const EVENT_READ: u16 = 15;
 pub const EVENT_WRITE: u16 = 16;
 pub const EVENT_OP_END: u16 = 24;
 
-/// Read, Write and OperationEnd taken straight from the event payload (D109). These
-/// are nearly all of the events, and asking ETW for the schema and looking each field up by name
+/// Read, Write, OperationEnd and Create taken straight from the event payload (D109). The first
+/// three are nearly all of the events (Create comes once per file open), and asking ETW for the schema and looking each field up by name
 /// cost so much that a busy machine lost events. `None` for any other event, a version that was
 /// not checked, or a short payload: the caller then reads it through the schema as before.
 ///
@@ -27,6 +27,8 @@ pub const EVENT_OP_END: u16 = 24;
 /// - Read/Write version 1: ByteOffset u64, Irp P, FileObject P, FileKey P, IssuingThreadId u32,
 ///   IOSize u32, IOFlags u32, ...
 /// - OperationEnd version 0 and 1: Irp P, ExtraInformation P, Status u32
+/// - Create version 1: Irp P, FileObject P, IssuingThreadId u32, CreateOptions u32,
+///   CreateAttributes u32, ShareAccess u32, FileName (NUL-terminated UTF-16)
 pub fn decode_hot(
     id: u16,
     version: u8,
@@ -64,8 +66,31 @@ pub fn decode_hot(
                 irp: ptr_at(irp_at)?,
             })
         }
+        EVENT_CREATE if version == 1 => {
+            let name_at = ptr_size.checked_mul(2)?.checked_add(16)?;
+            Some(RawEvent::Create {
+                file_object: ptr_at(ptr_size)?,
+                name: wide_at(data, name_at)?,
+            })
+        }
         _ => None,
     }
+}
+
+/// The NUL-terminated UTF-16 string at `at`; `None` without a terminator.
+fn wide_at(data: &[u8], at: usize) -> Option<String> {
+    let units = || {
+        let bytes = data.get(at..).unwrap_or_default();
+        bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+    };
+    let len = units().position(|u| u == 0)?;
+    Some(
+        char::decode_utf16(units().take(len))
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+    )
 }
 
 /// Pending operations kept at most; beyond this everything pending is flushed without latency.
@@ -85,6 +110,10 @@ const LATE_TURN_MS: u64 = 1_000;
 const WAIT_KEY_CAP: usize = 4096;
 /// Processes remembered for one waited-for key.
 const WAIT_PROCESS_CAP: usize = 4;
+/// How long the decoder believes the owner of a thread id (ms): ids are reused.
+const OWNER_TTL_MS: u64 = 5_000;
+/// Thread ids whose owner is remembered; the table starts over when it is full.
+const OWNER_CAP: usize = 4096;
 /// Look for stale pending operations every this many events.
 const SWEEP_EVERY: u32 = 2048;
 
@@ -336,10 +365,14 @@ pub struct Decoder {
     delete_waits: DeleteWaits,
     /// Asked for unnamed events only (D93); without it nothing is counted about threads.
     thread_owner: Option<ThreadOwner>,
+    /// Thread id -> (answer of `thread_owner`, when it was asked).
+    owners: HashMap<u32, (Option<u32>, u64)>,
+    /// Whether `NameCreate` / `NameDelete` can arrive, so unnamed I/O is worth holding for them.
+    name_events: bool,
 }
 
 impl Decoder {
-    /// `ticks_per_sec` is the frequency of the session clock (QPC) used by event timestamps.
+    /// `ticks_per_sec` is the unit of the event timestamps given to `feed`.
     pub fn new(volumes: VolumeMap, name_cap: usize, ticks_per_sec: u64) -> Self {
         Self {
             names: NameTable::new(name_cap),
@@ -353,11 +386,35 @@ impl Decoder {
             late: LateNames::default(),
             delete_waits: DeleteWaits::default(),
             thread_owner: None,
+            owners: HashMap::new(),
+            name_events: true,
         }
     }
 
     pub fn set_thread_owner(&mut self, owner: ThreadOwner) {
         self.thread_owner = Some(owner);
+        self.owners.clear();
+    }
+
+    /// Say whether the session delivers `NameCreate` and `NameDelete` (it does unless told
+    /// otherwise). Without them no unnamed I/O is queued to wait for one.
+    pub fn set_name_events(&mut self, expected: bool) {
+        self.name_events = expected;
+    }
+
+    /// `owner(tid)`, remembered for `OWNER_TTL_MS`: the system call is too dear for every event.
+    fn owner_of(&mut self, owner: ThreadOwner, tid: u32, ts_ms: u64) -> Option<u32> {
+        if let Some((pid, at)) = self.owners.get(&tid) {
+            if ts_ms.saturating_sub(*at) < OWNER_TTL_MS {
+                return *pid;
+            }
+        }
+        let pid = owner(tid);
+        if self.owners.len() >= OWNER_CAP {
+            self.owners.clear();
+        }
+        self.owners.insert(tid, (pid, ts_ms));
+        pid
     }
 
     pub fn stats(&self) -> &DecodeStats {
@@ -403,7 +460,9 @@ impl Decoder {
         let before = file_key != 0 && self.names.key_named_by_object(file_key);
         let deleted = file_key != 0 && self.names.key_deleted(file_key);
         // `Some(None)`: asked, but no answer
-        let owner = self.thread_owner.map(|owner| thread.and_then(owner));
+        let owner = self
+            .thread_owner
+            .map(|owner| thread.and_then(|tid| self.owner_of(owner, tid, ts_ms)));
         let t = self.unnamed_by.entry(Arc::clone(&process)).or_default();
         t.events = t.events.saturating_add(1);
         t.bytes = t.bytes.saturating_add(bytes);
@@ -425,7 +484,7 @@ impl Decoder {
                 *part = part.saturating_add(bytes);
             }
         }
-        if file_key != 0 {
+        if file_key != 0 && self.name_events {
             let waited = Waited {
                 pid,
                 process: Arc::clone(&process),
@@ -623,25 +682,27 @@ impl Decoder {
                     self.count_unnamed(ts_ms, process, kind, file_key, bytes, flags, issuer);
                     return;
                 };
-                let target = self.volumes.target(&path);
-                let Some(disk) = self.volumes.disk_for_path(&path) else {
+                let resolved = self.volumes.resolve(&path);
+                let kind_of_target = resolved.target.kind;
+                let Some(disk) = resolved.disk else {
                     self.stats.unmapped = self.stats.unmapped.saturating_add(1);
                     self.stats
                         .not_attributable
-                        .add(target.kind, u64::from(size));
+                        .add(kind_of_target, u64::from(size));
                     return;
                 };
-                self.stats.attributed.add(target.kind, u64::from(size));
+                self.stats.attributed.add(kind_of_target, u64::from(size));
+                let file = resolved.friendly().map_or_else(|| path.clone(), Arc::from);
                 let event = IoEvent {
                     ts_ms,
                     disk,
                     pid,
                     process: process(pid),
-                    file: Some(Arc::from(self.volumes.friendly_path(&path))),
+                    file: Some(file),
                     kind,
                     bytes: u64::from(size),
                     latency_us: None,
-                    volume: self.volumes.volume_for_path(&path),
+                    volume: resolved.volume,
                 };
                 if irp == 0 {
                     out.push(event);
@@ -805,7 +866,28 @@ mod tests {
         assert!(!hot(super::EVENT_OP_END, 1, 8, 19), "short");
         assert!(!hot(super::EVENT_OP_END, 2, 8, 64), "new version");
         assert!(!hot(super::EVENT_READ, 1, 2, 64), "pointer size");
-        assert!(!hot(super::EVENT_CREATE, 1, 8, 64), "another event");
+        assert!(!hot(super::EVENT_NAME_CREATE, 0, 8, 64), "another event");
+        assert!(!hot(super::EVENT_CREATE, 0, 8, 64), "old version");
+        assert!(!hot(super::EVENT_CREATE, 2, 8, 64), "new version");
+        assert!(!hot(super::EVENT_CREATE, 1, 8, 33), "no terminator");
+    }
+
+    #[test]
+    fn a_create_is_taken_from_the_payload_at_both_pointer_sizes() {
+        for ptr in [8usize, 4] {
+            let mut data = payload(ptr, &[11, 22], &[], &[1, 2, 3, 4]);
+            let wide = "C:\\t\u{e9}p\0junk".encode_utf16();
+            data.extend(wide.flat_map(u16::to_le_bytes));
+            let got = super::decode_hot(super::EVENT_CREATE, 1, ptr, &data, 7);
+            assert!(
+                matches!(
+                    &got,
+                    Some(super::RawEvent::Create { file_object: 22, name })
+                        if name == "C:\\t\u{e9}p"
+                ),
+                "{ptr}: {got:?}"
+            );
+        }
     }
 
     use super::*;
@@ -1632,6 +1714,42 @@ mod tests {
         }
         let k = kinds_of(&d);
         assert_eq!((k.other_thread, k.unknown_thread), (2, 12));
+    }
+
+    #[test]
+    fn the_owner_of_a_thread_is_asked_once_until_it_expires() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let mut d = dec();
+        d.set_thread_owner(|_| {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            Some(4)
+        });
+        let raw = RawEvent::Io {
+            kind: IoKind::Read,
+            pid: 42,
+            file_object: 0,
+            file_key: 90,
+            size: 1,
+            flags: Some(0),
+            thread: Some(9),
+            irp: 0,
+        };
+        for (ts, asked) in [(0, 1), (OWNER_TTL_MS - 1, 1), (OWNER_TTL_MS, 2)] {
+            d.feed(ts, 0, raw.clone(), who, &mut Vec::new());
+            assert_eq!(ASKED.load(Ordering::Relaxed), asked, "at {ts}");
+        }
+        assert_eq!(kinds_of(&d).other_thread, 3);
+    }
+
+    #[test]
+    fn without_name_events_nothing_waits_for_a_name() {
+        let mut d = dec();
+        d.set_name_events(false);
+        assert!(feed(&mut d, 0, io(IoKind::Read, 0, 7, 100, 0)).is_empty());
+        assert!(d.delete_waits.young.is_empty() && d.late.current.is_empty());
+        // still counted
+        assert_eq!((d.stats().unnamed, kinds_of(&d).writes), (1, 0));
     }
 
     #[test]

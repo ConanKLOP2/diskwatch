@@ -75,6 +75,42 @@ pub struct Target {
     pub attributed: bool,
 }
 
+/// Everything the map knows about one path, from a single look at its volume key.
+#[derive(Debug)]
+pub struct Resolved<'a> {
+    /// As [`VolumeMap::target`].
+    pub target: Target,
+    /// As [`VolumeMap::disk_for_path`].
+    pub disk: Option<u32>,
+    /// As [`VolumeMap::volume_for_path`].
+    pub volume: Option<Arc<str>>,
+    /// Drive letter and rest of the path when the friendly path differs from the path.
+    letter: Option<(&'a str, &'a str)>,
+}
+
+impl Resolved<'_> {
+    /// As [`VolumeMap::friendly_path`]; `None` when that would return the path unchanged.
+    pub fn friendly(&self) -> Option<String> {
+        self.letter.map(|(letter, rest)| format!("{letter}{rest}"))
+    }
+}
+
+/// Longest volume key that is lower-cased on the stack.
+const KEY_BUF: usize = 64;
+
+/// `f(normalise(key))` without an allocation for a key of up to `KEY_BUF` bytes.
+fn with_normalised<R>(key: &str, f: impl FnOnce(&str) -> R) -> R {
+    let mut buf = [0u8; KEY_BUF];
+    if let Some(low) = buf.get_mut(..key.len()) {
+        low.copy_from_slice(key.as_bytes());
+        low.make_ascii_lowercase();
+        if let Ok(low) = std::str::from_utf8(low) {
+            return f(low);
+        }
+    }
+    f(&normalise(key))
+}
+
 impl VolumeMap {
     pub fn new() -> Self {
         Self::default()
@@ -185,7 +221,38 @@ impl VolumeMap {
     /// anything else is judged by the form of the path alone (UNC, redirector, RAM disk).
     pub fn target(&self, path: &str) -> Target {
         let key = split_raw(path).map(|(k, _)| normalise(k));
-        if let Some(k) = &key {
+        self.target_of(key.as_deref(), path)
+    }
+
+    /// `target`, `disk_for_path`, `volume_for_path` and `friendly_path` in one go, for the hot
+    /// path of the collector: the volume key is split and lower-cased once.
+    pub fn resolve<'a>(&'a self, path: &'a str) -> Resolved<'a> {
+        let Some((raw, rest)) = split_raw(path) else {
+            return Resolved {
+                target: self.target_of(None, path),
+                disk: None,
+                volume: None,
+                letter: None,
+            };
+        };
+        with_normalised(raw, |key| {
+            let disks = self.map.get(key);
+            Resolved {
+                target: self.target_of(Some(key), path),
+                disk: disks.and_then(|d| d.first().copied()),
+                volume: disks.and_then(|_| self.names.get(key).cloned()),
+                letter: if raw.starts_with('\\') {
+                    self.letters.get(key).map(|l| (l.as_str(), rest))
+                } else {
+                    None
+                },
+            }
+        })
+    }
+
+    /// `target` with the normalised volume key of `path` already at hand.
+    fn target_of(&self, key: Option<&str>, path: &str) -> Target {
+        if let Some(k) = key {
             if self.map.get(k).is_some_and(|d| !d.is_empty()) {
                 return Target {
                     kind: self.kinds.get(k).copied().unwrap_or(VolumeKind::Local),
@@ -516,6 +583,42 @@ mod tests {
         assert_eq!(t(r"\Device\HarddiskVolume77\x"), not(VolumeKind::Unknown));
         assert_eq!(t(""), not(VolumeKind::Unknown));
         assert_eq!(t(r"rel\f"), not(VolumeKind::Unknown));
+    }
+
+    #[test]
+    fn resolve_agrees_with_the_single_lookups() {
+        let mut m = VolumeMap::new();
+        let long = format!(r"\Device\{}", "V".repeat(KEY_BUF));
+        m.insert_with_kind("C:", vec![0], VolumeKind::Local);
+        m.insert(r"\Device\HarddiskVolume3", vec![1, 2]);
+        m.insert_letter(r"\Device\HarddiskVolume3", "d:");
+        m.insert(r"\Device\HarddiskVolume9", vec![]);
+        m.insert(&long, vec![5]);
+        m.insert_letter(r"\Device\HarddiskVolume7", "e:");
+        m.mark_unattributed("Z:", VolumeKind::Network);
+        let long_file = format!(r"{long}\f");
+        for path in [
+            r"c:\a",
+            r"C:\a",
+            r"\DEVICE\harddiskvolume3\a\b",
+            r"\Device\HarddiskVolume9\a",
+            r"\Device\HarddiskVolume7\a",
+            r"\Device\HarddiskVolume99\a",
+            long_file.as_str(),
+            r"z:\f",
+            r"\\srv\share\f",
+            r"rel\f",
+            r"\Device\",
+            "",
+        ] {
+            let r = m.resolve(path);
+            assert_eq!(r.target, m.target(path), "{path}");
+            assert_eq!(r.disk, m.disk_for_path(path), "{path}");
+            assert_eq!(r.volume, m.volume_for_path(path), "{path}");
+            let friendly = r.friendly().unwrap_or_else(|| path.to_string());
+            assert_eq!(friendly, m.friendly_path(path), "{path}");
+        }
+        assert_eq!(m.resolve(&long_file).disk, Some(5));
     }
 
     #[test]
