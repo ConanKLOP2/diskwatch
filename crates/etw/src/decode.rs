@@ -589,14 +589,18 @@ impl Decoder {
         pid: u32,
         process: Arc<str>,
     ) -> IoEvent {
+        // A name of a file on another disk is a stale or reused key, not this transfer's file
+        // (D141).
+        let here = |p: &Arc<str>| self.volumes.path_may_be_on(p, e.disk);
         let path = (e.file_object != 0)
             .then(|| {
                 // the field matches the file key (what operations carry and the rundown
                 // lists); a file object is tried second
                 self.names
                     .deleted_after(e.file_object, ticks)
-                    .or_else(|| self.names.name_of_key(e.file_object))
-                    .or_else(|| self.names.lookup(e.file_object, 0))
+                    .filter(here)
+                    .or_else(|| self.names.name_of_key(e.file_object).filter(here))
+                    .or_else(|| self.names.lookup(e.file_object, 0).filter(here))
             })
             .flatten();
         IoEvent {
@@ -1000,6 +1004,22 @@ mod tests {
 
     /// A file opened during the trace has a name for its file object only, unless Windows also
     /// sends a name for its key. Its reads and writes carry both, and the disk event only the key.
+    #[test]
+    fn a_physical_event_ignores_the_name_of_a_file_on_another_disk() {
+        let mut v = VolumeMap::new();
+        for (device, letter, disk) in [("3", "C:", 0), ("4", "D:", 1)] {
+            let key = format!(r"\Device\HarddiskVolume{device}");
+            v.insert(&key, vec![disk]);
+            v.insert_letter(&key, letter);
+            v.insert_spans(&key, &[(disk, 100, 1_000)]);
+        }
+        let mut d = Decoder::new(v, 100, HZ);
+        name(&mut d, 5, r"\Device\HarddiskVolume3\stale.cat");
+        // the transfer is on disk 1: the offset says D:, the reused key says C:
+        let e = d.physical_event(5_000, 0, &disk_event(5), 42, Arc::from("p.exe"));
+        assert_eq!((e.disk, e.file, e.volume.as_deref()), (1, None, Some("D:")));
+    }
+
     #[test]
     fn a_physical_event_is_named_after_the_operations_that_carried_its_key() {
         let mut d = dec();

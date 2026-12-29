@@ -1990,7 +1990,7 @@ mod tests {
         let (mut shared, _file_rx) = file_shared(1);
         let (tx, rx) = sync_channel(4);
         shared.disk_tx = Some(tx);
-        let mut pl = disk_payload(3, 4096);
+        let mut pl = disk_payload(1, 4096);
         pl[24..32].copy_from_slice(&5u64.to_le_bytes()); // FileObject
         on_physical_io(&shared, as_event(&disk_record(11, &pl)), 10_000_000);
         // the other session delivers the name only now

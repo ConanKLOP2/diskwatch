@@ -3987,7 +3987,8 @@ fn volume_tables<'a>(
 /// "Volume: All C: D:" above the tables of a disk that holds more than one volume (D100): their
 /// processes and files, each on its own, though the disk is one.
 fn volume_choice(ui: &mut Ui, lang: Lang, all: &DiskTables, st: &mut PanelState) {
-    if all.volumes.len() < 2 {
+    // a partition without a drive letter has no button, so it does not count (D141)
+    if all.volumes.iter().filter(|(n, _)| n.ends_with(':')).count() < 2 {
         st.volume = None;
         return;
     }
