@@ -3373,7 +3373,7 @@ fn disk_body(
         true,
     );
     let before = (st.filter.clone(), st.view, st.rows.hidden.clone());
-    let title = format!("{} ({})", t(lang, Text::ProcessesHeader), procs.len());
+    let title = states::counted_title(lang, Text::ProcessesHeader, procs.len(), state);
     let id = egui::Id::new(("filter", disk.disk, "panel"));
     let heading = procs_heading(ui, lang, st, id, &mut procs_open, &title);
     filter_error_hint(ui, lang, &st.filter);
@@ -3427,7 +3427,8 @@ fn disk_body(
         splits[Section::Procs.index()] =
             resize::handle(ui, lang, Section::Procs, shown, over.is_some());
     });
-    egui::CollapsingHeader::new(format!("{} ({})", t(lang, Text::FilesHeader), files.len()))
+    let files_title = states::counted_title(lang, Text::FilesHeader, files.len(), state);
+    egui::CollapsingHeader::new(files_title)
         .id_salt("files")
         .default_open(true)
         .show(ui, |ui| {
