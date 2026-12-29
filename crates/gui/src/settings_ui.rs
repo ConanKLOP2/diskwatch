@@ -878,10 +878,14 @@ fn update_card(ui: &mut Ui, p: &Palette, lang: Lang, m: &mut SheetModel, out: &m
                 footnote(ui, p, t(lang, text));
                 ui.horizontal(|ui| {
                     ui.add_space(PAD);
-                    if ui.button(t(lang, Text::UpdateYes)).clicked() {
+                    let yes = ui.button(t(lang, Text::UpdateYes));
+                    track(&yes);
+                    if yes.clicked() {
                         out.install_update = true;
                     }
-                    if ui.button(t(lang, Text::UpdateCancel)).clicked() {
+                    let cancel = ui.button(t(lang, Text::UpdateCancel));
+                    track(&cancel);
+                    if cancel.clicked() {
                         m.update.confirming = false;
                         m.update.asked_by_agent = false;
                     }
@@ -889,7 +893,9 @@ fn update_card(ui: &mut Ui, p: &Palette, lang: Lang, m: &mut SheetModel, out: &m
             } else {
                 ui.horizontal(|ui| {
                     ui.add_space(PAD);
-                    if ui.button(t(lang, Text::UpdateInstall)).clicked() {
+                    let install = ui.button(t(lang, Text::UpdateInstall));
+                    track(&install);
+                    if install.clicked() {
                         m.update.confirming = true;
                     }
                 });

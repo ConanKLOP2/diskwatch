@@ -296,6 +296,8 @@ pub(crate) struct PanelState {
     filter_id: Option<egui::Id>,
     /// Pass number of the last interaction with that box; the highest wins Ctrl+F.
     filter_touched: u64,
+    /// The pass each window last drew that box in: Ctrl+F takes only a box on screen.
+    filter_drawn: HashMap<ViewportId, u64>,
     /// Section heights the user dragged (memory only unless "Remember settings" is on; D55, D59).
     sizes: SectionHeights,
     /// The heights the three sections had on screen in the last frame (graph, processes, files):
@@ -335,6 +337,7 @@ impl Default for PanelState {
             filter: String::new(),
             filter_id: None,
             filter_touched: 0,
+            filter_drawn: HashMap::new(),
             volume: None,
             sizes: SectionHeights::default(),
             shown: [
@@ -405,6 +408,16 @@ pub struct App {
     copied_until: Option<u64>,
     /// When the shown snapshot was taken (Unix ms; stays put while the display is frozen).
     snap_ms: u64,
+    /// The averaging window the shown snapshot was taken with: its counts are only right over
+    /// this one, also while the display is frozen and another window is picked.
+    snap_window: u64,
+    /// When the source was last asked for a snapshot, and for what.
+    taken: Option<(u64, SnapshotKey)>,
+    /// Something changed what a snapshot holds: take one on the next frame.
+    stale: bool,
+    /// Alerts the user's own Hide or Ignore took out of the shown list (`true`: by an ignore),
+    /// kept while frozen or while the Undo strip is up, so that Undo can put them back.
+    frozen_out: Vec<(bool, Alert)>,
     /// The share the Findings group had before "Expand" (`Some` while expanded).
     findings_expanded: Option<f32>,
     /// The window is narrow (D61): one group at a time gets most of the room.
@@ -619,6 +632,10 @@ impl App {
             freeze: None,
             copied_until: None,
             snap_ms: now_ms(),
+            snap_window: window,
+            taken: None,
+            stale: false,
+            frozen_out: Vec::new(),
             findings_expanded: None,
             was_narrow: false,
             narrow_focus: None,
@@ -672,7 +689,9 @@ impl App {
                 if !self.paused {
                     self.snap = self.source.snapshot(self.window);
                     self.volume_disks = volume_tabs::split(&mut self.snap);
+                    self.snap_window = self.window;
                 }
+                self.stale = true;
             }
             // already starting or running
             Ok(false) => {}
@@ -809,7 +828,9 @@ impl App {
                 ctx.request_repaint();
             }
             let reset = std::mem::take(&mut p.reset_totals);
-            self.source.set_cumulative(*d, p.view.cumulative);
+            if self.source.set_cumulative(*d, p.view.cumulative) || reset {
+                self.stale = true;
+            }
             if reset {
                 self.source.reset_cumulative(*d);
                 ctx.request_repaint();
@@ -890,6 +911,7 @@ impl App {
         self.profile.refresh(&disks, &diskwatch_pdh::detect_nvme);
         if let Some(p) = self.profile.take_change() {
             self.source.set_profile(p);
+            self.stale = true;
         }
         self.ai.thresholds = self.profile.thresholds();
     }
@@ -1108,6 +1130,8 @@ fn preset_text(kind: Preset) -> Text {
 /// What the dock needs to draw its tabs, plus what a tab may ask the app to do.
 struct Viewer<'a> {
     snap: &'a Snapshot,
+    /// Whole disks of which no graph is open while their drive letters have panels of their own.
+    unshown: &'a [u32],
     units: ByteUnits,
     /// Alerts the user may see (empty when the switch is off), most severe first.
     alerts: &'a [Alert],
@@ -1181,7 +1205,7 @@ impl<'a> Viewer<'a> {
         let busy = self
             .disk(d)
             .and_then(|x| crate::busy::Busy::of(x, self.thresholds).worst());
-        let alert = disk_alert_summary(self.alerts, d).map(|(sev, _)| sev);
+        let alert = disk_alert_summary(self.alerts, alert_disk(d)).map(|(sev, _)| sev);
         crate::busy::tab_prefix(busy.max(alert))
     }
 }
@@ -1386,7 +1410,14 @@ impl TabViewer for Viewer<'_> {
             self.age_ms,
         );
         let tables = self.snap.tables.get(&d);
-        let peers = peer_peak(&self.snap.disks, self.panels, d, self.same_scale);
+        let peers = peer_peak(
+            &self.snap.disks,
+            self.volume_disks,
+            self.unshown,
+            self.panels,
+            d,
+            self.same_scale,
+        );
         let st = self.panels.entry(d).or_default();
         let mut env = RowEnv {
             alert_actions: &mut *self.alert_actions,
@@ -1539,50 +1570,22 @@ impl eframe::App for App {
         if self.source.level_status().wanted != self.level {
             self.source.set_level(self.level);
         }
-        // A fresh snapshot is always taken so the watchdog keeps ticking and its "new alerts"
-        // are consumed once; while paused only the tables and graphs stay frozen.
-        let fresh = self.source.snapshot(self.window);
-        let new_alerts = fresh.new_alerts.clone();
-        // From the fresh data, not the shown one: a frozen display must not end or hide an alert,
-        // and "Show alerts" off only hides the lists, so the history keeps recording.
-        self.history.update(&fresh.alerts, now_ms());
-        if self.keep.due(now_ms()) {
-            let thresholds = self.profile.thresholds();
-            let full = findings_for(&fresh, self.window, &thresholds);
-            let redacted = analyze_redacted_with(
-                &build_report(&fresh, self.window),
-                Redaction::default(),
-                &thresholds,
-            );
-            self.keep.sample(&full, &redacted, now_ms());
-        }
-        if let Some(f) = &mut self.freeze {
-            f.note_new(new_alerts.len());
-        }
-        let mut shown = std::mem::replace(&mut self.snap, placeholder_snapshot());
-        if self.paused {
-            // totals switched on or reset while frozen: show them once, then they stay put
-            for (d, tb) in &mut shown.tables {
-                if tb.totals.is_none() {
-                    tb.totals = fresh.tables.get(d).and_then(|f| f.totals.clone());
-                }
-                // and those of the volumes, which their own panels are copied from
-                for (name, rows) in &mut tb.volumes {
-                    if rows.totals.is_none() {
-                        let new = fresh.tables.get(d).and_then(|f| {
-                            f.volumes.iter().find(|(n, _)| n == name)?.1.totals.clone()
-                        });
-                        if new.is_some() {
-                            Arc::make_mut(rows).totals = new;
-                        }
-                    }
-                }
-            }
-        }
-        self.snap = next_snapshot(self.paused, Some(shown), fresh);
-        self.volume_disks = volume_tabs::split(&mut self.snap);
-        if !self.paused {
-            self.snap_ms = now_ms();
+        // Disk data changes about once a second, but egui draws at display rate while the mouse
+        // moves: ask the source only when due or when what it would answer has changed.
+        let key = (
+            self.window,
+            self.level,
+            self.paused,
+            self.source.etw_state(),
+        );
+        let now = now_ms();
+        let changed =
+            std::mem::take(&mut self.stale) || self.taken.as_ref().is_none_or(|(_, k)| *k != key);
+        // consumed once: a frame that reuses the snapshot has no new alerts
+        let mut new_alerts = Vec::new();
+        if snapshot_due(self.taken.as_ref().map(|(at, _)| *at), now, changed) {
+            self.taken = Some((now, key));
+            new_alerts = self.take_snapshot();
         }
         if self.undo.as_ref().is_some_and(|u| u.expired(now_ms())) {
             self.undo = None;
@@ -1643,11 +1646,12 @@ impl eframe::App for App {
         // Collect finished AI requests and start the automatic analysis when it is due (never
         // when it is off, which is the default).
         {
-            let (snap, window) = (&self.snap, self.window);
+            let (snap, window) = (&self.snap, self.snap_window);
             self.ai.tick(
                 std::time::Instant::now(),
                 || build_report(snap, window),
                 self.lang.code(),
+                self.paused,
             );
         }
 
@@ -1803,8 +1807,9 @@ impl eframe::App for App {
             profile_ui::findings_line(self.lang, self.profile.choice, self.profile.resolved());
         let profile_help =
             profile_ui::explanation(self.lang, self.profile.choice, &self.profile.detection());
-        let basis = basis_for(self.lang, self.window, &self.snap);
+        let basis = basis_for(self.lang, self.snap_window, &self.snap);
         let age_ms = now_ms().saturating_sub(self.snap_ms);
+        let unshown = unshown_disks(&self.volume_disks, &open_graphs(&self.dock, &self.detached));
         {
             let ended = visible_history(self.alerts_on, &self.history);
             let log_path: Option<String> = self
@@ -1814,6 +1819,7 @@ impl eframe::App for App {
                 .map(|l| l.path().to_string_lossy().into_owned());
             let mut viewer = Viewer {
                 snap: &self.snap,
+                unshown: &unshown,
                 units: self.units,
                 alerts: &alerts,
                 alert_actions: &mut alert_actions,
@@ -1839,7 +1845,7 @@ impl eframe::App for App {
                 panels: &mut self.panels,
                 volume_disks: &self.volume_disks,
                 lang: self.lang,
-                window: self.window,
+                window: self.snap_window,
                 same_scale: self.same_scale,
                 busy_colour: self.busy_colour,
                 detach: &mut detach,
@@ -1890,6 +1896,7 @@ impl eframe::App for App {
         } else if let Some(u) = undo_for(&alert_actions, &alerts, snooze_secs, now_ms()) {
             self.undo = Some(u);
         }
+        self.note_alert_actions(&alert_actions);
         let fx = apply_alert_actions(
             alert_actions,
             &mut WatchSink {
@@ -2018,10 +2025,79 @@ impl eframe::App for App {
             self.start_helper(ctx);
         }
         self.sync_views(ctx);
+        if self.stale {
+            ctx.request_repaint();
+        }
     }
 }
 
 impl App {
+    /// Ask the source for a snapshot and take it in; returns the alerts that are new. The
+    /// watchdog ticks and the history records also while paused: only the tables and graphs
+    /// stay frozen.
+    fn take_snapshot(&mut self) -> Vec<Alert> {
+        let fresh = self.source.snapshot(self.window);
+        let new_alerts = fresh.new_alerts.clone();
+        // From the fresh data, not the shown one: a frozen display must not end or hide an alert,
+        // and "Show alerts" off only hides the lists, so the history keeps recording.
+        self.history.update(&fresh.alerts, now_ms());
+        if self.keep.due(now_ms()) {
+            let thresholds = self.profile.thresholds();
+            let full = findings_for(&fresh, self.window, &thresholds);
+            let redacted = analyze_redacted_with(
+                &build_report(&fresh, self.window),
+                Redaction::default(),
+                &thresholds,
+            );
+            self.keep.sample(&full, &redacted, now_ms());
+        }
+        if let Some(f) = &mut self.freeze {
+            f.note_new(new_alerts.len());
+        }
+        let mut shown = std::mem::replace(&mut self.snap, placeholder_snapshot());
+        if self.paused {
+            // totals switched on or reset while frozen: show them once, then they stay put
+            for (d, tb) in &mut shown.tables {
+                if tb.totals.is_none() {
+                    tb.totals = fresh.tables.get(d).and_then(|f| f.totals.clone());
+                }
+                // and those of the volumes, which their own panels are copied from
+                for (name, rows) in &mut tb.volumes {
+                    if rows.totals.is_none() {
+                        let new = fresh.tables.get(d).and_then(|f| {
+                            f.volumes.iter().find(|(n, _)| n == name)?.1.totals.clone()
+                        });
+                        if new.is_some() {
+                            Arc::make_mut(rows).totals = new;
+                        }
+                    }
+                }
+            }
+        }
+        self.snap = next_snapshot(self.paused, Some(shown), fresh);
+        self.volume_disks = volume_tabs::split(&mut self.snap);
+        if !self.paused {
+            self.snap_ms = now_ms();
+            self.snap_window = self.window;
+            // a Hide pressed while live can still be undone after the display is frozen
+            if self.undo.is_none() {
+                self.frozen_out.clear();
+            }
+        }
+        new_alerts
+    }
+
+    /// What the user pressed on the alerts, before it is carried out: the next frame reads the
+    /// data again, and a frozen list follows the user's own Hide, Ignore and Undo (only those).
+    fn note_alert_actions(&mut self, actions: &[AlertAction]) {
+        if actions.is_empty() {
+            return;
+        }
+        self.stale = true;
+        // also while live: the display may be frozen before the Undo
+        apply_to_frozen(&mut self.snap.alerts, &mut self.frozen_out, actions);
+    }
+
     /// Operating-system windows: one per detached disk.
     fn disk_windows(
         &mut self,
@@ -2036,6 +2112,7 @@ impl App {
         let reveal = self.reveal;
         let units = self.units;
         let notice = self.source.disk_notice();
+        let unshown = unshown_disks(&self.volume_disks, &open_graphs(&self.dock, &self.detached));
         for d in self.detached.clone() {
             let mut all = self.snap.disks.iter().chain(&self.volume_disks);
             let Some(disk) = all.find(|x| x.disk == d) else {
@@ -2043,8 +2120,9 @@ impl App {
             };
             let snap = &self.snap;
             let panels = &mut self.panels;
-            let window = self.window;
+            let window = self.snap_window;
             let same_scale = self.same_scale;
+            let (volumes, unshown) = (&self.volume_disks, &unshown);
             let lang = self.lang;
             let title = format!("diskwatch - {}", disk_title(lang, disk.disk, &disk.label));
             let state = states::for_disk(&snap.etw, true, disk, snap.tables.get(&d), age_ms);
@@ -2065,7 +2143,7 @@ impl App {
                             .show(ctx, |ui| disk_notice_ui(ui, lang, notice));
                     }
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let peers = peer_peak(&snap.disks, panels, d, same_scale);
+                        let peers = peer_peak(&snap.disks, volumes, unshown, panels, d, same_scale);
                         let st = panels.entry(d).or_default();
                         disk_panel(
                             ui,
@@ -2099,6 +2177,7 @@ impl App {
             if let Some(u) = undo_for(&win_actions, alerts, snooze_secs, now_ms()) {
                 self.undo = Some(u);
             }
+            self.note_alert_actions(&win_actions);
             apply_alert_actions(
                 win_actions,
                 &mut WatchSink {
@@ -2657,6 +2736,8 @@ fn filter_edit(ui: &mut Ui, lang: Lang, st: &mut PanelState, id: egui::Id, width
         st.filter.clear();
         resp.request_focus();
     }
+    st.filter_drawn
+        .insert(ui.ctx().viewport_id(), ui.ctx().cumulative_pass_nr());
     if resp.has_focus() || resp.clicked() || x_clicked {
         st.filter_id = Some(id);
         st.filter_touched = ui.ctx().cumulative_pass_nr();
@@ -2756,12 +2837,22 @@ fn rest_of_filter_row(ui: &Ui, lang: Lang) -> f32 {
         + 4.0
 }
 
-/// The filter box Ctrl+F should focus: the most recently used one, else any drawn one. With
-/// `only` set, just that disk's panel (an operating-system window of its own).
-fn filter_target(panels: &HashMap<u32, PanelState>, only: Option<u32>) -> Option<egui::Id> {
+/// The filter box Ctrl+F should focus, among those on screen in this window (drawn in the pass
+/// before `pass`): the most recently used one, else any. With `only` set, just that disk's
+/// panel (an operating-system window of its own).
+fn filter_target(
+    panels: &HashMap<u32, PanelState>,
+    only: Option<u32>,
+    (viewport, pass): (ViewportId, u64),
+) -> Option<egui::Id> {
     panels
         .iter()
         .filter(|(d, _)| only.is_none_or(|o| **d == o))
+        .filter(|(_, p)| {
+            p.filter_drawn
+                .get(&viewport)
+                .is_some_and(|at| at.saturating_add(1) >= pass)
+        })
         .filter_map(|(d, p)| {
             p.filter_id
                 .map(|id| (p.filter_touched, std::cmp::Reverse(*d), id))
@@ -2774,7 +2865,8 @@ fn filter_target(panels: &HashMap<u32, PanelState>, only: Option<u32>) -> Option
 /// the next Esc then clears the filter it is in, not the filter behind a popup (D98).
 fn focus_filter(ctx: &egui::Context, panels: &HashMap<u32, PanelState>, only: Option<u32>) {
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-        if let Some(id) = filter_target(panels, only) {
+        let here = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+        if let Some(id) = filter_target(panels, only, here) {
             egui::Popup::close_all(ctx);
             ctx.memory_mut(|m| m.request_focus(id));
         }
@@ -4774,10 +4866,89 @@ fn file_table(
     });
 }
 
-/// For a graph scale shared by every disk: the highest rate the OTHER disks' graphs show, each
-/// over its own time range. 0 when each disk has its own scale.
+/// How often the shown data is read again. Below the 500 ms idle repaint, which egui asks for
+/// slightly early.
+const SNAPSHOT_MS: u64 = 450;
+
+/// What a snapshot depends on: window, level, paused, and where the data comes from.
+type SnapshotKey = (u64, Level, bool, EtwState);
+
+/// Whether to ask the source again: something `changed`, the last one (taken at `last`) is old,
+/// or the clock went back.
+fn snapshot_due(last: Option<u64>, now: u64, changed: bool) -> bool {
+    changed || last.is_none_or(|at| now < at || now.saturating_sub(at) >= SNAPSHOT_MS)
+}
+
+/// The user's Hide, Ignore and Undo on the alert list of a frozen display. `out` keeps what was
+/// taken out (`true`: by an ignore) so that the matching Undo can put it back.
+fn apply_to_frozen(alerts: &mut Vec<Alert>, out: &mut Vec<(bool, Alert)>, actions: &[AlertAction]) {
+    for action in actions {
+        match action {
+            AlertAction::Dismiss(key) => {
+                let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(alerts)
+                    .into_iter()
+                    .partition(|a| a.key == *key);
+                *alerts = kept;
+                out.extend(gone.into_iter().map(|a| (false, a)));
+            }
+            AlertAction::Ignore(image) => {
+                let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(alerts)
+                    .into_iter()
+                    .partition(|a| a.process.eq_ignore_ascii_case(image));
+                *alerts = kept;
+                out.extend(gone.into_iter().map(|a| (true, a)));
+            }
+            AlertAction::Undismiss(key) => {
+                let (back, rest): (Vec<_>, Vec<_>) = std::mem::take(out)
+                    .into_iter()
+                    .partition(|(ignored, a)| !ignored && a.key == *key);
+                *out = rest;
+                alerts.extend(back.into_iter().map(|(_, a)| a));
+            }
+            AlertAction::Unignore(image) => {
+                let (back, rest): (Vec<_>, Vec<_>) = std::mem::take(out)
+                    .into_iter()
+                    .partition(|(ignored, a)| *ignored && a.process.eq_ignore_ascii_case(image));
+                *out = rest;
+                alerts.extend(back.into_iter().map(|(_, a)| a));
+            }
+            AlertAction::ShowDetails | AlertAction::ShowOnDisk { .. } => {}
+        }
+    }
+}
+
+/// The disk an alert names for a panel: a drive letter panel belongs to its disk.
+fn alert_disk(panel: u32) -> u32 {
+    volume_tabs::parts(panel).map_or(panel, |(disk, _)| disk)
+}
+
+/// The panel numbers that have a graph on the dock or in a window of their own.
+fn open_graphs(dock: &DockState<Pane>, detached: &[u32]) -> Vec<u32> {
+    dock.iter_all_tabs()
+        .filter_map(|(_, pane)| match pane {
+            Pane::Disk(d) | Pane::Graph(d) => Some(*d),
+            _ => None,
+        })
+        .chain(detached.iter().copied())
+        .collect()
+}
+
+/// The whole disks whose drive letters have panels of their own and of which no graph is open.
+fn unshown_disks(volumes: &[DiskInfo], open: &[u32]) -> Vec<u32> {
+    volumes
+        .iter()
+        .filter_map(|v| volume_tabs::parts(v.disk).map(|(disk, _)| disk))
+        .filter(|disk| !open.contains(disk))
+        .collect()
+}
+
+/// For a graph scale shared by every disk: the highest rate the OTHER panels' graphs show (disks
+/// and drive letters, without the `unshown` whole disks), each over its own time range. 0 when
+/// each disk has its own scale.
 fn peer_peak(
     disks: &[DiskInfo],
+    volumes: &[DiskInfo],
+    unshown: &[u32],
     panels: &HashMap<u32, PanelState>,
     disk: u32,
     same_scale: bool,
@@ -4787,7 +4958,8 @@ fn peer_peak(
     }
     disks
         .iter()
-        .filter(|d| d.disk != disk)
+        .chain(volumes)
+        .filter(|d| d.disk != disk && !unshown.contains(&d.disk))
         .map(|d| {
             let span = panels.get(&d.disk).map(|p| p.view.span).unwrap_or_default();
             visible_peak(d, span)
@@ -5747,20 +5919,129 @@ mod tests {
     #[test]
     fn filter_target_prefers_the_most_recently_used_panel() {
         let mut panels: HashMap<u32, PanelState> = HashMap::new();
-        assert_eq!(filter_target(&panels, None), None);
+        let here = (ViewportId::ROOT, 20);
+        assert_eq!(filter_target(&panels, None, here), None);
         let id = |d: u32| egui::Id::new(("filter", d));
         for d in [0u32, 1, 2] {
             let st = panels.entry(d).or_default();
             st.filter_id = Some(id(d));
+            st.filter_drawn.insert(ViewportId::ROOT, 19);
         }
         panels.get_mut(&1).unwrap().filter_touched = 9;
         panels.get_mut(&2).unwrap().filter_touched = 4;
-        assert_eq!(filter_target(&panels, None), Some(id(1)));
-        assert_eq!(filter_target(&panels, Some(2)), Some(id(2)));
-        assert_eq!(filter_target(&panels, Some(7)), None);
+        assert_eq!(filter_target(&panels, None, here), Some(id(1)));
+        assert_eq!(filter_target(&panels, Some(2), here), Some(id(2)));
+        assert_eq!(filter_target(&panels, Some(7), here), None);
+        // A box that is no longer drawn (a tab in the background) or is in another window is
+        // not a target, however recently it was used.
+        let drawn = &mut panels.get_mut(&1).unwrap().filter_drawn;
+        drawn.insert(ViewportId::ROOT, 12);
+        assert_eq!(filter_target(&panels, None, here), Some(id(2)));
+        let other = ViewportId::from_hash_of("window");
+        let drawn = &mut panels.get_mut(&1).unwrap().filter_drawn;
+        drawn.insert(other, 19);
+        assert_eq!(filter_target(&panels, None, here), Some(id(2)));
         // A panel that never drew a filter box is not a target.
-        panels.get_mut(&1).unwrap().filter_id = None;
-        assert_eq!(filter_target(&panels, None), Some(id(2)));
+        panels.get_mut(&2).unwrap().filter_id = None;
+        assert_eq!(filter_target(&panels, None, here), Some(id(0)));
+    }
+
+    #[test]
+    fn a_snapshot_is_reused_until_it_is_old_or_something_changed() {
+        assert!(snapshot_due(None, 1000, false));
+        assert!(!snapshot_due(Some(1000), 1000, false));
+        assert!(!snapshot_due(Some(1000), 1000 + SNAPSHOT_MS - 1, false));
+        assert!(snapshot_due(Some(1000), 1000 + SNAPSHOT_MS, false));
+        assert!(snapshot_due(Some(1000), 1000, true), "something changed");
+        assert!(snapshot_due(Some(1000), 999, false), "the clock went back");
+    }
+
+    #[test]
+    fn a_hide_pressed_while_live_is_undone_on_a_display_frozen_since() {
+        let mut app = App::new(
+            true,
+            Preset::Tabs,
+            Vec::new(),
+            Lang::En,
+            ProfileChoice::Auto,
+        );
+        let mut a = crate::alert_text::tests::repeated(true, None);
+        a.key = "live-hidden".into();
+        app.snap.alerts = vec![a.clone()];
+        let hide = [AlertAction::Dismiss(a.key.clone())];
+        app.undo = undo_for(&hide, std::slice::from_ref(&a), 60, now_ms());
+        app.note_alert_actions(&hide);
+        app.take_snapshot();
+        app.paused = true;
+        app.note_alert_actions(&[AlertAction::Undismiss(a.key.clone())]);
+        assert!(app.snap.alerts.iter().any(|x| x.key == a.key));
+    }
+
+    #[test]
+    fn a_frozen_alert_list_follows_only_the_users_own_buttons() {
+        let alert = |key: &str, process: &str| {
+            let mut a = crate::alert_text::tests::repeated(true, None);
+            a.key = key.into();
+            a.process = process.into();
+            a
+        };
+        let keys = |v: &[Alert]| v.iter().map(|a| a.key.clone()).collect::<Vec<_>>();
+        let mut alerts = vec![
+            alert("a", "x.exe"),
+            alert("b", "y.exe"),
+            alert("c", "y.exe"),
+        ];
+        let mut out = Vec::new();
+        apply_to_frozen(&mut alerts, &mut out, &[AlertAction::Dismiss("b".into())]);
+        assert_eq!(keys(&alerts), ["a", "c"]);
+        apply_to_frozen(
+            &mut alerts,
+            &mut out,
+            &[AlertAction::Ignore("Y.EXE".into())],
+        );
+        assert_eq!(keys(&alerts), ["a"]);
+        // undoing the ignore does not bring back what was hidden before it
+        apply_to_frozen(
+            &mut alerts,
+            &mut out,
+            &[AlertAction::Unignore("y.exe".into())],
+        );
+        assert_eq!(keys(&alerts), ["a", "c"]);
+        apply_to_frozen(&mut alerts, &mut out, &[AlertAction::Undismiss("b".into())]);
+        assert_eq!(keys(&alerts), ["a", "c", "b"]);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_shared_scale_looks_at_the_drive_letter_panels_that_are_shown() {
+        let disk = |number: u32, rate: f64| DiskInfo {
+            disk: number,
+            label: String::new(),
+            read_bps: 0.0,
+            write_bps: 0.0,
+            queue: 0.0,
+            latency_ms: 0.0,
+            active_percent: None,
+            space: None,
+            history: vec![(rate, 0.0)],
+            older: Vec::new(),
+            volumes: Vec::new(),
+            gap: None,
+        };
+        let (c, d) = (
+            volume_tabs::id(0, "C:").unwrap(),
+            volume_tabs::id(0, "D:").unwrap(),
+        );
+        let disks = [disk(0, 30.0)];
+        let volumes = [disk(c, 10.0), disk(d, 20.0)];
+        let panels = HashMap::new();
+        let peak = |open: &[u32]| {
+            let unshown = unshown_disks(&volumes, open);
+            peer_peak(&disks, &volumes, &unshown, &panels, c, true)
+        };
+        assert_eq!(peak(&[c, d]), 20.0, "D:, not the undrawn sum");
+        assert_eq!(peak(&[c, d, 0]), 30.0, "the whole disk is open too");
+        assert_eq!((alert_disk(c), alert_disk(3)), (0, 3));
     }
 
     fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {

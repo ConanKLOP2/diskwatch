@@ -1103,7 +1103,7 @@ pub fn history_section_ui(
     ui.add(egui::Label::new(muted(m, t(lang, Text::AlertsMemoryHint))).wrap());
     ui.add(egui::Label::new(muted(m, log_line(lang, log_path))).wrap());
     ui.add_space(4.0);
-    for (i, members) in cards.iter().enumerate() {
+    for members in &cards {
         let e = members[0];
         // Every frame: borrow the alerts. Nothing below reads their severity; the peak is here.
         let refs: Vec<&Alert> = members.iter().map(|e| &e.alert).collect();
@@ -1138,7 +1138,8 @@ pub fn history_section_ui(
             .filter(|x| still_snoozed(x, snooze_secs, now))
             .map(|x| x.alert.key.clone())
             .collect();
-        ui.push_id(("earlier", i, &e.alert.key, e.started_ms), |ui| {
+        // by what the entry is, not where it is: a newly ended alert goes in front of it
+        ui.push_id(("earlier", &e.alert.key, e.started_ms, e.ended_ms), |ui| {
             card_neutral(ui, |ui| {
                 let id = ui.make_persistent_id("open");
                 let mut clicked = false;
