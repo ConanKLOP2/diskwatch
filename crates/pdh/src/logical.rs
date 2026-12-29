@@ -69,8 +69,8 @@ impl VolumeSampler {
                 let Some(volume) = parse_logical_instance(&name) else {
                     continue;
                 };
-                rows.entry(volume.clone())
-                    .or_insert_with(|| VolumeSample::new(volume))
+                rows.entry(volume)
+                    .or_insert_with_key(|k| VolumeSample::new(k.clone()))
                     .set(*which, value);
             }
         }

@@ -99,7 +99,7 @@ impl<F: Feed> Machine<F> {
         }
     }
 
-    /// The server passes here every few hundred milliseconds. A much longer pause means this
+    /// The server passes here at least every second or two. A much longer pause means this
     /// process was frozen (sleep, hibernation; the monotonic clock of Windows runs on): the
     /// client could not be heard, so its deadline starts again.
     fn excuse_pause(&mut self, now: u64) {

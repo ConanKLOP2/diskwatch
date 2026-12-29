@@ -6,6 +6,7 @@ use crate::export::{self, ExportFormat, ExportOptions};
 use diskwatch_core::delta::SETTLE_SECS;
 use diskwatch_core::reconcile::{DiskGap, PhysicalHistory};
 use diskwatch_core::{Aggregator, Config, DeltaRow, IoEvent, VolumeNotes};
+use diskwatch_etw::channel::{event_channel, EventReceiver};
 use diskwatch_etw::session::{Collector, CollectorOptions, CollectorStats, DiskStatus, Error};
 use diskwatch_etw::volumes::build_volume_map;
 use diskwatch_ipc::collector::proto::{Fault, LaunchArgs};
@@ -32,6 +33,9 @@ pub(crate) const VOLUME_REFRESH_MS: u64 = 30_000;
 /// prompt, which only the user ends; the thread is then left behind (its pipe is never opened).
 const HELPER_STOP_WAIT: Duration = Duration::from_secs(5);
 
+/// Events waiting for a consumer at most; beyond it they are dropped and counted.
+pub(crate) const EVENT_QUEUE_CAP: usize = 200_000;
+
 /// True when at least `interval_ms` passed since `last_ms` (a clock step back never fires).
 fn refresh_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
     now_ms.saturating_sub(last_ms) >= interval_ms
@@ -52,6 +56,7 @@ pub struct LiveOptions {
 fn collector_options(options: LiveOptions) -> CollectorOptions {
     CollectorOptions {
         disk_io: options.disk_io || options.physical_level,
+        ..CollectorOptions::default()
     }
 }
 
@@ -225,8 +230,10 @@ impl Live {
         options: LiveOptions,
         mut observer: Observer,
     ) -> Result<Self, Error> {
-        let (tx, rx) = sync_channel(200_000);
-        let phys_channel = options.physical_level.then(|| sync_channel(200_000));
+        let (tx, EventReceiver { rx, backlog }) = event_channel(EVENT_QUEUE_CAP);
+        let phys_channel = options
+            .physical_level
+            .then(|| event_channel(EVENT_QUEUE_CAP));
         let collector = Collector::start_split(
             build_volume_map(),
             tx,
@@ -261,6 +268,7 @@ impl Live {
                     let _ = volumes.set_volumes(v);
                 },
                 |ev: IoEvent| {
+                    backlog.took();
                     if let Ok(mut g) = a.lock() {
                         g.record(&ev);
                         observer(&ev);
@@ -269,10 +277,10 @@ impl Live {
             );
         });
         // The physical level has its own worker: its events never wait for the file events.
-        let phys_worker = phys_parts.map(|((tx, rx), agg)| {
+        let phys_worker = phys_parts.map(|((tx, events), agg)| {
             drop(tx);
             let s = Arc::clone(&stop);
-            std::thread::spawn(move || drain_physical(&rx, &s, &agg, phys_observer))
+            std::thread::spawn(move || drain_physical(&events, &s, &agg, phys_observer))
         });
         Ok(Self {
             agg,
@@ -528,14 +536,15 @@ fn physical_parts<T>(
 
 /// Move the physical events into their aggregator until `stop` is set or nothing can arrive.
 fn drain_physical(
-    rx: &Receiver<IoEvent>,
+    events: &EventReceiver,
     stop: &AtomicBool,
     agg: &Mutex<Aggregator>,
     mut observer: Observer,
 ) {
     while !stop.load(Ordering::Relaxed) {
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        match events.rx.recv_timeout(Duration::from_millis(100)) {
             Ok(ev) => {
+                events.backlog.took();
                 if let Ok(mut g) = agg.lock() {
                     g.record(&ev);
                     observer(&ev);
@@ -764,7 +773,7 @@ mod tests {
         let (seen_tx, seen) = channel();
         let observer: Observer = Box::new(move |e| seen_tx.send(e.bytes).unwrap());
         // ends by itself: nothing can arrive any more
-        drain_physical(&rx, &AtomicBool::new(false), &agg, observer);
+        drain_physical(&rx.into(), &AtomicBool::new(false), &agg, observer);
         assert_eq!(seen.iter().collect::<Vec<_>>(), [10, 20]);
         let rows =
             agg.lock()

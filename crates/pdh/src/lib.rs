@@ -24,10 +24,15 @@ pub struct DiskSample {
 /// Parse a `PhysicalDisk` instance name such as `0 C:` or `1 D: E:`.
 /// Returns `None` for `_Total` and anything that does not start with a disk number.
 pub fn parse_instance(name: &str) -> Option<(u32, Vec<String>)> {
+    let (disk, letters) = split_instance(name)?;
+    Some((disk, letters.map(str::to_owned).collect()))
+}
+
+/// `parse_instance` without the copies: the disk number and the still borrowed drive letters.
+fn split_instance(name: &str) -> Option<(u32, std::str::SplitWhitespace<'_>)> {
     let mut parts = name.split_whitespace();
     let disk: u32 = parts.next()?.parse().ok()?;
-    let volumes = parts.map(str::to_owned).collect();
-    Some((disk, volumes))
+    Some((disk, parts))
 }
 
 /// Busy percentage from the idle percentage; PDH can report values slightly outside 0..=100.

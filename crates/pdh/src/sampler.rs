@@ -1,6 +1,6 @@
 //! Thin `unsafe` wrapper over the PDH API.
 
-use crate::{parse_instance, DiskSample};
+use crate::{split_instance, DiskSample};
 use std::collections::BTreeMap;
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Performance::{
@@ -82,11 +82,12 @@ impl Sampler {
             (self.idle, crate::COUNTER_IDLE),
         ] {
             for (name, value) in read_array(counter)? {
-                let Some((disk, volumes)) = parse_instance(&name) else {
+                let Some((disk, letters)) = split_instance(&name) else {
                     continue;
                 };
+                // The letters are copied for a new row only, not for every counter.
                 rows.entry(disk)
-                    .or_insert_with(|| DiskSample::new(disk, volumes))
+                    .or_insert_with(|| DiskSample::new(disk, letters.map(str::to_owned).collect()))
                     .set(which, value);
             }
         }

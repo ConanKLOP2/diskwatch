@@ -252,7 +252,11 @@ impl NameTable {
     pub fn lookup(&mut self, obj: u64, key: u64) -> Option<Arc<str>> {
         let (mut name, mut lost) = self.by_obj.get(obj, self.half);
         if let Some(name) = name.as_ref().filter(|_| key != 0) {
-            self.keys_by_obj.set(key, Arc::clone(name), self.half);
+            // most operations repeat what the key already holds: nothing to write then
+            let held = self.keys_by_obj.young.get(&key);
+            if !held.is_some_and(|held| Arc::ptr_eq(held, name)) {
+                self.keys_by_obj.set(key, Arc::clone(name), self.half);
+            }
         }
         if name.is_none() {
             (name, lost) = self.by_key.get(key, self.half);
@@ -397,6 +401,17 @@ mod tests {
         t.set_object(9, Arc::from("o"));
         assert_eq!(t.lookup(9, 1).as_deref(), Some("o"));
         assert_eq!(t.lookup(8, 2), None);
+    }
+
+    #[test]
+    fn a_key_follows_the_latest_file_object_that_used_it() {
+        let mut t = NameTable::new(4);
+        t.set_object(8, Arc::from("first"));
+        t.set_object(9, Arc::from("second"));
+        for (object, want) in [(8, "first"), (8, "first"), (9, "second"), (8, "first")] {
+            assert_eq!(t.lookup(object, 1).as_deref(), Some(want));
+            assert_eq!(t.name_of_key(1).as_deref(), Some(want));
+        }
     }
 
     #[test]

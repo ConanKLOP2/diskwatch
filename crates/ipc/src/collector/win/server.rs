@@ -2,7 +2,7 @@
 
 use super::super::machine::{ms, Feed, Machine, Step};
 use super::super::proto::{
-    ExitReason, LaunchArgs, CONNECT_DEADLINE, MAX_REQUEST_BYTES, WRITE_DEADLINE,
+    ExitReason, LaunchArgs, CONNECT_DEADLINE, FROZEN_GAP, MAX_REQUEST_BYTES, WRITE_DEADLINE,
 };
 use super::peer::{random_bytes, same_path, session_of, units, Process};
 use super::StopSignal;
@@ -21,9 +21,17 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Pipes::{CreateNamedPipeW, GetNamedPipeClientProcessId};
 
-/// The longest a wait runs before the stop signal, the client process and the deadlines are
-/// looked at again.
+/// The longest one wait for the client to connect runs before the stop signal, the client
+/// process and the deadline are looked at again.
 const SLICE: Duration = Duration::from_millis(200);
+/// The same for one wait for a request. Longer than the client's one-second poll, so a polling
+/// client causes no extra wakeups, and shorter than `FROZEN_GAP`, so a normal wait is never
+/// taken for a frozen process. The stop event and a broken pipe end the wait at once; the other
+/// checks, the hello deadline included, can be this late.
+const CONVERSE_SLICE: Duration = Duration::from_millis(1500);
+const _: () = assert!(
+    CONVERSE_SLICE.as_millis() > 1000 && CONVERSE_SLICE.as_millis() < FROZEN_GAP.as_millis()
+);
 /// `SECURITY_MANDATORY_MEDIUM_RID`.
 const MEDIUM_RID: u32 = 0x2000;
 
@@ -304,8 +312,8 @@ fn converse<F: Feed>(
             return reason;
         }
         // A partial line stays in the reader between the slices.
-        let step: Step = match reader.read_line(pipe, MAX_REQUEST_BYTES, SLICE, Some(stop.handle()))
-        {
+        let read = reader.read_line(pipe, MAX_REQUEST_BYTES, CONVERSE_SLICE, Some(stop.handle()));
+        let step: Step = match read {
             Ok(line) => {
                 machine.on_line_unless(&line, now(), diskwatch_core::clock::now_ms(), &|| {
                     if stop.is_set() {
