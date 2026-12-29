@@ -6,19 +6,21 @@
 use crate::model::parse_or_all;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use eframe::egui;
+use std::sync::Arc;
 
 /// A process row is the process (PID and image name), not its place in the sorted list.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProcId {
     pub pid: u32,
-    pub image: String,
+    /// Shared with the row: an id is made for every row on every frame.
+    pub image: Arc<str>,
 }
 
 impl ProcId {
     pub fn of(r: &ProcessRow) -> Self {
         Self {
             pid: r.pid,
-            image: r.process.to_string(),
+            image: Arc::clone(&r.process),
         }
     }
 }
@@ -26,14 +28,14 @@ impl ProcId {
 /// A file row is a path read or written by one process.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FileId {
-    pub path: String,
+    pub path: Arc<str>,
     pub pid: u32,
 }
 
 impl FileId {
     pub fn of(r: &FileRow) -> Self {
         Self {
-            path: r.path.to_string(),
+            path: Arc::clone(&r.path),
             pid: r.pid,
         }
     }
@@ -58,7 +60,7 @@ pub enum Link {
 /// A process row: selected itself, or the process of the selected file.
 pub fn process_link(sel: Option<&Selection>, pid: u32, image: &str) -> Link {
     match sel {
-        Some(Selection::Process(p)) if p.pid == pid && p.image == image => Link::Direct,
+        Some(Selection::Process(p)) if p.pid == pid && *p.image == *image => Link::Direct,
         Some(Selection::File(f)) if f.pid == pid => Link::Soft,
         _ => Link::None,
     }
@@ -67,8 +69,8 @@ pub fn process_link(sel: Option<&Selection>, pid: u32, image: &str) -> Link {
 /// A file row: selected itself, or read or written by the selected process.
 pub fn file_link(sel: Option<&Selection>, path: &str, pid: u32, process: &str) -> Link {
     match sel {
-        Some(Selection::File(f)) if f.pid == pid && f.path == path => Link::Direct,
-        Some(Selection::Process(p)) if p.pid == pid && p.image == process => Link::Soft,
+        Some(Selection::File(f)) if f.pid == pid && *f.path == *path => Link::Direct,
+        Some(Selection::Process(p)) if p.pid == pid && *p.image == *process => Link::Soft,
         _ => Link::None,
     }
 }
@@ -251,6 +253,8 @@ pub struct RowState {
     /// Shift+F10 asked for the menu of the selected row (D64), in this pass: the table opens it
     /// at that row on the next frame that draws it (the request lapses after a few passes).
     pub open_menu: Option<u64>,
+    /// The program path last asked of Windows for a selected process row (D136).
+    pub program: Option<(ProcId, Option<String>)>,
 }
 
 impl RowState {

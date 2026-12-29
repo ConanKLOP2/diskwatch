@@ -1,5 +1,5 @@
 //! "Export history..." (D68): the state of the action and the rules behind it, with no drawing
-//! and no clock, so they are unit tested.
+//! and only the re-check of a refused gate reads the clock, so they are unit tested.
 //!
 //! Nothing is written until the user presses the button. The path is typed (the repo has no file
 //! dialog and adds no dependency for one), so it is validated here: it must be a full path to a
@@ -73,8 +73,12 @@ pub struct ExportState {
 }
 
 /// The inputs of a gate and its answer: the typed path, the format, whether there is data,
-/// whether "Replace" is on, and the gate.
-type GateKey = (String, ExportFormat, bool, bool, Gate);
+/// whether "Replace" is on, the gate, and when it was looked (Unix ms).
+type GateKey = (String, ExportFormat, bool, bool, Gate, u64);
+
+/// A gate that keeps the button off is looked at again after this long: the user may have fixed
+/// the cause outside the program.
+const RECHECK_MS: u64 = 1_000;
 
 impl Default for ExportState {
     fn default() -> Self {
@@ -136,11 +140,18 @@ impl ExportState {
         }
     }
 
-    /// `gate`, remembered while its inputs stay the same (the sheet asks every frame).
+    /// `gate`, remembered while its inputs stay the same (the sheet asks every frame); one
+    /// that is not `Ready` only for `RECHECK_MS`.
     pub fn current_gate(&mut self, has_data: bool) -> Gate {
         let replace = self.replace_on();
-        if let Some((path, format, data, rep, gate)) = &self.cache {
-            if *path == self.path && *format == self.format && *data == has_data && *rep == replace
+        let now = crate::clock::now_ms();
+        if let Some((path, format, data, rep, gate, at)) = &self.cache {
+            let fresh = matches!(gate, Gate::Ready(_)) || now.saturating_sub(*at) < RECHECK_MS;
+            if fresh
+                && *path == self.path
+                && *format == self.format
+                && *data == has_data
+                && *rep == replace
             {
                 return gate.clone();
             }
@@ -152,6 +163,7 @@ impl ExportState {
             has_data,
             replace,
             gate.clone(),
+            now,
         ));
         gate
     }
@@ -637,6 +649,20 @@ mod tests {
         };
         s.save(&path, "{}");
         assert_eq!(s.current_gate(true), Gate::NeedsReplace);
+    }
+
+    #[test]
+    fn a_gate_that_keeps_the_button_off_is_looked_at_again() {
+        let d = Dir::new();
+        let p = d.file("c.csv");
+        std::fs::write(&p, "x").unwrap();
+        let mut s = state(&p);
+        assert_eq!(s.current_gate(true), Gate::NeedsReplace);
+        // fixed outside the program: the old answer is kept only for a moment
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(s.current_gate(true), Gate::NeedsReplace);
+        crate::clock::advance(RECHECK_MS);
+        assert!(matches!(s.current_gate(true), Gate::Ready(_)));
     }
 
     #[test]
