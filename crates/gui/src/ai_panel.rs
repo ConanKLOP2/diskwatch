@@ -423,8 +423,19 @@ impl AiState {
     }
 
     /// Per-frame housekeeping: collect results and start the automatic analysis when due.
-    pub fn tick(&mut self, now: Instant, report: impl FnOnce() -> Report, lang: &str) {
+    /// With the display `frozen` nothing is started: the same data would be sent (and paid for)
+    /// at every interval.
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        report: impl FnOnce() -> Report,
+        lang: &str,
+        frozen: bool,
+    ) {
         self.poll(now);
+        if frozen {
+            return;
+        }
         let due = auto_due(
             self.since_epoch(now),
             self.last_start,
@@ -1252,10 +1263,14 @@ mod tests {
             at + Duration::from_secs(299),
             || panic!("built too early"),
             "en",
+            false,
         );
         assert!(!s.busy());
         let due = at + Duration::from_secs(300);
-        s.tick(due, report, "en");
+        // due, but the display is frozen: nothing is built or sent
+        s.tick(due, || panic!("frozen"), "en", true);
+        assert!(!s.busy());
+        s.tick(due, report, "en", false);
         assert!(s.busy());
         wait(&mut s, due);
         assert_eq!(s.answer, "auto");
@@ -1264,9 +1279,10 @@ mod tests {
             due + Duration::from_secs(299),
             || panic!("built too early"),
             "en",
+            false,
         );
         assert_eq!(fake.calls(), 1);
-        s.tick(due + Duration::from_secs(300), report, "en");
+        s.tick(due + Duration::from_secs(300), report, "en", false);
         wait(&mut s, due);
         assert_eq!(fake.calls(), 2);
     }
@@ -1281,6 +1297,7 @@ mod tests {
             t0 + Duration::from_secs(10_000),
             || panic!("no report needed"),
             "en",
+            false,
         );
         assert!(!s.busy());
         assert_eq!(fake.calls(), 0);

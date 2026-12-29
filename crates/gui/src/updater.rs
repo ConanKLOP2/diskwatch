@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 /// How often the folder is looked at.
 pub const CHECK_EVERY: Duration = Duration::from_secs(30);
+/// How often a failed look is repeated while the files stay as they were.
+const RETRY_ERROR_EVERY: Duration = Duration::from_secs(300);
 
 /// What the last look found.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -220,10 +222,19 @@ pub fn unchanged(seen: Option<&(String, Stamp)>, folder: &str, now: &Stamp, forc
     !forced && seen.is_some_and(|(f, st)| f == folder && st == now)
 }
 
+/// Whether a failed look is due again although no file changed: the cause may be passing (a file
+/// held by another program). Not every round: a lasting error must not have the files read and
+/// hashed every 30 seconds (D116).
+fn retry_due(failed: Option<Instant>, now: Instant) -> bool {
+    failed.is_some_and(|at| now.saturating_duration_since(at) >= RETRY_ERROR_EVERY)
+}
+
 fn run(shared: &Mutex<Shared>, stop: &AtomicBool, installed_dir: &Path) {
     // The first look is forced by `set_folder`, so this start value never delays it.
     let mut last = Instant::now();
     let mut seen: Option<(String, Stamp)> = None;
+    // when the last look failed, `None` after one that did not
+    let mut failed: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
         let (folder, forced) = {
@@ -239,11 +250,12 @@ fn run(shared: &Mutex<Shared>, stop: &AtomicBool, installed_dir: &Path) {
         };
         last = Instant::now();
         let now = stamp(&folder, installed_dir);
-        if unchanged(seen.as_ref(), &folder, &now, forced) {
+        if unchanged(seen.as_ref(), &folder, &now, forced) && !retry_due(failed, last) {
             continue;
         }
         seen = Some((folder.clone(), now));
         let found = look(&folder, installed_dir);
+        failed = matches!(found, Found::Error(_)).then(Instant::now);
         if let Ok(mut s) = shared.lock() {
             // the folder may have changed while the look was running: that look is for the next turn
             if s.folder == folder {
@@ -284,10 +296,15 @@ pub fn quote(arg: &str) -> String {
 /// The arguments of the installer for `found`, closing this window first (`pid`) and opening it
 /// again afterwards in `lang`.
 pub fn installer_args(folder: &str, found: &Candidate, pid: u32, lang: &str) -> Vec<String> {
+    let mut from = folder.trim().trim_end_matches(['\\', '/']).to_string();
+    // a drive root keeps its separator: `D:` alone is not an absolute path
+    if from.len() == 2 && from.ends_with(':') {
+        from.push('\\');
+    }
     let mut args = vec![
         "update".to_string(),
         "--from".to_string(),
-        folder.trim().trim_end_matches(['\\', '/']).to_string(),
+        from,
         "--install".to_string(),
     ];
     for approval in found.approvals() {
@@ -560,6 +577,15 @@ mod tests {
         let args = installer_args(&folder, &c, 4242, "vi");
         assert_eq!(&args[..2], ["update", "--from"]);
         assert_eq!(args[2], build.0.to_string_lossy(), "no trailing slash");
+        assert_eq!(
+            installer_args(r"D:\", &c, 1, "en")[2],
+            r"D:\",
+            "a drive root"
+        );
+        let at = Instant::now();
+        assert!(!retry_due(None, at + RETRY_ERROR_EVERY));
+        assert!(!retry_due(Some(at), at + CHECK_EVERY));
+        assert!(retry_due(Some(at), at + RETRY_ERROR_EVERY));
         assert_eq!(args.iter().filter(|a| *a == "--approve").count(), 2);
         assert!(args.contains(&c.approvals()[0]));
         let tail = &args[args.len() - 4..];

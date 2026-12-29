@@ -103,7 +103,7 @@ pub fn detail_of(
 ) -> Detail {
     match sel {
         None => Detail::Nothing,
-        Some(Selection::File(f)) => Detail::File(f.path.clone()),
+        Some(Selection::File(f)) => Detail::File(f.path.to_string()),
         Some(Selection::Process(p)) => Detail::Program(program_of(p)),
     }
 }
@@ -118,17 +118,20 @@ pub fn set_details_bar(ctx: &egui::Context, on: bool) {
     ctx.data_mut(|d| d.insert_temp(details_id(), on));
 }
 
-/// The program path of a process row, asked of Windows once per selected row, not once per frame.
-fn program_path(ctx: &egui::Context, p: &ProcId) -> Option<String> {
-    let id = egui::Id::new("details-program");
-    let cached: Option<(ProcId, Option<String>)> = ctx.data(|d| d.get_temp(id));
-    if let Some((key, path)) = cached {
-        if key == *p {
-            return path;
+/// The program path of a process row, asked (`look`) once per selected row, not once per frame.
+/// `cache` belongs to one disk: each keeps its own selection.
+fn program_path(
+    cache: &mut Option<(ProcId, Option<String>)>,
+    p: &ProcId,
+    look: impl FnOnce(&ProcId) -> Option<String>,
+) -> Option<String> {
+    if let Some((key, path)) = cache {
+        if key == p {
+            return path.clone();
         }
     }
-    let path = process_image_path_of(&MenuTarget::Process(p.clone()));
-    ctx.data_mut(|d| d.insert_temp(id, (p.clone(), path.clone())));
+    let path = look(p);
+    *cache = Some((p.clone(), path.clone()));
     path
 }
 
@@ -144,8 +147,13 @@ pub fn details_bar(ui: &mut Ui, lang: Lang, st: &mut PanelState, env: &mut RowEn
     {
         return;
     }
-    let ctx = ui.ctx().clone();
-    let detail = detail_of(st.rows.sel.as_ref(), |p| program_path(&ctx, p));
+    let mut cache = st.rows.program.take();
+    let detail = detail_of(st.rows.sel.as_ref(), |p| {
+        program_path(&mut cache, p, |p| {
+            process_image_path_of(&MenuTarget::Process(p.clone()))
+        })
+    });
+    st.rows.program = cache;
     let (path, copy_text, open_text) = match &detail {
         Detail::File(p) => (Some(p.clone()), Text::RowCopyPath, Text::RowOpenFolder),
         Detail::Program(p) => (p.clone(), Text::RowCopyImagePath, Text::RowOpenImageFolder),
@@ -206,7 +214,7 @@ pub fn details_bar(ui: &mut Ui, lang: Lang, st: &mut PanelState, env: &mut RowEn
     });
     if let Some(p) = path {
         if copy {
-            ctx.copy_text(p.clone());
+            ui.ctx().copy_text(p.clone());
         }
         if open && (env.reveal)(&p).is_err() {
             say(st, NoticeKind::OpenFailed);
@@ -341,7 +349,7 @@ pub fn go_to(
             say(st, NoticeKind::FilteredOut);
         }
         Goto::Hidden(id) => {
-            let image = id.image.clone();
+            let image = id.image.to_string();
             st.rows.select(Selection::Process(id), pass);
             say(st, NoticeKind::HiddenOut(image));
         }
@@ -473,10 +481,16 @@ fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
         MenuTarget::Process(p) => {
             v.push(Entry::new(
                 t(lang, Text::RowFilterProcess),
-                Choice::FilterBy(p.image.clone()),
+                Choice::FilterBy(p.image.to_string()),
             ));
             v.push(hide(&p.image));
-            v.push(Entry::new(t(lang, Text::RowCopyName), Choice::Copy(p.image.clone())).rule());
+            v.push(
+                Entry::new(
+                    t(lang, Text::RowCopyName),
+                    Choice::Copy(p.image.to_string()),
+                )
+                .rule(),
+            );
             v.extend(copy_pid(lang, p.pid));
             v.extend(image_entries(lang, m.image_path.as_deref()));
             v.push(copy_row);
@@ -486,7 +500,7 @@ fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
         MenuTarget::File { file, process } => {
             v.push(Entry::new(
                 t(lang, Text::RowFilterFile),
-                Choice::FilterBy(file.path.clone()),
+                Choice::FilterBy(file.path.to_string()),
             ));
             v.push(Entry::new(
                 t(lang, Text::RowFilterProcess),
@@ -503,7 +517,7 @@ fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
             v.extend(copy_pid(lang, file.pid));
             v.push(Entry::new(
                 t(lang, Text::RowCopyPath),
-                Choice::Copy(file.path.clone()),
+                Choice::Copy(file.path.to_string()),
             ));
             v.push(copy_row);
             v.push(copy_table);
@@ -511,7 +525,7 @@ fn entries(lang: Lang, m: &Menu) -> Vec<Entry> {
             let local = explorer_select_arg(&file.path).is_some();
             let mut open = Entry::new(
                 t(lang, Text::RowOpenFolder),
-                Choice::Reveal(file.path.clone()),
+                Choice::Reveal(file.path.to_string()),
             );
             open.enabled = local;
             if !local {
@@ -869,7 +883,7 @@ mod tests {
     fn the_path_bar_shows_the_full_path_of_the_selected_row() {
         let long = format!("C:\\{}\\file.bin", "folder\\".repeat(40));
         let file = Selection::File(FileId {
-            path: long.clone(),
+            path: long.as_str().into(),
             pid: 4,
         });
         assert_eq!(detail_of(None, |_| unreachable!()), Detail::Nothing);
@@ -891,6 +905,27 @@ mod tests {
             Detail::Program(Some("C:\\x\\a.exe".into()))
         );
         assert_eq!(detail_of(Some(&proc_), |_| None), Detail::Program(None));
+    }
+
+    #[test]
+    fn the_program_path_is_asked_once_per_selection_of_each_disk() {
+        let id = |pid| ProcId {
+            pid,
+            image: "a.exe".into(),
+        };
+        let asked = std::cell::Cell::new(0);
+        let look = |p: &ProcId| {
+            asked.set(asked.get() + 1);
+            Some(p.pid.to_string())
+        };
+        let (mut one, mut two) = (None, None);
+        for _ in 0..3 {
+            assert_eq!(program_path(&mut one, &id(1), look), Some("1".into()));
+            assert_eq!(program_path(&mut two, &id(2), look), Some("2".into()));
+        }
+        assert_eq!(asked.get(), 2);
+        assert_eq!(program_path(&mut one, &id(3), look), Some("3".into()));
+        assert_eq!(asked.get(), 3);
     }
 
     #[test]

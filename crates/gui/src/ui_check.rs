@@ -3440,7 +3440,7 @@ fn the_background_gets_no_clicks_and_no_keys_while_the_sheet_is_open() {
     );
     // with the sheet closed the same click works again
     left_click(&mut h, row);
-    assert!(matches!(sel(&h, 0), Some(Selection::Process(p)) if p.image == "svchost.exe"));
+    assert!(matches!(sel(&h, 0), Some(Selection::Process(p)) if &*p.image == "svchost.exe"));
 }
 
 /// D64: every control of the sheet can be hit within 44 px, whatever is drawn inside it.
@@ -6297,7 +6297,7 @@ fn a_shared_scale_looks_at_each_graph_over_its_own_range() {
         // a peak of disk 1 that only the 5 minute range reaches
         a.snap.disks[1].older[10] = (80.0e6, 0.0);
     }
-    let peak = |h: &H, same| peer_peak(&h.state().snap.disks, &h.state().panels, 0, same);
+    let peak = |h: &H, same| peer_peak(&h.state().snap.disks, &[], &[], &h.state().panels, 0, same);
     assert_eq!(peak(&h, true), 1.0e6);
     h.state_mut().panels.get_mut(&1).unwrap().view.span = Span::S300;
     assert_eq!(peak(&h, true), 80.0e6);

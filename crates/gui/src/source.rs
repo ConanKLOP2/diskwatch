@@ -5,7 +5,7 @@ use crate::clock::now_ms;
 use crate::cumulative::{DiskTotals, TotalRows};
 use crate::level::{disk_notice, DiskNotice, Level, LevelStatus};
 use diskwatch::export::{self, ExportFormat};
-use diskwatch::live::{disk_labels, HelperPlan, Link, Live, LiveOptions};
+use diskwatch::live::{HelperPlan, Link, Live, LiveOptions};
 use diskwatch::reconcile::next_sample_at;
 use diskwatch_core::activity::{active_files, active_processes};
 pub use diskwatch_core::activity::{ActiveKeys, ACTIVE_SECS};
@@ -23,7 +23,7 @@ use diskwatch_etw::session::Error as EtwError;
 use diskwatch_etw::session::{DiskStatus, DiskUnavailable};
 use diskwatch_etw::volumes::is_fixed_drive;
 use diskwatch_pdh::Sampler;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
@@ -532,6 +532,32 @@ pub(crate) struct PdhShared {
     error: Option<String>,
     /// Traffic of all disks, to notice a silent disk level (D112).
     traffic: DiskTraffic,
+    /// Samples in a row that did not have a disk or a drive letter seen before.
+    disk_missing: BTreeMap<u32, u8>,
+    vol_missing: BTreeMap<String, u8>,
+}
+
+/// A disk or drive letter is forgotten after this many samples in a row without it: one omitted
+/// sample must not lose a graph.
+const FORGET_AFTER: u8 = 5;
+
+/// Count in `missing` the `known` keys that are not `present`; returns those gone for good.
+fn gone<K: Ord + Clone>(
+    missing: &mut BTreeMap<K, u8>,
+    known: impl Iterator<Item = K>,
+    present: &BTreeSet<K>,
+) -> Vec<K> {
+    let mut out = Vec::new();
+    missing.retain(|k, _| !present.contains(k));
+    for k in known.filter(|k| !present.contains(k)) {
+        let n = missing.entry(k.clone()).or_default();
+        *n = n.saturating_add(1);
+        if *n >= FORGET_AFTER {
+            missing.remove(&k);
+            out.push(k);
+        }
+    }
+    out
 }
 
 impl PdhShared {
@@ -549,6 +575,13 @@ impl PdhShared {
             );
             self.volumes.insert(r.disk, r.volumes.clone());
         }
+        let present: BTreeSet<u32> = rows.iter().map(|r| r.disk).collect();
+        for disk in gone(&mut self.disk_missing, self.hist.keys().copied(), &present) {
+            self.hist.remove(&disk);
+            self.volumes.remove(&disk);
+        }
+        // by the history: the space thread may write a disk that was forgotten meanwhile
+        self.space.retain(|d, _| self.hist.contains_key(d));
         self.latest = rows;
         self.error = None;
     }
@@ -758,7 +791,6 @@ pub struct Source {
     reads: Arc<Mutex<DiskReadHistory>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    labels: HashMap<u32, String>,
     /// Replaced when the level changes (D100): a new collector for the new level.
     mode: Arc<RwLock<Mode>>,
     options: SourceOptions,
@@ -957,7 +989,6 @@ impl Source {
             reads,
             stop,
             thread: Some(thread),
-            labels: disk_labels(),
             mode: Arc::new(RwLock::new(mode)),
             options,
             level,
@@ -993,7 +1024,6 @@ impl Source {
             reads: Arc::new(Mutex::new(DiskReadHistory::new())),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
-            labels: HashMap::new(),
             mode: Arc::new(RwLock::new(mode)),
             options: SourceOptions::default(),
             level: Arc::default(),
@@ -1191,15 +1221,18 @@ impl Source {
         }
     }
 
-    /// Switch the totals of a disk on or off (D73). Off drops them at once.
-    pub fn set_cumulative(&self, disk: u32, on: bool) {
-        if let Ok(mut t) = self.totals.lock() {
-            if on {
-                t.entry(disk).or_default();
-            } else {
-                t.remove(&disk);
-            }
+    /// Switch the totals of a disk on or off (D73). Off drops them at once. True when this
+    /// changed anything.
+    pub fn set_cumulative(&self, disk: u32, on: bool) -> bool {
+        let Ok(mut t) = self.totals.lock() else {
+            return false;
+        };
+        if !on {
+            return t.remove(&disk).is_some();
         }
+        let new = !t.contains_key(&disk);
+        t.entry(disk).or_default();
+        new
     }
 
     /// Start the totals of a disk again (nothing happens while they are off).
@@ -1488,11 +1521,7 @@ impl Source {
                 DiskInfo {
                     volumes,
                     disk: s.disk,
-                    label: if s.volumes.is_empty() {
-                        self.labels.get(&s.disk).cloned().unwrap_or_default()
-                    } else {
-                        s.volumes.join(" ")
-                    },
+                    label: s.volumes.join(" "),
                     read_bps: s.read_bytes_per_sec,
                     write_bps: s.write_bytes_per_sec,
                     queue: s.queue_length,
@@ -1705,6 +1734,15 @@ impl PdhShared {
                             (r.read_bytes_per_sec, r.write_bytes_per_sec),
                         );
                     }
+                    if !rows.is_empty() {
+                        let present: BTreeSet<String> =
+                            rows.iter().map(|r| r.volume.to_ascii_uppercase()).collect();
+                        let known = self.vol_hist.keys().cloned();
+                        for letter in gone(&mut self.vol_missing, known, &present) {
+                            self.vol_hist.remove(&letter);
+                            self.vol_space.remove(&letter);
+                        }
+                    }
                     self.vol_latest = rows;
                 }
                 true
@@ -1725,6 +1763,8 @@ impl PdhShared {
         self.vol_latest.clear();
         self.vol_hist.clear();
         self.vol_space.clear();
+        self.disk_missing.clear();
+        self.vol_missing.clear();
     }
 }
 
@@ -1853,11 +1893,25 @@ fn notes_due(round: u64, every: u64) -> bool {
     every != 0 && round % every == 0
 }
 
+/// How long the space thread waits while PDH has not named any disk yet.
+const SPACE_RETRY: Duration = Duration::from_millis(200);
+
 /// Refresh free/total space every few seconds, OUTSIDE the shared lock: the syscall may block.
 pub(crate) fn space_loop(shared: Arc<Mutex<PdhShared>>, stop: Arc<AtomicBool>) {
     const EVERY: Duration = Duration::from_secs(5);
     let mut round: u64 = 0;
     while !stop.load(Ordering::Relaxed) {
+        // Right after the start the first sample is still to come: look again soon. Not a
+        // round, so the notes are not rebuilt on every look.
+        match shared.lock() {
+            Ok(g) if g.volumes.is_empty() => {
+                drop(g);
+                std::thread::sleep(SPACE_RETRY);
+                continue;
+            }
+            Ok(_) => {}
+            Err(_) => return,
+        }
         // The volume map is built outside the lock too (it opens every volume).
         if notes_due(round, NOTES_EVERY_ROUNDS) {
             let notes = diskwatch_etw::volumes::build_volume_map().notes();
@@ -2312,6 +2366,33 @@ mod tests {
         assert_eq!(of(&g, "D:"), [(3.0, 6.0)]);
         g.clear_stale();
         assert!(g.vol_hist.is_empty());
+    }
+
+    #[test]
+    fn a_disk_or_letter_is_forgotten_only_after_several_samples_without_it() {
+        let mut missing = BTreeMap::new();
+        let step = |m: &mut BTreeMap<u32, u8>, present: &[u32]| {
+            let present: BTreeSet<u32> = present.iter().copied().collect();
+            gone(m, [0, 1].into_iter(), &present)
+        };
+        for _ in 1..FORGET_AFTER {
+            assert!(step(&mut missing, &[0]).is_empty());
+        }
+        // back in time: the count starts again
+        assert!(step(&mut missing, &[0, 1]).is_empty());
+        for _ in 1..FORGET_AFTER {
+            assert!(step(&mut missing, &[0]).is_empty());
+        }
+        assert_eq!(step(&mut missing, &[0]), [1]);
+        assert!(missing.is_empty());
+
+        let mut g = PdhShared::default();
+        let sample = |l: &str| diskwatch_pdh::VolumeSample::new(l.to_string());
+        assert!(g.store_volume_samples::<()>(Ok(vec![sample("C:"), sample("E:")]), false));
+        for _ in 0..FORGET_AFTER {
+            assert!(g.store_volume_samples::<()>(Ok(vec![sample("C:")]), false));
+        }
+        assert_eq!(g.vol_hist.keys().collect::<Vec<_>>(), ["C:"]);
     }
 
     #[test]
