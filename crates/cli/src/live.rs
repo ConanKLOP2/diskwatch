@@ -625,6 +625,50 @@ pub fn disk_labels() -> HashMap<u32, String> {
     out
 }
 
+/// The drive letters of each disk, read again now and then on a thread of its own: a disk number
+/// is given to the next disk that is plugged in.
+pub struct LabelWatch {
+    labels: Arc<Mutex<HashMap<u32, String>>>,
+    /// Dropping it ends the thread, which is never waited for.
+    _stop: std::sync::mpsc::Sender<()>,
+}
+
+impl LabelWatch {
+    /// The first read happens here.
+    pub fn start() -> Self {
+        Self::start_with(disk_labels, Duration::from_secs(5))
+    }
+
+    fn start_with(
+        read: impl Fn() -> HashMap<u32, String> + Send + 'static,
+        every: Duration,
+    ) -> Self {
+        let labels = Arc::new(Mutex::new(read()));
+        let (stop, stopped) = channel::<()>();
+        let shared = Arc::clone(&labels);
+        std::thread::spawn(move || {
+            while stopped.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
+                let new = read();
+                // nothing at all is a failed read, not a machine without disks
+                if new.is_empty() {
+                    continue;
+                }
+                if let Ok(mut l) = shared.lock() {
+                    *l = new;
+                }
+            }
+        });
+        Self {
+            labels,
+            _stop: stop,
+        }
+    }
+
+    pub fn current(&self) -> HashMap<u32, String> {
+        self.labels.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 impl Live {
     /// Pretend that collection started `secs` seconds ago.
@@ -780,6 +824,25 @@ mod tests {
             .collect();
         assert!(!want.is_empty());
         assert_eq!(disk_labels(), want);
+    }
+
+    #[test]
+    fn the_drive_letters_follow_a_disk_that_was_swapped() {
+        let reads = std::sync::atomic::AtomicU32::new(0);
+        let watch = LabelWatch::start_with(
+            move || match reads.fetch_add(1, Ordering::SeqCst) {
+                0 => HashMap::from([(2, "E:".to_string())]),
+                // a failed read keeps what was known
+                1 => HashMap::new(),
+                _ => HashMap::from([(2, "F:".to_string())]),
+            },
+            Duration::from_millis(5),
+        );
+        let begun = std::time::Instant::now();
+        while watch.current()[&2] != "F:" {
+            assert!(begun.elapsed() < Duration::from_secs(30), "never refreshed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

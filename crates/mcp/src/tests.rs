@@ -2214,6 +2214,28 @@ fn vcall(tool: &str, args: Value) -> Value {
 }
 
 #[test]
+fn list_disks_states_the_window_the_report_covers_and_nulls_unknown_counters() {
+    let mut f = fake();
+    let d = &mut f.report.disks[0];
+    d.read_bps = f64::NAN;
+    d.write_bps = f64::NAN;
+    d.queue = f64::NAN;
+    d.latency_ms = f64::NAN;
+    let opts = ServerOptions::default();
+    let r = tool_json(&call_with(
+        &f,
+        &opts,
+        "list_disks",
+        json!({"window_secs": 60}),
+    ));
+    // asked for 60 s, the source had 10
+    assert_eq!(r["window_secs"], 10);
+    for key in ["read_bps", "write_bps", "total_bps", "queue", "latency_ms"] {
+        assert!(r["disks"][0][key].is_null(), "{key}: {r}");
+    }
+}
+
+#[test]
 fn list_disks_has_a_volumes_array_with_rates_and_nulls() {
     let r = tool_json(&vcall("list_disks", json!({})));
     let vols = r["disks"][0]["volumes"].as_array().unwrap();
@@ -3640,4 +3662,34 @@ fn prompts_list_works_without_params_and_inside_a_batch() {
     let arr = out[1].as_array().expect("a batch answer");
     assert_eq!(arr.len(), 2);
     assert!(arr.iter().all(|a| a.get("result").is_some()), "{arr:?}");
+}
+
+#[test]
+fn the_words_for_unnamed_and_folded_bytes_are_neither_hidden_nor_numbered() {
+    let mut f = fake();
+    let d = &mut f.report.disks[0];
+    d.top_processes = vec![
+        proc_row(0, "<other>", counters(30, 0, 1, 0)),
+        proc_row(1, "a.exe", counters(10, 0, 1, 0)),
+    ];
+    d.top_files = vec![
+        file_row("<unknown>", 1, "a.exe", counters(30, 0, 1, 0)),
+        file_row("<other>", 0, "<other>", counters(20, 0, 1, 0)),
+    ];
+    let o = ServerOptions {
+        process_names: false,
+        ..ServerOptions::default()
+    };
+    let procs = tool_json(&call_with(&f, &o, "top_processes", json!({"disk": 0})));
+    assert_eq!(procs["processes"][0]["process"], "<other>");
+    assert_eq!(procs["processes"][1]["process"], "process-1");
+    let files = tool_json(&call_with(
+        &f,
+        &o,
+        "top_files",
+        json!({"disk": 0, "paths": "extension"}),
+    ));
+    assert_eq!(files["files"][0]["path"], "<unknown>");
+    assert_eq!(files["files"][1]["path"], "<other>");
+    assert_eq!(files["files"][1]["process"], "<other>");
 }

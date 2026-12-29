@@ -8,7 +8,7 @@ use crate::reconcile::push_sample;
 use diskwatch_core::aggregate::{FileRow, ProcessRow};
 use diskwatch_core::cache::DiskReadHistory;
 use diskwatch_core::profile::Profile;
-use diskwatch_core::report::{DiskReport, Report};
+use diskwatch_core::report::{fold_processes, DiskReport, Report};
 use diskwatch_core::watch::{
     Alert, ChangeMemo, FileFacts, FileStat, FileTimes, ProcessLabeler, Watchdog,
 };
@@ -349,6 +349,88 @@ struct State {
     vol_latest: Vec<VolumeSample>,
     /// Free and total bytes per drive letter (`C:`).
     vol_space: BTreeMap<String, Option<(u64, u64)>>,
+    /// One entry a second per disk, the values a report averages over its window.
+    load: BTreeMap<u32, VecDeque<Load>>,
+    /// The same for each drive letter.
+    vol_load: BTreeMap<String, VecDeque<VolumeSample>>,
+    /// Samples in a row in which a disk with history was not listed.
+    absent: BTreeMap<u32, u32>,
+    /// The disk counters cannot be read.
+    pdh_down: bool,
+}
+
+/// Seconds of samples kept for the averages (the longest report window).
+const LOAD_SECS: usize = 3600;
+
+/// One `PhysicalDisk` sample of one disk.
+#[derive(Clone, Copy)]
+struct Load {
+    read_bps: f64,
+    write_bps: f64,
+    queue: f64,
+    sec_per_transfer: f64,
+    active_percent: Option<f64>,
+}
+
+fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let (mut sum, mut n) = (0.0, 0u32);
+    for v in values {
+        sum += v;
+        n = n.saturating_add(1);
+    }
+    (n > 0).then(|| sum / f64::from(n))
+}
+
+/// The last `secs` entries of a history.
+fn recent<T>(q: &VecDeque<T>, secs: u64) -> impl Iterator<Item = &T> {
+    let take = usize::try_from(secs).unwrap_or(usize::MAX).min(q.len());
+    q.iter().skip(q.len().saturating_sub(take))
+}
+
+/// The averages over the last `secs` samples; `latest` when there are none. The response time
+/// is that of the seconds with transfers: an idle second has none to average in.
+fn average_load(q: Option<&VecDeque<Load>>, secs: u64, latest: &DiskSample) -> Load {
+    let empty = VecDeque::new();
+    let q = q.unwrap_or(&empty);
+    let of = |f: fn(&Load) -> f64| mean(recent(q, secs).map(f));
+    Load {
+        read_bps: of(|l| l.read_bps).unwrap_or(latest.read_bytes_per_sec),
+        write_bps: of(|l| l.write_bps).unwrap_or(latest.write_bytes_per_sec),
+        queue: of(|l| l.queue).unwrap_or(latest.queue_length),
+        sec_per_transfer: if q.is_empty() {
+            latest.sec_per_transfer
+        } else {
+            mean(
+                recent(q, secs)
+                    .map(|l| l.sec_per_transfer)
+                    .filter(|x| *x > 0.0),
+            )
+            .unwrap_or(0.0)
+        },
+        active_percent: mean(recent(q, secs).filter_map(|l| l.active_percent))
+            .or(latest.active_percent),
+    }
+}
+
+/// The latest volume samples with their rates, queue and response time averaged over `secs`.
+fn average_volumes(st: &State, secs: u64) -> Vec<VolumeSample> {
+    st.vol_latest
+        .iter()
+        .map(|latest| {
+            let mut v = latest.clone();
+            if let Some(q) = st.vol_load.get(&v.volume) {
+                let of = |f: fn(&VolumeSample) -> Option<f64>| mean(recent(q, secs).filter_map(f));
+                v.read_bytes_per_sec =
+                    of(|s| Some(s.read_bytes_per_sec)).unwrap_or(v.read_bytes_per_sec);
+                v.write_bytes_per_sec =
+                    of(|s| Some(s.write_bytes_per_sec)).unwrap_or(v.write_bytes_per_sec);
+                v.queue_length = of(|s| s.queue_length);
+                v.sec_per_transfer = of(|s| s.sec_per_transfer.filter(|x| *x > 0.0))
+                    .or_else(|| of(|s| s.sec_per_transfer));
+            }
+            v
+        })
+        .collect()
 }
 
 /// The aggregator config of the live source: an hour of history, so any window of the tools fits.
@@ -535,6 +617,11 @@ impl ReportSource for LiveSource {
         let mut window_secs = window_secs.max(1);
         if let Ok(l) = &self.live {
             window_secs = window_secs.min(l.window_limit_secs(crate::live::now_ms()));
+        } else if let Ok(st) = self.state.lock() {
+            // Without a trace only the counter samples say how much time is covered.
+            if let Some(n) = st.load.values().map(VecDeque::len).max() {
+                window_secs = window_secs.min(u64::try_from(n).unwrap_or(u64::MAX).max(1));
+            }
         }
         let tables = |disk: u32| -> (Vec<ProcessRow>, Vec<FileRow>) {
             match &self.live {
@@ -542,13 +629,17 @@ impl ReportSource for LiveSource {
                     .with(|agg, now| {
                         let f = Filter::default();
                         (
-                            agg.top_processes(
-                                disk,
-                                now,
-                                window_secs,
-                                SortBy::Bytes,
+                            // every row, so the ones cut from the table are summed
+                            fold_processes(
+                                agg.top_processes(
+                                    disk,
+                                    now,
+                                    window_secs,
+                                    SortBy::Bytes,
+                                    usize::MAX,
+                                    &f,
+                                ),
                                 REPORT_ROWS,
-                                &f,
                             ),
                             agg.top_files(disk, now, window_secs, SortBy::Bytes, REPORT_ROWS, &f),
                         )
@@ -563,13 +654,16 @@ impl ReportSource for LiveSource {
                     .with(|agg, now| {
                         let f = Filter::default();
                         (
-                            agg.top_processes_volume(
-                                letter,
-                                now,
-                                window_secs,
-                                SortBy::Bytes,
+                            fold_processes(
+                                agg.top_processes_volume(
+                                    letter,
+                                    now,
+                                    window_secs,
+                                    SortBy::Bytes,
+                                    usize::MAX,
+                                    &f,
+                                ),
                                 REPORT_ROWS,
-                                &f,
                             ),
                             agg.top_files_volume(
                                 letter,
@@ -594,7 +688,9 @@ impl ReportSource for LiveSource {
             let owned = diskwatch_pdh::owned_letters(
                 st.latest.iter().map(|s| (s.disk, s.volumes.as_slice())),
             );
+            let volumes = average_volumes(&st, window_secs);
             for s in &st.latest {
+                let load = average_load(st.load.get(&s.disk), window_secs, s);
                 let (top_processes, top_files) = tables(s.disk);
                 let space = st.space.get(&s.disk).copied().flatten();
                 let history: Vec<(f64, f64)> = st
@@ -611,18 +707,18 @@ impl ReportSource for LiveSource {
                     reconcile,
                     volumes: crate::volume::volume_reports(
                         owned.get(&s.disk).map_or(&[][..], Vec::as_slice),
-                        &st.vol_latest,
+                        &volumes,
                         &st.vol_space,
                         &notes,
                         vol_tables,
                     ),
                     disk: s.disk,
                     label: s.volumes.join(" "),
-                    read_bps: s.read_bytes_per_sec,
-                    write_bps: s.write_bytes_per_sec,
-                    queue: s.queue_length,
-                    latency_ms: s.sec_per_transfer * 1000.0,
-                    active_percent: s.active_percent,
+                    read_bps: load.read_bps,
+                    write_bps: load.write_bps,
+                    queue: load.queue,
+                    latency_ms: load.sec_per_transfer * 1000.0,
+                    active_percent: load.active_percent,
                     free_bytes: space.map(|x| x.0),
                     total_bytes: space.map(|x| x.1),
                     history,
@@ -630,6 +726,47 @@ impl ReportSource for LiveSource {
                     top_files,
                 });
             }
+            // With the counters broken the disks still show who used them; their counter numbers
+            // are unknown: NaN, `null` to the agent. With counters that work, a disk they do not
+            // list is gone (unplugged) and is not reported from its old rows.
+            let traced = self
+                .live
+                .as_ref()
+                .ok()
+                .filter(|_| st.latest.is_empty())
+                .and_then(|l| l.with(|agg, _| agg.disks()))
+                .unwrap_or_default();
+            for disk in traced {
+                if disks.iter().any(|d| d.disk == disk) {
+                    continue;
+                }
+                let (top_processes, top_files) = tables(disk);
+                if top_processes.is_empty() && top_files.is_empty() {
+                    continue;
+                }
+                let reconcile = self
+                    .live
+                    .as_ref()
+                    .ok()
+                    .and_then(|l| l.gap(disk, window_secs, &[]));
+                disks.push(DiskReport {
+                    reconcile,
+                    volumes: Vec::new(),
+                    disk,
+                    label: String::new(),
+                    read_bps: f64::NAN,
+                    write_bps: f64::NAN,
+                    queue: f64::NAN,
+                    latency_ms: f64::NAN,
+                    active_percent: None,
+                    free_bytes: None,
+                    total_bytes: None,
+                    history: Vec::new(),
+                    top_processes,
+                    top_files,
+                });
+            }
+            disks.sort_by_key(|d| d.disk);
         }
         let stats = self.live.as_ref().ok().and_then(|l| l.stats());
         Report {
@@ -654,10 +791,17 @@ impl ReportSource for LiveSource {
     }
 
     fn status(&self) -> String {
-        match &self.live {
+        let mut text = match &self.live {
             Ok(l) => running_status(l.disk_status()),
             Err(e) => e.clone(),
+        };
+        if self.state.lock().is_ok_and(|st| st.pdh_down) {
+            text.push_str(
+                "; the disk performance counters cannot be read, so per-disk rates, queue and \
+                 response time are unknown",
+            );
         }
+        text
     }
 }
 
@@ -711,12 +855,21 @@ fn store_volume_samples<E>(
     match result {
         Ok(rows) => {
             if !rows.is_empty() || !warming_up {
+                st.vol_load
+                    .retain(|letter, _| rows.iter().any(|r| r.volume == *letter));
+                for r in &rows {
+                    let q = st.vol_load.entry(r.volume.clone()).or_default();
+                    q.push_back(r.clone());
+                    let excess = q.len().saturating_sub(LOAD_SECS);
+                    q.drain(..excess);
+                }
                 st.vol_latest = rows;
             }
             true
         }
         Err(_) => {
             st.vol_latest.clear();
+            st.vol_load.clear();
             false
         }
     }
@@ -732,7 +885,36 @@ fn store_disk_samples(st: &mut State, rows: Vec<DiskSample>) {
             r.write_bytes_per_sec,
             HISTORY_SECS,
         );
+        st.absent.remove(&r.disk);
+        let q = st.load.entry(r.disk).or_default();
+        q.push_back(Load {
+            read_bps: r.read_bytes_per_sec,
+            write_bps: r.write_bytes_per_sec,
+            queue: r.queue_length,
+            sec_per_transfer: r.sec_per_transfer,
+            active_percent: r.active_percent,
+        });
+        let excess = q.len().saturating_sub(LOAD_SECS);
+        q.drain(..excess);
     }
+    // A disk that stays away is gone: another one may get its number (as the GUI, D140).
+    let missing: Vec<u32> = st
+        .history
+        .keys()
+        .filter(|d| rows.iter().all(|r| r.disk != **d))
+        .copied()
+        .collect();
+    for disk in missing {
+        let n = st.absent.entry(disk).or_default();
+        *n = n.saturating_add(1);
+        if *n >= DISK_RECREATE_AFTER {
+            st.absent.remove(&disk);
+            st.history.remove(&disk);
+            st.load.remove(&disk);
+            st.space.remove(&disk);
+        }
+    }
+    st.pdh_down = false;
     st.latest = rows;
 }
 
@@ -768,6 +950,9 @@ impl DiskRecovery {
         *self = Self::default();
         st.latest.clear();
         st.history.clear();
+        st.load.clear();
+        st.absent.clear();
+        st.pdh_down = true;
         false
     }
 }
@@ -789,6 +974,9 @@ fn pause_unless_stopped(
 
 fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<DiskReadHistory>>) {
     let Ok(mut sampler) = Sampler::new() else {
+        if let Ok(mut st) = state.lock() {
+            st.pdh_down = true;
+        }
         return;
     };
     // Optional: without the LogicalDisk counters the report simply has no volume numbers.
@@ -1049,6 +1237,121 @@ mod tests {
         }
         assert!(!r.store(&mut st, Err("gone")));
         assert!(st.latest.is_empty() && st.history.is_empty());
+    }
+
+    /// A sample of disk `disk` reading `read` bytes a second.
+    fn reading(disk: u32, read: f64) -> DiskSample {
+        let mut s = DiskSample::new(disk, vec!["E:".to_string()]);
+        s.read_bytes_per_sec = read;
+        s
+    }
+
+    #[test]
+    fn a_report_averages_the_counters_over_its_window() {
+        let mut source = LiveSource::over(Live::offline(Vec::new()));
+        source.live = Err("no rights".to_string());
+        {
+            let mut st = source.state.lock().unwrap();
+            // busy for three seconds, then one idle second: the last sample says nothing
+            for (read, queue, latency) in [
+                (900.0, 2.0, 0.004),
+                (900.0, 4.0, 0.002),
+                (600.0, 2.0, 0.003),
+                (0.0, 0.0, 0.0),
+            ] {
+                let mut s = reading(1, read);
+                s.queue_length = queue;
+                s.sec_per_transfer = latency;
+                store_disk_samples(&mut st, vec![s]);
+                let volume = VolumeSample {
+                    volume: "E:".to_string(),
+                    read_bytes_per_sec: read,
+                    write_bytes_per_sec: 0.0,
+                    queue_length: Some(queue),
+                    sec_per_transfer: Some(latency),
+                    free_bytes: None,
+                    free_percent: None,
+                };
+                store_volume_samples::<()>(&mut st, Ok(vec![volume]), false);
+            }
+        }
+        let report = source.report(60);
+        // without a trace the window is what the samples cover
+        assert_eq!(report.window_secs, 4);
+        let d = &report.disks[0];
+        assert_eq!((d.read_bps, d.queue), (600.0, 2.0));
+        assert!((d.latency_ms - 3.0).abs() < 1e-9, "{}", d.latency_ms);
+        assert_eq!(d.volumes[0].read_bps, 600.0);
+        assert_eq!(d.volumes[0].queue, Some(2.0));
+        assert!((d.volumes[0].latency_ms.unwrap() - 3.0).abs() < 1e-9);
+        // only the last two seconds
+        assert_eq!(source.report(2).disks[0].read_bps, 300.0);
+    }
+
+    #[test]
+    fn a_disk_that_went_away_does_not_hand_its_history_to_the_next_one() {
+        let mut st = State::default();
+        store_disk_samples(&mut st, vec![reading(0, 1.0), reading(2, 500.0)]);
+        // a short absence keeps it
+        for _ in 1..DISK_RECREATE_AFTER {
+            store_disk_samples(&mut st, vec![reading(0, 1.0)]);
+        }
+        assert_eq!(st.history[&2].len(), 1);
+        store_disk_samples(&mut st, vec![reading(0, 1.0)]);
+        assert!(!st.history.contains_key(&2) && !st.load.contains_key(&2));
+        store_disk_samples(&mut st, vec![reading(0, 1.0), reading(2, 7.0)]);
+        assert_eq!(st.history[&2], [(7.0, 0.0)]);
+        assert_eq!(st.load[&2].len(), 1);
+    }
+
+    #[test]
+    fn processes_that_do_not_fit_a_report_keep_their_bytes() {
+        let now = crate::live::now_ms();
+        let count = u32::try_from(REPORT_ROWS).unwrap() + 10;
+        let events = (0..count)
+            .map(|pid| IoEvent {
+                ts_ms: now - 1000,
+                disk: 3,
+                pid,
+                process: Arc::from(format!("p{pid}.exe")),
+                file: None,
+                kind: IoKind::Write,
+                bytes: 1000,
+                latency_us: None,
+                volume: None,
+            })
+            .collect();
+        let source = LiveSource::over(Live::offline(events));
+        store_disk_samples(&mut source.state.lock().unwrap(), vec![reading(3, 1.0)]);
+        let report = source.report(60);
+        let rows = &report.disks[0].top_processes;
+        assert_eq!(rows.len(), REPORT_ROWS);
+        let sum: u64 = rows.iter().map(|p| p.counters.bytes()).sum();
+        assert_eq!(sum, u64::from(count) * 1000);
+    }
+
+    #[test]
+    fn without_the_counters_the_traced_disks_are_still_reported() {
+        let source = LiveSource::over(Live::offline(busy_minutes()));
+        {
+            let mut st = source.state.lock().unwrap();
+            let mut r = DiskRecovery::default();
+            r.store::<()>(&mut st, Ok(vec![reading(3, 1.0)]));
+            for _ in 0..DISK_RECREATE_AFTER {
+                r.store(&mut st, Err("broken"));
+            }
+        }
+        let report = source.report(60);
+        assert_eq!(report.disks.len(), 1);
+        let d = &report.disks[0];
+        assert_eq!(d.disk, 3);
+        assert_eq!(&*d.top_processes[0].process, "a.exe");
+        assert!(d.read_bps.is_nan() && d.queue.is_nan() && d.latency_ms.is_nan());
+        assert!(
+            source.status().contains("cannot be read"),
+            "{}",
+            source.status()
+        );
     }
 
     #[test]

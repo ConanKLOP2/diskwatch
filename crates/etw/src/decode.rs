@@ -69,6 +69,7 @@ pub fn decode_hot(
         EVENT_CREATE if version == 1 => {
             let name_at = ptr_size.checked_mul(2)?.checked_add(16)?;
             Some(RawEvent::Create {
+                irp: ptr_at(0)?,
                 file_object: ptr_at(ptr_size)?,
                 name: wide_at(data, name_at)?,
             })
@@ -130,6 +131,8 @@ pub enum RawEvent {
         name: Option<String>,
     },
     Create {
+        /// I/O request packet of the open; 0 when the event does not tell it.
+        irp: u64,
         file_object: u64,
         name: String,
     },
@@ -589,9 +592,9 @@ impl Decoder {
         pid: u32,
         process: Arc<str>,
     ) -> IoEvent {
-        // A name of a file on another disk is a stale or reused key, not this transfer's file
-        // (D141).
-        let here = |p: &Arc<str>| self.volumes.path_may_be_on(p, e.disk);
+        // A name of a file on another disk or partition is a stale or reused key, not this
+        // transfer's file (D141).
+        let here = |p: &Arc<str>| self.volumes.path_may_be_at(p, e.disk, e.offset);
         let path = (e.file_object != 0)
             .then(|| {
                 // the field matches the file key (what operations carry and the rundown
@@ -656,8 +659,19 @@ impl Decoder {
                 self.late.forget(file_key);
                 self.count_deleted_names(file_key, name.as_deref(), out);
             }
-            RawEvent::Create { file_object, name } => {
+            RawEvent::Create {
+                irp,
+                file_object,
+                name,
+            } => {
                 self.names.set_object(file_object, Arc::from(name));
+                // The Irp of a pending operation serves an open now: that operation's end event
+                // was lost, and the open's own end must not give it its bytes.
+                if let Some(mut old) = self.pending.remove(&irp) {
+                    self.stats.no_latency = self.stats.no_latency.saturating_add(1);
+                    old.event.ts_ms = ts_ms;
+                    out.push(old.event);
+                }
             }
             RawEvent::Io {
                 kind,
@@ -886,7 +900,7 @@ mod tests {
             assert!(
                 matches!(
                     &got,
-                    Some(super::RawEvent::Create { file_object: 22, name })
+                    Some(super::RawEvent::Create { irp: 11, file_object: 22, name })
                         if name == "C:\\t\u{e9}p"
                 ),
                 "{ptr}: {got:?}"
@@ -971,6 +985,7 @@ mod tests {
         let mut d = dec();
         let mut out = Vec::new();
         let create = RawEvent::Create {
+            irp: 0,
             file_object: 77,
             name: r"\Device\HarddiskVolume3\a.txt".into(),
         };
@@ -1021,11 +1036,36 @@ mod tests {
     }
 
     #[test]
+    fn a_physical_event_ignores_the_name_of_a_file_on_another_partition_of_its_disk() {
+        let mut v = VolumeMap::new();
+        for (device, letter, start) in [("3", "C:", 100), ("4", "D:", 1_000)] {
+            let key = format!(r"\Device\HarddiskVolume{device}");
+            v.insert(&key, vec![1]);
+            v.insert_letter(&key, letter);
+            v.insert_spans(&key, &[(1, start, 900)]);
+        }
+        let mut d = Decoder::new(v, 100, HZ);
+        name(&mut d, 5, r"\Device\HarddiskVolume3\stale.cat");
+        let mut transfer = disk_event(5);
+        transfer.offset = 1_500;
+        let e = d.physical_event(5_000, 0, &transfer, 42, Arc::from("p.exe"));
+        assert_eq!((e.file, e.volume.as_deref()), (None, Some("D:")));
+    }
+
+    #[test]
     fn a_physical_event_is_named_after_the_operations_that_carried_its_key() {
         let mut d = dec();
         let open = |d: &mut Decoder, file_object, file: &str| {
             let name = format!(r"\Device\HarddiskVolume3\{file}");
-            feed(d, 0, RawEvent::Create { file_object, name });
+            feed(
+                d,
+                0,
+                RawEvent::Create {
+                    irp: 0,
+                    file_object,
+                    name,
+                },
+            );
         };
         let named = |d: &mut Decoder, ticks, key| {
             let e = d.physical_event(5_000, ticks, &disk_event(key), 42, Arc::from("p.exe"));
@@ -1146,6 +1186,32 @@ mod tests {
         assert_eq!((out[0].bytes, out[0].latency_us), (16, Some(20)));
     }
 
+    /// A lost end event, and the Irp then serves an open: the end of the open (`FILE_OPENED`, or
+    /// an error) is not the end of the read.
+    #[test]
+    fn an_open_on_the_irp_of_a_lost_end_does_not_give_its_result_to_the_read() {
+        for (extra, status) in [(1, 0), (0, 0xC000_0034)] {
+            let mut d = dec();
+            name(&mut d, 7, "C:\\a");
+            feed(&mut d, 0, io(IoKind::Read, 0, 7, 65_536, 9));
+            let open = RawEvent::Create {
+                irp: 9,
+                file_object: 3,
+                name: "C:\\b".into(),
+            };
+            let out = feed(&mut d, 10, open);
+            assert_eq!(out.len(), 1);
+            assert_eq!((out[0].bytes, out[0].latency_us), (65_536, None));
+            let end = RawEvent::OpEnd {
+                irp: 9,
+                extra: Some(extra),
+                status: Some(status),
+            };
+            assert!(feed(&mut d, 20, end).is_empty());
+            assert_eq!((d.stats().no_latency, d.stats().failed), (1, 0));
+        }
+    }
+
     #[test]
     fn operations_whose_end_never_arrives_are_swept_after_a_few_seconds() {
         let mut d = dec();
@@ -1229,6 +1295,7 @@ mod tests {
             0,
             0,
             RawEvent::Create {
+                irp: 0,
                 file_object: 5,
                 name: "C:\\b.bin".into(),
             },
@@ -1255,6 +1322,7 @@ mod tests {
             0,
             0,
             RawEvent::Create {
+                irp: 0,
                 file_object: 2,
                 name: "\\\\server\\share\\f".into(),
             },
@@ -1371,6 +1439,7 @@ mod tests {
             &mut d,
             0,
             RawEvent::Create {
+                irp: 0,
                 file_object: 1,
                 name: "C:\\a".into(),
             },

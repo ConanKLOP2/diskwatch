@@ -3,7 +3,7 @@
 
 use crate::source::{DiskInfo, DiskTables, EtwState, Snapshot};
 use diskwatch::live::Link;
-use diskwatch_core::report::{DiskReport, Report, VolumeReport};
+use diskwatch_core::report::{fold_processes, DiskReport, Report, VolumeReport};
 
 /// Rows kept per disk, for processes and for files.
 pub const TOP_ROWS: usize = 20;
@@ -17,7 +17,9 @@ pub fn etw_available(state: &EtwState) -> bool {
 }
 
 /// The report of a snapshot. Process and file rows stay byte COUNTS over `window_secs` (the
-/// report documents the window), biggest total first, at most `TOP_ROWS` each.
+/// report documents the window), biggest total first, at most `TOP_ROWS` each; the processes that
+/// do not fit are summed into an `<other>` row. Read and write rates are averages over the window
+/// as far as the per-second history reaches.
 pub fn build_report(snap: &Snapshot, window_secs: u64) -> Report {
     let etw = etw_available(&snap.etw);
     Report {
@@ -25,7 +27,7 @@ pub fn build_report(snap: &Snapshot, window_secs: u64) -> Report {
         disks: snap
             .disks
             .iter()
-            .map(|d| disk_report(d, snap.tables.get(&d.disk).filter(|_| etw)))
+            .map(|d| disk_report(d, snap.tables.get(&d.disk).filter(|_| etw), window_secs))
             .collect(),
         etw_available: etw,
         lost_events: snap.lost_events,
@@ -34,9 +36,33 @@ pub fn build_report(snap: &Snapshot, window_secs: u64) -> Report {
     }
 }
 
-fn disk_report(d: &DiskInfo, tables: Option<&DiskTables>) -> DiskReport {
-    // sorted as references: only the kept rows are copied (this runs on UI frames)
-    let mut procs: Vec<_> = tables.into_iter().flat_map(|t| &t.procs).collect();
+/// Mean read and write rate of the last `secs` one-second samples of `older` then `history`;
+/// `latest` when there are none.
+fn mean_rates(
+    older: &[(f64, f64)],
+    history: &[(f64, f64)],
+    secs: u64,
+    latest: (f64, f64),
+) -> (f64, f64) {
+    let take = usize::try_from(secs).unwrap_or(usize::MAX);
+    let (mut read, mut write, mut n) = (0.0, 0.0, 0u32);
+    for (r, w) in history.iter().rev().chain(older.iter().rev()).take(take) {
+        read += r;
+        write += w;
+        n = n.saturating_add(1);
+    }
+    if n == 0 {
+        latest
+    } else {
+        (read / f64::from(n), write / f64::from(n))
+    }
+}
+
+fn disk_report(d: &DiskInfo, tables: Option<&DiskTables>, window_secs: u64) -> DiskReport {
+    let (read_bps, write_bps) =
+        mean_rates(&d.older, &d.history, window_secs, (d.read_bps, d.write_bps));
+    // all process rows are copied: the folded row is the sum of those that are cut
+    let mut procs: Vec<_> = tables.into_iter().flat_map(|t| &t.procs).cloned().collect();
     procs.sort_by(|a, b| {
         b.counters
             .bytes()
@@ -53,29 +79,35 @@ fn disk_report(d: &DiskInfo, tables: Option<&DiskTables>) -> DiskReport {
     });
     DiskReport {
         reconcile: d.gap,
-        volumes: d.volumes.iter().map(volume_report).collect(),
+        volumes: d
+            .volumes
+            .iter()
+            .map(|v| volume_report(v, window_secs))
+            .collect(),
         disk: d.disk,
         label: d.label.clone(),
-        read_bps: d.read_bps,
-        write_bps: d.write_bps,
+        read_bps,
+        write_bps,
         queue: d.queue,
         latency_ms: d.latency_ms,
         active_percent: d.active_percent,
         free_bytes: d.space.map(|(free, _)| free),
         total_bytes: d.space.map(|(_, total)| total),
         history: d.history.clone(),
-        top_processes: procs.into_iter().take(TOP_ROWS).cloned().collect(),
+        top_processes: fold_processes(procs, TOP_ROWS),
         top_files: files.into_iter().take(TOP_ROWS).cloned().collect(),
     }
 }
 
 /// A volume's rates and space; the process and file tables stay empty (the GUI keeps those
 /// per disk).
-fn volume_report(v: &crate::volumes::VolumeInfo) -> VolumeReport {
+fn volume_report(v: &crate::volumes::VolumeInfo, window_secs: u64) -> VolumeReport {
+    let (older, history) = &v.graph;
+    let (read_bps, write_bps) = mean_rates(older, history, window_secs, (v.read_bps, v.write_bps));
     VolumeReport {
         volume: v.letter.clone(),
-        read_bps: v.read_bps,
-        write_bps: v.write_bps,
+        read_bps,
+        write_bps,
         queue: v.queue,
         latency_ms: v.latency_ms,
         free_bytes: v.space.map(|(free, _)| free),
@@ -124,9 +156,9 @@ mod tests {
             no_file_bytes: None,
         };
         let mut d = disk(0);
-        assert_eq!(disk_report(&d, None).reconcile, None);
+        assert_eq!(disk_report(&d, None, 5).reconcile, None);
         d.gap = Some(gap);
-        assert_eq!(disk_report(&d, None).reconcile, Some(gap));
+        assert_eq!(disk_report(&d, None, 5).reconcile, Some(gap));
     }
 
     fn proc_row(pid: u32, bytes: u64) -> ProcessRow {
@@ -192,7 +224,8 @@ mod tests {
         let d = &r.disks[0];
         assert_eq!(d.disk, 0);
         assert_eq!(d.label, "C:");
-        assert_eq!((d.read_bps, d.write_bps), (1.5, 2.5));
+        // the mean of the two seconds of history, not the latest sample
+        assert_eq!((d.read_bps, d.write_bps), (2.0, 3.0));
         assert_eq!((d.queue, d.latency_ms), (3.5, 4.5));
         assert_eq!(d.active_percent, Some(55.5));
         assert_eq!((d.free_bytes, d.total_bytes), (Some(100), Some(400)));
@@ -225,7 +258,11 @@ mod tests {
         assert_eq!(d.top_processes.len(), TOP_ROWS);
         assert_eq!(d.top_files.len(), TOP_ROWS);
         assert_eq!(d.top_processes[0].pid, 29);
-        assert_eq!(d.top_processes[TOP_ROWS - 1].pid, 10);
+        assert_eq!(d.top_processes[TOP_ROWS - 2].pid, 11);
+        // the eleven that do not fit keep their bytes in the last row
+        let rest = &d.top_processes[TOP_ROWS - 1];
+        assert_eq!(&*rest.process, diskwatch_core::aggregate::OTHER);
+        assert_eq!(rest.counters.bytes(), (0..=10).map(|i| i * 10).sum::<u64>());
         assert_eq!(d.top_files[0].pid, 29);
         assert!(d
             .top_files
@@ -286,6 +323,7 @@ mod tests {
         s.disks[0].space = None;
         s.disks[0].active_percent = None;
         s.disks[0].history.clear();
+        // without history the latest sample is all there is
         s.disks[0].read_bps = f64::NAN;
         s.disks[0].label.clear();
         let r = build_report(&s, 0);

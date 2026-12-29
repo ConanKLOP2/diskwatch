@@ -221,6 +221,17 @@ impl VolumeMap {
             .is_none_or(|disks| disks.is_empty() || disks.contains(&disk))
     }
 
+    /// `path_may_be_on`, and the volume of `path` is not another than the one that holds byte
+    /// `offset` of `disk`: partitions share a disk number, so only the offset tells a stale name
+    /// of `C:` from a transfer on `D:` (D141). True whenever either volume is unknown.
+    pub fn path_may_be_at(&self, path: &str, disk: u32, offset: u64) -> bool {
+        self.path_may_be_on(path, disk)
+            && match (self.volume_for_path(path), self.volume_at(disk, offset)) {
+                (Some(named), Some(held)) => named == held,
+                _ => true,
+            }
+    }
+
     /// Disk for a path: the first extent's disk (D4). `None` if unknown or no extents.
     pub fn disk_for_path(&self, path: &str) -> Option<u32> {
         let (key, _) = split_raw(path)?;
@@ -487,6 +498,27 @@ mod tests {
         let after = |d, o| m.volume_at(d, o);
         assert_eq!(after(0, 20_000), None);
         assert_eq!(after(0, u64::MAX), None);
+    }
+
+    #[test]
+    fn a_name_is_not_believed_on_another_partition_of_its_disk() {
+        let mut m = VolumeMap::new();
+        let (c, d) = (r"\Device\HarddiskVolume3", r"\Device\HarddiskVolume4");
+        for (device, letter, start) in [(c, "C:", 1_000), (d, "D:", 2_000)] {
+            m.insert(device, vec![0]);
+            // the real map holds the letter as a key too
+            m.insert(letter, vec![0]);
+            m.insert_letter(device, letter);
+            m.insert_spans(device, &[(0, start, 1_000)]);
+        }
+        assert!(m.path_may_be_at(r"\Device\HarddiskVolume3\a", 0, 1_500));
+        assert!(!m.path_may_be_at(r"\Device\HarddiskVolume3\a", 0, 2_500));
+        assert!(!m.path_may_be_at(r"D:\a", 0, 1_500));
+        // outside every extent, or a path of no known volume: nothing to tell them apart by
+        assert!(m.path_may_be_at(r"C:\a", 0, 9_000));
+        assert!(m.path_may_be_at(r"\\server\share\a", 0, 2_500));
+        // another disk altogether
+        assert!(!m.path_may_be_at(r"C:\a", 1, 1_500));
     }
 
     #[test]

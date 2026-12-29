@@ -799,11 +799,18 @@ pub fn handle_keys(
     // the rows the panel shows: the totals and "Active only" choose them (D73). Built only for
     // the keys that read them: it can copy every row of the disk
     let choice = st.view;
+    // the Volume choice narrows the disk panel only; a row picked elsewhere is the whole disk's
+    let volume = st.volume.clone().filter(|_| !st.rows.sel_whole);
     let view = || {
-        tables
-            .get(&d)
-            .map(|t| crate::view_opts::view_tables(t, choice))
+        tables.get(&d).map(|t| {
+            let t = crate::app::volume_tables(t, volume.as_deref(), choice);
+            crate::view_opts::view_tables(t, choice)
+        })
     };
+    // a selection moved by a key stays with the pane it was made in
+    if st.rows.sel.is_some() {
+        st.rows.drawing_whole = st.rows.sel_whole;
+    }
     if ctx.input(|i| i.key_pressed(Key::Escape)) && st.rows.esc_pass != pass {
         if st.rows.menu.is_some() {
             st.rows.menu = None;

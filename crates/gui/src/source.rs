@@ -535,6 +535,10 @@ pub(crate) struct PdhShared {
     /// Samples in a row that did not have a disk or a drive letter seen before.
     disk_missing: BTreeMap<u32, u8>,
     vol_missing: BTreeMap<String, u8>,
+    /// Disk numbers and drive letters that stopped meaning what they did (forgotten, or another
+    /// disk took the number) since the totals last looked: those kept for them start again.
+    stale_disks: BTreeSet<u32>,
+    stale_letters: BTreeSet<String>,
 }
 
 /// A disk or drive letter is forgotten after this many samples in a row without it: one omitted
@@ -573,12 +577,23 @@ impl PdhShared {
                 self.hist.entry(r.disk).or_default(),
                 (r.read_bytes_per_sec, r.write_bytes_per_sec),
             );
-            self.volumes.insert(r.disk, r.volumes.clone());
+            let old = self.volumes.insert(r.disk, r.volumes.clone());
+            // no letter in common: a swap faster than the samples that forget a disk
+            if old.is_some_and(|old| {
+                !old.is_empty()
+                    && !r.volumes.is_empty()
+                    && !old
+                        .iter()
+                        .any(|a| r.volumes.iter().any(|b| a.eq_ignore_ascii_case(b)))
+            }) {
+                self.stale_disks.insert(r.disk);
+            }
         }
         let present: BTreeSet<u32> = rows.iter().map(|r| r.disk).collect();
         for disk in gone(&mut self.disk_missing, self.hist.keys().copied(), &present) {
             self.hist.remove(&disk);
             self.volumes.remove(&disk);
+            self.stale_disks.insert(disk);
         }
         // by the history: the space thread may write a disk that was forgotten meanwhile
         self.space.retain(|d, _| self.hist.contains_key(d));
@@ -1252,9 +1267,28 @@ impl Source {
         now: u64,
         helper_late: u64,
     ) {
+        let (disks, letters) = self.pdh.lock().map_or_else(
+            |_| Default::default(),
+            |mut g| {
+                (
+                    std::mem::take(&mut g.stale_disks),
+                    std::mem::take(&mut g.stale_letters),
+                )
+            },
+        );
         let Ok(mut totals) = self.totals.lock() else {
             return;
         };
+        for (panel, t) in totals.iter_mut() {
+            let gone = match crate::volume_tabs::parts(*panel) {
+                Some((disk, l)) => disks.contains(&disk) || letters.contains(&format!("{l}:")),
+                None => disks.contains(panel),
+            };
+            // not from the kept history: it still holds the seconds of what was there before
+            if gone {
+                t.reset();
+            }
+        }
         for (disk, t) in totals.iter_mut() {
             let slot = match crate::volume_tabs::parts(*disk) {
                 Some(_) => crate::volume_tabs::rows_mut(tables, *disk),
@@ -1741,6 +1775,7 @@ impl PdhShared {
                         for letter in gone(&mut self.vol_missing, known, &present) {
                             self.vol_hist.remove(&letter);
                             self.vol_space.remove(&letter);
+                            self.stale_letters.insert(letter);
                         }
                     }
                     self.vol_latest = rows;
@@ -3477,6 +3512,62 @@ mod tests {
         let snap = src.snapshot_at(5, start + 5000);
         let t = snap.tables[&0].totals.as_ref().unwrap();
         assert!(t.secs <= HISTORY_SECS as u64 && !t.procs.is_empty());
+    }
+
+    #[test]
+    fn totals_start_again_when_a_disk_number_or_letter_changes_hands() {
+        let row = |disk: u32, letters: &[&str]| {
+            diskwatch_pdh::DiskSample::new(disk, letters.iter().map(|l| l.to_string()).collect())
+        };
+        let src = Source::new(true);
+        let mut now = 10_000_000_000u64;
+        let panel = crate::volume_tabs::id(1, "D:").unwrap();
+        let mut secs = |src: &Source, id: u32| {
+            now += 1000;
+            let mut snap = src.snapshot_at(5, now);
+            crate::volume_tabs::split(&mut snap);
+            let tb = match crate::volume_tabs::parts(id) {
+                Some(_) => crate::volume_tabs::rows_mut(&mut snap.tables, id),
+                None => snap.tables.get_mut(&id),
+            };
+            tb.and_then(|t| t.totals.as_ref().map(|t| t.secs))
+        };
+        let feed = |rows: Vec<diskwatch_pdh::DiskSample>| {
+            src.pdh.lock().unwrap().apply_sample(0, rows);
+        };
+        feed(vec![row(0, &["C:"]), row(2, &["F:"])]);
+        src.set_cumulative(0, true);
+        src.set_cumulative(2, true);
+        assert!(secs(&src, 2).is_some_and(|s| s >= 60));
+        // one more letter, or one sample without the disk: the same disk
+        feed(vec![row(0, &["C:"]), row(2, &["F:", "G:"])]);
+        feed(vec![row(0, &["C:"])]);
+        assert!(secs(&src, 2).is_some_and(|s| s >= 60));
+        // another disk under the number at once
+        feed(vec![row(0, &["C:"]), row(2, &["H:"])]);
+        assert_eq!(secs(&src, 2), Some(0));
+        assert!(secs(&src, 0).is_some_and(|s| s >= 60), "disk 0 stayed");
+        // unplugged long enough to be forgotten
+        src.reset_cumulative(0);
+        src.set_cumulative(2, false);
+        src.set_cumulative(2, true);
+        assert!(secs(&src, 2).is_some_and(|s| s >= 60));
+        for _ in 0..FORGET_AFTER {
+            feed(vec![row(0, &["C:"])]);
+        }
+        assert_eq!(secs(&src, 2), Some(0));
+        // a drive letter that went away takes its panel's totals with it
+        src.set_cumulative(panel, true);
+        assert!(secs(&src, panel).is_some_and(|s| s >= 60));
+        src.pdh.lock().unwrap().stale_letters.insert("D:".into());
+        assert_eq!(secs(&src, panel), Some(0));
+        let mut g = PdhShared::default();
+        let vol = |l: &str| diskwatch_pdh::VolumeSample::new(l.to_string());
+        assert!(g.store_volume_samples::<()>(Ok(vec![vol("C:"), vol("D:")]), false));
+        for _ in 0..FORGET_AFTER {
+            assert!(g.store_volume_samples::<()>(Ok(vec![vol("C:")]), false));
+        }
+        assert_eq!(g.stale_letters.iter().collect::<Vec<_>>(), ["D:"]);
     }
 
     #[test]

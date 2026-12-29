@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use crate::aggregate::{FileRow, ProcessRow};
-use crate::model::pid_text;
+use crate::aggregate::{FileRow, ProcessRow, OTHER, UNKNOWN_FILE};
+use crate::model::{pid_text, NO_PID};
 
 /// What one disk is doing over the report window.
 #[derive(Debug, Clone, PartialEq)]
@@ -635,7 +635,9 @@ fn dominant(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
         return;
     }
     // Which of equal maxima wins does not matter: a tie cannot reach the share threshold.
-    let Some(top) = d.top_processes.iter().max_by_key(|p| p.counters.bytes()) else {
+    // `<other>` counts in the total but is many processes, so it is never the one named.
+    let named = d.top_processes.iter().filter(|p| &*p.process != OTHER);
+    let Some(top) = named.max_by_key(|p| p.counters.bytes()) else {
         return;
     };
     let tb = top.counters.bytes();
@@ -657,7 +659,8 @@ fn dominant(d: &DiskReport, window: u64, out: &mut Vec<Finding>) {
 
 fn slow(d: &DiskReport, t: &Thresholds, out: &mut Vec<Finding>) {
     let mut check = |kind: SlowKind, name: &str, pid: u32, c: &crate::model::Counters| {
-        if c.latency_ops < SLOW_MIN_OPS {
+        // A folded row is no one process or file that could be slow.
+        if name == OTHER || c.latency_ops < SLOW_MIN_OPS {
             return;
         }
         if let Some(ms) = c.avg_latency_ms() {
@@ -852,6 +855,39 @@ pub fn extension_path(path: &str) -> String {
     }
 }
 
+/// Cut a process table (heaviest first) to `n` rows without losing bytes: the rows that do not
+/// fit, and an `<other>` row already there, become one `<other>` row at the end. Shares are
+/// computed over a report's rows, so a table that is simply truncated overstates them.
+pub fn fold_processes(mut rows: Vec<ProcessRow>, n: usize) -> Vec<ProcessRow> {
+    if rows.len() <= n {
+        return rows;
+    }
+    let Some(keep) = n.checked_sub(1) else {
+        return Vec::new();
+    };
+    // taken out before the cut, so that a heavy one does not take the place of a named row
+    let folded = rows.iter().position(|p| &*p.process == OTHER);
+    let folded = folded.map(|i| rows.remove(i));
+    let mut rest = rows.split_off(keep.min(rows.len()));
+    rest.extend(folded);
+    let mut counters = crate::model::Counters::default();
+    for p in &rest {
+        counters.merge(&p.counters);
+    }
+    rows.push(ProcessRow {
+        pid: 0,
+        process: Arc::from(OTHER),
+        counters,
+    });
+    rows
+}
+
+/// `<unknown>` and `<other>` stand for bytes of no one process or file: they are not names, so
+/// redaction neither hides nor renumbers them.
+fn is_fixed_word(s: &str) -> bool {
+    s == UNKNOWN_FILE || s == OTHER
+}
+
 /// Merge rows with the same key, keeping the order of first appearance.
 fn merge_by<R, K: Hash + Eq>(
     rows: Vec<R>,
@@ -899,10 +935,11 @@ fn anonymise_processes(disks: &mut [DiskReport]) {
     // Step 1: forget pids and merge, so that the renaming below is a plain relabelling and the
     // result is stable when redacted again.
     for (procs, files) in row_sets(disks) {
-        for p in procs.iter_mut() {
+        // `NO_PID` is no process id: it stays, so that such a row is not read as pid 0.
+        for p in procs.iter_mut().filter(|p| p.pid != NO_PID) {
             p.pid = 0;
         }
-        for f in files.iter_mut() {
+        for f in files.iter_mut().filter(|f| f.pid != NO_PID) {
             f.pid = 0;
         }
         let before = procs.len();
@@ -933,7 +970,7 @@ fn anonymise_processes(disks: &mut [DiskReport]) {
         .chain(vols().flat_map(|v| v.top_processes.iter().map(|p| p.process.clone())))
         .chain(vols().flat_map(|v| v.top_files.iter().map(|f| f.process.clone())));
     for n in names {
-        if !numbers.contains_key(&n) {
+        if !is_fixed_word(&n) && !numbers.contains_key(&n) {
             let label: Arc<str> = Arc::from(format!("process-{}", numbers.len().saturating_add(1)));
             numbers.insert(n, label);
         }
@@ -959,7 +996,7 @@ pub fn redact(report: &Report, r: Redaction) -> Report {
         match r.paths {
             PathDetail::None => files.clear(),
             PathDetail::Extension => {
-                for f in files.iter_mut() {
+                for f in files.iter_mut().filter(|f| !is_fixed_word(&f.path)) {
                     f.path = Arc::from(extension_path(&f.path));
                 }
                 merge_and_sort_files(files);
@@ -1021,6 +1058,82 @@ mod tests {
             write_ops: 1,
             ..Counters::default()
         }
+    }
+
+    #[test]
+    fn folded_rows_keep_their_bytes_and_are_never_the_one_blamed() {
+        // one process of 100 MiB and 119 of 1 MiB, cut to 20 rows: 45 %, not 84 %
+        let mut rows = vec![prow(1, "big.exe", 100 * 1024 * 1024)];
+        rows.extend((2..121).map(|i| prow(i, "cl.exe", 1024 * 1024)));
+        let mut d = disk(0);
+        d.top_processes = fold_processes(rows.clone(), 20);
+        assert_eq!(d.top_processes.len(), 20);
+        let sum: u64 = d.top_processes.iter().map(|p| p.counters.bytes()).sum();
+        assert_eq!(sum, 219 * 1024 * 1024);
+        assert!(!codes(&report(d)).iter().any(|c| c.0 == "dominant_process"));
+        // an `<other>` row already there is merged, not listed twice
+        let had = vec![prow(0, OTHER, 9), prow(1, "a", 5), prow(2, "b", 1)];
+        let got = fold_processes(had, 2);
+        let got: Vec<(&str, u64)> = got
+            .iter()
+            .map(|p| (&*p.process, p.counters.bytes()))
+            .collect();
+        assert_eq!(got, [("a", 5), (OTHER, 10)]);
+        assert_eq!(fold_processes(rows.clone(), 120), rows);
+        assert!(fold_processes(rows, 0).is_empty());
+    }
+
+    #[test]
+    fn the_folded_row_is_neither_dominant_nor_slow() {
+        let mut d = disk(0);
+        d.top_processes = vec![prow(0, OTHER, 900 * 1024 * 1024), prow(1, "a.exe", 1)];
+        d.top_processes[0].counters.latency_ops = 1000;
+        d.top_processes[0].counters.latency_us_sum = 1_000_000_000;
+        assert!(codes(&report(d)).is_empty());
+    }
+
+    #[test]
+    fn redaction_keeps_the_words_for_unnamed_and_folded_bytes() {
+        let mut d = disk(0);
+        d.top_processes = vec![
+            prow(NO_PID, UNKNOWN_FILE, 30),
+            prow(0, OTHER, 20),
+            prow(7, "a.exe", 10),
+        ];
+        d.top_files = vec![
+            frow(UNKNOWN_FILE, NO_PID, UNKNOWN_FILE, 30),
+            frow(OTHER, 0, OTHER, 20),
+            frow(r"\\host\share\a.txt", 7, "a.exe", 10),
+        ];
+        let out = redact(
+            &report(d),
+            Redaction {
+                paths: PathDetail::Extension,
+                process_names: false,
+            },
+        );
+        let procs: Vec<(&str, u32)> = out.disks[0]
+            .top_processes
+            .iter()
+            .map(|p| (&*p.process, p.pid))
+            .collect();
+        assert_eq!(
+            procs,
+            [(UNKNOWN_FILE, NO_PID), (OTHER, 0), ("process-1", 0)]
+        );
+        let files: Vec<(&str, &str)> = out.disks[0]
+            .top_files
+            .iter()
+            .map(|f| (&*f.path, &*f.process))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                (UNKNOWN_FILE, UNKNOWN_FILE),
+                (OTHER, OTHER),
+                ("*", "process-1")
+            ]
+        );
     }
 
     #[test]

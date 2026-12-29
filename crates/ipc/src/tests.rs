@@ -3759,3 +3759,28 @@ fn the_client_side_reads_an_update_status_strictly() {
     let odd = update_info_from_json(&json!({"state": "run this command"})).unwrap();
     assert_eq!(odd.state, "error");
 }
+
+#[test]
+fn the_words_for_unnamed_and_folded_bytes_get_no_process_number() {
+    let mut numbers = crate::limit::ProcessNumbers::default();
+    assert_eq!(numbers.label("<unknown>"), "<unknown>");
+    assert_eq!(numbers.label("<other>"), "<other>");
+    assert_eq!(numbers.label("a.exe"), "process-1");
+}
+
+#[test]
+fn processes_cut_from_a_report_keep_their_bytes() {
+    let total = |d: &DiskReport| {
+        d.top_processes
+            .iter()
+            .map(|p| p.counters.bytes())
+            .sum::<u64>()
+    };
+    let d = disk_with(0, MAX_ROWS + 1, 0);
+    let before = total(&d);
+    let mut r = report_of(vec![d]);
+    assert!(crate::proto::clamp_caps(&mut r));
+    assert_eq!(total(&r.disks[0]), before);
+    assert!(crate::proto::shrink(&mut r));
+    assert_eq!(total(&r.disks[0]), before);
+}

@@ -722,7 +722,11 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
             None => return,
         },
         EVENT_CREATE => match (ptr("FileObject"), p.try_parse::<String>("FileName")) {
-            (Some(file_object), Ok(name)) => RawEvent::Create { file_object, name },
+            (Some(file_object), Ok(name)) => RawEvent::Create {
+                irp: ptr("Irp").unwrap_or(0),
+                file_object,
+                name,
+            },
             _ => return,
         },
         EVENT_OP_END => match ptr("Irp") {
@@ -1047,7 +1051,9 @@ fn settle(shared: &Shared, h: &Held) -> (u32, Arc<str>) {
     (pid, name)
 }
 
-/// Name and send the transfers that have waited `NAME_HOLD_MS` at `now`.
+/// Name and send the transfers that have waited `NAME_HOLD_MS` at `now`. An event is stamped with
+/// `now`, not with its arrival: rates are taken over a window that ends at the present, and its
+/// last `NAME_HOLD_MS` would always be empty, showing about half the real rate over 5 s.
 fn release_held(shared: &Shared, now: u64) {
     let Some(tx) = &shared.disk_tx else {
         return;
@@ -1071,7 +1077,7 @@ fn release_held(shared: &Shared, now: u64) {
         };
         let (pid, process) = settle(shared, &h);
         let ev = match shared.decoder.lock() {
-            Ok(mut d) => d.physical_event(h.at_ms, h.ticks, &h.event, pid, process),
+            Ok(mut d) => d.physical_event(now, h.ticks, &h.event, pid, process),
             Err(_) => return,
         };
         if tx.try_send(ev).is_err() {
@@ -2000,14 +2006,39 @@ mod tests {
             .lock()
             .unwrap()
             .seed_names(vec![(5, name.clone())]));
-        let arrived = now_ms();
-        release_held(&shared, arrived.saturating_add(NAME_HOLD_MS));
+        let released = now_ms().saturating_add(NAME_HOLD_MS);
+        release_held(&shared, released);
         let got = rx.try_recv().expect("released");
         assert_eq!(got.file.as_deref(), Some(name.as_str()));
-        assert!(
-            got.ts_ms <= arrived,
-            "the time of its arrival, not of naming"
-        );
+        assert_eq!(got.ts_ms, released, "the time it is handed on");
+    }
+
+    /// The tables divide what a window ending now holds by its length: the hold before naming
+    /// must not leave the end of that window empty.
+    #[test]
+    fn a_steady_flow_held_for_its_names_still_shows_its_real_rate() {
+        let (mut shared, _file_rx) = file_shared(1);
+        let (tx, rx) = sync_channel(256);
+        shared.disk_tx = Some(tx);
+        // 10 transfers of 512 bytes a second, for 10 seconds
+        for step in 0..100u64 {
+            let now = 100_000 + step * 100;
+            shared.held.lock().unwrap().push_back(Held {
+                event: decode_disk_io(10, 8, &disk_payload(0, 512), 1).unwrap(),
+                ticks: 0,
+                at_ms: now,
+                header_pid: NO_PID,
+                asked: (1, resolve_name(1, |_| Some("p.exe".into()))),
+                successor: None,
+            });
+            release_held(&shared, now);
+        }
+        let mut agg = diskwatch_core::Aggregator::new(diskwatch_core::Config::default());
+        for ev in rx.try_iter() {
+            agg.record(&ev);
+        }
+        let total = agg.disk_totals(0, 109_999, 5);
+        assert_eq!(total.counters.read_bytes, 5 * 10 * 512);
     }
 
     #[test]
@@ -2762,6 +2793,7 @@ mod tests {
         let mut decoder = live_decoder(volumes);
         let mut out = Vec::new();
         let create = RawEvent::Create {
+            irp: 0,
             file_object: 1,
             name: r"C:\a".to_string(),
         };

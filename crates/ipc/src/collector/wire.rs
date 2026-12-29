@@ -16,6 +16,20 @@ const ENVELOPE_BYTES: usize = 4096;
 const ROW_BYTES: usize = 12 * 21 + 2;
 /// How far ahead of the client's clock a row may be, and how far behind its history.
 pub const CLOCK_SLACK_SECS: u64 = 5;
+/// How far apart the two clocks must be before the rows are moved to the client's: less is
+/// within what the views wait for, and moving would only make the seconds jitter.
+const CLOCK_SHIFT_MIN_MS: u128 = 2000;
+
+/// Seconds to add to a collector's row to put it on the client's clock. Each process reads the
+/// system time once, so a time change between the two starts leaves them apart for good.
+fn clock_shift_secs(client_now_ms: u64, server_now_ms: u64) -> i128 {
+    let offset = i128::from(client_now_ms) - i128::from(server_now_ms);
+    if offset.unsigned_abs() < CLOCK_SHIFT_MIN_MS {
+        return 0;
+    }
+    // to the nearest second
+    (offset + 500 * offset.signum()) / 1000
+}
 
 /// The collector's quality counters. Numbers only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -307,8 +321,9 @@ fn parse_stats(v: &Value) -> Result<WireStats, Fault> {
 }
 
 /// Read the answer to `poll` number `seq`. Every field is type-checked and capped; anything off
-/// refuses the whole response. A row whose second is not within the client's history (with a
-/// little clock slack) is left out and counted: a far future second would empty the ring.
+/// refuses the whole response. The rows' seconds are moved to the client's clock when the
+/// collector's `now_ms` differs from it. A row whose second is then not within the client's
+/// history (with a little clock slack) is left out and counted: a far future second would empty the ring.
 pub fn parse_poll(
     bytes: &[u8],
     seq: u64,
@@ -319,7 +334,7 @@ pub fn parse_poll(
     if int(field(&v, "seq")?)? != seq {
         return Err(BAD);
     }
-    int(field(&v, "now_ms")?)?;
+    let shift = clock_shift_secs(client_now_ms, int(field(&v, "now_ms")?)?);
     let procs = names(&v, "procs", MAX_PROCESS_BYTES)?;
     let files = names(&v, "files", MAX_PATH_BYTES)?;
     let vols = names(&v, "vols", MAX_VOLUME_BYTES)?;
@@ -335,8 +350,9 @@ pub fn parse_poll(
         let [sec, disk, vol, pid, proc_, file, rb, wb, ro, wo, ls, ln] = array(row, 12)? else {
             return Err(BAD);
         };
+        let shifted = (i128::from(int(sec)?) + shift).clamp(0, i128::from(u64::MAX));
         let row = DeltaRow {
-            sec: int(sec)?,
+            sec: u64::try_from(shifted).map_err(|_| BAD)?,
             disk: u32::try_from(int(disk)?).map_err(|_| BAD)?,
             volume: optional(&vols, vol)?,
             pid: u32::try_from(int(pid)?).map_err(|_| BAD)?,
