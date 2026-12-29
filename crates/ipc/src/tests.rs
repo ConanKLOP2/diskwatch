@@ -1335,6 +1335,22 @@ mod pipe {
     }
 
     #[test]
+    fn a_full_app_is_reported_as_busy_not_as_absent() {
+        let r = rig("busy");
+        let mut held: Vec<BridgeClient> = (0..4).map(|_| client(&r)).collect();
+        wait_until("four connections", || r.server.connections() == 4);
+        let mut waiting = BridgeClient::connect_or_wait(&r.name, false).expect("the app is there");
+        assert_eq!(
+            waiting.status(),
+            Err(BridgeError::Server("too many connections".to_string()))
+        );
+        // The same client gets in once a slot frees.
+        held.pop();
+        wait_until("a free slot", || waiting.status().is_ok());
+        assert!(BridgeClient::connect_or_wait(&name("nobody"), false).is_none());
+    }
+
+    #[test]
     fn connections_is_accurate() {
         let r = rig("conncount");
         assert_eq!(r.server.connections(), 0);

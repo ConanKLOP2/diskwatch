@@ -166,7 +166,8 @@ pub fn default_path() -> Option<PathBuf> {
 pub fn format_line(a: &Alert, include_files: bool) -> String {
     let mut s = String::with_capacity(256);
     s.push_str("{\"ts_ms\":");
-    s.push_str(&a.first_seen_ms.to_string());
+    // When this line's severity was seen: an escalation is later than the first sighting.
+    s.push_str(&a.last_seen_ms.to_string());
     s.push_str(",\"severity\":");
     push_json_str(&mut s, a.severity.as_str());
     s.push_str(",\"code\":");
@@ -398,7 +399,8 @@ mod tests {
         a.severity = Severity::Critical;
         a.disk = 3;
         a.pid = 7;
-        a.first_seen_ms = 5;
+        a.first_seen_ms = 1;
+        a.last_seen_ms = 5;
         a.title = "T".into();
         a.detail = "D".into();
         assert_eq!(

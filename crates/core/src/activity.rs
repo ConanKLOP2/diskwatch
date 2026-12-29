@@ -3,7 +3,7 @@
 //! one included, whatever the averaging window or the totals span. Pure.
 
 use crate::aggregate::{FileRow, ProcessRow, OTHER};
-use crate::{Aggregator, Filter, SortBy};
+use crate::{Aggregator, Filter};
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -36,21 +36,15 @@ impl ActiveKeys {
     /// Pass the filter the rows were chosen with, so a row it hides is not taken for one folded
     /// into `<other>`.
     pub fn of_disk(agg: &Aggregator, disk: u32, now_ms: u64, filter: &Filter) -> Self {
-        let (by, n) = (SortBy::Bytes, usize::MAX);
-        Self::from_rows(
-            agg.top_processes(disk, now_ms, ACTIVE_SECS, by, n, filter),
-            agg.top_files(disk, now_ms, ACTIVE_SECS, by, n, filter),
-        )
+        let (procs, files) = agg.keys_of_disk(disk, now_ms, ACTIVE_SECS, filter);
+        Self { procs, files }
     }
 
     /// Pass the filter the rows were chosen with, so a row it hides is not taken for one folded
     /// into `<other>`.
     pub fn of_volume(agg: &Aggregator, volume: &str, now_ms: u64, filter: &Filter) -> Self {
-        let (by, n) = (SortBy::Bytes, usize::MAX);
-        Self::from_rows(
-            agg.top_processes_volume(volume, now_ms, ACTIVE_SECS, by, n, filter),
-            agg.top_files_volume(volume, now_ms, ACTIVE_SECS, by, n, filter),
-        )
+        let (procs, files) = agg.keys_of_volume(volume, now_ms, ACTIVE_SECS, filter);
+        Self { procs, files }
     }
 }
 
@@ -76,8 +70,11 @@ fn keep<R, K: Eq + Hash>(
     key: impl Fn(&R) -> K,
     is_other: impl Fn(&R) -> bool,
 ) -> Vec<R> {
-    let known: HashSet<K> = all.iter().map(&key).collect();
-    let folded = live.iter().any(|k| !known.contains(k));
+    // The known keys are only needed when there is an `<other>` row to keep or hide.
+    let folded = all.iter().any(&is_other) && {
+        let known: HashSet<K> = all.iter().map(&key).collect();
+        live.iter().any(|k| !known.contains(k))
+    };
     all.into_iter()
         .filter(|r| live.contains(&key(r)) || (folded && is_other(r)))
         .take(count)

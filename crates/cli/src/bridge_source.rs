@@ -1,8 +1,9 @@
 //! Data source of `diskwatch mcp`: prefer the running (possibly elevated) diskwatch app through
 //! the bridge, and fall back to collecting locally when there is none.
 //!
-//! Local collection is started lazily and only when needed: a second elevated ETW session would
-//! compete with the app's own.
+//! Local collection is started only when there is no app to use (when `diskwatch mcp` starts, so
+//! the watchdog has its history, or later if the app goes away): a second elevated ETW session
+//! would compete with the app's own.
 
 use crate::live::LiveOptions;
 use crate::monitor::LiveSource;
@@ -24,6 +25,8 @@ pub struct ChainSource {
     local: OnceLock<LiveSource>,
     /// The file name ceiling of the app's last report; `None` for local data.
     ceiling: Mutex<Option<PathDetail>>,
+    /// Why the last report is empty, when the app refused it.
+    refusal: Mutex<Option<String>>,
     profile: Profile,
     /// What the lazily started local collection traces (`--disk-io`, D67).
     live_options: LiveOptions,
@@ -98,6 +101,7 @@ impl ChainSource {
             bridge: Mutex::new(BridgeState::new()),
             local: OnceLock::new(),
             ceiling: Mutex::new(None),
+            refusal: Mutex::new(None),
             profile,
             live_options: LiveOptions::default(),
         }
@@ -133,6 +137,10 @@ impl ChainSource {
     }
 }
 
+fn refused_status(message: &str) -> String {
+    format!("the running diskwatch app refused the request ({message})")
+}
+
 /// What a bridge call came to.
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome<R> {
@@ -163,19 +171,49 @@ fn alert_list(outcome: Outcome<Vec<Alert>>, local: impl FnOnce() -> Vec<Alert>) 
     }
 }
 
+/// What a report call came to.
+struct Answered {
+    report: Report,
+    ceiling: Option<PathDetail>,
+    refusal: Option<String>,
+}
+
+/// A refusal is an empty report that says why, and never reaches `local`; the bridge is asked
+/// again next time.
+fn report_answer(
+    outcome: Outcome<(Report, Option<PathDetail>)>,
+    local: impl FnOnce() -> Report,
+) -> Answered {
+    let (report, ceiling, refusal) = match outcome {
+        Outcome::Ok((report, ceiling)) => (report, ceiling, None),
+        Outcome::Server(m) => {
+            let why = format!("{}; nothing was read", refused_status(&m));
+            (Report::default(), None, Some(why))
+        }
+        Outcome::Local => (local(), None, None),
+    };
+    Answered {
+        report,
+        ceiling,
+        refusal,
+    }
+}
+
 impl ReportSource for ChainSource {
     fn report(&self, window_secs: u64) -> Report {
-        let answer = self.with_bridge(|c| c.report(window_secs).map(|r| (r, c.path_ceiling())));
-        let (report, ceiling) = match answer {
-            Outcome::Ok(a) => a,
-            // Refused by the app: an empty report now, the bridge is asked again next time.
-            Outcome::Server(_) => (Report::default(), None),
-            Outcome::Local => (self.local().report(window_secs), None),
-        };
+        let outcome = self.with_bridge(|c| c.report(window_secs).map(|r| (r, c.path_ceiling())));
+        let answer = report_answer(outcome, || self.local().report(window_secs));
         if let Ok(mut c) = self.ceiling.lock() {
-            *c = ceiling;
+            *c = answer.ceiling;
         }
-        report
+        if let Ok(mut r) = self.refusal.lock() {
+            *r = answer.refusal;
+        }
+        answer.report
+    }
+
+    fn refusal(&self) -> Option<String> {
+        self.refusal.lock().ok().and_then(|r| r.clone())
     }
 
     fn source_path_ceiling(&self) -> Option<PathDetail> {
@@ -210,7 +248,7 @@ impl ReportSource for ChainSource {
     fn status(&self) -> String {
         match self.with_bridge(|c| c.status()) {
             Outcome::Ok(text) => format!("via the running diskwatch app ({text})"),
-            Outcome::Server(m) => format!("the running diskwatch app refused the request ({m})"),
+            Outcome::Server(m) => refused_status(&m),
             Outcome::Local => self.local().status(),
         }
     }
@@ -464,6 +502,23 @@ mod tests {
         assert!(chain.local.set(LiveSource::with_a_cleared_alert()).is_ok());
         assert_eq!(chain.ended_alerts().len(), 1);
         assert!(chain.alerts().is_empty());
+    }
+
+    #[test]
+    fn a_refused_report_says_why_and_never_goes_local() {
+        let a = report_answer(Outcome::Server("too many connections".into()), || {
+            panic!("must not collect locally")
+        });
+        assert_eq!(
+            a.refusal.as_deref(),
+            Some(
+                "the running diskwatch app refused the request (too many connections); \
+                 nothing was read"
+            )
+        );
+        assert!(a.report.disks.is_empty());
+        let a = report_answer(Outcome::Local, Report::default);
+        assert_eq!(a.refusal, None);
     }
 
     #[test]

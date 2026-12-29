@@ -28,6 +28,8 @@ use windows::Win32::System::Pipes::{
 
 /// Most simultaneous connections served.
 pub(crate) const MAX_CONNS: usize = 4;
+/// The error line a surplus client gets; the client tells "busy" from "no app" by it.
+pub(crate) const TOO_MANY: &str = "too many connections";
 /// `nMaxInstances` of the pipe: the connections plus the one listening instance that turns
 /// surplus clients away with an error line (no thread, no buffer).
 pub(crate) const MAX_INSTANCES: usize = MAX_CONNS + 1;
@@ -252,12 +254,7 @@ fn accept_loop(sh: &Arc<Shared>, first: OwnedHandle) {
 /// Tell a surplus client why it is turned away.
 fn refuse(sh: &Shared, pipe: OwnedHandle) {
     let deadline = Instant::now() + Duration::from_secs(1);
-    let _ = write_all(
-        &pipe,
-        &error_line("too many connections"),
-        Some(&sh.stop),
-        deadline,
-    );
+    let _ = write_all(&pipe, &error_line(TOO_MANY), Some(&sh.stop), deadline);
     // Closed (not reset) so the client can still read the line.
     drop(pipe);
 }

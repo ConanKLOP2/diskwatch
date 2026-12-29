@@ -24,6 +24,15 @@ const FILTER_SCOPE_NOTE: &str = "filter searched only the data source's top rows
 50 per table when collected locally, 20 through the running app): activity below them is not \
 found, so no match does not mean there was none";
 
+/// Said when rows were sorted by something other than bytes: only the source's rows are ranked.
+const SORT_SCOPE_NOTE: &str = "sort_by ranked only the data source's top rows by bytes (about 50 \
+per table when collected locally, 20 through the running app): a slower or busier small-I/O entry \
+below them is not listed";
+
+/// Said by `disk_history` when the source has fewer samples than asked for.
+const SHORT_HISTORY_NOTE: &str = "fewer seconds than requested: the data source has not been \
+collecting that long, or keeps less history (the running diskwatch app keeps 120 seconds)";
+
 const ETW_NOTE: &str = "No per-process or per-file data: the ETW collector is not running \
 (diskwatch needs administrator rights for it). Only per-disk totals are available.";
 
@@ -70,7 +79,9 @@ fn limit_prop() -> Value {
 fn sort_prop() -> Value {
     json!({"type": "string", "enum": ["bytes", "iops", "latency"], "default": "bytes",
         "description": "Ranking metric: `bytes` = read+write bytes, `iops` = read+write \
-operations, `latency` = average file-level response time in ms."})
+operations, `latency` = average file-level response time in ms. `iops` and `latency` only \
+re-rank the rows the data source already ranked highest by bytes (about 50 per table when \
+collected locally, 20 through the running app)."})
 }
 
 fn schema(properties: Value, required: &[&str]) -> Value {
@@ -132,7 +143,7 @@ pub(crate) fn definitions(options: &ServerOptions) -> Value {
                 "disk": disk_prop(),
                 "seconds": {"type": "integer", "minimum": 1, "maximum": MAX_HISTORY_SECS,
                     "default": DEFAULT_HISTORY_SECS,
-                    "description": "How many seconds of history. Default 60, at most 300."}
+                    "description": "How many seconds of history. Default 60, at most 300 (the running diskwatch app keeps only 120)."}
             }), &["disk"])
         },
         {
@@ -605,6 +616,17 @@ impl Sort {
     }
 }
 
+/// What an answer says about rows it could not look at: the filter and a non-bytes sort only
+/// work on the rows the source already picked by bytes.
+fn scope_note(filtered: bool, sort: Sort) -> Option<String> {
+    match (filtered, matches!(sort, Sort::Bytes)) {
+        (false, true) => None,
+        (true, true) => Some(FILTER_SCOPE_NOTE.to_string()),
+        (false, false) => Some(SORT_SCOPE_NOTE.to_string()),
+        (true, false) => Some(format!("{FILTER_SCOPE_NOTE}; {SORT_SCOPE_NOTE}")),
+    }
+}
+
 fn sorted<T>(rows: &[T], sort: Sort, counters: impl Fn(&T) -> &Counters) -> Vec<&T> {
     let mut v: Vec<&T> = rows.iter().collect();
     v.sort_by(|a, b| sort.key(counters(b)).total_cmp(&sort.key(counters(a))));
@@ -791,8 +813,21 @@ pub(crate) fn call(
     }
 }
 
+/// The source's report; `Err` is the tool error of a refusal, so that "nothing was read" never
+/// looks like an idle machine, a missing disk or missing administrator rights.
+fn fetch(src: &dyn ReportSource, window: u64) -> Result<Report, Value> {
+    let report = src.report(window);
+    match src.refusal() {
+        Some(why) => Err(tool_error(&why)),
+        None => Ok(report),
+    }
+}
+
 fn get_status(src: &dyn ReportSource, options: &ServerOptions) -> Value {
-    let report = src.report(DEFAULT_WINDOW_SECS);
+    let report = match fetch(src, DEFAULT_WINDOW_SECS) {
+        Ok(report) => report,
+        Err(error) => return error,
+    };
     let mut m = Map::new();
     m.insert("status".into(), json!(src.status()));
     m.insert("etw_available".into(), json!(report.etw_available));
@@ -842,7 +877,10 @@ fn get_status(src: &dyn ReportSource, options: &ServerOptions) -> Value {
 }
 
 fn list_disks(src: &dyn ReportSource, window: u64) -> Value {
-    let report = src.report(window);
+    let report = match fetch(src, window) {
+        Ok(report) => report,
+        Err(error) => return error,
+    };
     let mut m = Map::new();
     m.insert("window_secs".into(), json!(window));
     m.insert("etw_available".into(), json!(report.etw_available));
@@ -854,7 +892,10 @@ fn list_disks(src: &dyn ReportSource, window: u64) -> Value {
 }
 
 fn disk_history(src: &dyn ReportSource, disk: u32, seconds: u64) -> Value {
-    let report = src.report(seconds);
+    let report = match fetch(src, seconds) {
+        Ok(report) => report,
+        Err(error) => return error,
+    };
     let Some(d) = report.disks.iter().find(|d| d.disk == disk) else {
         return unknown_disk(&report, disk);
     };
@@ -870,6 +911,9 @@ fn disk_history(src: &dyn ReportSource, disk: u32, seconds: u64) -> Value {
     m.insert("disk".into(), json!(disk));
     m.insert("columns".into(), json!(["read_bps", "write_bps"]));
     m.insert("seconds".into(), json!(samples.len()));
+    if samples.len() < want {
+        m.insert("note".into(), json!(SHORT_HISTORY_NOTE));
+    }
     m.insert("samples".into(), Value::Array(samples));
     finish(m, "samples", MAX_TOOL_OUTPUT_BYTES)
 }
@@ -880,16 +924,16 @@ fn redacted(
     options: &ServerOptions,
     window: u64,
     paths: PathDetail,
-) -> (Report, Redaction) {
+) -> Result<(Report, Redaction), Value> {
     let r = Redaction {
         paths,
         process_names: options.process_names,
     };
-    let mut report = redact(&src.report(window), r);
+    let mut report = redact(&fetch(src, window)?, r);
     if !options.process_names {
         anonymise_process_names(&mut report);
     }
-    (report, r)
+    Ok((report, r))
 }
 
 /// Said when the app that serves the data withholds the file names (no rows, or rows whose path
@@ -942,7 +986,10 @@ fn top_processes(src: &dyn ReportSource, options: &ServerOptions, args: TableArg
         limit,
         sort,
     } = args;
-    let (report, _) = redacted(src, options, window, PathDetail::None);
+    let report = match redacted(src, options, window, PathDetail::None) {
+        Ok((report, _)) => report,
+        Err(error) => return error,
+    };
     let (d, vol) = match disk_and_volume(&report, disk, volume.as_deref()) {
         Ok(found) => found,
         Err(error) => return error,
@@ -968,8 +1015,8 @@ fn top_processes(src: &dyn ReportSource, options: &ServerOptions, args: TableArg
         m.insert("note".into(), json!(NO_VOLUME_TABLES_NOTE));
     } else if rows.is_empty() && !report.etw_available {
         m.insert("note".into(), json!(ETW_NOTE));
-    } else if !filter.is_empty() {
-        m.insert("note".into(), json!(FILTER_SCOPE_NOTE));
+    } else if let Some(note) = scope_note(!filter.is_empty(), sort) {
+        m.insert("note".into(), json!(note));
     }
     m.insert("processes".into(), Value::Array(rows));
     finish(m, "processes", MAX_TOOL_OUTPUT_BYTES)
@@ -995,7 +1042,10 @@ fn top_files(
 use paths \"extension\" or \"none\", or ask the user to start diskwatch with full paths allowed",
         );
     }
-    let (report, _) = redacted(src, options, window, paths);
+    let report = match redacted(src, options, window, paths) {
+        Ok((report, _)) => report,
+        Err(error) => return error,
+    };
     let (d, vol) = match disk_and_volume(&report, disk, volume.as_deref()) {
         Ok(found) => found,
         Err(error) => return error,
@@ -1035,8 +1085,8 @@ use paths \"extension\" or \"none\", or ask the user to start diskwatch with ful
         m.insert("note".into(), json!(NO_VOLUME_TABLES_NOTE));
     } else if rows.is_empty() && !report.etw_available {
         m.insert("note".into(), json!(ETW_NOTE));
-    } else if !filter.is_empty() {
-        m.insert("note".into(), json!(FILTER_SCOPE_NOTE));
+    } else if let Some(note) = scope_note(!filter.is_empty(), sort) {
+        m.insert("note".into(), json!(note));
     }
     m.insert("files".into(), Value::Array(rows));
     finish(m, "files", MAX_TOOL_OUTPUT_BYTES)
@@ -1130,7 +1180,10 @@ fn find_anomalies(
     filter: &Filter,
 ) -> Value {
     // Findings may quote process names, never paths.
-    let (report, r) = redacted(src, options, window, PathDetail::None);
+    let (report, r) = match redacted(src, options, window, PathDetail::None) {
+        Ok(found) => found,
+        Err(error) => return error,
+    };
     let mut found = analyze_with(&report, &options.profile.thresholds());
     // The structured params shrink the way the texts do (D63): hidden names are dropped.
     limit_finding_params(&mut found, r);
@@ -1399,9 +1452,13 @@ fn request_update(src: &dyn ReportSource) -> Value {
 }
 
 fn get_alerts(src: &dyn ReportSource, options: &ServerOptions) -> Value {
-    let alerts = src.alerts();
+    // The report first: once the source has answered it, the alert list is a real one too.
     // The watchdog is fed by ETW, so it runs exactly when ETW does.
-    let watching = src.report(DEFAULT_WINDOW_SECS).etw_available;
+    let watching = match fetch(src, DEFAULT_WINDOW_SECS) {
+        Ok(report) => report.etw_available,
+        Err(error) => return error,
+    };
+    let alerts = src.alerts();
     let mut aliases = Aliases::default();
     let mut items: Vec<Value> = alerts
         .iter()

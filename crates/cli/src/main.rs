@@ -797,6 +797,13 @@ fn refresh_loop(
     }
 }
 
+/// The aggregator config of `top`: the history its window needs, with a floor because the disk
+/// events arrive a couple of seconds late.
+#[cfg(windows)]
+fn top_config(window: u64) -> Config {
+    diskwatch::reconcile::window_config(window.max(8))
+}
+
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn top(
@@ -819,7 +826,7 @@ fn top(
     // Totals since the start are only collected when asked for.
     let (totals, observer) = totals_observer(cumulative);
     let live = match Live::start_observed(
-        Config::default(),
+        top_config(window),
         live_options(reconcile.disk_io, level),
         observer,
     ) {
@@ -858,7 +865,8 @@ fn top(
                     volume: volume.as_deref(),
                     by_file: matches!(by, By::File),
                     sort,
-                    window,
+                    // no longer than what was collected, or early rates come out too low
+                    window: live.shown_window_secs(window, now),
                     count,
                     filter: &filter,
                     gap: recorder
@@ -1286,6 +1294,16 @@ impl ExportArgs {
     }
 }
 
+/// The seconds an export really covers: every second bucket from the start to `now_ms`, the
+/// partial ones included, and never more than were asked (Ctrl+C ends a collection early).
+#[cfg(windows)]
+fn collected_secs(started_ms: u64, now_ms: u64, requested: u64) -> u64 {
+    (now_ms / 1000)
+        .saturating_sub(started_ms / 1000)
+        .saturating_add(1)
+        .min(requested)
+}
+
 /// The aggregator of `export` keeps everything it collects.
 #[cfg(windows)]
 fn export_config(seconds: u64) -> Config {
@@ -1317,6 +1335,7 @@ fn export(
             return 1;
         }
     };
+    let started_ms = diskwatch::live::now_ms();
     // Ctrl+C ends the collection early; what was collected is still exported.
     let _ = sleep_unless_stopped(Duration::from_secs(seconds), &stop);
     let format = match format {
@@ -1324,7 +1343,11 @@ fn export(
         Format::Json => ExportFormat::Json,
     };
     let text = live
-        .export(format, |now| args.options(now))
+        .export(format, |now| {
+            let mut o = args.options(now);
+            o.secs = collected_secs(started_ms, now, o.secs);
+            o
+        })
         .unwrap_or_default();
     if let Some(s) = live.stats() {
         eprint!("{}", stats_line(Some(&s)));
@@ -1610,6 +1633,8 @@ fn connect_helper(
 #[cfg(windows)]
 fn tui(active_only: bool, cumulative: bool, connect_collector: bool) -> i32 {
     use diskwatch::live::{disk_labels, Live, LiveOptions};
+    // Closing the console kills the process without destructors: stop the trace there.
+    stop_traces_on_console_end();
     let (totals, observer) = totals_observer(cumulative);
     let started = if connect_collector {
         connect_helper(totals.clone())
@@ -1624,7 +1649,7 @@ fn tui(active_only: bool, cumulative: bool, connect_collector: bool) -> i32 {
         Err(code) => return code,
     };
     let labels = disk_labels();
-    // The TUI reads keys itself (raw mode), so Ctrl+C arrives as a key; `q` quits.
+    // The TUI reads keys itself (raw mode), so Ctrl+C arrives as a key; it quits, as `q` does.
     let app = tui_app(active_only, cumulative);
     let result = diskwatch::tui::run(&live, &labels, app, totals);
     drop(live);
@@ -1690,25 +1715,32 @@ fn update_command(
             return fail("the running window did not close in time; nothing was changed");
         }
     }
+    let relaunch = |lang: &str| {
+        let gui = dest.join("diskwatch-gui.exe");
+        std::process::Command::new(&gui)
+            .args(["--lang", lang])
+            .spawn()
+            .map(drop)
+            .map_err(|e| format!("{} did not start: {e}", gui.display()))
+    };
     match update::install(&folder, &dest, &approved) {
-        Err(e) => return fail(&e),
+        Err(e) => {
+            // The window has closed and nobody reads this console: keep the reason and bring
+            // the installed build back.
+            report_error(&format!("diskwatch update: {e}"));
+            if let Some(Err(e)) = relaunch_lang.map(relaunch) {
+                report_error(&format!("diskwatch update: {e}"));
+            }
+            return 1;
+        }
         Ok(written) => {
             for p in written {
                 println!("installed {}", p.display());
             }
         }
     }
-    if let Some(lang) = relaunch_lang {
-        let gui = dest.join("diskwatch-gui.exe");
-        if let Err(e) = std::process::Command::new(&gui)
-            .args(["--lang", lang])
-            .spawn()
-        {
-            return fail(&format!(
-                "installed, but {} did not start: {e}",
-                gui.display()
-            ));
-        }
+    if let Some(Err(e)) = relaunch_lang.map(relaunch) {
+        return fail(&format!("installed, but {e}"));
     }
     0
 }
@@ -1923,6 +1955,25 @@ mod tests {
         let log = alert_log(Some(path.clone()), false, false).expect("a log");
         assert_eq!(log.path(), path);
         assert!(alert_log(Some(path), true, false).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_interrupted_export_covers_only_the_collected_seconds() {
+        // started late in second 10, stopped early in second 13: four buckets
+        assert_eq!(collected_secs(10_900, 13_200, 60), 4);
+        assert_eq!(collected_secs(10_900, 10_950, 60), 1);
+        // a full run stays as asked, and a clock that stepped back gives one second
+        assert_eq!(collected_secs(10_900, 20_900, 10), 10);
+        assert_eq!(collected_secs(20_000, 10_000, 10), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn top_keeps_the_history_of_its_window() {
+        assert_eq!(top_config(3600).history_secs, 3602);
+        assert_eq!(top_config(60).history_secs, 62);
+        assert_eq!(top_config(1).history_secs, 10);
     }
 
     #[cfg(windows)]

@@ -12,12 +12,14 @@ use diskwatch_core::aggregate::{FileRow, ProcessRow, OTHER, UNKNOWN_FILE};
 use diskwatch_core::capped::Capped;
 use diskwatch_core::{canonical_volume, Counters, DeltaRow, Filter, IoEvent, SortBy};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Distinct processes, and distinct (file, process) pairs, kept by name per disk and volume.
 pub const KEY_CAP: usize = 20_000;
 /// Disks and volumes tracked at most (their numbers come from the system, not trusted blindly).
 const MAX_SCOPES: usize = 256;
+/// The one copy of the name of a row without a file, so recording it allocates nothing.
+static UNKNOWN_FILE_KEY: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(UNKNOWN_FILE));
 
 /// What a view says under totals whose small names were folded.
 pub const FOLDED_NOTE: &str =
@@ -52,7 +54,7 @@ impl Table {
         self.total.merge(&ev.counters);
         let pk: ProcKey = (ev.pid, ev.process.clone());
         self.procs.add_with(pk, |c| c.merge(&ev.counters));
-        let path: Arc<str> = ev.file.clone().unwrap_or_else(|| Arc::from(UNKNOWN_FILE));
+        let path: Arc<str> = ev.file.clone().unwrap_or_else(|| UNKNOWN_FILE_KEY.clone());
         let fk: FileKey = (path, ev.pid, ev.process.clone());
         self.files.add_with(fk, |c| c.merge(&ev.counters));
     }

@@ -736,6 +736,42 @@ fn store_disk_samples(st: &mut State, rows: Vec<DiskSample>) {
     st.latest = rows;
 }
 
+/// Failed `PhysicalDisk` samples in a row before the sampler is re-created (as the GUI, D41).
+const DISK_RECREATE_AFTER: u32 = 5;
+
+/// Counts the failed `PhysicalDisk` samples in a row.
+#[derive(Default)]
+struct DiskRecovery {
+    fails: u32,
+    /// The sampler has delivered rows: an empty result before that is the normal warm-up.
+    seen_data: bool,
+}
+
+impl DiskRecovery {
+    /// Keep one `PhysicalDisk` result. Returns false when the sampler has to be re-created;
+    /// the disk rates and their history are then dropped instead of passing for current ones.
+    fn store<E>(&mut self, st: &mut State, result: Result<Vec<DiskSample>, E>) -> bool {
+        match result {
+            Ok(rows) if !rows.is_empty() => {
+                self.fails = 0;
+                self.seen_data = true;
+                store_disk_samples(st, rows);
+                return true;
+            }
+            Ok(_) if !self.seen_data => return true,
+            _ => {}
+        }
+        self.fails = self.fails.saturating_add(1);
+        if self.fails < DISK_RECREATE_AFTER {
+            return true;
+        }
+        *self = Self::default();
+        st.latest.clear();
+        st.history.clear();
+        false
+    }
+}
+
 /// Sleep `total` in steps of `step`, giving up as soon as `stop` is set.
 fn pause_unless_stopped(
     total: Duration,
@@ -758,6 +794,7 @@ fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<Di
     // Optional: without the LogicalDisk counters the report simply has no volume numbers.
     let mut vol_sampler = VolumeSampler::new().ok();
     let mut vol_warming = true;
+    let mut recovery = DiskRecovery::default();
     let mut due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if let Some(v) = vol_sampler.as_mut() {
@@ -772,17 +809,23 @@ fn pdh_loop(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, reads: Arc<Mutex<Di
             vol_sampler = VolumeSampler::new().ok();
             vol_warming = true;
         }
-        if let Ok(rows) = sampler.sample() {
-            if !rows.is_empty() {
-                if let Ok(mut r) = reads.lock() {
-                    let now = crate::live::now_ms();
-                    for row in &rows {
-                        r.record(row.disk, now, row.read_bytes_per_sec);
-                    }
+        let result = sampler.sample();
+        if let Ok(rows) = &result {
+            if let Ok(mut r) = reads.lock() {
+                let now = crate::live::now_ms();
+                for row in rows {
+                    r.record(row.disk, now, row.read_bytes_per_sec);
                 }
-                if let Ok(mut st) = state.lock() {
-                    store_disk_samples(&mut st, rows);
-                }
+            }
+        }
+        let keep = state
+            .lock()
+            .map(|mut st| recovery.store(&mut st, result))
+            .unwrap_or(true);
+        if !keep {
+            // When this fails too, the old sampler stays and is replaced after more failures.
+            if let Ok(s) = Sampler::new() {
+                sampler = s;
             }
         }
         // by the clock, not after the work: each history entry counts as one second
@@ -983,6 +1026,29 @@ mod tests {
         assert!(rate > 40 * 1024 * 1024, "{row:?}");
         // a shorter window than what was collected stays as asked
         assert_eq!(source.report(30).window_secs, 30);
+    }
+
+    #[test]
+    fn a_disk_sampler_that_keeps_failing_is_replaced_and_its_data_dropped() {
+        let mut st = State::default();
+        let mut r = DiskRecovery::default();
+        let row = || vec![DiskSample::new(1, Vec::new())];
+        // empty results before the first data are the warm-up
+        for _ in 0..DISK_RECREATE_AFTER {
+            assert!(r.store::<()>(&mut st, Ok(Vec::new())));
+        }
+        assert!(r.store::<()>(&mut st, Ok(row())));
+        for _ in 1..DISK_RECREATE_AFTER {
+            assert!(r.store(&mut st, Err("gone")));
+        }
+        assert_eq!(st.latest.len(), 1, "a short failure keeps the last sample");
+        // a good sample starts the count again
+        assert!(r.store::<()>(&mut st, Ok(row())));
+        for _ in 1..DISK_RECREATE_AFTER {
+            assert!(r.store(&mut st, Err("gone")));
+        }
+        assert!(!r.store(&mut st, Err("gone")));
+        assert!(st.latest.is_empty() && st.history.is_empty());
     }
 
     #[test]

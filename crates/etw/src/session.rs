@@ -54,6 +54,8 @@ const KERNEL_FILE_GUID: u128 = 0xedd08927_9cc4_4e65_b970_c2560fb5c289;
 /// FILENAME (0x10) is left out (D121): on Windows build 26300 the kernel wrote none of its
 /// events and counted every one as lost, which was the whole lost-event figure.
 const KEYWORDS: u64 = 0x40 | 0x80 | 0x100 | 0x200;
+/// The Kernel-File keyword of `NameCreate` and `NameDelete`, left out of `KEYWORDS` (D121).
+const KEYWORD_FILENAME: u64 = 0x10;
 const NAME_TABLE_CAP: usize = 200_000;
 const PROCESS_CACHE_CAP: usize = 8192;
 /// A resolved name is trusted this long; a reused pid is corrected after at most this.
@@ -658,7 +660,11 @@ fn set_system_rundown(shared: &Shared, state: SystemRundown) {
     }
 }
 
-/// Ticks per second of the QPC clock the session timestamps use (`ClientContext = 1`).
+/// Unit of the event timestamps: ETW turns them into system time (100 ns) before handing them
+/// over, whatever clock the session uses, since the trace is not opened for raw timestamps.
+const TIMESTAMP_HZ: u64 = 10_000_000;
+
+/// Ticks per second of the QPC clock: the unit of `HighResResponseTime` in disk events.
 fn qpc_frequency() -> u64 {
     let mut freq = 0i64;
     // SAFETY: `freq` is a valid out-pointer; the call cannot fail on Windows XP and later.
@@ -1161,8 +1167,10 @@ fn owner_of_thread(
 
 /// The decoder of a real trace.
 fn live_decoder(volumes: VolumeMap) -> Decoder {
-    let mut decoder = Decoder::new(volumes, NAME_TABLE_CAP, qpc_frequency());
+    let mut decoder = Decoder::new(volumes, NAME_TABLE_CAP, TIMESTAMP_HZ);
     decoder.set_thread_owner(thread_owner);
+    // ids 10 and 11 come with the FILENAME keyword only (D121)
+    decoder.set_name_events(KEYWORDS & KEYWORD_FILENAME != 0);
     decoder
 }
 
@@ -2744,6 +2752,38 @@ mod tests {
         let me = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         assert_eq!(thread_owner(me), Some(std::process::id()));
         assert_eq!(thread_owner(0), None);
+    }
+
+    /// The live timestamps are in 100 ns whatever the QPC frequency of the machine is.
+    #[test]
+    fn the_live_decoder_reads_timestamps_as_100_ns() {
+        let mut volumes = VolumeMap::new();
+        volumes.insert("C:", vec![0]);
+        let mut decoder = live_decoder(volumes);
+        let mut out = Vec::new();
+        let create = RawEvent::Create {
+            file_object: 1,
+            name: r"C:\a".to_string(),
+        };
+        let read = RawEvent::Io {
+            kind: IoKind::Read,
+            pid: 4,
+            file_object: 1,
+            file_key: 0,
+            size: 8,
+            flags: None,
+            thread: None,
+            irp: 5,
+        };
+        let end = RawEvent::OpEnd {
+            irp: 5,
+            extra: None,
+            status: None,
+        };
+        for (ticks, raw) in [(0, create), (0, read), (25_000, end)] {
+            decoder.feed(0, ticks, raw, |_| Arc::from("p"), &mut out);
+        }
+        assert_eq!(out[0].latency_us, Some(2_500));
     }
 
     #[test]

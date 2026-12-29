@@ -374,7 +374,8 @@ mod tests {
             kind: IoKind::Read,
             bytes: 1,
         };
-        a.record(&late(500)); // no bucket for second 0: counted as late
+        a.record(&late(400_000)); // moves the history past second 0
+        a.record(&late(500)); // older than the history: counted as late
         a.record(&late(400));
         assert_eq!((a.lost(), a.late_dropped()), (5, 2));
         let v: Value = serde_json::from_str(&to_json(&a, &opts())).unwrap();
