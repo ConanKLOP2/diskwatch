@@ -199,10 +199,12 @@ impl NameTable {
         let stale = self.seeded.contains(key) && !self.seeded_in_rundown.contains(&key);
         let changed = match self.by_key.peek_mut(key) {
             None => {
-                if !self.by_key.seed(key, name, self.half) {
+                let added = self.by_key.seed(key, name, self.half);
+                // a name that found no room must not be remembered as seeded
+                if !added {
                     return false;
                 }
-                true
+                added
             }
             Some(old) if stale => {
                 let changed = *old != name;
