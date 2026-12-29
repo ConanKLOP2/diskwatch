@@ -5,6 +5,7 @@
 //! named the same way for the disk events (`disktrace`, D112). Stale sessions of dead owners
 //! (left by a crash) are stopped before starting, and both are stopped when `Collector` is dropped.
 
+use crate::channel::EventSink;
 use crate::decode::{
     decode_hot, DecodeStats, Decoder, RawEvent, UnnamedProcess, EVENT_CREATE, EVENT_NAME_CREATE,
     EVENT_NAME_DELETE, EVENT_OP_END, EVENT_READ, EVENT_WRITE,
@@ -30,9 +31,10 @@ use ferrisetw::provider::Provider;
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::{stop_trace_by_name, TraceProperties, TraceTrait, UserTrace};
 use ferrisetw::{EventRecord, GUID};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender, SyncSender};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -64,6 +66,11 @@ const PROCESS_NAME_TTL_MS: u64 = 30_000;
 const PROCESS_FALLBACK_TTL_MS: u64 = 2_000;
 /// Processes listed in `CollectorStats::unnamed_processes`.
 const UNNAMED_PROCESSES_SHOWN: usize = 5;
+/// How long the kernel's lost-event figure is reused: the views ask for the stats on every frame,
+/// and each answer costs a `ControlTraceW` query per session. Shorter than the views' own refresh.
+const LOST_TTL: Duration = Duration::from_millis(400);
+/// Room kept in the callback's buffer of finished events between two events.
+const FINISHED_KEEP: usize = 64;
 /// ETW buffer size in KB. ferrisetw's default (32 KB, system-chosen buffer counts) dropped
 /// tens of thousands of events per minute under a busy disk (a test run, a build).
 const BUFFER_KIB: u32 = 256;
@@ -107,14 +114,14 @@ impl std::error::Error for Error {}
 struct Shared {
     decoder: Mutex<Decoder>,
     procs: Mutex<ProcCache>,
-    tx: SyncSender<IoEvent>,
+    tx: EventSink,
     /// Events dropped because the consumer was too slow (channel full).
     backpressure: AtomicU64,
     system_rundown: Mutex<SystemRundown>,
     /// Bytes per disk from the `DiskIo` events; `Some` only when the user opted in (D67).
     physical: Option<Arc<Mutex<PhysicalHistory>>>,
     /// Where the physical I/O goes as events, when the user asked for the disk level (D100).
-    disk_tx: Option<SyncSender<IoEvent>>,
+    disk_tx: Option<EventSink>,
     /// Thread id to the pid that owns it, with the time it was asked (ms).
     threads: Mutex<HashMap<u32, (Option<u32>, u64)>>,
     /// Who had each thread and process id, from the events of the disk trace (D112).
@@ -124,15 +131,17 @@ struct Shared {
     /// Disk transfers decoded so far, and when the last one arrived (ms, 0 = never).
     disk_events: AtomicU64,
     disk_last_ms: AtomicU64,
+    /// When the kernel was last asked for its lost events, and the answer.
+    lost: Mutex<Option<(Instant, Option<u64>)>>,
 }
 
 impl Shared {
     /// State for the file trace alone: no disk level, every counter and table empty.
-    fn new(decoder: Decoder, tx: SyncSender<IoEvent>) -> Self {
+    fn new(decoder: Decoder, tx: impl Into<EventSink>) -> Self {
         Self {
             decoder: Mutex::new(decoder),
             procs: Mutex::new(ProcCache::new(PROCESS_CACHE_CAP)),
-            tx,
+            tx: tx.into(),
             backpressure: AtomicU64::new(0),
             system_rundown: Mutex::default(),
             physical: None,
@@ -142,6 +151,7 @@ impl Shared {
             held: Mutex::default(),
             disk_events: AtomicU64::new(0),
             disk_last_ms: AtomicU64::new(0),
+            lost: Mutex::default(),
         }
     }
 }
@@ -154,6 +164,10 @@ pub struct CollectorOptions {
     /// that reach each physical disk (`Collector::physical`). Administrator only, like the rest.
     /// When it cannot be started the file trace runs all the same, see `disk_status`.
     pub disk_io: bool,
+    /// Do not ask Windows which process owns the thread of an unnamed operation: it only feeds
+    /// `UnnamedKinds::other_thread` and `unknown_thread`, which then stay zero. For a caller
+    /// that never shows `CollectorStats::unnamed_processes`, such as the elevated helper.
+    pub no_thread_owner: bool,
 }
 
 /// Counters of what the collector could not use.
@@ -312,7 +326,7 @@ fn real_stop(name: &str) {
 
 impl Collector {
     /// Start tracing; decoded events are sent to `tx` (non-blocking, drops are counted).
-    pub fn start(volumes: VolumeMap, tx: SyncSender<IoEvent>) -> Result<Self, Error> {
+    pub fn start(volumes: VolumeMap, tx: impl Into<EventSink>) -> Result<Self, Error> {
         Self::start_with(volumes, tx, CollectorOptions::default())
     }
 
@@ -320,7 +334,7 @@ impl Collector {
     /// too (D112); it is stopped with the collector. Its failure does not fail the start.
     pub fn start_with(
         volumes: VolumeMap,
-        tx: SyncSender<IoEvent>,
+        tx: impl Into<EventSink>,
         options: CollectorOptions,
     ) -> Result<Self, Error> {
         Self::start_split(volumes, tx, options, None)
@@ -330,9 +344,9 @@ impl Collector {
     /// an event of its own (D100). It needs `options.disk_io`, and is ignored without it.
     pub fn start_split(
         volumes: VolumeMap,
-        tx: SyncSender<IoEvent>,
+        tx: impl Into<EventSink>,
         options: CollectorOptions,
-        disk_tx: Option<SyncSender<IoEvent>>,
+        disk_tx: Option<EventSink>,
     ) -> Result<Self, Error> {
         if !is_elevated() {
             return Err(Error::NotElevated);
@@ -346,7 +360,7 @@ impl Collector {
                 .disk_io
                 .then(|| Arc::new(Mutex::new(PhysicalHistory::new(now_ms())))),
             disk_tx: disk_tx.filter(|_| options.disk_io),
-            ..Shared::new(live_decoder(volumes), tx)
+            ..Shared::new(live_decoder(volumes, !options.no_thread_owner), tx)
         });
         let cb_shared = Arc::clone(&shared);
         let provider = Provider::by_guid(KERNEL_FILE_GUID)
@@ -450,7 +464,7 @@ impl Collector {
             unnamed_processes,
             name_evictions,
             backpressure_drops: self.shared.backpressure.load(Ordering::Relaxed),
-            etw_lost: self.lost_by_etw(&query_session),
+            etw_lost: self.recent_lost(Instant::now(), &query_session),
             volume_notes,
             rundown: Some(self.rundown),
             system_rundown: self
@@ -459,6 +473,21 @@ impl Collector {
                 .lock()
                 .map_or(SystemRundown::Failed, |s| *s),
         }
+    }
+
+    /// `lost_by_etw`, asked again only when the last answer is `LOST_TTL` old at `now`.
+    fn recent_lost(&self, now: Instant, query: &dyn Fn(&str) -> Option<(u64, u64)>) -> Option<u64> {
+        let Ok(mut last) = self.shared.lost.lock() else {
+            return self.lost_by_etw(query);
+        };
+        if let Some((at, lost)) = *last {
+            if now.saturating_duration_since(at) < LOST_TTL {
+                return lost;
+            }
+        }
+        let lost = self.lost_by_etw(query);
+        *last = Some((now, lost));
+        lost
     }
 
     /// What the kernel dropped in the file session and in the disk session together.
@@ -760,9 +789,14 @@ fn on_event(shared: &Shared, rec: &EventRecord, loc: &SchemaLocator) {
     deliver(shared, rec, raw);
 }
 
+thread_local! {
+    /// The callback's buffer of finished events, kept so that not every event allocates one.
+    static FINISHED: RefCell<Vec<IoEvent>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Hand one decoded event to the decoder and send what it finished.
 fn deliver(shared: &Shared, rec: &EventRecord, raw: RawEvent) {
-    let mut finished = Vec::new();
+    let mut finished = FINISHED.take();
     {
         let Ok(mut dec) = shared.decoder.lock() else {
             return;
@@ -775,11 +809,13 @@ fn deliver(shared: &Shared, rec: &EventRecord, raw: RawEvent) {
             &mut finished,
         );
     }
-    for ev in finished {
-        if shared.tx.try_send(ev).is_err() {
+    for ev in finished.drain(..) {
+        if !shared.tx.try_send(ev) {
             shared.backpressure.fetch_add(1, Ordering::Relaxed);
         }
     }
+    finished.shrink_to(FINISHED_KEEP);
+    FINISHED.set(finished);
 }
 
 /// `payload_of` casts a `&EventRecord` (a `#[repr(transparent)]` wrapper) to the Win32 record:
@@ -949,7 +985,7 @@ const THREAD_OWNER_CAP: usize = 4096;
 /// How long a disk transfer waits before its file is named (D112). The names come from the other
 /// session, which is flushed on a timer of its own (1 s), so they may arrive after the transfer.
 const NAME_HOLD_MS: u64 = 2_000;
-/// How often the namer looks for transfers that waited long enough.
+/// The most a due transfer waits for the namer.
 const NAME_POLL: Duration = Duration::from_millis(200);
 /// Most transfers held; beyond it the oldest is named at once.
 const HELD_CAP: usize = 100_000;
@@ -1074,18 +1110,37 @@ fn release_held(shared: &Shared, now: u64) {
             Ok(mut d) => d.physical_event(h.at_ms, h.ticks, &h.event, pid, process),
             Err(_) => return,
         };
-        if tx.try_send(ev).is_err() {
+        if !tx.try_send(ev) {
             shared.backpressure.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-/// Release the held transfers every `poll` until the worker is stopped.
+/// How long the namer may sleep: until the oldest held transfer (held since `front_at`) is due,
+/// but at least `poll`. With nothing held, a whole hold time: a transfer that arrives during that
+/// sleep cannot be due before it ends.
+fn namer_wait(front_at: Option<u64>, now: u64, poll: Duration) -> Duration {
+    let hold = Duration::from_millis(NAME_HOLD_MS);
+    let left = front_at.map_or(hold, |at| {
+        Duration::from_millis(at.saturating_add(NAME_HOLD_MS).saturating_sub(now))
+    });
+    left.min(hold).max(poll)
+}
+
+/// Release the held transfers as they become due, at most `poll` late, until the worker is
+/// stopped.
 fn spawn_namer(shared: Arc<Shared>, poll: Duration) -> Worker {
     let (stop, stopped) = channel::<()>();
     let thread = std::thread::spawn(move || {
-        while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(poll) {
+        let mut wait = poll;
+        while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(wait) {
             release_held(&shared, now_ms());
+            let front = shared
+                .held
+                .lock()
+                .ok()
+                .and_then(|held| held.front().map(|h| h.at_ms));
+            wait = namer_wait(front, now_ms(), poll);
         }
     });
     Worker { stop, thread }
@@ -1166,9 +1221,11 @@ fn owner_of_thread(
 }
 
 /// The decoder of a real trace.
-fn live_decoder(volumes: VolumeMap) -> Decoder {
+fn live_decoder(volumes: VolumeMap, ask_thread_owner: bool) -> Decoder {
     let mut decoder = Decoder::new(volumes, NAME_TABLE_CAP, TIMESTAMP_HZ);
-    decoder.set_thread_owner(thread_owner);
+    if ask_thread_owner {
+        decoder.set_thread_owner(thread_owner);
+    }
     // ids 10 and 11 come with the FILENAME keyword only (D121)
     decoder.set_name_events(KEYWORDS & KEYWORD_FILENAME != 0);
     decoder
@@ -1350,6 +1407,38 @@ mod tests {
     use super::*;
     use crate::sessions::{list_session_names, parse_session_owner, SessionOwner};
     use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn the_namer_sleeps_until_the_oldest_transfer_is_due() {
+        let poll = Duration::from_millis(200);
+        let hold = Duration::from_millis(NAME_HOLD_MS);
+        assert_eq!(namer_wait(None, 10_000, poll), hold);
+        assert_eq!(
+            namer_wait(Some(10_000), 10_500, poll),
+            Duration::from_millis(NAME_HOLD_MS - 500)
+        );
+        // due or nearly so: the poll time; a clock that stepped back: never more than the hold
+        assert_eq!(namer_wait(Some(10_000), 99_000, poll), poll);
+        assert_eq!(
+            namer_wait(Some(10_000), 10_000 + NAME_HOLD_MS - 1, poll),
+            poll
+        );
+        assert_eq!(namer_wait(Some(10_000), 0, poll), hold);
+    }
+
+    #[test]
+    fn the_kernel_is_asked_for_lost_events_again_only_after_a_while() {
+        let c = fake_collector("diskwatch-test-lost", Arc::new(Mutex::new(Vec::new())));
+        let asked = AtomicU64::new(0);
+        let query = |_: &str| Some((0, asked.fetch_add(1, Ordering::Relaxed) + 7));
+        let start = Instant::now();
+        let first = c.recent_lost(start, &query);
+        let calls = asked.load(Ordering::Relaxed);
+        assert!(calls > 0);
+        assert_eq!(c.recent_lost(start + LOST_TTL / 2, &query), first);
+        assert_eq!(asked.load(Ordering::Relaxed), calls);
+        assert_ne!(c.recent_lost(start + LOST_TTL, &query), first);
+    }
 
     #[test]
     fn lost_events_are_those_of_etw_plus_those_of_the_full_channel() {
@@ -1989,7 +2078,7 @@ mod tests {
     fn a_disk_transfer_takes_the_name_that_arrives_after_it() {
         let (mut shared, _file_rx) = file_shared(1);
         let (tx, rx) = sync_channel(4);
-        shared.disk_tx = Some(tx);
+        shared.disk_tx = Some(tx.into());
         let mut pl = disk_payload(1, 4096);
         pl[24..32].copy_from_slice(&5u64.to_le_bytes()); // FileObject
         on_physical_io(&shared, as_event(&disk_record(11, &pl)), 10_000_000);
@@ -2014,7 +2103,7 @@ mod tests {
     fn the_namer_releases_what_waited_and_ends_when_stopped() {
         let (mut shared, _file_rx) = file_shared(1);
         let (tx, rx) = sync_channel(4);
-        shared.disk_tx = Some(tx);
+        shared.disk_tx = Some(tx.into());
         shared.held.lock().unwrap().push_back(Held {
             event: decode_disk_io(10, 8, &disk_payload(0, 512), 1).unwrap(),
             ticks: 0,
@@ -2164,7 +2253,7 @@ mod tests {
     fn disk_shared() -> (Shared, std::sync::mpsc::Receiver<IoEvent>) {
         let (mut shared, _file_rx) = file_shared(1);
         let (tx, rx) = sync_channel(16);
-        shared.disk_tx = Some(tx);
+        shared.disk_tx = Some(tx.into());
         (shared, rx)
     }
 
@@ -2381,7 +2470,7 @@ mod tests {
         // no channel: nothing is built
         on_physical_io(&shared, as_event(&disk_record(10, &pl)), 10_000_000);
         let (tx, rx) = sync_channel(4);
-        shared.disk_tx = Some(tx);
+        shared.disk_tx = Some(tx.into());
         on_physical_io(&shared, as_event(&disk_record(10, &pl)), 10_000_000);
         on_physical_io(&shared, as_event(&disk_record(11, &pl)), 10_000_000);
         // other opcodes and empty transfers give nothing
@@ -2398,7 +2487,7 @@ mod tests {
         assert_eq!((got[0].pid, &*got[0].process), (NO_PID, "<unknown>"));
         // a full channel is counted, not waited for
         let (tx, _rx) = sync_channel(1);
-        shared.disk_tx = Some(tx);
+        shared.disk_tx = Some(tx.into());
         for _ in 0..3 {
             on_physical_io(&shared, as_event(&disk_record(10, &pl)), 10_000_000);
         }
@@ -2759,7 +2848,7 @@ mod tests {
     fn the_live_decoder_reads_timestamps_as_100_ns() {
         let mut volumes = VolumeMap::new();
         volumes.insert("C:", vec![0]);
-        let mut decoder = live_decoder(volumes);
+        let mut decoder = live_decoder(volumes, true);
         let mut out = Vec::new();
         let create = RawEvent::Create {
             file_object: 1,

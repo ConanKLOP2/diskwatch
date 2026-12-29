@@ -90,8 +90,8 @@ pub struct Aggregator {
     /// Per-volume rings (key: canonical volume name such as `C:`). Events without a volume only
     /// reach `disks`. A volume's events are always also in its disk's ring.
     vols: HashMap<Arc<str>, VolRing>,
-    /// One `Arc` per file path, shared by the buckets of all rings.
-    paths: HashSet<Arc<str>>,
+    /// One `Arc` per file path and process name, shared by the buckets of all rings.
+    names: HashSet<Arc<str>>,
     lost: u64,
     late: u64,
     /// Newest second seen on any disk, and the second the rings were last pruned at.
@@ -105,7 +105,7 @@ impl Aggregator {
             cfg,
             disks: HashMap::new(),
             vols: HashMap::new(),
-            paths: HashSet::new(),
+            names: HashSet::new(),
             lost: 0,
             late: 0,
             latest_sec: 0,
@@ -146,7 +146,7 @@ impl Aggregator {
             return;
         }
         let ring = self.disks.entry(ev.disk).or_default();
-        if put(ring, ev, &mut self.paths, cap, history, latest) == Put::Late {
+        if put(ring, ev, &mut self.names, cap, history, latest) == Put::Late {
             self.late = self.late.saturating_add(events);
             return;
         }
@@ -165,13 +165,13 @@ impl Aggregator {
                 self.vols.remove(&key);
             }
             if let Some(v) = self.vols.get_mut(&key) {
-                put(&mut v.ring, ev, &mut self.paths, cap, history, latest);
+                put(&mut v.ring, ev, &mut self.names, cap, history, latest);
             } else {
                 let mut v = VolRing {
                     disk: ev.disk,
                     ring: VecDeque::new(),
                 };
-                put(&mut v.ring, ev, &mut self.paths, cap, history, latest);
+                put(&mut v.ring, ev, &mut self.names, cap, history, latest);
                 // The disk took the event, so it is inside the history and the ring is not
                 // empty; the check keeps a volume with nothing in it from ever being listed.
                 if !v.ring.is_empty() {
@@ -199,9 +199,9 @@ impl Aggregator {
                 dropped = true;
             }
         }
-        // Forget the paths no bucket (and no row handed out) holds any more.
+        // Forget the names and paths no bucket (and no row handed out) holds any more.
         if dropped {
-            self.paths.retain(|p| Arc::strong_count(p) > 1);
+            self.names.retain(|p| Arc::strong_count(p) > 1);
         }
     }
 
@@ -498,7 +498,7 @@ enum Put {
 fn put(
     ring: &mut VecDeque<Bucket>,
     ev: &DeltaRow,
-    paths: &mut HashSet<Arc<str>>,
+    names: &mut HashSet<Arc<str>>,
     cap: usize,
     history: u64,
     latest: u64,
@@ -513,7 +513,7 @@ fn put(
             // Late event: find its bucket. A second without one (idle, or a sparser volume ring)
             // gets it in sorted position when still in history.
             if let Some(b) = ring.iter_mut().rev().find(|b| b.sec == sec) {
-                add_to_bucket(b, ev, paths, cap);
+                add_to_bucket(b, ev, names, cap);
                 return Put::Stored;
             }
             if sec.saturating_add(history) > latest {
@@ -526,7 +526,7 @@ fn put(
                     },
                 );
                 if let Some(b) = ring.get_mut(pos) {
-                    add_to_bucket(b, ev, paths, cap);
+                    add_to_bucket(b, ev, names, cap);
                 }
                 return Put::Stored;
             }
@@ -539,7 +539,7 @@ fn put(
         }),
     }
     if let Some(b) = ring.back_mut() {
-        add_to_bucket(b, ev, paths, cap);
+        add_to_bucket(b, ev, names, cap);
     }
     while ring
         .front()
@@ -567,7 +567,7 @@ fn metric(c: &Counters, by: SortBy) -> u64 {
     }
 }
 
-fn add_to_bucket(b: &mut Bucket, ev: &DeltaRow, paths: &mut HashSet<Arc<str>>, cap: usize) {
+fn add_to_bucket(b: &mut Bucket, ev: &DeltaRow, names: &mut HashSet<Arc<str>>, cap: usize) {
     b.disk.merge(&ev.counters);
 
     // A key the bucket already has, the usual case, is hashed once.
@@ -576,7 +576,7 @@ fn add_to_bucket(b: &mut Bucket, ev: &DeltaRow, paths: &mut HashSet<Arc<str>>, c
         c.merge(&ev.counters);
     } else {
         let pk = if b.procs.len() < cap {
-            pk
+            (pk.0, intern(names, pk.1))
         } else {
             (0, OTHER_KEY.clone())
         };
@@ -589,7 +589,7 @@ fn add_to_bucket(b: &mut Bucket, ev: &DeltaRow, paths: &mut HashSet<Arc<str>>, c
         c.merge(&ev.counters);
     } else {
         let fk = if b.files.len() < cap {
-            (intern(paths, fk.0), fk.1, fk.2)
+            (intern(names, fk.0), fk.1, intern(names, fk.2))
         } else {
             (OTHER_KEY.clone(), 0, OTHER_KEY.clone())
         };
@@ -597,13 +597,15 @@ fn add_to_bucket(b: &mut Bucket, ev: &DeltaRow, paths: &mut HashSet<Arc<str>>, c
     }
 }
 
-/// The `Arc` already held for this path, or `path` itself from now on.
-fn intern(paths: &mut HashSet<Arc<str>>, path: Arc<str>) -> Arc<str> {
-    if let Some(known) = paths.get(&path) {
+/// The `Arc` already held for this name or path, or `text` itself from now on. A collector
+/// behind the helper makes a new string for every row it reads, so process names are shared
+/// too, not only paths.
+fn intern(names: &mut HashSet<Arc<str>>, text: Arc<str>) -> Arc<str> {
+    if let Some(known) = names.get(&text) {
         return known.clone();
     }
-    paths.insert(path.clone());
-    path
+    names.insert(text.clone());
+    text
 }
 
 #[cfg(test)]
@@ -1367,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn a_path_is_stored_once_for_all_seconds_and_forgotten_with_the_history() {
+    fn a_name_is_stored_once_for_all_seconds_and_forgotten_with_the_history() {
         let mut a = Aggregator::new(Config {
             history_secs: 3,
             max_keys_per_bucket: 10,
@@ -1381,8 +1383,22 @@ mod tests {
             .collect();
         assert_eq!(held.len(), 2);
         assert!(Arc::ptr_eq(held[0], held[1]));
+        // The process name too: one copy for both seconds and both tables.
+        let processes: Vec<&Arc<str>> = a.disks[&0]
+            .iter()
+            .flat_map(|b| {
+                b.procs
+                    .keys()
+                    .map(|k| &k.1)
+                    .chain(b.files.keys().map(|k| &k.2))
+            })
+            .collect();
+        assert_eq!(processes.len(), 4);
+        assert!(processes.iter().all(|p| Arc::ptr_eq(p, processes[0])));
         a.record(&ev(10_000, 0, 1, "a", Some("C:\\g"), IoKind::Read, 1));
-        assert_eq!(a.paths.iter().map(|p| &**p).collect::<Vec<_>>(), ["C:\\g"]);
+        let mut kept: Vec<&str> = a.names.iter().map(|p| &**p).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ["C:\\g", "a"]);
     }
 
     #[test]

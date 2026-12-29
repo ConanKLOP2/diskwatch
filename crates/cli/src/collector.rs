@@ -3,9 +3,12 @@
 //! settings, writes no file and starts no process. What it decides is tested without ETW; `run`
 //! itself needs an elevated process.
 
-use crate::live::{drain_loop, now_ms, Refresh, VOLUME_REFRESH_MS};
+use crate::live::{drain_loop, now_ms, Refresh, EVENT_QUEUE_CAP, VOLUME_REFRESH_MS};
 use diskwatch_core::delta::{DeltaBuffer, DeltaLimits};
-use diskwatch_core::{DeltaRow, IoEvent, VolumeMap};
+#[cfg(test)]
+use diskwatch_core::IoEvent;
+use diskwatch_core::{DeltaRow, VolumeMap};
+use diskwatch_etw::channel::{event_channel, EventReceiver};
 use diskwatch_etw::decode::DecodeStats;
 use diskwatch_etw::elevation::is_elevated;
 use diskwatch_etw::session::{stop_own_sessions, Collector, CollectorOptions, CollectorStats};
@@ -158,7 +161,7 @@ pub struct Pump {
 impl Pump {
     /// `pending` is a value that is still being built; it is applied when it arrives.
     pub fn start<V: Send + 'static>(
-        events: Receiver<IoEvent>,
+        events: impl Into<EventReceiver>,
         pending: Option<Receiver<V>>,
         refresh: Arc<dyn Fn() -> V + Send + Sync>,
         interval_ms: u64,
@@ -167,6 +170,10 @@ impl Pump {
         let buffer = Arc::new(Mutex::new(DeltaBuffer::new(DeltaLimits::default())));
         let stop = Arc::new(AtomicBool::new(false));
         let (b, s) = (Arc::clone(&buffer), Arc::clone(&stop));
+        let EventReceiver {
+            rx: events,
+            backlog,
+        } = events.into();
         let worker = std::thread::spawn(move || {
             drain_loop(
                 &events,
@@ -179,6 +186,7 @@ impl Pump {
                 now_ms,
                 apply,
                 |ev| {
+                    backlog.took();
                     if let Ok(mut b) = b.lock() {
                         b.record(&ev);
                     }
@@ -307,14 +315,19 @@ impl Feed for EtwFeed {
     }
 
     fn start(&mut self) -> bool {
-        let (tx, rx) = sync_channel(200_000);
+        let (tx, events) = event_channel(EVENT_QUEUE_CAP);
         let (map, late) = std::mem::take(&mut self.first);
-        let Ok(collector) = Collector::start_with(map, tx, CollectorOptions::default()) else {
+        // `wire_stats` sends nothing about the threads of unnamed operations.
+        let options = CollectorOptions {
+            no_thread_owner: true,
+            ..CollectorOptions::default()
+        };
+        let Ok(collector) = Collector::start_with(map, tx, options) else {
             return false;
         };
         let volumes = collector.volume_handle();
         let pump = Pump::start(
-            rx,
+            events,
             late,
             Arc::new(self.build),
             VOLUME_REFRESH_MS,

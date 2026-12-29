@@ -250,6 +250,16 @@ pub(crate) enum ReadErr {
     Io(io::Error),
 }
 
+/// Most buffer capacity a `LineReader` keeps between lines.
+const KEEP_CAPACITY: usize = 4 * CHUNK;
+
+/// Give back the memory one unusually long line left behind; unread bytes stay.
+fn release_excess(buf: &mut Vec<u8>) {
+    if buf.capacity() > KEEP_CAPACITY {
+        buf.shrink_to(CHUNK);
+    }
+}
+
 /// Reads newline-terminated lines with a cap and a deadline per line.
 pub(crate) struct LineReader {
     buf: Vec<u8>,
@@ -290,6 +300,7 @@ impl LineReader {
                 }
                 let mut line: Vec<u8> = self.buf.drain(..=end).collect();
                 self.scanned = 0;
+                release_excess(&mut self.buf);
                 line.pop();
                 if line.last() == Some(&b'\r') {
                     line.pop();
@@ -341,6 +352,21 @@ mod tests {
             let e = start(other).err().expect("an error");
             assert_eq!(e.raw_os_error(), i32::try_from(other.0).ok());
         }
+    }
+
+    #[test]
+    fn only_a_large_line_buffer_is_given_back_and_unread_bytes_stay() {
+        let mut small = Vec::with_capacity(KEEP_CAPACITY);
+        small.extend_from_slice(b"next");
+        let before = small.capacity();
+        release_excess(&mut small);
+        assert_eq!(small.capacity(), before);
+
+        let mut large = Vec::with_capacity(KEEP_CAPACITY * 8);
+        large.extend_from_slice(b"next");
+        release_excess(&mut large);
+        assert!(large.capacity() <= KEEP_CAPACITY, "{}", large.capacity());
+        assert_eq!(large, b"next");
     }
 
     #[test]

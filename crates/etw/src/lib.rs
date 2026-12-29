@@ -3,6 +3,7 @@
 //! lives in `volumes`, `elevation`, `services`, `session`, `sessions`, `disktrace` and
 //! `rundown`.
 
+pub mod channel;
 pub mod decode;
 pub mod diskio;
 #[cfg(windows)]
